@@ -583,6 +583,19 @@ pub fn recover_interrupted_phash_processing(db: &Database) -> Result<usize> {
     Ok(db.recover_processing_rows_with_phash()?)
 }
 
+/// Persist a startup / scan recovery failure the same way pending-move does.
+pub fn log_interrupted_phash_recovery_failure(db: &Database, err: &anyhow::Error) {
+    if let Err(log_err) = db.insert_error_log(
+        "phash",
+        None,
+        None,
+        &format!("interrupted phash processing recovery failed: {err:#}"),
+        None,
+    ) {
+        eprintln!("warn: ErrorLog after phash processing recovery failure: {log_err}");
+    }
+}
+
 /// Progress hook for [`process_phash_jobs_in_batches`].
 #[derive(Debug, Clone)]
 pub struct PhashBatchProgress<'a> {
@@ -1381,6 +1394,20 @@ mod tests {
         assert_eq!(fail.total, 5);
     }
 
+    #[test]
+    fn spawn_join_failure_uses_failed_terminal_progress() {
+        // Mirrors commands.rs when spawn_blocking JoinError returns early:
+        // still emit phase=failed with the last known completed count.
+        let completed = 1usize;
+        let total = 4usize;
+        let event = scan_phash_terminal_progress(completed, total, true);
+        assert_eq!(event.phase, "failed");
+        assert_eq!(event.completed, completed);
+        assert_eq!(event.total, total);
+        assert!(event.current_path.is_none());
+        assert!(event.file_id.is_none());
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     fn batch_write_error_still_yields_failed_terminal_progress() {
@@ -1648,6 +1675,24 @@ mod tests {
         let row = db.get_file_by_id(id).unwrap();
         assert_eq!(row.status, file_status::processing);
         assert!(row.phash.is_none());
+    }
+
+    #[test]
+    fn log_interrupted_phash_recovery_failure_writes_error_log() {
+        let db = open_memory_db();
+        let err = anyhow::anyhow!("simulated recovery boom");
+        log_interrupted_phash_recovery_failure(&db, &err);
+        let logs = db.list_error_logs(10).expect("list");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].category, "phash");
+        assert!(
+            logs[0]
+                .message
+                .contains("interrupted phash processing recovery failed"),
+            "message={}",
+            logs[0].message
+        );
+        assert!(logs[0].message.contains("simulated recovery boom"));
     }
 
     #[cfg(feature = "test-support")]

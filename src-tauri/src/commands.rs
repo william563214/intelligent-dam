@@ -228,7 +228,7 @@ async fn finish_scan_import(
         let app_for_phash = app.cloned();
         let completed_shared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let completed_for_worker = Arc::clone(&completed_shared);
-        let phash_outcome = tokio::task::spawn_blocking(move || {
+        let join_result = tokio::task::spawn_blocking(move || {
             scanner::process_phash_jobs_in_batches(
                 &db_for_phash,
                 &jobs,
@@ -261,8 +261,20 @@ async fn finish_scan_import(
             )
             .map_err(|e| format!("Failed to write phash: {}", e))
         })
-        .await
-        .map_err(|e| format!("Phash task join failed: {}", e))?;
+        .await;
+
+        let phash_outcome = match join_result {
+            Ok(inner) => inner,
+            Err(e) => {
+                // Join failure must still unblock the UI (same as batch Err).
+                let completed = completed_shared.load(std::sync::atomic::Ordering::SeqCst);
+                emit_scan_phash_progress(
+                    app,
+                    scanner::scan_phash_terminal_progress(completed, total, true),
+                );
+                return Err(format!("Phash task join failed: {}", e));
+            }
+        };
 
         match phash_outcome {
             Ok(_outcomes) => {

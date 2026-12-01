@@ -163,6 +163,7 @@ pub fn run() {
                         Ok(_) => {}
                         Err(e) => {
                             eprintln!("warn: interrupted phash processing recovery failed: {e:#}");
+                            scanner::log_interrupted_phash_recovery_failure(&guard, &e);
                         }
                     },
                     Err(e) => {
