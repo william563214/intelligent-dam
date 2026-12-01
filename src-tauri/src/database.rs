@@ -52,6 +52,31 @@ pub struct PathCollisionInfo {
     pub occupant_file_id: Option<i64>,
 }
 
+/// External scrape source id for a file (#108; concept like stash_id, not AGPL code).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrapeSourceId {
+    pub file_id: i64,
+    pub source: String,
+    pub remote_id: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Public URL for a stored source id (UI links; not copied from Stash).
+pub fn scrape_source_public_url(source: &str, remote_id: &str) -> Option<String> {
+    let id = remote_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    match source.trim() {
+        "stashdb" => Some(format!("https://stashdb.org/scenes/{}", id)),
+        "theporndb" => Some(format!("https://theporndb.net/scenes/{}", id)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileWithMetadata {
     // 保持巢狀 shape 與前端 FileWithMetadata.file / metadata / tags 對齊
@@ -59,6 +84,8 @@ pub struct FileWithMetadata {
     pub file: FileRecord,
     pub metadata: Option<Metadata>,
     pub tags: Vec<Tag>,
+    #[serde(default)]
+    pub source_ids: Vec<ScrapeSourceId>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "suspectedDuplicate")]
     pub suspected_duplicate: Option<SuspectedDuplicateInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "pathCollision")]
@@ -245,7 +272,7 @@ pub struct Database {
 /// 6 = #40 PathCollisions（模板目的地碰撞）
 /// 7 = #66 Files.pending_move_to + pending_source_vol/idx（搬檔前意圖／來源 fs id）
 /// 8 = #73 OrganizeBatches / OrganizeBatchItems（整批整理 log 與一鍵還原）
-const SCHEMA_USER_VERSION: i32 = 8;
+const SCHEMA_USER_VERSION: i32 = 9;
 
 /// 對外查詢目前程式支援的 schema user_version（整合測試用）
 #[cfg(any(test, feature = "test-support"))]
@@ -296,6 +323,10 @@ impl Database {
         // Mid-flight v8 may stamp user_version without both batch tables — repair.
         if version_after >= 8 {
             self.ensure_v8_tables()?;
+        }
+        // Mid-flight v9 may stamp without ScrapeSourceIds — repair.
+        if version_after >= 9 {
+            self.ensure_v9_tables()?;
         }
         // #61 / #63: idempotent repair of legacy path strings (no schema bump).
         // Trailing seps + Windows prefixes/separators; NFC rewrite only on macOS.
@@ -826,6 +857,7 @@ impl Database {
             6 => self.migration_6_path_collisions(),
             7 => self.migration_7_pending_move_to(),
             8 => self.migration_8_organize_batches(),
+            9 => self.migration_9_scrape_source_ids(),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -994,6 +1026,52 @@ impl Database {
                 Err(e)
             }
         }
+    }
+
+    /// #108 ScrapeSourceIds — one remote id per (file, source)
+    fn migration_9_scrape_source_ids(&self) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.ensure_scrape_source_ids_schema()?;
+            self.set_user_version(9)?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!(
+                        "warn: ROLLBACK failed after scrape_source_ids migration error: {rb}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn ensure_scrape_source_ids_schema(&self) -> SqliteResult<()> {
+        self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS ScrapeSourceIds (
+                file_id INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                remote_id TEXT NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (file_id, source),
+                FOREIGN KEY(file_id) REFERENCES Files(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_scrape_source_ids_source_remote
+                ON ScrapeSourceIds(source, remote_id);
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Idempotent v9 table repair when user_version >= 9 but table/index missing.
+    fn ensure_v9_tables(&self) -> SqliteResult<()> {
+        self.ensure_scrape_source_ids_schema()
     }
 
     /// Idempotent v8 table repair when user_version >= 8 but tables/indexes missing
@@ -3375,17 +3453,68 @@ impl Database {
             let file = file?;
             let metadata = self.get_metadata(file.id)?;
             let tags = self.get_file_tags(file.id)?;
+            let source_ids = self.get_scrape_source_ids(file.id)?;
             let suspected_duplicate = suspected_map.get(&file.id).cloned();
             let path_collision = collision_map.get(&file.id).cloned();
             result.push(FileWithMetadata {
                 file,
                 metadata,
                 tags,
+                source_ids,
                 suspected_duplicate,
                 path_collision,
             });
         }
         Ok(result)
+    }
+
+    pub fn get_scrape_source_ids(&self, file_id: i64) -> SqliteResult<Vec<ScrapeSourceId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_id, source, remote_id, updated_at
+             FROM ScrapeSourceIds
+             WHERE file_id = ?1
+             ORDER BY source ASC",
+        )?;
+        let rows = stmt.query_map(params![file_id], |row| {
+            let source: String = row.get(1)?;
+            let remote_id: String = row.get(2)?;
+            let url = scrape_source_public_url(&source, &remote_id);
+            Ok(ScrapeSourceId {
+                file_id: row.get(0)?,
+                source,
+                remote_id,
+                updated_at: row.get(3)?,
+                url,
+            })
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    /// Upsert one source remote id (same source per file at most one row).
+    pub fn upsert_scrape_source_id(
+        &self,
+        file_id: i64,
+        source: &str,
+        remote_id: &str,
+    ) -> SqliteResult<()> {
+        let source = source.trim();
+        let remote_id = remote_id.trim();
+        if source.is_empty() || remote_id.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO ScrapeSourceIds (file_id, source, remote_id, updated_at)
+             VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)
+             ON CONFLICT(file_id, source) DO UPDATE SET
+                remote_id = excluded.remote_id,
+                updated_at = CURRENT_TIMESTAMP",
+            params![file_id, source, remote_id],
+        )?;
+        Ok(())
     }
 
     fn load_pending_suspected_map(
@@ -4183,18 +4312,23 @@ impl Database {
     ///
     /// When both `tags` and `actors` are empty existing FileTags are left unchanged
     /// (transitional fill-empty: do not wipe links just because scrape had nothing new)
+    /// Optional `source_remote` writes ScrapeSourceIds in the same transaction (#108)
     pub fn persist_scrape_success(
         &self,
         metadata: &Metadata,
         tags: &[String],
         actors: &[String],
         status: &str,
+        source_remote: Option<(&str, &str)>,
     ) -> SqliteResult<Vec<Tag>> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let outcome = (|| -> SqliteResult<Vec<Tag>> {
             self.update_metadata(metadata)?;
             if !tags.is_empty() || !actors.is_empty() {
                 self.apply_scraped_tags(metadata.file_id, tags, actors)?;
+            }
+            if let Some((source, remote_id)) = source_remote {
+                self.upsert_scrape_source_id(metadata.file_id, source, remote_id)?;
             }
             self.update_file_status(metadata.file_id, status)?;
             self.mark_file_organized(metadata.file_id)?;
@@ -5352,6 +5486,7 @@ mod tests {
                 &["TagA".into()],
                 &["ActorA".into()],
                 file_status::ready,
+                None,
             )
             .expect_err("missing file");
         assert!(
@@ -6037,6 +6172,7 @@ mod tests {
             },
             metadata: None,
             tags: Vec::new(),
+            source_ids: Vec::new(),
             suspected_duplicate: None,
             path_collision: None,
         };
@@ -6085,8 +6221,15 @@ mod tests {
                 &["Beach".to_string()],
                 &["Alice".to_string()],
                 "ready",
+                Some(("stashdb", "scene-xyz")),
             )
             .expect("persist scrape");
+        let source_ids = db
+            .get_scrape_source_ids(file_id)
+            .expect("source ids");
+        assert_eq!(source_ids.len(), 1);
+        assert_eq!(source_ids[0].source, "stashdb");
+        assert_eq!(source_ids[0].remote_id, "scene-xyz");
 
         assert_eq!(tags.len(), 2);
         let saved = db.get_metadata(file_id).expect("get metadata").expect("present");
@@ -6123,7 +6266,7 @@ mod tests {
         };
 
         let err = db
-            .persist_scrape_success(&metadata, &["x".to_string()], &[], "ready")
+            .persist_scrape_success(&metadata, &["x".to_string()], &[], "ready", None)
             .expect_err("expected failure");
         assert!(matches!(err, rusqlite::Error::SqliteFailure(_, _)));
 
@@ -6412,6 +6555,7 @@ mod tests {
                 &["TagA".to_string()],
                 &[],
                 file_status::ready,
+                None,
             )
             .expect("persist_scrape_success must succeed after repair");
         assert_eq!(tags.len(), 1);
@@ -6713,7 +6857,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 8);
+        assert_eq!(SCHEMA_USER_VERSION, 9);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -7104,10 +7248,20 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_lands_at_schema_v8() {
+    fn fresh_db_lands_at_schema_v9() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 8);
+        assert_eq!(SCHEMA_USER_VERSION, 9);
+        let scrape_ids: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'ScrapeSourceIds'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("ScrapeSourceIds table");
+        assert_eq!(scrape_ids, 1);
         let n: i64 = db
             .conn
             .query_row(
@@ -7593,7 +7747,7 @@ mod tests {
             assert_eq!(n, 0, "precondition: no OrganizeBatches");
         }
         let db = Database::new(path.to_str().expect("utf8")).expect("repair");
-        assert_eq!(db.get_user_version().expect("uv"), 8);
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         let n: i64 = db
             .conn
             .query_row(
@@ -7614,7 +7768,44 @@ mod tests {
             )
             .expect("items");
         assert_eq!(item_n, 1);
+        let source_n: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'ScrapeSourceIds'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("source ids");
+        assert_eq!(source_n, 1, "migration 9 must create ScrapeSourceIds");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn scrape_source_ids_unique_per_file_source_and_listed() {
+        let db = open_memory_db();
+        let file_id = db
+            .insert_file("/tmp/source-id.mp4", 10, None)
+            .expect("insert");
+        db.upsert_scrape_source_id(file_id, "stashdb", "id-1")
+            .expect("upsert1");
+        db.upsert_scrape_source_id(file_id, "stashdb", "id-2")
+            .expect("upsert overwrite");
+        db.upsert_scrape_source_id(file_id, "theporndb", "tp-9")
+            .expect("upsert2");
+        let rows = db.get_scrape_source_ids(file_id).expect("list");
+        assert_eq!(rows.len(), 2);
+        let stash = rows.iter().find(|r| r.source == "stashdb").unwrap();
+        assert_eq!(stash.remote_id, "id-2");
+        assert_eq!(
+            stash.url.as_deref(),
+            Some("https://stashdb.org/scenes/id-2")
+        );
+        let tpdb = rows.iter().find(|r| r.source == "theporndb").unwrap();
+        assert_eq!(tpdb.remote_id, "tp-9");
+        let listed = db.get_files_with_metadata().expect("list files");
+        let item = listed.iter().find(|f| f.file.id == file_id).unwrap();
+        assert_eq!(item.source_ids.len(), 2);
     }
 
     #[test]

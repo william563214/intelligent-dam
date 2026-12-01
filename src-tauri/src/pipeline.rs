@@ -697,7 +697,19 @@ fn step_scrape(
         .build()
         .context("Failed to create tokio runtime for scrape")?;
 
-    let scrape_outcome = runtime.block_on(scrape_metadata(&file_path, phash, settings));
+    let known_source_ids = {
+        let guard = db
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+        guard
+            .get_scrape_source_ids(file_id)?
+            .into_iter()
+            .map(|row| (row.source, row.remote_id))
+            .collect::<Vec<_>>()
+    };
+
+    let scrape_outcome =
+        runtime.block_on(scrape_metadata(&file_path, phash, settings, &known_source_ids));
 
     match scrape_outcome {
         Ok((scraped_meta, source_type)) => {
@@ -715,11 +727,16 @@ fn step_scrape(
                 // Transitional: if tags already exist skip tags and actors wholesale
                 (Vec::new(), Vec::new())
             };
+            let source_remote = scraped_meta
+                .source_key
+                .as_deref()
+                .zip(scraped_meta.remote_id.as_deref());
             guard.persist_scrape_success(
                 &db_metadata,
                 &tags,
                 &actors,
                 file_status::ready,
+                source_remote,
             )?;
             Ok(true)
         }

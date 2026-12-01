@@ -142,6 +142,22 @@ query FindScenesByPhash($fingerprints: [[FingerprintQueryInput!]!]!) {
 }
 "#;
 
+#[allow(non_upper_case_globals)]
+const stashdb_scene_by_id_query: &str = r#"
+query FindSceneById($id: ID!) {
+  findScene(id: $id) {
+    id
+    title
+    details
+    date
+    studio { name }
+    tags { name }
+    performers { performer { name } }
+    images { url }
+  }
+}
+"#;
+
 // AV_Data_Capture 整合
 pub async fn scrape_with_avdc(
     file_path: &Path,
@@ -322,11 +338,7 @@ fn normalize_stashdb_graphql_url(api_url: &str) -> String {
     trimmed.to_string()
 }
 
-fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFailure> {
-    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| {
-        SourceFailure::new("stashdb", format!("Failed to parse StashDB GraphQL JSON: {}", e), true)
-    })?;
-
+fn stashdb_graphql_errors(json: &serde_json::Value) -> Result<(), SourceFailure> {
     if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
         if !errors.is_empty() {
             let msg = errors
@@ -341,25 +353,10 @@ fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFail
             ));
         }
     }
+    Ok(())
+}
 
-    let scenes = json
-        .pointer("/data/findScenesBySceneFingerprints")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            SourceFailure::new(
-                "stashdb",
-                "StashDB GraphQL response missing findScenesBySceneFingerprints",
-                true,
-            )
-        })?;
-
-    // Response is [[Scene!]!]! — take first scene of first fingerprint group
-    let scene = scenes
-        .first()
-        .and_then(|group| group.as_array())
-        .and_then(|arr| arr.first())
-        .ok_or_else(|| SourceFailure::new("stashdb", "No scene found in StashDB GraphQL", false))?;
-
+fn scene_value_to_scraped(scene: &serde_json::Value) -> ScrapedMetadata {
     let title = scene
         .get("title")
         .and_then(|t| t.as_str())
@@ -414,7 +411,7 @@ fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFail
         }
     }
 
-    Ok(ScrapedMetadata {
+    ScrapedMetadata {
         title,
         studio,
         release_date,
@@ -424,15 +421,55 @@ fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFail
         actors,
         remote_id,
         source_key: Some("stashdb".to_string()),
-    })
+    }
 }
 
-/// StashDB official GraphQL + ApiKey header. Invalid REST /api/v1/scenes?phash= removed.
-pub async fn scrape_with_stashdb_graphql(
-    phash: &str,
+fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFailure> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| {
+        SourceFailure::new("stashdb", format!("Failed to parse StashDB GraphQL JSON: {}", e), true)
+    })?;
+    stashdb_graphql_errors(&json)?;
+
+    let scenes = json
+        .pointer("/data/findScenesBySceneFingerprints")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            SourceFailure::new(
+                "stashdb",
+                "StashDB GraphQL response missing findScenesBySceneFingerprints",
+                true,
+            )
+        })?;
+
+    // Response is [[Scene!]!]! — take first scene of first fingerprint group
+    let scene = scenes
+        .first()
+        .and_then(|group| group.as_array())
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| SourceFailure::new("stashdb", "No scene found in StashDB GraphQL", false))?;
+
+    Ok(scene_value_to_scraped(scene))
+}
+
+fn parse_stashdb_graphql_scene_by_id(body: &str) -> Result<ScrapedMetadata, SourceFailure> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| {
+        SourceFailure::new("stashdb", format!("Failed to parse StashDB GraphQL JSON: {}", e), true)
+    })?;
+    stashdb_graphql_errors(&json)?;
+    let scene = json
+        .pointer("/data/findScene")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            SourceFailure::new("stashdb", "StashDB findScene returned null", false)
+        })?;
+    Ok(scene_value_to_scraped(scene))
+}
+
+async fn stashdb_post(
     settings: &AppSettings,
     probe: &JsonPostProbe,
-) -> Result<ScrapedMetadata, SourceFailure> {
+    body: String,
+) -> Result<(u16, String), SourceFailure> {
     let url = normalize_stashdb_graphql_url(&settings.stashdb_url);
     let key = settings.stashdb_api_key.trim();
     if key.is_empty() {
@@ -442,28 +479,6 @@ pub async fn scrape_with_stashdb_graphql(
             false,
         ));
     }
-
-    let hash = phash.trim();
-    if hash.is_empty() {
-        return Err(SourceFailure::new(
-            "stashdb",
-            "StashDB skipped: phash not available",
-            false,
-        ));
-    }
-
-    let variables = serde_json::json!({
-        "fingerprints": [[{
-            "hash": hash,
-            "algorithm": "PHASH"
-        }]]
-    });
-    let body = serde_json::json!({
-        "query": stashdb_phash_query,
-        "variables": variables
-    })
-    .to_string();
-
     let headers = vec![("ApiKey".to_string(), key.to_string())];
     let (status, text) = probe(url, headers, body).await.map_err(|e| {
         let secrets = settings_secrets(settings);
@@ -493,7 +508,59 @@ pub async fn scrape_with_stashdb_graphql(
         )
         .with_status(status));
     }
+    Ok((status, text))
+}
 
+/// Prefer known StashDB scene id when present (#108); otherwise phash match.
+pub async fn scrape_with_stashdb_graphql(
+    phash: &str,
+    settings: &AppSettings,
+    probe: &JsonPostProbe,
+    known_remote_id: Option<&str>,
+) -> Result<ScrapedMetadata, SourceFailure> {
+    if let Some(id) = known_remote_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let body = serde_json::json!({
+            "query": stashdb_scene_by_id_query,
+            "variables": { "id": id }
+        })
+        .to_string();
+        match stashdb_post(settings, probe, body).await {
+            Ok((_status, text)) => match parse_stashdb_graphql_scene_by_id(&text) {
+                Ok(meta) => return Ok(meta),
+                Err(e) => {
+                    // Fall through to phash rematch when id lookup misses
+                    eprintln!("StashDB id lookup failed, falling back to phash: {}", e.message);
+                }
+            },
+            Err(e) if e.http_status == Some(429) || e.retryable_degrade => return Err(e),
+            Err(e) => {
+                eprintln!("StashDB id lookup transport failed, falling back to phash: {}", e.message);
+            }
+        }
+    }
+
+    let hash = phash.trim();
+    if hash.is_empty() {
+        return Err(SourceFailure::new(
+            "stashdb",
+            "StashDB skipped: phash not available",
+            false,
+        ));
+    }
+
+    let variables = serde_json::json!({
+        "fingerprints": [[{
+            "hash": hash,
+            "algorithm": "PHASH"
+        }]]
+    });
+    let body = serde_json::json!({
+        "query": stashdb_phash_query,
+        "variables": variables
+    })
+    .to_string();
+
+    let (_status, text) = stashdb_post(settings, probe, body).await?;
     parse_stashdb_graphql_scene(&text)
 }
 
@@ -505,20 +572,23 @@ async fn maybe_wait_interval(ms: u64) {
 }
 
 /// 刮削策略：依 Settings 優先序嘗試已啟用來源；429／失敗降級下一來源不中斷。
+/// `known_source_ids` is (source, remote_id) pairs already stored for this file.
 pub async fn scrape_metadata(
     file_path: &Path,
     phash: Option<String>,
     settings: &AppSettings,
+    known_source_ids: &[(String, String)],
 ) -> Result<(ScrapedMetadata, String)> {
     let probe = reqwest_json_post_probe(Duration::from_secs(20))
         .map_err(|e| anyhow::anyhow!(e))?;
-    scrape_metadata_with_probe(file_path, phash, settings, &probe).await
+    scrape_metadata_with_probe(file_path, phash, settings, known_source_ids, &probe).await
 }
 
 pub async fn scrape_metadata_with_probe(
     file_path: &Path,
     phash: Option<String>,
     settings: &AppSettings,
+    known_source_ids: &[(String, String)],
     probe: &JsonPostProbe,
 ) -> Result<(ScrapedMetadata, String)> {
     let mut errors: Vec<String> = Vec::new();
@@ -563,9 +633,18 @@ pub async fn scrape_metadata_with_probe(
                     }
                 }
             }
-            "stashdb" => match &phash {
-                Some(hash) if !hash.trim().is_empty() => {
-                    match scrape_with_stashdb_graphql(hash, settings, probe).await {
+            "stashdb" => {
+                let known = known_source_ids
+                    .iter()
+                    .find(|(s, _)| s == "stashdb")
+                    .map(|(_, id)| id.as_str());
+                let hash = phash.clone().unwrap_or_default();
+                if known.is_none() && hash.trim().is_empty() {
+                    let msg = "StashDB skipped: phash not available".to_string();
+                    eprintln!("{}", msg);
+                    errors.push(msg);
+                } else {
+                    match scrape_with_stashdb_graphql(&hash, settings, probe, known).await {
                         Ok(metadata) => return Ok((metadata, "scraped_stashdb".to_string())),
                         Err(fail) => {
                             let secrets = settings_secrets(settings);
@@ -577,12 +656,7 @@ pub async fn scrape_metadata_with_probe(
                         }
                     }
                 }
-                _ => {
-                    let msg = "StashDB skipped: phash not available".to_string();
-                    eprintln!("{}", msg);
-                    errors.push(msg);
-                }
-            },
+            }
             "theporndb" => {
                 // Settings-only in #97; actual query is #103
                 let msg =
@@ -867,6 +941,7 @@ mod tests {
                 &path,
                 Some("0123456789abcdef".to_string()),
                 &settings,
+                &[],
                 &probe,
             ))
             .unwrap_err()
@@ -925,6 +1000,7 @@ mod tests {
                 &path,
                 Some("0123456789abcdef".to_string()),
                 &settings,
+                &[],
                 &probe,
             ))
             .unwrap();
@@ -943,4 +1019,58 @@ mod tests {
         assert!(captured[0].2.contains("findScenesBySceneFingerprints"));
         assert!(captured[0].2.contains("PHASH"));
     }
+
+    #[test]
+    fn stashdb_prefers_known_remote_id_over_phash() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let body = r#"{
+          "data": {
+            "findScene": {
+              "id": "known-id",
+              "title": "By Id",
+              "details": null,
+              "date": null,
+              "studio": null,
+              "tags": [],
+              "performers": [],
+              "images": []
+            }
+          }
+        }"#;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_c = Arc::clone(&captured);
+        let probe: JsonPostProbe = Box::new(move |_url, _headers, req_body| {
+            let captured = Arc::clone(&captured_c);
+            let body = body.to_string();
+            Box::pin(async move {
+                captured.lock().unwrap().push(req_body);
+                Ok((200u16, body))
+            })
+        });
+        let mut settings = AppSettings::default();
+        settings.avdc_source.enabled = false;
+        settings.theporndb_source.enabled = false;
+        settings.stashdb_api_key = "k".to_string();
+        settings.stashdb_source.request_interval_ms = 0;
+        let path = PathBuf::from("/tmp/x.mp4");
+        let known = vec![("stashdb".to_string(), "known-id".to_string())];
+        let (meta, _) = rt
+            .block_on(scrape_metadata_with_probe(
+                &path,
+                Some("0123456789abcdef".to_string()),
+                &settings,
+                &known,
+                &probe,
+            ))
+            .unwrap();
+        assert_eq!(meta.title.as_deref(), Some("By Id"));
+        assert_eq!(meta.remote_id.as_deref(), Some("known-id"));
+        let req = &captured.lock().unwrap()[0];
+        assert!(req.contains("FindSceneById") || req.contains("findScene"));
+        assert!(!req.contains("findScenesBySceneFingerprints"));
+    }
+
 }
