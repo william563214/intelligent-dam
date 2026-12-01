@@ -16,13 +16,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Kill the pause-writer child if a mid-test panic skips `wait` (Refs #93)
+/// Kill the pause-writer child if a mid-test panic skips `wait` (Refs #93).
+/// After a successful `wait` the PID may be reused; Drop must not kill blindly.
 struct KillChildOnDrop(Child);
 
 impl Drop for KillChildOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        match self.0.try_wait() {
+            Ok(Some(_)) => {}
+            _ => {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
     }
 }
 
