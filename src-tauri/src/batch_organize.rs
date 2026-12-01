@@ -1306,6 +1306,97 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_undoing_to_undone_restores_nonnull_src_organized_at() {
+        // Pair with undo_finalize_fail_with_pending_leaves_undoing (NULL snapshot).
+        // MarkNow uses COALESCE so a still-set organized_at would hide Restore(Some);
+        // clear before recover so MarkNow writes a fresh value, then reconcile must
+        // put the exact non-null src_organized_at back.
+        let root = temp_root("undo-pending-org");
+        let db = open_db(&root);
+        let src = root.join("inbox").join("a.mp4");
+        fs::create_dir_all(src.parent().unwrap()).expect("mkdir");
+        let id = seed_file(&db, &src, "Alpha");
+        let snapshot = {
+            let guard = db.lock().expect("lock");
+            guard.mark_file_organized(id).expect("mark");
+            let ts = guard
+                .get_file_organized_at(id)
+                .expect("read")
+                .expect("pre-batch organized_at must be non-null");
+            assert!(file_has_organized_at_col(&guard, id));
+            ts
+        };
+        let settings = settings_with_template("lib/{{title}}.{{ext}}");
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        let exec =
+            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+                .expect("exec");
+        assert_eq!(exec.moved, 1);
+        let moved = exec
+            .items
+            .iter()
+            .find(|i| i.status == "moved")
+            .unwrap();
+        let dest = PathBuf::from(&moved.dst_path);
+        assert_eq!(
+            moved.src_organized_at.as_deref(),
+            Some(snapshot.as_str()),
+            "batch item must snapshot the pre-batch organized_at"
+        );
+
+        finalize_move_fault::arm_fail_after_fs_leave_pending();
+        let undo = undo_last_organize_batch(&db, None).expect("undo");
+        finalize_move_fault::clear();
+
+        assert_eq!(undo.undone, 0);
+        assert!(
+            undo.items.iter().any(|i| i.status == "undoing"),
+            "pending present → leave undoing, got {:?}",
+            undo.items
+        );
+        assert!(src.is_file(), "file restored on disk");
+        assert!(!dest.is_file());
+
+        {
+            let guard = db.lock().expect("lock");
+            guard.clear_file_organized_at(id).expect("clear before recover");
+            assert!(!file_has_organized_at_col(&guard, id));
+        }
+
+        let n = recover_pending_moves(&db).expect("recover");
+        assert_eq!(n, 1);
+        {
+            let guard = db.lock().expect("lock");
+            assert!(
+                file_has_organized_at_col(&guard, id),
+                "recover MarkNow leaves organized_at set until reconcile restores"
+            );
+        }
+
+        let reconciled = reconcile_organize_batches_after_recovery(&db).expect("reconcile");
+        assert!(reconciled >= 1);
+        {
+            let guard = db.lock().expect("lock");
+            let items = guard.list_organize_batch_items(exec.batch_id).unwrap();
+            assert_eq!(items[0].status, "undone");
+            let file = guard.get_file_by_id(id).unwrap();
+            assert_eq!(
+                path_template::normalize_db_path(&file.path),
+                path_template::normalize_db_path(src.to_str().unwrap())
+            );
+            let restored = guard
+                .get_file_organized_at(id)
+                .expect("read")
+                .expect("reconcile must restore non-null src_organized_at");
+            assert_eq!(
+                restored, snapshot,
+                "reconcile undoing→undone must restore exact non-null src_organized_at"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn undo_permanent_failure_not_latest_undoable() {
         let root = temp_root("undo-permanent");
         let db = open_db(&root);
