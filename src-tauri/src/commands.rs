@@ -1490,6 +1490,18 @@ pub async fn unlock_metadata_field_command(
         .map_err(|e| format!("Failed to unlock field: {}", e))
 }
 
+/// Mark a merge field as manually locked (origin=manual locked=1)
+#[tauri::command]
+pub async fn lock_metadata_field_command(
+    file_id: i64,
+    field: String,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<(), String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    db.lock_metadata_field_manual(file_id, &field)
+        .map_err(|e| format!("Failed to lock field: {}", e))
+}
+
 #[tauri::command]
 pub async fn list_metadata_merge_pending_command(
     file_id: Option<i64>,
@@ -1498,6 +1510,42 @@ pub async fn list_metadata_merge_pending_command(
     let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
     db.list_metadata_merge_pending(file_id)
         .map_err(|e| format!("Failed to list merge pending: {}", e))
+}
+
+/// Resolve one pending merge field: keep | adopt (adopt refuses locked+nonempty)
+#[tauri::command]
+pub async fn resolve_metadata_merge_pending_command(
+    file_id: i64,
+    field: String,
+    action: String,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Option<i64>, String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    db.resolve_metadata_merge_pending(file_id, &field, &action)
+        .map_err(|e| format!("Failed to resolve merge pending: {}", e))
+}
+
+#[tauri::command]
+pub async fn list_field_provenance_command(
+    file_id: i64,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Vec<crate::database::FieldProvenanceRow>, String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let map = db
+        .get_field_provenance_map(file_id)
+        .map_err(|e| format!("Failed to list field provenance: {}", e))?;
+    let mut rows: Vec<_> = map
+        .into_values()
+        .map(|p| crate::database::FieldProvenanceRow {
+            file_id: p.file_id,
+            field: p.field,
+            origin: p.origin,
+            locked: p.locked,
+            updated_at: p.updated_at,
+        })
+        .collect();
+    rows.sort_by(|a, b| a.field.cmp(&b.field));
+    Ok(rows)
 }
 
 #[tauri::command]
