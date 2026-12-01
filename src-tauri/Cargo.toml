@@ -39,6 +39,7 @@ regex = "1.10"
 handlebars = "5"
 same-file = "1"
 unicode-segmentation = "1.12"
+unicode-normalization = "0.1"
 tauri-plugin-dialog = "~2.6.0"
 
 # Linux 禁用 rfd gtk3 後備 以免在 tao setup MainContext 下 GtkGlobalThread 死鎖
@@ -51,9 +52,8 @@ rfd = { version = "~0.16.0", default-features = false }
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
 
-# #63: NFC only on macOS (APFS/HFS+ often expose NFD). Linux/Windows keep on-disk bytes.
-[target.'cfg(target_os = "macos")'.dependencies]
-unicode-normalization = "0.1"
+# #63: NFC rewrite for path repair is still macOS-only in path_template;
+# unicode-normalization itself is a regular dep for ADR 0002 compare keys too.
 
 [dev-dependencies]
 tempfile = "3"
