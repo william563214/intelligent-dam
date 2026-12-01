@@ -336,6 +336,19 @@ impl SettingsStore {
             return Err(replace_err);
         }
 
+        // Keys live in settings.json restrict to owner read/write on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = fs::Permissions::from_mode(0o600);
+            fs::set_permissions(&self.path, perms).with_context(|| {
+                format!(
+                    "Failed to set settings permissions on {}",
+                    self.path.display()
+                )
+            })?;
+        }
+
         Ok(())
     }
 }
@@ -561,6 +574,21 @@ mod tests {
         assert!(raw.contains("also-local"));
         assert!(raw.contains("stashdbApiKey"));
         assert!(raw.contains("theporndbApiToken"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_sets_owner_rw_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("perms_0600");
+        let store = SettingsStore::new(&dir);
+        let mut settings = AppSettings::default();
+        settings.stashdb_api_key = "secret".to_string();
+        store.save(&settings).unwrap();
+        let meta = fs::metadata(dir.join(settings_filename)).unwrap();
+        let mode = meta.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 got {:o}", mode);
         let _ = fs::remove_dir_all(&dir);
     }
 }

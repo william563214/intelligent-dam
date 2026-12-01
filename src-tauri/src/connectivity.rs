@@ -1,14 +1,15 @@
 //! Settings connectivity / availability checks (issue #12 / #97)
 //!
 //! FFmpeg binary on PATH AVDC script path exists StashDB GraphQL reachable
-//! ThePornDB REST reachable when configured. Network checks accept an injected
-//! GET probe so unit tests never hit the real network.
+//! ThePornDB REST reachable when configured. Network checks accept injected
+//! HTTP probes so unit tests never hit the real network.
 
 use crate::ffmpeg;
 use crate::settings::{redact_secrets, settings_secrets, AppSettings};
 use serde::Serialize;
 use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,10 +35,24 @@ pub type StatusProbe = Box<
     dyn Fn(
             String,
             Vec<(String, String)>,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<u16, String>> + Send>>
+        ) -> Pin<Box<dyn Future<Output = Result<u16, String>> + Send>>
         + Send
         + Sync,
 >;
+
+/// JSON POST probe for StashDB GraphQL connectivity (status + body).
+pub type JsonPostProbe = Box<
+    dyn Fn(
+            String,
+            Vec<(String, String)>,
+            String,
+        ) -> Pin<Box<dyn Future<Output = Result<(u16, String), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[allow(non_upper_case_globals)]
+const stashdb_version_query: &str = "{ version { version } }";
 
 pub fn reqwest_status_probe(timeout: Duration) -> Result<StatusProbe, String> {
     let client = reqwest::Client::builder()
@@ -57,10 +72,51 @@ pub fn reqwest_status_probe(timeout: Duration) -> Result<StatusProbe, String> {
     }))
 }
 
+pub fn reqwest_json_post_probe(timeout: Duration) -> Result<JsonPostProbe, String> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("無法建立 HTTP 客戶端: {}", e))?;
+    Ok(Box::new(move |url, headers, body| {
+        let client = client.clone();
+        Box::pin(async move {
+            let mut req = client.post(&url).header("Content-Type", "application/json");
+            for (name, value) in &headers {
+                req = req.header(name, value);
+            }
+            let resp = req.body(body).send().await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.map_err(|e| e.to_string())?;
+            Ok((status, text))
+        })
+    }))
+}
+
+fn normalize_stashdb_graphql_url(api_url: &str) -> String {
+    let trimmed = api_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://stashdb.org/graphql".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("https://stashdb.org")
+        || trimmed.eq_ignore_ascii_case("http://stashdb.org")
+    {
+        return format!("{}/graphql", trimmed);
+    }
+    if trimmed.ends_with("/graphql") {
+        return trimmed.to_string();
+    }
+    if !trimmed.contains("/graphql") {
+        return format!("{}/graphql", trimmed);
+    }
+    trimmed.to_string()
+}
+
 pub async fn check_all(settings: &AppSettings) -> ConnectivityReport {
-    match reqwest_status_probe(Duration::from_secs(8)) {
-        Ok(probe) => check_all_with_probe(settings, &probe).await,
-        Err(e) => ConnectivityReport {
+    let get_probe = reqwest_status_probe(Duration::from_secs(8));
+    let post_probe = reqwest_json_post_probe(Duration::from_secs(8));
+    match (get_probe, post_probe) {
+        (Ok(get), Ok(post)) => check_all_with_probes(settings, &get, &post).await,
+        (Err(e), _) | (_, Err(e)) => ConnectivityReport {
             ffmpeg: check_ffmpeg(),
             avdc: check_avdc(&settings.avdc_path),
             stashdb: ConnectivityCheck {
@@ -80,15 +136,16 @@ pub async fn check_all(settings: &AppSettings) -> ConnectivityReport {
     }
 }
 
-pub async fn check_all_with_probe(
+pub async fn check_all_with_probes(
     settings: &AppSettings,
-    probe: &StatusProbe,
+    get_probe: &StatusProbe,
+    post_probe: &JsonPostProbe,
 ) -> ConnectivityReport {
     ConnectivityReport {
         ffmpeg: check_ffmpeg(),
         avdc: check_avdc(&settings.avdc_path),
-        stashdb: check_stashdb_with_probe(settings, probe).await,
-        theporndb: check_theporndb_with_probe(settings, probe).await,
+        stashdb: check_stashdb_with_probe(settings, post_probe).await,
+        theporndb: check_theporndb_with_probe(settings, get_probe).await,
         scrape_order: settings
             .ordered_enabled_sources()
             .into_iter()
@@ -143,9 +200,10 @@ fn sanitize_conn_message(settings: &AppSettings, message: String) -> String {
     redact_secrets(&message, &secrets)
 }
 
+/// StashDB GraphQL connectivity requires ApiKey then posts a light query.
 pub async fn check_stashdb_with_probe(
     settings: &AppSettings,
-    probe: &StatusProbe,
+    probe: &JsonPostProbe,
 ) -> ConnectivityCheck {
     if !settings.stashdb_source.enabled {
         return ConnectivityCheck {
@@ -162,36 +220,68 @@ pub async fn check_stashdb_with_probe(
         };
     }
 
-    let url = trimmed.trim_end_matches('/').to_string();
     let key = settings.stashdb_api_key.trim();
-    let mut headers: Vec<(String, String)> = Vec::new();
-    if !key.is_empty() {
-        headers.push(("ApiKey".to_string(), key.to_string()));
+    if key.is_empty() {
+        return ConnectivityCheck {
+            ok: false,
+            message: "尚未設定 StashDB API key（GraphQL 需要 ApiKey）".to_string(),
+        };
     }
 
-    match probe(url, headers).await {
-        Ok(status) => {
+    let url = normalize_stashdb_graphql_url(trimmed);
+    let headers = vec![("ApiKey".to_string(), key.to_string())];
+    let body = serde_json::json!({ "query": stashdb_version_query }).to_string();
+
+    match probe(url, headers, body).await {
+        Ok((status, text)) => {
+            if status == 401 || status == 403 {
+                return ConnectivityCheck {
+                    ok: false,
+                    message: format!("StashDB 認證失敗 HTTP {}", status),
+                };
+            }
             if (500..600).contains(&status) {
-                ConnectivityCheck {
+                return ConnectivityCheck {
                     ok: false,
                     message: sanitize_conn_message(
                         settings,
                         format!("StashDB 回應錯誤 HTTP {}", status),
                     ),
-                }
-            } else if key.is_empty() && status == 401 {
-                ConnectivityCheck {
+                };
+            }
+            if !(200..300).contains(&status) {
+                return ConnectivityCheck {
                     ok: false,
-                    message: "StashDB 需要 API key（HTTP 401）".to_string(),
-                }
-            } else {
-                ConnectivityCheck {
-                    ok: true,
                     message: sanitize_conn_message(
                         settings,
-                        format!("StashDB 可連線 HTTP {}", status),
+                        format!("StashDB 回應錯誤 HTTP {}", status),
                     ),
+                };
+            }
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
+                    if !errors.is_empty() {
+                        let msg = errors
+                            .iter()
+                            .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        return ConnectivityCheck {
+                            ok: false,
+                            message: sanitize_conn_message(
+                                settings,
+                                format!("StashDB GraphQL 錯誤: {}", msg),
+                            ),
+                        };
+                    }
                 }
+            }
+            ConnectivityCheck {
+                ok: true,
+                message: sanitize_conn_message(
+                    settings,
+                    format!("StashDB GraphQL 可連線 HTTP {}", status),
+                ),
             }
         }
         Err(e) => ConnectivityCheck {
@@ -277,7 +367,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    fn mock_probe(
+    fn mock_get_probe(
         status: Result<u16, String>,
         captured: Arc<Mutex<Vec<(String, String)>>>,
     ) -> StatusProbe {
@@ -286,6 +376,20 @@ mod tests {
             *captured.lock().unwrap() = headers;
             let status = status.lock().unwrap().clone();
             Box::pin(async move { status })
+        })
+    }
+
+    fn mock_post_probe(
+        result: Result<(u16, String), String>,
+        captured_headers: Arc<Mutex<Vec<(String, String)>>>,
+        captured_body: Arc<Mutex<String>>,
+    ) -> JsonPostProbe {
+        let result = Arc::new(Mutex::new(result));
+        Box::new(move |_url, headers, body| {
+            *captured_headers.lock().unwrap() = headers;
+            *captured_body.lock().unwrap() = body;
+            let result = result.lock().unwrap().clone();
+            Box::pin(async move { result })
         })
     }
 
@@ -329,10 +433,37 @@ mod tests {
             .unwrap();
         let mut settings = AppSettings::default();
         settings.stashdb_url = "  ".to_string();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let probe = mock_probe(Ok(200), captured);
+        settings.stashdb_api_key = "k".to_string();
+        let headers = Arc::new(Mutex::new(Vec::new()));
+        let body = Arc::new(Mutex::new(String::new()));
+        let probe = mock_post_probe(Ok((200, "{}".into())), headers, body);
         let r = rt.block_on(check_stashdb_with_probe(&settings, &probe));
         assert!(!r.ok);
+        assert!(r.message.contains("尚未設定"));
+    }
+
+    #[test]
+    fn stashdb_missing_api_key_fails_without_network() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut settings = AppSettings::default();
+        settings.stashdb_api_key = String::new();
+        let headers = Arc::new(Mutex::new(Vec::new()));
+        let body = Arc::new(Mutex::new(String::new()));
+        let called = Arc::new(Mutex::new(false));
+        let called_c = Arc::clone(&called);
+        let probe: JsonPostProbe = Box::new(move |_u, h, b| {
+            *called_c.lock().unwrap() = true;
+            *headers.lock().unwrap() = h;
+            *body.lock().unwrap() = b;
+            Box::pin(async move { Ok((200u16, "{}".into())) })
+        });
+        let r = rt.block_on(check_stashdb_with_probe(&settings, &probe));
+        assert!(!r.ok);
+        assert!(r.message.contains("API key") || r.message.contains("ApiKey"));
+        assert!(!*called.lock().unwrap(), "must not call network without key");
     }
 
     #[test]
@@ -343,30 +474,58 @@ mod tests {
             .unwrap();
         let mut settings = AppSettings::default();
         settings.stashdb_source.enabled = false;
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let probe = mock_probe(Ok(200), captured);
+        settings.stashdb_api_key = "k".to_string();
+        let headers = Arc::new(Mutex::new(Vec::new()));
+        let body = Arc::new(Mutex::new(String::new()));
+        let probe = mock_post_probe(Ok((200, "{}".into())), headers, body);
         let r = rt.block_on(check_stashdb_with_probe(&settings, &probe));
         assert!(!r.ok);
         assert!(r.message.contains("已關閉"));
     }
 
     #[test]
-    fn stashdb_sends_apikey_header() {
+    fn stashdb_posts_graphql_with_apikey() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let mut settings = AppSettings::default();
         settings.stashdb_api_key = "secret-key-xyz".to_string();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let probe = mock_probe(Ok(200), Arc::clone(&captured));
+        settings.stashdb_url = "https://stashdb.org".to_string();
+        let headers = Arc::new(Mutex::new(Vec::new()));
+        let body = Arc::new(Mutex::new(String::new()));
+        let probe = mock_post_probe(
+            Ok((200, r#"{"data":{"version":{"version":"1"}}}"#.into())),
+            Arc::clone(&headers),
+            Arc::clone(&body),
+        );
         let r = rt.block_on(check_stashdb_with_probe(&settings, &probe));
         assert!(r.ok, "{}", r.message);
-        let headers = captured.lock().unwrap().clone();
+        let headers = headers.lock().unwrap().clone();
         assert!(headers
             .iter()
             .any(|(k, v)| k == "ApiKey" && v == "secret-key-xyz"));
+        let body = body.lock().unwrap().clone();
+        assert!(body.contains("version"));
         assert!(!r.message.contains("secret-key-xyz"));
+    }
+
+    #[test]
+    fn stashdb_401_and_403_fail() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for code in [401u16, 403u16] {
+            let mut settings = AppSettings::default();
+            settings.stashdb_api_key = "bad".to_string();
+            let headers = Arc::new(Mutex::new(Vec::new()));
+            let body = Arc::new(Mutex::new(String::new()));
+            let probe = mock_post_probe(Ok((code, "denied".into())), headers, body);
+            let r = rt.block_on(check_stashdb_with_probe(&settings, &probe));
+            assert!(!r.ok, "status {}", code);
+            assert!(r.message.contains("認證失敗"));
+        }
     }
 
     #[test]
@@ -379,7 +538,7 @@ mod tests {
         settings.theporndb_source.enabled = true;
         settings.theporndb_api_token = String::new();
         let captured = Arc::new(Mutex::new(Vec::new()));
-        let probe = mock_probe(Ok(200), captured);
+        let probe = mock_get_probe(Ok(200), captured);
         let r = rt.block_on(check_theporndb_with_probe(&settings, &probe));
         assert!(!r.ok);
         assert!(r.message.contains("Bearer"));
@@ -395,7 +554,7 @@ mod tests {
         settings.theporndb_source.enabled = true;
         settings.theporndb_api_token = "tpdb-token-abc".to_string();
         let captured = Arc::new(Mutex::new(Vec::new()));
-        let probe = mock_probe(
+        let probe = mock_get_probe(
             Err("connection refused tpdb-token-abc".to_string()),
             Arc::clone(&captured),
         );
@@ -410,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn check_all_with_probe_covers_three_scrape_sources() {
+    fn check_all_with_probes_covers_three_scrape_sources() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -419,12 +578,18 @@ mod tests {
         settings.theporndb_source.enabled = true;
         settings.theporndb_api_token = "tok".to_string();
         settings.stashdb_api_key = "key".to_string();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let probe = mock_probe(Ok(200), captured);
-        let report = rt.block_on(check_all_with_probe(&settings, &probe));
+        let get_headers = Arc::new(Mutex::new(Vec::new()));
+        let get_probe = mock_get_probe(Ok(200), get_headers);
+        let post_headers = Arc::new(Mutex::new(Vec::new()));
+        let post_body = Arc::new(Mutex::new(String::new()));
+        let post_probe = mock_post_probe(
+            Ok((200, r#"{"data":{"version":{"version":"x"}}}"#.into())),
+            post_headers,
+            post_body,
+        );
+        let report = rt.block_on(check_all_with_probes(&settings, &get_probe, &post_probe));
         assert!(report.stashdb.ok);
         assert!(report.theporndb.ok);
-        // AVDC depends on path empty path fails without network
         assert!(!report.avdc.ok);
         assert!(report.scrape_order.contains(&"stashdb".to_string()));
         assert!(report.scrape_order.contains(&"theporndb".to_string()));
