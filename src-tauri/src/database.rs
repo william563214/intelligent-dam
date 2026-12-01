@@ -90,9 +90,17 @@ pub struct FileWithMetadata {
     pub tags: Vec<Tag>,
     #[serde(default)]
     pub source_ids: Vec<ScrapeSourceId>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "suspectedDuplicate")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "suspectedDuplicate"
+    )]
     pub suspected_duplicate: Option<SuspectedDuplicateInfo>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "pathCollision")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "pathCollision"
+    )]
     pub path_collision: Option<PathCollisionInfo>,
 }
 
@@ -215,6 +223,18 @@ pub struct MetadataChangeBatch {
     pub kind: String,
     pub scrape_round_id: Option<String>,
     pub note: Option<String>,
+}
+
+/// Collection link snapshot for change-log / undo (ADR 0002 confidence preserve)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CollectionEntry {
+    pub name: String,
+    #[serde(default = "default_collection_confidence")]
+    pub confidence: f64,
+}
+
+fn default_collection_confidence() -> f64 {
+    1.0
 }
 
 /// One field change inside a metadata change batch
@@ -506,9 +526,7 @@ impl Database {
                   AND substr({column}, instr({column}, '}}')) = '}}' || char(92))"
             );
             // Drive root `X:\`
-            let drive_root = format!(
-                "(length({column}) = 3 AND substr({column}, 2, 1) = ':')"
-            );
+            let drive_root = format!("(length({column}) = 3 AND substr({column}, 2, 1) = ':')");
             // Trailing `\` except drive / volume roots
             pred.push_str(&format!(
                 " OR (
@@ -608,11 +626,7 @@ impl Database {
         )
     }
 
-    fn select_exists_params(
-        &self,
-        sql: &str,
-        params: impl rusqlite::Params,
-    ) -> SqliteResult<bool> {
+    fn select_exists_params(&self, sql: &str, params: impl rusqlite::Params) -> SqliteResult<bool> {
         let flag: i64 = self.conn.query_row(sql, params, |row| row.get(0))?;
         Ok(flag != 0)
     }
@@ -665,9 +679,9 @@ impl Database {
             return Ok(());
         }
 
-        let mut stmt = self.conn.prepare(
-            "SELECT file_id, desired_path, existing_path FROM PathCollisions",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_id, desired_path, existing_path FROM PathCollisions")?;
         let rows: Vec<(i64, String, String)> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<SqliteResult<Vec<_>>>()?;
@@ -759,10 +773,8 @@ impl Database {
             found
         };
         if !has_organized_at {
-            self.conn.execute(
-                "ALTER TABLE Files ADD COLUMN organized_at DATETIME",
-                [],
-            )?;
+            self.conn
+                .execute("ALTER TABLE Files ADD COLUMN organized_at DATETIME", [])?;
         }
         // Backfill semantics unchanged (#54 tracks rule changes separately).
         // Jobs may be absent on incomplete mid-flight DBs — guard the subquery.
@@ -1031,9 +1043,7 @@ impl Database {
             Ok(()) => Ok(()),
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!(
-                        "warn: ROLLBACK failed after PathCollisions migration error: {rb}"
-                    );
+                    eprintln!("warn: ROLLBACK failed after PathCollisions migration error: {rb}");
                 }
                 Err(e)
             }
@@ -1105,9 +1115,7 @@ impl Database {
             Ok(()) => Ok(()),
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!(
-                        "warn: ROLLBACK failed after organize_batches migration error: {rb}"
-                    );
+                    eprintln!("warn: ROLLBACK failed after organize_batches migration error: {rb}");
                 }
                 Err(e)
             }
@@ -1185,9 +1193,7 @@ impl Database {
             Ok(()) => Ok(()),
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!(
-                        "warn: ROLLBACK failed after metadata_merge migration error: {rb}"
-                    );
+                    eprintln!("warn: ROLLBACK failed after metadata_merge migration error: {rb}");
                 }
                 Err(e)
             }
@@ -1343,9 +1349,7 @@ impl Database {
     fn ensure_v8_tables(&self) -> SqliteResult<()> {
         let need_batches = !self.table_exists("OrganizeBatches")?;
         let need_items = !self.table_exists("OrganizeBatchItems")?;
-        let need_rebuild = !need_batches
-            && !need_items
-            && self.organize_batch_schema_stale()?;
+        let need_rebuild = !need_batches && !need_items && self.organize_batch_schema_stale()?;
         if !need_batches && !need_items && !need_rebuild {
             self.conn.execute_batch(
                 "
@@ -1427,8 +1431,8 @@ impl Database {
     /// Earlier draft v8 DBs used NOT NULL file_id without ON DELETE SET NULL and
     /// lacked CHECK / undo columns — those are rebuilt here (data copied).
     fn ensure_organize_batch_schema(&self) -> SqliteResult<()> {
-        let both = self.table_exists("OrganizeBatches")?
-            && self.table_exists("OrganizeBatchItems")?;
+        let both =
+            self.table_exists("OrganizeBatches")? && self.table_exists("OrganizeBatchItems")?;
         if both && self.organize_batch_schema_stale()? {
             self.rebuild_organize_batch_tables()?;
         } else if !both {
@@ -1531,10 +1535,8 @@ impl Database {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<()> {
             if !self.files_column_exists("pending_move_to")? {
-                self.conn.execute(
-                    "ALTER TABLE Files ADD COLUMN pending_move_to TEXT",
-                    [],
-                )?;
+                self.conn
+                    .execute("ALTER TABLE Files ADD COLUMN pending_move_to TEXT", [])?;
             }
             self.ensure_pending_source_fs_id_columns()?;
             self.conn.execute_batch(
@@ -1553,9 +1555,7 @@ impl Database {
             Ok(()) => Ok(()),
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!(
-                        "warn: ROLLBACK failed after pending_move_to migration error: {rb}"
-                    );
+                    eprintln!("warn: ROLLBACK failed after pending_move_to migration error: {rb}");
                 }
                 Err(e)
             }
@@ -1594,7 +1594,9 @@ impl Database {
             // Dev DBs that already created DuplicateTombstones under a premature v4
             // may lack `size` — add it if missing.
             let has_size: bool = {
-                let mut stmt = self.conn.prepare("PRAGMA table_info(DuplicateTombstones)")?;
+                let mut stmt = self
+                    .conn
+                    .prepare("PRAGMA table_info(DuplicateTombstones)")?;
                 let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
                 let mut found = false;
                 for c in cols {
@@ -1606,12 +1608,16 @@ impl Database {
                 found
             };
             if !has_size {
-                self.conn
-                    .execute("ALTER TABLE DuplicateTombstones ADD COLUMN size INTEGER", [])?;
+                self.conn.execute(
+                    "ALTER TABLE DuplicateTombstones ADD COLUMN size INTEGER",
+                    [],
+                )?;
             }
             // Drop unused keeper_phash if a premature v4 schema introduced it
             let has_keeper_phash: bool = {
-                let mut stmt = self.conn.prepare("PRAGMA table_info(DuplicateTombstones)")?;
+                let mut stmt = self
+                    .conn
+                    .prepare("PRAGMA table_info(DuplicateTombstones)")?;
                 let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
                 let mut found = false;
                 for c in cols {
@@ -1624,9 +1630,7 @@ impl Database {
             };
             if has_keeper_phash {
                 // SQLite < 3.35 cannot DROP COLUMN; leave column unused if present.
-                eprintln!(
-                    "warn: DuplicateTombstones.keeper_phash present (legacy); unused by app"
-                );
+                eprintln!("warn: DuplicateTombstones.keeper_phash present (legacy); unused by app");
             }
             // Durable organized marker — survives Jobs terminal prune (max 200).
             self.ensure_v5_columns()?;
@@ -1721,9 +1725,7 @@ impl Database {
             Ok(()) => Ok(()),
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!(
-                        "warn: ROLLBACK failed after null-tag migration error: {rb}"
-                    );
+                    eprintln!("warn: ROLLBACK failed after null-tag migration error: {rb}");
                 }
                 Err(e)
             }
@@ -1900,10 +1902,7 @@ impl Database {
         })();
         if let Err(e) = swap_result {
             if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                eprintln!(
-                    "warn: ROLLBACK failed after Tags_mig swap error: {}",
-                    rb
-                );
+                eprintln!("warn: ROLLBACK failed after Tags_mig swap error: {}", rb);
             }
             if let Err(restore) = self.restore_foreign_keys_state(foreign_keys_on) {
                 eprintln!(
@@ -1941,10 +1940,8 @@ impl Database {
                 continue;
             }
             // 名稱僅含固定前綴與數字
-            self.conn.execute(
-                &format!("ALTER TABLE Tags_mig RENAME TO {backup_name}"),
-                [],
-            )?;
+            self.conn
+                .execute(&format!("ALTER TABLE Tags_mig RENAME TO {backup_name}"), [])?;
             let message = format!(
                 "preserved nonempty Tags_mig as {backup_name} because Tags already has rows"
             );
@@ -1966,9 +1963,7 @@ impl Database {
                 code: rusqlite::ErrorCode::ConstraintViolation,
                 extended_code: 1,
             },
-            Some(
-                "unable to allocate Tags_mig_backup_* name after collisions".to_string(),
-            ),
+            Some("unable to allocate Tags_mig_backup_* name after collisions".to_string()),
         ))
     }
 
@@ -2009,9 +2004,7 @@ impl Database {
                     code: rusqlite::ErrorCode::ApiMisuse,
                     extended_code: 21,
                 },
-                Some(
-                    "failed to restore foreign_keys=ON after Tags migration".to_string(),
-                ),
+                Some("failed to restore foreign_keys=ON after Tags migration".to_string()),
             ));
         }
         Ok(())
@@ -2139,8 +2132,7 @@ impl Database {
                 0
             };
 
-            let total =
-                filetags_missing_files + metadata_missing_files + filetags_missing_tags;
+            let total = filetags_missing_files + metadata_missing_files + filetags_missing_tags;
             if total > 0 {
                 let message = format!(
                     "startup orphan cleanup removed FileTags(missing Files)={filetags_missing_files} FileTags(missing Tags)={filetags_missing_tags} Metadata(missing Files)={metadata_missing_files}"
@@ -2245,10 +2237,7 @@ impl Database {
             Err(e) => {
                 // 保留主錯誤 ROLLBACK 失敗只記 warn
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!(
-                        "warn: ROLLBACK failed after Tags migrate error: {}",
-                        rb
-                    );
+                    eprintln!("warn: ROLLBACK failed after Tags migrate error: {}", rb);
                 }
                 Err(e)
             }
@@ -2275,7 +2264,13 @@ impl Database {
                  WHEN Files.status = ?5 THEN ?4
                  ELSE Files.status
                END",
-            params![path, size as i64, phash, file_status::ready, file_status::missing],
+            params![
+                path,
+                size as i64,
+                phash,
+                file_status::ready,
+                file_status::missing
+            ],
         )?;
         let id = match self.get_file_by_path(&path)? {
             Some(f) => f.id,
@@ -2286,12 +2281,7 @@ impl Database {
 
     /// Insert or update by path; returns the stable row id (path-unique).
     #[cfg(test)]
-    pub fn insert_file(
-        &self,
-        path: &str,
-        size: u64,
-        phash: Option<String>,
-    ) -> SqliteResult<i64> {
+    pub fn insert_file(&self, path: &str, size: u64, phash: Option<String>) -> SqliteResult<i64> {
         let (id, _) = self.upsert_file(path, size, phash)?;
         Ok(id)
     }
@@ -2444,11 +2434,7 @@ impl Database {
         Ok(n > 0)
     }
 
-    fn count_pipeline_jobs_with_file_id(
-        &self,
-        file_id: i64,
-        statuses: &str,
-    ) -> SqliteResult<i64> {
+    fn count_pipeline_jobs_with_file_id(&self, file_id: i64, statuses: &str) -> SqliteResult<i64> {
         if !self.table_exists("Jobs")? {
             return Ok(0);
         }
@@ -2499,11 +2485,7 @@ impl Database {
     }
 
     /// True when this (file_id, keeper_id) pair was already ignored.
-    pub fn is_ignored_suspected_pair(
-        &self,
-        file_id: i64,
-        keeper_id: i64,
-    ) -> SqliteResult<bool> {
+    pub fn is_ignored_suspected_pair(&self, file_id: i64, keeper_id: i64) -> SqliteResult<bool> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM SuspectedDuplicates
              WHERE file_id = ?1 AND keeper_id = ?2 AND resolution = 'ignored'",
@@ -3054,7 +3036,9 @@ impl Database {
 
     /// #66: read `pending_move_to` for one file (normalized when present)
     pub fn get_pending_move_to(&self, file_id: i64) -> SqliteResult<Option<String>> {
-        Ok(self.get_pending_move_row(file_id)?.map(|r| r.pending_move_to))
+        Ok(self
+            .get_pending_move_row(file_id)?
+            .map(|r| r.pending_move_to))
     }
 
     /// #66: one pending-move row (path + source fs id) or None
@@ -3139,10 +3123,8 @@ impl Database {
                      WHERE occupant_file_id = ?1",
                     params![occupant.id],
                 )?;
-                let displaced = normalize_db_path(&format!(
-                    "{}#displaced-{}",
-                    occupant.path, occupant.id
-                ));
+                let displaced =
+                    normalize_db_path(&format!("{}#displaced-{}", occupant.path, occupant.id));
                 self.conn.execute(
                     "UPDATE Files SET path = ?1 WHERE id = ?2",
                     params![displaced, occupant.id],
@@ -3211,9 +3193,7 @@ impl Database {
             Ok(()) => Ok(()),
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!(
-                        "warn: ROLLBACK failed after commit_path_collision_overwrite: {rb}"
-                    );
+                    eprintln!("warn: ROLLBACK failed after commit_path_collision_overwrite: {rb}");
                 }
                 Err(e)
             }
@@ -3276,11 +3256,7 @@ impl Database {
     }
 
     /// Path tombstone gate for import: same size → block; different size → clear tombstone.
-    pub fn check_path_tombstone(
-        &self,
-        path: &str,
-        size: u64,
-    ) -> SqliteResult<PathTombstoneAction> {
+    pub fn check_path_tombstone(&self, path: &str, size: u64) -> SqliteResult<PathTombstoneAction> {
         let path = normalize_db_path(path);
         let Some(ts) = self.get_duplicate_tombstone_by_path(&path)? else {
             return Ok(PathTombstoneAction::None);
@@ -3337,10 +3313,9 @@ impl Database {
     }
 
     pub fn remove_duplicate_tombstone(&self, id: i64) -> SqliteResult<bool> {
-        let n = self.conn.execute(
-            "DELETE FROM DuplicateTombstones WHERE id = ?1",
-            params![id],
-        )?;
+        let n = self
+            .conn
+            .execute("DELETE FROM DuplicateTombstones WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
 
@@ -3453,14 +3428,12 @@ impl Database {
             params![file_id],
         )?;
         self.clear_file_tags(file_id)?;
-        self.conn.execute(
-            "DELETE FROM Metadata WHERE file_id = ?1",
-            params![file_id],
-        )?;
+        self.conn
+            .execute("DELETE FROM Metadata WHERE file_id = ?1", params![file_id])?;
         // Collect batches that touch this file before CASCADE removes their items
-        let mut batch_stmt = self.conn.prepare(
-            "SELECT DISTINCT batch_id FROM MetadataChangeItems WHERE file_id = ?1",
-        )?;
+        let mut batch_stmt = self
+            .conn
+            .prepare("SELECT DISTINCT batch_id FROM MetadataChangeItems WHERE file_id = ?1")?;
         let affected_batch_ids: Vec<i64> = batch_stmt
             .query_map(params![file_id], |row| row.get(0))?
             .collect::<SqliteResult<Vec<_>>>()?;
@@ -3641,10 +3614,8 @@ impl Database {
     }
 
     pub fn clear_file_tags(&self, file_id: i64) -> SqliteResult<()> {
-        self.conn.execute(
-            "DELETE FROM FileTags WHERE file_id = ?1",
-            params![file_id],
-        )?;
+        self.conn
+            .execute("DELETE FROM FileTags WHERE file_id = ?1", params![file_id])?;
         Ok(())
     }
 
@@ -3970,8 +3941,10 @@ impl Database {
              ORDER BY id ASC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows =
-            stmt.query_map(rusqlite::params_from_iter(statuses.iter()), Self::map_job_row)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(statuses.iter()),
+            Self::map_job_row,
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -4126,9 +4099,7 @@ impl Database {
             Ok(id) => Ok(id),
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!(
-                        "warn: ROLLBACK failed after create_organize_batch_with_items: {rb}"
-                    );
+                    eprintln!("warn: ROLLBACK failed after create_organize_batch_with_items: {rb}");
                 }
                 Err(e)
             }
@@ -4268,10 +4239,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn list_organize_batch_items(
-        &self,
-        batch_id: i64,
-    ) -> SqliteResult<Vec<OrganizeBatchItem>> {
+    pub fn list_organize_batch_items(&self, batch_id: i64) -> SqliteResult<Vec<OrganizeBatchItem>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, batch_id, file_id, src_path, dst_path, size, phash,
                     status, collision, error, src_organized_at, undo_attempts
@@ -4519,9 +4487,7 @@ impl Database {
     /// 依磁碟路徑存在與否調整 missing / ready
     /// 不覆寫 processing 或 scrape_failed 除非路徑已消失
     pub fn reconcile_missing_files(&self) -> SqliteResult<usize> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, status FROM Files",
-        )?;
+        let mut stmt = self.conn.prepare("SELECT id, path, status FROM Files")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -4661,6 +4627,11 @@ impl Database {
 
     /// Mark a field as manually edited (origin=manual locked=1)
     pub fn lock_metadata_field_manual(&self, file_id: i64, field: &str) -> SqliteResult<()> {
+        if !metadata_merge::merge_fields.contains(&field) {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "unknown merge field: {field}"
+            )));
+        }
         self.upsert_field_provenance(file_id, field, metadata_merge::origin_manual, true)
     }
 
@@ -4755,7 +4726,8 @@ impl Database {
     ///
     /// `adopt` refuses locked=1 + non-empty fields (B2). Successful adopt writes a
     /// `review_adopt` change batch (A1 undo) and sets provenance origin=proposed_source
-    /// with locked=0.
+    /// with locked=0. If pending.current_value no longer matches the live field,
+    /// clears the stale pending (committed) and returns Err("pending is stale").
     pub fn resolve_metadata_merge_pending(
         &self,
         file_id: i64,
@@ -4777,7 +4749,11 @@ impl Database {
         }
 
         self.conn.execute("BEGIN IMMEDIATE", [])?;
-        let outcome = (|| -> SqliteResult<Option<i64>> {
+        enum ResolveTx {
+            Done(Option<i64>),
+            StaleCleared,
+        }
+        let outcome = (|| -> SqliteResult<ResolveTx> {
             let pending = self
                 .list_metadata_merge_pending(Some(file_id))?
                 .into_iter()
@@ -4790,26 +4766,29 @@ impl Database {
 
             if action == metadata_merge::resolve_action_keep {
                 self.clear_pending_field(file_id, field)?;
-                return Ok(None);
+                return Ok(ResolveTx::Done(None));
             }
 
-            // adopt
+            // adopt: refuse if recorded current_value drifted (stale pending)
+            if !self.pending_current_matches_live(
+                file_id,
+                field,
+                pending.current_value.as_deref(),
+            )? {
+                self.clear_pending_field(file_id, field)?;
+                return Ok(ResolveTx::StaleCleared);
+            }
+
             let prov = self.get_field_provenance(file_id, field)?;
             let locked = prov.as_ref().map(|p| p.locked).unwrap_or(false);
             let current_nonempty = match field {
-                metadata_merge::field_tags => {
-                    !self
-                        .current_collection_names(file_id, metadata_merge::tag_category)?
-                        .is_empty()
-                }
-                metadata_merge::field_actors => {
-                    !self
-                        .current_collection_names(file_id, metadata_merge::actor_category)?
-                        .is_empty()
-                }
-                _ => self
-                    .current_scalar_field_value(file_id, field)?
-                    .is_some(),
+                metadata_merge::field_tags => !self
+                    .current_collection_names(file_id, metadata_merge::tag_category)?
+                    .is_empty(),
+                metadata_merge::field_actors => !self
+                    .current_collection_names(file_id, metadata_merge::actor_category)?
+                    .is_empty(),
+                _ => self.current_scalar_field_value(file_id, field)?.is_some(),
             };
             if locked && current_nonempty {
                 return Err(rusqlite::Error::InvalidParameterName(format!(
@@ -4818,31 +4797,52 @@ impl Database {
             }
 
             let proposed = pending.proposed_value.clone().ok_or_else(|| {
-                rusqlite::Error::InvalidParameterName(
-                    "pending proposed_value is missing".into(),
-                )
+                rusqlite::Error::InvalidParameterName("pending proposed_value is missing".into())
             })?;
             let old_origin = prov.as_ref().map(|p| p.origin.clone());
             let old_locked = locked;
-            let old_value = match field {
+
+            // Collection old_value stores [{name, confidence}] so undo keeps confidence
+            let (old_value, collection_names, new_value) = match field {
                 metadata_merge::field_tags => {
-                    let names =
-                        self.current_collection_names(file_id, metadata_merge::tag_category)?;
-                    Some(serde_json::to_string(&names).unwrap_or_else(|_| "[]".into()))
+                    let entries =
+                        self.current_collection_entries(file_id, metadata_merge::tag_category)?;
+                    let names = Self::parse_collection_json(Some(proposed.as_str()))?;
+                    let new_entries: Vec<CollectionEntry> = names
+                        .iter()
+                        .map(|n| CollectionEntry {
+                            name: n.clone(),
+                            confidence: 1.0,
+                        })
+                        .collect();
+                    (
+                        Some(Self::serialize_collection_entries(&entries)),
+                        Some(names),
+                        Self::serialize_collection_entries(&new_entries),
+                    )
                 }
                 metadata_merge::field_actors => {
-                    let names =
-                        self.current_collection_names(file_id, metadata_merge::actor_category)?;
-                    Some(serde_json::to_string(&names).unwrap_or_else(|_| "[]".into()))
+                    let entries =
+                        self.current_collection_entries(file_id, metadata_merge::actor_category)?;
+                    let names = Self::parse_collection_json(Some(proposed.as_str()))?;
+                    let new_entries: Vec<CollectionEntry> = names
+                        .iter()
+                        .map(|n| CollectionEntry {
+                            name: n.clone(),
+                            confidence: 1.0,
+                        })
+                        .collect();
+                    (
+                        Some(Self::serialize_collection_entries(&entries)),
+                        Some(names),
+                        Self::serialize_collection_entries(&new_entries),
+                    )
                 }
-                _ => self.current_scalar_field_value(file_id, field)?,
-            };
-
-            let collection_names = match field {
-                metadata_merge::field_tags | metadata_merge::field_actors => {
-                    Some(Self::parse_collection_json(Some(proposed.as_str()))?)
-                }
-                _ => None,
+                _ => (
+                    self.current_scalar_field_value(file_id, field)?,
+                    None,
+                    proposed.clone(),
+                ),
             };
 
             match field {
@@ -4861,16 +4861,11 @@ impl Database {
             }
 
             // ADR §3.1.6: adopt → origin=proposed_source, locked=0
-            self.upsert_field_provenance(
-                file_id,
-                field,
-                &pending.proposed_source,
-                false,
-            )?;
+            self.upsert_field_provenance(file_id, field, &pending.proposed_source, false)?;
 
             let fill = MergeFill {
                 field: field.to_string(),
-                new_value: proposed,
+                new_value,
                 old_value,
                 new_origin: pending.proposed_source.clone(),
                 old_origin,
@@ -4886,18 +4881,23 @@ impl Database {
                 file_id,
             )?;
             self.clear_pending_field(file_id, field)?;
-            Ok(batch_id)
+            Ok(ResolveTx::Done(batch_id))
         })();
         match outcome {
-            Ok(id) => {
+            Ok(ResolveTx::Done(id)) => {
                 self.conn.execute("COMMIT", [])?;
                 Ok(id)
             }
+            Ok(ResolveTx::StaleCleared) => {
+                // Commit the pending clear so the UI does not keep a stale row
+                self.conn.execute("COMMIT", [])?;
+                Err(rusqlite::Error::InvalidParameterName(
+                    "pending is stale".into(),
+                ))
+            }
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!(
-                        "warn: ROLLBACK failed after resolve_metadata_merge_pending: {rb}"
-                    );
+                    eprintln!("warn: ROLLBACK failed after resolve_metadata_merge_pending: {rb}");
                 }
                 Err(e)
             }
@@ -5156,14 +5156,35 @@ impl Database {
         category: &str,
         names: &[String],
     ) -> SqliteResult<()> {
+        let entries: Vec<CollectionEntry> = names
+            .iter()
+            .map(|n| CollectionEntry {
+                name: n.clone(),
+                confidence: 1.0,
+            })
+            .collect();
+        self.write_collection_entries(file_id, category, &entries)
+    }
+
+    fn write_collection_entries(
+        &self,
+        file_id: i64,
+        category: &str,
+        entries: &[CollectionEntry],
+    ) -> SqliteResult<()> {
         self.clear_category_file_tags(file_id, category)?;
-        for name in names {
-            let trimmed = name.trim();
+        for entry in entries {
+            let trimmed = entry.name.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let tag_id = self.get_or_create_tag(trimmed, Some(category.to_string()))?;
-            self.add_file_tag(file_id, tag_id, 1.0)?;
+            let confidence = if entry.confidence.is_finite() && entry.confidence > 0.0 {
+                entry.confidence
+            } else {
+                1.0
+            };
+            self.add_file_tag(file_id, tag_id, confidence)?;
         }
         Ok(())
     }
@@ -5217,15 +5238,43 @@ impl Database {
     }
 
     fn parse_collection_json(raw: Option<&str>) -> SqliteResult<Vec<String>> {
+        Ok(Self::parse_collection_entries(raw)?
+            .into_iter()
+            .map(|e| e.name)
+            .collect())
+    }
+
+    fn serialize_collection_entries(entries: &[CollectionEntry]) -> String {
+        serde_json::to_string(entries).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Accepts legacy `["name"]` or `[{"name","confidence"}]` change-log JSON
+    fn parse_collection_entries(raw: Option<&str>) -> SqliteResult<Vec<CollectionEntry>> {
         match raw {
             None => Ok(Vec::new()),
             Some(s) if s.trim().is_empty() => Ok(Vec::new()),
-            Some(s) => serde_json::from_str(s).map_err(|e| {
-                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("invalid collection JSON in change log: {e}"),
-                )))
-            }),
+            Some(s) => {
+                if let Ok(entries) = serde_json::from_str::<Vec<CollectionEntry>>(s) {
+                    return Ok(entries
+                        .into_iter()
+                        .filter(|e| !e.name.trim().is_empty())
+                        .collect());
+                }
+                let names: Vec<String> = serde_json::from_str(s).map_err(|e| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid collection JSON in change log: {e}"),
+                    )))
+                })?;
+                Ok(names
+                    .into_iter()
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|name| CollectionEntry {
+                        name,
+                        confidence: 1.0,
+                    })
+                    .collect())
+            }
         }
     }
 
@@ -5264,25 +5313,74 @@ impl Database {
         Ok(Self::normalize_optional_scalar(raw.as_deref()))
     }
 
-    fn current_collection_names(
+    fn current_collection_names(&self, file_id: i64, category: &str) -> SqliteResult<Vec<String>> {
+        Ok(self
+            .current_collection_entries(file_id, category)?
+            .into_iter()
+            .map(|e| e.name)
+            .collect())
+    }
+
+    fn current_collection_entries(
         &self,
         file_id: i64,
         category: &str,
-    ) -> SqliteResult<Vec<String>> {
-        let tags = self.get_file_tags(file_id)?;
-        Ok(tags
-            .into_iter()
-            .filter(|t| t.category.as_deref() == Some(category))
-            .map(|t| t.name)
-            .filter(|n| !n.trim().is_empty())
-            .collect())
+    ) -> SqliteResult<Vec<CollectionEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.name, ft.confidence
+             FROM Tags t
+             INNER JOIN FileTags ft ON t.id = ft.tag_id
+             WHERE ft.file_id = ?1 AND t.category = ?2
+             ORDER BY t.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map(params![file_id, category], |row| {
+            let name: String = row.get(0)?;
+            let confidence: f64 = row.get(1)?;
+            Ok(CollectionEntry { name, confidence })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let entry = row?;
+            if !entry.name.trim().is_empty() {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compare pending.current_value against live DB using merge normalize rules
+    fn pending_current_matches_live(
+        &self,
+        file_id: i64,
+        field: &str,
+        pending_current: Option<&str>,
+    ) -> SqliteResult<bool> {
+        match field {
+            metadata_merge::field_tags => {
+                let live = self.current_collection_names(file_id, metadata_merge::tag_category)?;
+                let recorded = Self::parse_collection_json(pending_current)?;
+                Ok(metadata_merge_sets_equal(&live, &recorded))
+            }
+            metadata_merge::field_actors => {
+                let live =
+                    self.current_collection_names(file_id, metadata_merge::actor_category)?;
+                let recorded = Self::parse_collection_json(pending_current)?;
+                Ok(metadata_merge_sets_equal(&live, &recorded))
+            }
+            _ => {
+                let live = self.current_scalar_field_value(file_id, field)?;
+                let recorded = Self::normalize_optional_scalar(pending_current);
+                Ok(live == recorded)
+            }
+        }
     }
 
     /// True when DB value + provenance still match the batch item's recorded new_* snapshot
     fn change_item_still_matches_current(&self, item: &MetadataChangeItem) -> SqliteResult<bool> {
         match item.field.as_str() {
             metadata_merge::field_tags => {
-                let current = self.current_collection_names(item.file_id, metadata_merge::tag_category)?;
+                let current =
+                    self.current_collection_names(item.file_id, metadata_merge::tag_category)?;
                 let recorded = Self::parse_collection_json(item.new_value.as_deref())?;
                 if !metadata_merge_sets_equal(&current, &recorded) {
                     return Ok(false);
@@ -5319,13 +5417,11 @@ impl Database {
     pub fn undo_metadata_change_batch(&self, batch_id: i64) -> SqliteResult<()> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let outcome = (|| -> SqliteResult<()> {
-            let batch = self
-                .get_metadata_change_batch(batch_id)?
-                .ok_or_else(|| {
-                    rusqlite::Error::InvalidParameterName(format!(
-                        "metadata change batch {batch_id} not found"
-                    ))
-                })?;
+            let batch = self.get_metadata_change_batch(batch_id)?.ok_or_else(|| {
+                rusqlite::Error::InvalidParameterName(format!(
+                    "metadata change batch {batch_id} not found"
+                ))
+            })?;
             if batch.status != "applied" {
                 return Err(rusqlite::Error::InvalidParameterName(
                     "batch is not applied".into(),
@@ -5348,19 +5444,19 @@ impl Database {
             for item in items {
                 match item.field.as_str() {
                     metadata_merge::field_tags => {
-                        let names = Self::parse_collection_json(item.old_value.as_deref())?;
-                        self.write_collection_names(
+                        let entries = Self::parse_collection_entries(item.old_value.as_deref())?;
+                        self.write_collection_entries(
                             item.file_id,
                             metadata_merge::tag_category,
-                            &names,
+                            &entries,
                         )?;
                     }
                     metadata_merge::field_actors => {
-                        let names = Self::parse_collection_json(item.old_value.as_deref())?;
-                        self.write_collection_names(
+                        let entries = Self::parse_collection_entries(item.old_value.as_deref())?;
+                        self.write_collection_entries(
                             item.file_id,
                             metadata_merge::actor_category,
-                            &names,
+                            &entries,
                         )?;
                     }
                     scalar => {
@@ -5409,9 +5505,7 @@ impl Database {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let outcome = (|| -> SqliteResult<ScrapeMergePersistResult> {
             let existing = self.get_metadata(request.file_id)?;
-            let existing_sprite = existing
-                .as_ref()
-                .and_then(|m| m.sprite_sheet_path.clone());
+            let existing_sprite = existing.as_ref().and_then(|m| m.sprite_sheet_path.clone());
             let existing_tags = self.get_file_tags(request.file_id)?;
             let provenance = self.get_field_provenance_map(request.file_id)?;
             let mut input = request.scraped;
@@ -6473,12 +6567,8 @@ mod tests {
             .insert_file("/tmp/overlap.mp4", 512, None)
             .expect("insert file");
 
-        db.apply_scraped_tags(
-            file_id,
-            &["Alice".to_string()],
-            &["Alice".to_string()],
-        )
-        .expect("apply tags");
+        db.apply_scraped_tags(file_id, &["Alice".to_string()], &["Alice".to_string()])
+            .expect("apply tags");
 
         let tags = db.get_file_tags(file_id).expect("get tags");
         assert_eq!(tags.len(), 2);
@@ -6559,7 +6649,8 @@ mod tests {
         {
             let conn = Connection::open(&path).expect("raw open");
             // 種子 orphan 必須關 FK 才能寫入
-            conn.execute_batch("PRAGMA foreign_keys = OFF").expect("fk off");
+            conn.execute_batch("PRAGMA foreign_keys = OFF")
+                .expect("fk off");
             conn.execute_batch(
                 "
                 CREATE TABLE Files (
@@ -7235,11 +7326,8 @@ mod tests {
         assert_eq!(tag_row(&db, 9).name, "Real");
         assert_eq!(
             db.conn
-                .query_row(
-                    "SELECT COUNT(*) FROM Tags WHERE id = 99",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
+                .query_row("SELECT COUNT(*) FROM Tags WHERE id = 99", [], |row| row
+                    .get::<_, i64>(0),)
                 .expect("stale count"),
             0
         );
@@ -7421,7 +7509,10 @@ mod tests {
             .expect("retry");
         db.update_file_status(file_id, file_status::ready)
             .expect("success");
-        assert_eq!(db.get_file_by_id(file_id).unwrap().status, file_status::ready);
+        assert_eq!(
+            db.get_file_by_id(file_id).unwrap().status,
+            file_status::ready
+        );
 
         // 預覽 after_transient_work 保留 scrape_failed
         db.update_file_status(file_id, file_status::scrape_failed)
@@ -7502,15 +7593,16 @@ mod tests {
                 Some(("stashdb", "scene-xyz")),
             )
             .expect("persist scrape");
-        let source_ids = db
-            .get_scrape_source_ids(file_id)
-            .expect("source ids");
+        let source_ids = db.get_scrape_source_ids(file_id).expect("source ids");
         assert_eq!(source_ids.len(), 1);
         assert_eq!(source_ids[0].source, "stashdb");
         assert_eq!(source_ids[0].remote_id, "scene-xyz");
 
         assert_eq!(tags.len(), 2);
-        let saved = db.get_metadata(file_id).expect("get metadata").expect("present");
+        let saved = db
+            .get_metadata(file_id)
+            .expect("get metadata")
+            .expect("present");
         assert_eq!(saved.title.as_deref(), Some("new title"));
         assert_eq!(saved.sprite_sheet_path.as_deref(), Some("/tmp/sprite.jpg"));
         let file = db.get_file_by_id(file_id).expect("get file");
@@ -7528,9 +7620,7 @@ mod tests {
             .expect("seed status");
 
         // 破壞 Tags schema 讓 apply_scraped_tags 失敗以驗證交易回滾
-        db.conn
-            .execute("DROP TABLE Tags", [])
-            .expect("drop tags");
+        db.conn.execute("DROP TABLE Tags", []).expect("drop tags");
 
         let metadata = Metadata {
             file_id,
@@ -7592,15 +7682,9 @@ mod tests {
     fn find_near_phash_duplicate_respects_hamming_threshold() {
         let db = open_memory_db();
         let keeper = db
-            .insert_file(
-                "/tmp/keeper.mp4",
-                1,
-                Some("0000000000000000".into()),
-            )
+            .insert_file("/tmp/keeper.mp4", 1, Some("0000000000000000".into()))
             .expect("keeper");
-        let candidate = db
-            .insert_file("/tmp/cand.mp4", 1, None)
-            .expect("candidate");
+        let candidate = db.insert_file("/tmp/cand.mp4", 1, None).expect("candidate");
 
         // distance 8 → match
         let hit = db
@@ -7632,8 +7716,7 @@ mod tests {
             source_type: None,
         })
         .expect("meta");
-        db.apply_scraped_tags(id, &["X".into()], &[])
-            .expect("tags");
+        db.apply_scraped_tags(id, &["X".into()], &[]).expect("tags");
         db.delete_file_record(id).expect("delete");
         assert_eq!(db.count_files().expect("count"), 0);
         assert!(db.get_metadata(id).expect("meta").is_none());
@@ -7694,7 +7777,8 @@ mod tests {
         let db = open_memory_db();
         let a = db.insert_file("/tmp/a.mp4", 1, None).expect("a");
         let b = db.insert_file("/tmp/b.mp4", 1, None).expect("b");
-        db.update_file_status(b, file_status::missing).expect("miss");
+        db.update_file_status(b, file_status::missing)
+            .expect("miss");
         let ids = db.list_organizable_file_ids().expect("list");
         assert_eq!(ids, vec![a]);
     }
@@ -8050,7 +8134,8 @@ mod tests {
         };
         migrate_null_tags_fault::clear();
         assert!(
-            err.to_string().contains("injected migrate fault after null-tag merge"),
+            err.to_string()
+                .contains("injected migrate fault after null-tag merge"),
             "err={err}"
         );
 
@@ -8197,10 +8282,7 @@ mod tests {
         }
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
-        assert_eq!(
-            db.get_user_version().expect("uv"),
-            SCHEMA_USER_VERSION
-        );
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         assert!(db.jobs_table_exists().expect("Jobs"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -8231,16 +8313,10 @@ mod tests {
         let path = temp_db_path("jobs-suspected-idempotent");
         write_v2_shaped_file_db(&path);
         let first = Database::new(path.to_str().expect("utf8")).expect("first");
-        assert_eq!(
-            first.get_user_version().expect("v"),
-            SCHEMA_USER_VERSION
-        );
+        assert_eq!(first.get_user_version().expect("v"), SCHEMA_USER_VERSION);
         drop(first);
         let second = Database::new(path.to_str().expect("utf8")).expect("second");
-        assert_eq!(
-            second.get_user_version().expect("v"),
-            SCHEMA_USER_VERSION
-        );
+        assert_eq!(second.get_user_version().expect("v"), SCHEMA_USER_VERSION);
         assert!(second.jobs_table_exists().expect("Jobs"));
         assert!(second
             .suspected_duplicates_table_exists()
@@ -8302,20 +8378,19 @@ mod tests {
             sql.contains("distance BETWEEN 0 AND 64"),
             "distance CHECK missing: {sql}"
         );
-        assert!(db
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master
+        assert!(
+            db.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
                  WHERE type = 'table' AND name = 'DuplicateTombstones'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("tombstones")
-            > 0);
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("tombstones")
+                > 0
+        );
 
-        let far = db
-            .insert_file("/tmp/v3-far.mp4", 4, None)
-            .expect("far");
+        let far = db.insert_file("/tmp/v3-far.mp4", 4, None).expect("far");
         let err = db
             .conn
             .execute(
@@ -8669,7 +8744,11 @@ mod tests {
                 );
             }
         }
-        assert_eq!(raw_user_version(&path), 5, "failed mig must not bump version");
+        assert_eq!(
+            raw_user_version(&path),
+            5,
+            "failed mig must not bump version"
+        );
         let conn = Connection::open(&path).expect("reopen");
         let n: i64 = conn
             .query_row(
@@ -8829,7 +8908,10 @@ mod tests {
         assert_eq!(tags[0].name, "ActorOne");
         assert_eq!(tags[0].category.as_deref(), Some("Actor"));
         let conf = filetag_confidence(&db, 1, tags[0].id);
-        assert!((conf - 0.95).abs() < f64::EPSILON, "FileTags confidence={conf}");
+        assert!(
+            (conf - 0.95).abs() < f64::EPSILON,
+            "FileTags confidence={conf}"
+        );
         let collision = db
             .get_pending_path_collision(3)
             .expect("collision")
@@ -8857,7 +8939,8 @@ mod tests {
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         assert!(files_has_column(&db, "pending_move_to"));
-        db.set_pending_move_to(2, "/lib/dest.mp4", None).expect("set");
+        db.set_pending_move_to(2, "/lib/dest.mp4", None)
+            .expect("set");
         assert_eq!(
             db.get_pending_move_to(2).expect("get"),
             Some(normalize_db_path("/lib/dest.mp4"))
@@ -8966,7 +9049,11 @@ mod tests {
                 );
             }
         }
-        assert_eq!(raw_user_version(&path), 6, "failed mig must not bump version");
+        assert_eq!(
+            raw_user_version(&path),
+            6,
+            "failed mig must not bump version"
+        );
         {
             let conn = Connection::open(&path).expect("reopen");
             let cols: Vec<String> = {
@@ -9110,11 +9197,9 @@ mod tests {
                 .expect("precondition count");
             assert_eq!(source_n, 0, "precondition: no ScrapeSourceIds on v8");
             let batch_note: String = conn
-                .query_row(
-                    "SELECT note FROM OrganizeBatches WHERE id = 1",
-                    [],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT note FROM OrganizeBatches WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
                 .expect("seed batch");
             assert_eq!(batch_note, "v8 seed");
         }
@@ -9134,9 +9219,7 @@ mod tests {
         assert_eq!(source_n, 1, "migration 9 must create ScrapeSourceIds");
         let batch = db.get_organize_batch(1).expect("batch survives");
         assert_eq!(batch.note.as_deref(), Some("v8 seed"));
-        let items = db
-            .list_organize_batch_items(1)
-            .expect("items survive");
+        let items = db.list_organize_batch_items(1).expect("items survive");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].file_id, Some(1));
         // New table is writable after upgrade
@@ -9254,11 +9337,9 @@ mod tests {
                 .expect("pre");
             assert_eq!(prov_n, 0, "precondition: no field_provenance on v9");
             let title: String = conn
-                .query_row(
-                    "SELECT title FROM Metadata WHERE file_id = 1",
-                    [],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT title FROM Metadata WHERE file_id = 1", [], |row| {
+                    row.get(0)
+                })
                 .expect("seed title");
             assert_eq!(title, "Legacy Title");
         }
@@ -9604,20 +9685,24 @@ mod tests {
         assert_eq!(undone.status, "undone");
         let meta2 = db.get_metadata(file_id).expect("m").expect("p");
         assert!(
-            meta2.title.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true),
+            meta2
+                .title
+                .as_ref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true),
             "title restored empty got {:?}",
             meta2.title
         );
-        assert!(
-            meta2
-                .studio
-                .as_ref()
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true)
-        );
+        assert!(meta2
+            .studio
+            .as_ref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true));
         let tags = db.get_file_tags(file_id).expect("tags");
         assert!(
-            !tags.iter().any(|t| t.name == "T1" && t.category.as_deref() == Some("Tag")),
+            !tags
+                .iter()
+                .any(|t| t.name == "T1" && t.category.as_deref() == Some("Tag")),
             "tag fill must undo"
         );
         assert!(db
@@ -9844,19 +9929,20 @@ mod tests {
                 .any(|t| t.name == "KeepTag" && t.category.as_deref() == Some("Tag")),
             "collection fields must not be wiped on rejected undo"
         );
-        assert!(
-            tags.iter()
-                .any(|t| t.name == "AlsoKeep" && t.category.as_deref() == Some("Tag"))
-        );
-        assert!(
-            tags.iter()
-                .any(|t| t.name == "ActorKeep" && t.category.as_deref() == Some("Actor"))
-        );
+        assert!(tags
+            .iter()
+            .any(|t| t.name == "AlsoKeep" && t.category.as_deref() == Some("Tag")));
+        assert!(tags
+            .iter()
+            .any(|t| t.name == "ActorKeep" && t.category.as_deref() == Some("Actor")));
         let batch = db
             .get_metadata_change_batch(batch_id)
             .expect("b")
             .expect("present");
-        assert_eq!(batch.status, "applied", "rejected undo must not mark undone");
+        assert_eq!(
+            batch.status, "applied",
+            "rejected undo must not mark undone"
+        );
     }
 
     #[test]
@@ -10069,6 +10155,18 @@ mod tests {
     fn scrape_merge_mid_tx_fault_rolls_back_all_tables() {
         let db = open_memory_db();
         let file_id = insert_test_file(&db, "/tmp/merge-fault.mp4");
+        // Seed nonempty title so the scrape also writes a pending conflict row
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("ExistingTitle".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed title");
         let status_before = db.get_file_by_id(file_id).expect("f").status;
         scrape_merge_tx_fault::arm_fail_after_fills();
         let err = db
@@ -10093,17 +10191,27 @@ mod tests {
         scrape_merge_tx_fault::clear();
         assert!(err.to_string().contains("injected scrape merge fault"));
 
-        let meta = db.get_metadata(file_id).expect("m");
+        let meta = db.get_metadata(file_id).expect("m").expect("present");
+        assert_eq!(
+            meta.title.as_deref(),
+            Some("ExistingTitle"),
+            "title must roll back to pre-scrape value"
+        );
         assert!(
-            meta.as_ref()
-                .and_then(|m| m.title.as_ref())
-                .map(|t| t.trim().is_empty())
+            meta.studio
+                .as_ref()
+                .map(|s| s.trim().is_empty())
                 .unwrap_or(true),
-            "metadata title must roll back"
+            "studio fill must roll back"
         );
         assert!(db.get_file_tags(file_id).expect("tags").is_empty());
         assert!(db.get_scrape_source_ids(file_id).expect("ids").is_empty());
-        assert!(db.list_metadata_merge_pending(Some(file_id)).unwrap().is_empty());
+        assert!(
+            db.list_metadata_merge_pending(Some(file_id))
+                .unwrap()
+                .is_empty(),
+            "pending written before fault must roll back"
+        );
         let prov_n: i64 = db
             .conn
             .query_row(
@@ -10115,11 +10223,9 @@ mod tests {
         assert_eq!(prov_n, 0);
         let batch_n: i64 = db
             .conn
-            .query_row(
-                "SELECT COUNT(*) FROM MetadataChangeBatches",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT COUNT(*) FROM MetadataChangeBatches", [], |row| {
+                row.get(0)
+            })
             .expect("b");
         assert_eq!(batch_n, 0);
         assert_eq!(db.get_file_by_id(file_id).expect("f").status, status_before);
@@ -10184,12 +10290,11 @@ mod tests {
         assert_eq!(after_undo.origin, "manual");
         assert!(after_undo.locked, "undo must restore locked=1");
         let meta = db.get_metadata(file_id).expect("m").expect("p");
-        assert!(
-            meta.studio
-                .as_ref()
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true)
-        );
+        assert!(meta
+            .studio
+            .as_ref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true));
     }
 
     #[test]
@@ -10224,11 +10329,9 @@ mod tests {
                 .expect("count");
             assert_eq!(n, 0, "DDL must roll back with migration fault");
             let title: String = conn
-                .query_row(
-                    "SELECT title FROM Metadata WHERE file_id = 1",
-                    [],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT title FROM Metadata WHERE file_id = 1", [], |row| {
+                    row.get(0)
+                })
                 .expect("title");
             assert_eq!(title, "Legacy Title");
         }
@@ -10381,7 +10484,11 @@ mod tests {
             "unchanged studio must not become manual"
         );
         let meta = db.get_metadata(file_id).expect("m").expect("p");
-        assert!(meta.title.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true));
+        assert!(meta
+            .title
+            .as_ref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true));
         assert_eq!(meta.studio.as_deref(), Some("Studio"));
     }
 
@@ -10548,6 +10655,213 @@ mod tests {
     }
 
     #[test]
+    fn resolve_pending_adopt_rejects_stale_and_clears_pending() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-resolve-stale.mp4");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("Original".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed");
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: Some("Proposed".into()),
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "avdc".into(),
+                source_type: "scraped_avdc".into(),
+                existing_sprite: None,
+            },
+            None,
+            "round-stale",
+        ))
+        .expect("pending");
+        // Drift the live value without clearing pending (simulates other write paths)
+        db.conn
+            .execute(
+                "UPDATE Metadata SET title = ?1 WHERE file_id = ?2",
+                params!["Drifted", file_id],
+            )
+            .expect("drift");
+
+        let err = db
+            .resolve_metadata_merge_pending(file_id, "title", "adopt")
+            .expect_err("stale");
+        assert!(
+            err.to_string().contains("pending is stale"),
+            "unexpected: {err}"
+        );
+        assert!(
+            db.list_metadata_merge_pending(Some(file_id))
+                .unwrap()
+                .iter()
+                .all(|p| p.field != "title"),
+            "stale pending must be cleared"
+        );
+        let meta = db.get_metadata(file_id).expect("m").expect("p");
+        assert_eq!(
+            meta.title.as_deref(),
+            Some("Drifted"),
+            "stale adopt must not overwrite drifted value"
+        );
+    }
+
+    #[test]
+    fn resolve_pending_scalar_adopt_undo_restores_fully() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-adopt-undo-scalar.mp4");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("KeepTitle".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed");
+        db.lock_metadata_field_manual(file_id, "title")
+            .expect("lock");
+        // Unlock so adopt is allowed on nonempty (B2 would block while locked)
+        db.unlock_metadata_field(file_id, "title").expect("unlock");
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: Some("AdoptedTitle".into()),
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "stashdb".into(),
+                source_type: "scraped_stashdb".into(),
+                existing_sprite: None,
+            },
+            None,
+            "round-adopt-undo",
+        ))
+        .expect("pending");
+        assert!(db
+            .list_metadata_merge_pending(Some(file_id))
+            .unwrap()
+            .iter()
+            .any(|p| p.field == "title"));
+
+        let batch_id = db
+            .resolve_metadata_merge_pending(file_id, "title", "adopt")
+            .expect("adopt")
+            .expect("batch");
+        let items = db.list_metadata_change_items(batch_id).expect("items");
+        let title_item = items.iter().find(|i| i.field == "title").expect("title");
+        assert_eq!(title_item.old_value.as_deref(), Some("KeepTitle"));
+        assert_eq!(title_item.new_value.as_deref(), Some("AdoptedTitle"));
+        assert_eq!(title_item.old_origin.as_deref(), Some("unlocked"));
+        assert_eq!(title_item.new_origin.as_deref(), Some("stashdb"));
+        assert!(!title_item.old_locked);
+        assert!(!title_item.new_locked);
+
+        db.undo_metadata_change_batch(batch_id).expect("undo");
+        let meta = db.get_metadata(file_id).expect("m").expect("p");
+        assert_eq!(meta.title.as_deref(), Some("KeepTitle"));
+        let prov = db
+            .get_field_provenance(file_id, "title")
+            .expect("p")
+            .expect("row");
+        assert_eq!(prov.origin, "unlocked");
+        assert!(!prov.locked);
+        assert!(
+            db.list_metadata_merge_pending(Some(file_id))
+                .unwrap()
+                .iter()
+                .all(|p| p.field != "title"),
+            "undo clears pending for restored field"
+        );
+    }
+
+    #[test]
+    fn resolve_pending_tags_adopt_undo_preserves_confidence() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-adopt-undo-tags.mp4");
+        let tag_id = db
+            .get_or_create_tag("KeepTag", Some("Tag".into()))
+            .expect("tag");
+        db.add_file_tag(file_id, tag_id, 0.42).expect("link");
+        db.upsert_field_provenance(file_id, "tags", "unknown", false)
+            .expect("prov");
+        // Conflict scrape against nonempty tags
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: None,
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec!["NewTag".into()],
+                actors: vec![],
+                proposed_source: "avdc".into(),
+                source_type: "scraped_avdc".into(),
+                existing_sprite: None,
+            },
+            None,
+            "round-tags-adopt",
+        ))
+        .expect("pending");
+
+        let batch_id = db
+            .resolve_metadata_merge_pending(file_id, "tags", "adopt")
+            .expect("adopt")
+            .expect("batch");
+        let items = db.list_metadata_change_items(batch_id).expect("items");
+        let tags_item = items.iter().find(|i| i.field == "tags").expect("tags");
+        let old_entries: Vec<CollectionEntry> =
+            serde_json::from_str(tags_item.old_value.as_deref().unwrap()).expect("old json");
+        assert_eq!(old_entries.len(), 1);
+        assert_eq!(old_entries[0].name, "KeepTag");
+        assert!((old_entries[0].confidence - 0.42).abs() < f64::EPSILON);
+
+        let tags_after = db.get_file_tags(file_id).expect("tags");
+        assert!(tags_after.iter().any(|t| t.name == "NewTag"));
+        assert!(!tags_after.iter().any(|t| t.name == "KeepTag"));
+
+        db.undo_metadata_change_batch(batch_id).expect("undo");
+        let restored = db.get_file_tags(file_id).expect("tags");
+        assert!(restored.iter().any(|t| t.name == "KeepTag"));
+        assert!(!restored.iter().any(|t| t.name == "NewTag"));
+        let conf = filetag_confidence(&db, file_id, tag_id);
+        assert!(
+            (conf - 0.42).abs() < f64::EPSILON,
+            "undo must restore confidence got {conf}"
+        );
+    }
+
+    #[test]
+    fn lock_metadata_field_manual_rejects_unknown_field() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-lock-unknown.mp4");
+        let err = db
+            .lock_metadata_field_manual(file_id, "not_a_field")
+            .expect_err("unknown");
+        assert!(
+            err.to_string().contains("unknown merge field"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
     fn v8_without_batch_tables_is_repaired_on_open() {
         let path = temp_db_path("v8-no-tables");
         write_v7_pending_complete(&path);
@@ -10639,10 +10953,8 @@ mod tests {
             let conn = Connection::open(&path).expect("raw");
             // Poison table name as a view so CREATE TABLE IF NOT EXISTS is a no-op
             // then CREATE INDEX on a view fails.
-            conn.execute_batch(
-                "CREATE VIEW OrganizeBatches AS SELECT 1 AS id, 'x' AS status;",
-            )
-            .expect("poison view");
+            conn.execute_batch("CREATE VIEW OrganizeBatches AS SELECT 1 AS id, 'x' AS status;")
+                .expect("poison view");
         }
         match Database::new(path.to_str().expect("utf8")) {
             Ok(_) => panic!("mig should fail when OrganizeBatches name is a view"),
@@ -10654,7 +10966,11 @@ mod tests {
                 );
             }
         }
-        assert_eq!(raw_user_version(&path), 7, "failed mig must not bump version");
+        assert_eq!(
+            raw_user_version(&path),
+            7,
+            "failed mig must not bump version"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -10680,7 +10996,11 @@ mod tests {
                 );
             }
         }
-        assert_eq!(raw_user_version(&path), 4, "failed mig must not bump version");
+        assert_eq!(
+            raw_user_version(&path),
+            4,
+            "failed mig must not bump version"
+        );
         let conn = Connection::open(&path).expect("reopen");
         let n: i64 = conn
             .query_row(
@@ -10941,7 +11261,10 @@ mod tests {
                 .conn
                 .query_row("SELECT path FROM Files LIMIT 1", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(stored, r"c:\lib\x.mp4", "precondition: raw SQL keeps lowercase");
+            assert_eq!(
+                stored, r"c:\lib\x.mp4",
+                "precondition: raw SQL keeps lowercase"
+            );
         }
         let db = Database::new(path.to_str().expect("utf8")).expect("reopen");
         let row = db
@@ -10949,9 +11272,7 @@ mod tests {
             .expect("get")
             .expect("row after repair");
         assert_eq!(row.path, r"C:\lib\x.mp4");
-        let (id2, is_new) = db
-            .upsert_file(r"C:\lib\x.mp4", 9, None)
-            .expect("upsert");
+        let (id2, is_new) = db.upsert_file(r"C:\lib\x.mp4", 9, None).expect("upsert");
         assert!(!is_new, "upsert after repair must hit the same row");
         assert_eq!(id2, row.id);
         assert_eq!(db.count_files().unwrap(), 1);
@@ -10963,9 +11284,7 @@ mod tests {
     fn repair_path_collisions_requeries_occupant_file_id() {
         let db = open_memory_db();
         let desired_native = r"C:\lib\StudioA\out.mp4";
-        let occupant = db
-            .insert_file(desired_native, 1, None)
-            .expect("occupant");
+        let occupant = db.insert_file(desired_native, 1, None).expect("occupant");
         let mover = db
             .insert_file(r"C:\lib\incoming.mp4", 2, None)
             .expect("mover");
@@ -11014,7 +11333,8 @@ mod tests {
             .unwrap();
         assert_eq!(path, expect);
         assert!(!db.needs_path_separator_repair().unwrap());
-        db.repair_mixed_separator_paths().expect("second repair no-op");
+        db.repair_mixed_separator_paths()
+            .expect("second repair no-op");
         assert!(db.list_error_logs(5).unwrap().is_empty());
     }
 
@@ -11056,7 +11376,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(still, nfd_path, "UNIQUE conflict must leave NFD row unchanged");
+        assert_eq!(
+            still, nfd_path,
+            "UNIQUE conflict must leave NFD row unchanged"
+        );
         let logs = db.list_error_logs(10).unwrap();
         assert!(
             logs.iter()
@@ -11116,7 +11439,10 @@ mod tests {
         );
         db.repair_mixed_separator_paths().expect("repair");
         let after = db.get_file_by_id(id).expect("get after repair");
-        assert_eq!(after.path, path_str, "repair must not NFC-convert on non-macOS");
+        assert_eq!(
+            after.path, path_str,
+            "repair must not NFC-convert on non-macOS"
+        );
         assert!(
             std::path::Path::new(&after.path).is_file(),
             "path after repair must still exist"
@@ -11191,4 +11517,3 @@ mod tests {
         );
     }
 }
-

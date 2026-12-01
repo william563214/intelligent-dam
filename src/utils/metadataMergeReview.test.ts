@@ -39,15 +39,22 @@ describe("metadataMergeReview", () => {
 
   it("builds confirm and blocked messages", () => {
     expect(confirm_resolve_message("keep", "title")).toContain("標題");
-    expect(confirm_resolve_message("adopt", "studio")).toContain("工作室");
+    expect(confirm_resolve_message("adopt", "studio")).toContain("製片");
     expect(adopt_blocked_message("title")).toContain("B2");
   });
 
-  it("detects whole-batch undo conflict errors", () => {
+  it("detects whole-batch undo conflict errors from Rust messages", () => {
     expect(
-      is_undo_conflict_error("refuse undo: field 'title' on file 1 changed after batch")
+      is_undo_conflict_error(
+        "Failed to undo metadata change batch: Invalid parameter name: refuse undo: field 'title' on file 1 changed after batch"
+      )
     ).toBe(true);
-    expect(is_undo_conflict_error("something else")).toBe(false);
+    expect(
+      is_undo_conflict_error("refuse undo: field 'tags' on file 9 changed after batch")
+    ).toBe(true);
+    expect(is_undo_conflict_error("no undoable metadata change batch")).toBe(
+      false
+    );
     expect(undo_batch_rejected_message("detail")).toContain("整批");
     expect(undo_batch_rejected_message("detail")).toContain("detail");
   });

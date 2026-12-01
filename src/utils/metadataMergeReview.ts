@@ -1,3 +1,9 @@
+import type {
+  FieldProvenance,
+  MetadataMergePending,
+  MetadataMergeResolveAction,
+} from "../types";
+
 /** ADR 0002 / #119 metadata merge review helpers */
 
 export const merge_fields = [
@@ -12,35 +18,18 @@ export const merge_fields = [
 
 export type MergeField = (typeof merge_fields)[number];
 
-export type ResolveMergeAction = "keep" | "adopt";
+export type ResolveMergeAction = MetadataMergeResolveAction;
 
-export interface PendingReviewItem {
-  id: number;
-  fileId: number;
-  field: string;
-  currentValue?: string | null;
-  proposedValue?: string | null;
-  currentOrigin?: string | null;
-  proposedSource: string;
-  defaultAction: string;
-  scrapeRoundId: string;
-  createdAt: string;
-}
+export type PendingReviewItem = MetadataMergePending;
 
-export interface FieldProvenanceView {
-  fileId: number;
-  field: string;
-  origin: string;
-  locked: boolean;
-  updatedAt: string;
-}
+export type FieldProvenanceView = FieldProvenance;
 
 export function field_label(field: string): string {
   switch (field) {
     case "title":
       return "標題";
     case "studio":
-      return "工作室";
+      return "製片";
     case "release_date":
       return "發行日期";
     case "summary":
@@ -65,7 +54,24 @@ export function display_pending_value(raw: string | null | undefined): string {
     try {
       const parsed = JSON.parse(trimmed) as unknown;
       if (Array.isArray(parsed)) {
-        return parsed.length === 0 ? "（空集合）" : parsed.join(", ");
+        if (parsed.length === 0) {
+          return "（空集合）";
+        }
+        const names = parsed.map((item) => {
+          if (typeof item === "string") {
+            return item;
+          }
+          if (
+            item &&
+            typeof item === "object" &&
+            "name" in item &&
+            typeof (item as { name: unknown }).name === "string"
+          ) {
+            return (item as { name: string }).name;
+          }
+          return String(item);
+        });
+        return names.join(", ");
       }
     } catch {
       // fall through
@@ -74,7 +80,12 @@ export function display_pending_value(raw: string | null | undefined): string {
   return raw;
 }
 
-/** B2: adopt must refuse locked + non-empty */
+/**
+ * Client-side B2 gate for enabling the adopt button.
+ * Locked + non-empty current values cannot be overwritten by adopt;
+ * empty / null / [] remain adoptable even when locked (fill-empty).
+ * Server re-checks provenance at resolve time.
+ */
 export function can_adopt_pending(
   locked: boolean | undefined,
   currentValue: string | null | undefined
@@ -122,11 +133,12 @@ export function undo_batch_rejected_message(detail?: string): string {
   return base;
 }
 
+/** Match Rust undo refusal: `refuse undo: field '…' on file … changed after batch` */
 export function is_undo_conflict_error(message: string): boolean {
   const lower = message.toLowerCase();
   return (
     lower.includes("refuse undo") ||
-    lower.includes("changed after") ||
+    lower.includes("changed after batch") ||
     message.includes("還原已拒絕")
   );
 }

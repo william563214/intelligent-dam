@@ -9,7 +9,6 @@ import {
   listFieldProvenance,
   unlockMetadataField,
   lockMetadataField,
-  undoLastMetadataChangeBatch,
   undoMetadataChangeBatchForFile,
 } from "../api";
 import type {
@@ -209,7 +208,10 @@ export default function ManualOrganize() {
           : `已採用「${field_label(item.field)}」建議值`
       );
     } catch (err) {
-      alert(`複核失敗: ${err instanceof Error ? err.message : String(err)}`);
+      const message = err instanceof Error ? err.message : String(err);
+      // Stale pending is cleared server-side; reload so the UI drops it
+      await loadFiles(selectedFile.file.id);
+      alert(`複核失敗: ${message}`);
     } finally {
       setScraping(false);
     }
@@ -237,18 +239,13 @@ export default function ManualOrganize() {
     }
   };
 
-  const runUndo = async (kind: "latest" | "file") => {
+  const runUndoForFile = async () => {
+    if (!selectedFile) return;
     try {
       setScraping(true);
-      if (kind === "latest") {
-        const id = await undoLastMetadataChangeBatch();
-        setStatusMessage(`已還原變更批次 #${id}`);
-      } else {
-        if (!selectedFile) return;
-        const id = await undoMetadataChangeBatchForFile(selectedFile.file.id);
-        setStatusMessage(`已還原本檔變更批次 #${id}`);
-      }
-      await loadFiles(selectedFile?.file.id);
+      const id = await undoMetadataChangeBatchForFile(selectedFile.file.id);
+      setStatusMessage(`已還原本檔變更批次 #${id}`);
+      await loadFiles(selectedFile.file.id);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (is_undo_conflict_error(message)) {
@@ -319,21 +316,11 @@ export default function ManualOrganize() {
     <div className="p-6">
       <div className="flex items-center justify-between mb-4 gap-4 flex-wrap">
         <h2 className="text-2xl font-bold text-gray-900">手動整理</h2>
-        <div className="flex items-center gap-2">
-          {pendingAll.length > 0 ? (
-            <span className="px-2 py-1 text-xs rounded bg-amber-100 text-amber-900">
-              {pending_badge_label(pendingAll.length)}
-            </span>
-          ) : null}
-          <button
-            type="button"
-            disabled={scraping}
-            onClick={() => runUndo("latest")}
-            className="px-3 py-1.5 text-sm bg-gray-700 text-white rounded hover:bg-gray-800 disabled:bg-gray-400"
-          >
-            還原上一批元資料
-          </button>
-        </div>
+        {pendingAll.length > 0 ? (
+          <span className="px-2 py-1 text-xs rounded bg-amber-100 text-amber-900">
+            {pending_badge_label(pendingAll.length)}
+          </span>
+        ) : null}
       </div>
       {statusMessage ? (
         <div className="mb-4 text-sm text-teal-800 bg-teal-50 border border-teal-100 rounded px-3 py-2">
@@ -457,7 +444,7 @@ export default function ManualOrganize() {
                   <button
                     type="button"
                     disabled={scraping}
-                    onClick={() => runUndo("file")}
+                    onClick={() => runUndoForFile()}
                     className="px-3 py-1 text-sm border border-gray-300 rounded hover:bg-gray-50 disabled:text-gray-400"
                   >
                     還原本檔上一批
