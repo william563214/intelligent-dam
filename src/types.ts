@@ -56,10 +56,27 @@ export interface ScrapeResult {
   error: string | null;
 }
 
+/** Per scrape source toggle / order / throttle (#97) */
+export interface ScraperSourceSettings {
+  enabled: boolean;
+  /** Lower number = higher priority */
+  priority: number;
+  /** Delay between requests in milliseconds */
+  requestIntervalMs: number;
+}
+
 export interface AppSettings {
   scanDirectories: string[];
   avdcPath: string;
   stashdbUrl: string;
+  /** StashDB GraphQL ApiKey (stored in local settings.json only) */
+  stashdbApiKey: string;
+  theporndbUrl: string;
+  /** ThePornDB Bearer token (settings only; query is #103) */
+  theporndbApiToken: string;
+  avdcSource: ScraperSourceSettings;
+  stashdbSource: ScraperSourceSettings;
+  theporndbSource: ScraperSourceSettings;
   outputTemplate: string;
   /** Max Hamming distance for near-phash suspected matches (default 4) */
   nearPhashMaxDistance: number;
@@ -252,6 +269,9 @@ export interface ConnectivityReport {
   ffmpeg: ConnectivityCheck;
   avdc: ConnectivityCheck;
   stashdb: ConnectivityCheck;
+  theporndb: ConnectivityCheck;
+  /** Enabled scrape sources in priority order */
+  scrapeOrder: string[];
 }
 
 export interface ErrorLogEntry {
