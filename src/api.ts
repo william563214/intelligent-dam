@@ -19,6 +19,7 @@ import type {
   ResolvePathCollisionOutcome,
   ResolveSuspectedOutcome,
   ScanResult,
+  ScrapeCandidate,
   ScrapeResult,
   SettingsResponse,
   Metadata,
@@ -84,6 +85,16 @@ export async function scrapeFile(
     fileId,
     avdcPath,
     stashdbUrl,
+  });
+}
+
+export async function applyScrapeCandidate(
+  fileId: number,
+  candidate: ScrapeCandidate
+): Promise<ScrapeResult> {
+  return await invoke("apply_scrape_candidate_command", {
+    fileId,
+    candidate,
   });
 }
 

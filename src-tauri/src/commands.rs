@@ -5,7 +5,8 @@ use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{self, ScanPhashProgressEvent};
-use crate::scraper::{scrape_metadata, to_scrape_merge_input};
+use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
+use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
 use crate::settings::{AppSettings, SettingsStore};
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
 use crate::watcher::{self, WatcherManager, WatcherStatus};
@@ -33,6 +34,11 @@ pub struct ScrapeResult {
     pub pending_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_batch_id: Option<i64>,
+    /// Present when ThePornDB (or similar) needs a manual pick (#103).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<ScrapeCandidate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_choice: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1346,15 +1352,10 @@ pub async fn scrape_file_command(
     db: State<'_, Arc<Mutex<Database>>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<ScrapeResult, String> {
-    // 未傳入時改讀持久化設定 讓 Rust 端可取得完整設定
-    let mut persisted = {
-        let store = settings_store
-            .lock()
-            .map_err(|e| format!("Settings lock error: {}", e))?;
-        store
-            .load()
-            .map_err(|e| format!("Failed to load settings: {}", e))?
-    };
+    // 優先使用設定檔中的路徑／URL；參數僅在非空時覆寫
+    // State type MUST be Mutex<SettingsStore> (lib.rs manages Mutex::new(settings_store);
+    // Arc<Mutex<...>> compiles but fails at runtime with state-not-managed).
+    let mut persisted = get_settings(&settings_store)?;
     if let Some(path) = avdc_path.filter(|s| !s.trim().is_empty()) {
         persisted.avdc_path = path;
     }
@@ -1363,7 +1364,7 @@ pub async fn scrape_file_command(
     }
 
     // 獲取檔案資訊並標為 processing（在 await 之前完成）
-    let (file_path, phash, known_source_ids) = {
+    let (file_path, phash, known_source_ids, previous_status) = {
         let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
         let file = db.get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
@@ -1378,8 +1379,11 @@ pub async fn scrape_file_command(
                 filled_count: None,
                 pending_count: None,
                 change_batch_id: None,
+                candidates: None,
+                needs_choice: None,
             });
         }
+        let previous_status = file.status.clone();
         db.update_file_status(file_id, file_status::processing)
             .map_err(|e| format!("Failed to mark processing: {}", e))?;
         let known = db
@@ -1388,12 +1392,20 @@ pub async fn scrape_file_command(
             .into_iter()
             .map(|row| (row.source, row.remote_id))
             .collect::<Vec<_>>();
-        (PathBuf::from(&file.path), file.phash.clone(), known)
+        (
+            PathBuf::from(&file.path),
+            file.phash.clone(),
+            known,
+            previous_status,
+        )
     };
 
     // 執行刮削（不需要持有鎖）
     match scrape_metadata(&file_path, phash, &persisted, &known_source_ids).await {
-        Ok((scraped_meta, source_type)) => {
+        Ok(ScrapeRunResult::Matched {
+            metadata: scraped_meta,
+            source_type,
+        }) => {
             let source_remote = scraped_meta
                 .source_key
                 .as_deref()
@@ -1426,10 +1438,39 @@ pub async fn scrape_file_command(
                 filled_count: Some(persisted_result.filled_count),
                 pending_count: Some(persisted_result.pending_count),
                 change_batch_id: persisted_result.change_batch_id,
+                candidates: None,
+                needs_choice: None,
+            })
+        }
+        Ok(ScrapeRunResult::NeedsChoice {
+            source,
+            candidates,
+        }) => {
+            // Restore prior status so watcher does not treat this as scrape_failed
+            {
+                let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+                let restore = if previous_status == file_status::processing {
+                    file_status::ready
+                } else {
+                    previous_status.as_str()
+                };
+                db.update_file_status(file_id, restore)
+                    .map_err(|e| format!("Failed to restore status after needs_choice: {}", e))?;
+            }
+            Ok(ScrapeResult {
+                success: false,
+                metadata: None,
+                tags: None,
+                error: Some(format!("需要從 {} 的多筆刮削結果中選擇一筆", source)),
+                filled_count: None,
+                pending_count: None,
+                change_batch_id: None,
+                candidates: Some(candidates),
+                needs_choice: Some(true),
             })
         }
         Err(e) => {
-            // AVDC 與 StashDB 皆失敗時標記 scrape_failed 錯誤不可吞掉
+            // AVDC 與 StashDB／ThePornDB 皆失敗時標記 scrape_failed 錯誤不可吞掉
             let scrape_error = e.to_string();
             {
                 let db = db.lock().map_err(|lock_err| {
@@ -1462,9 +1503,65 @@ pub async fn scrape_file_command(
                 filled_count: None,
                 pending_count: None,
                 change_batch_id: None,
+                candidates: None,
+                needs_choice: None,
             })
         }
     }
+}
+
+/// Persist a user-chosen scrape candidate through ADR 0002 merge policy (#103).
+#[tauri::command]
+pub async fn apply_scrape_candidate_command(
+    file_id: i64,
+    candidate: ScrapeCandidate,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<ScrapeResult, String> {
+    let (kind, id) = validate_remote_id(&candidate.source_id).map_err(|e| e.message)?;
+    let mut candidate = candidate;
+    candidate.source_id = format!("{}/{}", kind, id);
+    if candidate.kind != kind {
+        candidate.kind = kind;
+    }
+    let scraped_meta = candidate_to_scraped(&candidate);
+    let source_type = "scraped_theporndb".to_string();
+    let source_remote = scraped_meta
+        .source_key
+        .as_deref()
+        .zip(scraped_meta.remote_id.as_deref());
+    let scrape_round_id = format!(
+        "{}-pick-{}",
+        file_id,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let persisted_result = {
+        let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+        let _ = db
+            .get_file_by_id(file_id)
+            .map_err(|e| format!("File not found: {}", e))?;
+        db.plan_and_persist_scrape_merge(crate::database::ScrapeMergePersistRequest {
+            file_id,
+            scraped: to_scrape_merge_input(&scraped_meta, source_type),
+            source_remote,
+            scrape_round_id: &scrape_round_id,
+            status: file_status::ready,
+        })
+        .map_err(|e| format!("Failed to persist chosen scrape candidate: {}", e))?
+    };
+    Ok(ScrapeResult {
+        success: true,
+        metadata: Some(persisted_result.metadata),
+        tags: Some(persisted_result.tags),
+        error: None,
+        filled_count: Some(persisted_result.filled_count),
+        pending_count: Some(persisted_result.pending_count),
+        change_batch_id: persisted_result.change_batch_id,
+        candidates: None,
+        needs_choice: None,
+    })
 }
 
 #[tauri::command]
@@ -2002,6 +2099,34 @@ pub async fn get_last_undoable_organize_batch_command(
     tokio::task::spawn_blocking(move || get_last_undoable_organize_batch(&db))
         .await
         .map_err(|e| format!("get_last_undoable_organize_batch join error: {e}"))?
+}
+
+
+#[cfg(test)]
+mod managed_state_contract_tests {
+    use super::get_settings;
+    use crate::settings::SettingsStore;
+    use std::any::TypeId;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn scrape_settings_state_matches_get_settings_mutex() {
+        // scrape_file_command takes State<'_, Mutex<SettingsStore>> so it can
+        // share get_settings(&Mutex<...>) with other commands. Arc<Mutex<...>>
+        // would still call .lock() at compile time but fail Tauri state lookup.
+        assert_eq!(
+            TypeId::of::<Mutex<SettingsStore>>(),
+            TypeId::of::<crate::ManagedSettingsStore>()
+        );
+        assert_ne!(
+            TypeId::of::<Mutex<SettingsStore>>(),
+            TypeId::of::<Arc<Mutex<SettingsStore>>>()
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Mutex::new(SettingsStore::new(dir.path()));
+        let loaded = get_settings(&store).expect("load defaults");
+        assert!(loaded.theporndb_url.contains("://") || !loaded.theporndb_url.is_empty());
+    }
 }
 
 #[cfg(test)]

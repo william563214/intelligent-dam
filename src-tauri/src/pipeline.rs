@@ -11,7 +11,7 @@ use crate::path_suppression::PathSuppression;
 use crate::path_template::{
     self, destination_collides, move_file, render_output_path, rollback_move, TemplateContext,
 };
-use crate::scraper::{scrape_metadata, to_scrape_merge_input};
+use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::settings::{AppSettings, SettingsStore};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -709,7 +709,10 @@ fn step_scrape(
         runtime.block_on(scrape_metadata(&file_path, phash, settings, &known_source_ids));
 
     match scrape_outcome {
-        Ok((scraped_meta, source_type)) => {
+        Ok(ScrapeRunResult::Matched {
+            metadata: scraped_meta,
+            source_type,
+        }) => {
             let guard = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
@@ -733,6 +736,14 @@ fn step_scrape(
                 status: file_status::ready,
             })?;
             Ok(true)
+        }
+        Ok(ScrapeRunResult::NeedsChoice { .. }) => {
+            let guard = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+            // Auto pipeline cannot pick among multiple hits; leave for manual organize
+            guard.update_file_status(file_id, file_status::scrape_failed)?;
+            anyhow::bail!("scrape needs manual candidate choice (ThePornDB multi-match)")
         }
         Err(e) => {
             let guard = db

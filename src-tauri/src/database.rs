@@ -76,7 +76,13 @@ pub fn scrape_source_public_url(source: &str, remote_id: &str) -> Option<String>
     }
     match source.trim() {
         "stashdb" => Some(format!("https://stashdb.org/scenes/{}", id)),
-        "theporndb" => Some(format!("https://theporndb.net/scenes/{}", id)),
+        "theporndb" => {
+            if id.contains('/') {
+                Some(format!("https://theporndb.net/{}", id))
+            } else {
+                Some(format!("https://theporndb.net/scenes/{}", id))
+            }
+        }
         _ => None,
     }
 }
@@ -9429,6 +9435,75 @@ mod tests {
         db.upsert_field_provenance(1, "title", "avdc", false)
             .expect("writable");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn theporndb_candidate_write_uses_merge_policy_and_source_ids() {
+        use crate::scraper::to_scrape_merge_input;
+        use crate::theporndb::{candidate_to_scraped, ScrapeCandidate};
+
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/tpdb-pick.mp4");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("Keep Title".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed");
+        db.lock_metadata_field_manual(file_id, "title")
+            .expect("lock title");
+
+        let candidate = ScrapeCandidate {
+            source_id: "jav/ssni-1".into(),
+            title: Some("Scraped Title".into()),
+            date: Some("2021-05-06".into()),
+            studio: Some("Moodyz".into()),
+            performers: vec!["Aoi".into()],
+            thumbnail_url: Some("https://img.test/j.jpg".into()),
+            kind: "jav".into(),
+            summary: Some("plot".into()),
+            tags: vec!["JAV".into()],
+        };
+        let scraped = candidate_to_scraped(&candidate);
+        let source_remote = scraped
+            .source_key
+            .as_deref()
+            .zip(scraped.remote_id.as_deref());
+        let result = db
+            .plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                to_scrape_merge_input(&scraped, "scraped_theporndb".into()),
+                source_remote,
+                "tpdb-round",
+            ))
+            .expect("merge");
+
+        let meta = db.get_metadata(file_id).expect("m").expect("row");
+        assert_eq!(meta.title.as_deref(), Some("Keep Title"));
+        assert_eq!(meta.studio.as_deref(), Some("Moodyz"));
+        assert_eq!(meta.source_type.as_deref(), Some("scraped_theporndb"));
+        assert!(result.filled_count >= 1);
+        assert!(result.pending_count >= 1);
+
+        let ids = db.get_scrape_source_ids(file_id).expect("ids");
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].source, "theporndb");
+        assert_eq!(ids[0].remote_id, "jav/ssni-1");
+        assert_eq!(
+            scrape_source_public_url("theporndb", &ids[0].remote_id).as_deref(),
+            Some("https://theporndb.net/jav/ssni-1")
+        );
+
+        let title_p = db
+            .get_field_provenance(file_id, "title")
+            .expect("p")
+            .expect("title");
+        assert!(title_p.locked);
     }
 
     #[test]

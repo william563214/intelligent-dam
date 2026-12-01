@@ -783,7 +783,7 @@ export default function Settings() {
           <p className="mb-3 text-xs text-gray-500">
             可單獨開關 AVDC／StashDB／ThePornDB，調整優先序（數字愈小愈先）與請求間隔。
             金鑰只存本機 settings.json，不會寫入錯誤日誌；輸入框為密碼型不明文回顯。
-            ThePornDB 實際查詢見 Issue #103，此處僅設定。
+            ThePornDB 使用官方 REST（Bearer）；連線測試會對 /sites 發輕量請求。
           </p>
 
           <div className="space-y-4 border border-gray-200 rounded-md p-4">
