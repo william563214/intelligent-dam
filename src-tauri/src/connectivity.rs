@@ -4,6 +4,7 @@
 //! ThePornDB REST reachable when configured. Network checks accept injected
 //! HTTP probes so unit tests never hit the real network.
 //! StashDB requires ApiKey and uses a light GraphQL POST not a bare GET.
+//! CI covers Linux Windows and macOS for these offline probe tests.
 
 use crate::ffmpeg;
 use crate::settings::{redact_secrets, settings_secrets, AppSettings};
