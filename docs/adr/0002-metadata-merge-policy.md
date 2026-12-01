@@ -1,11 +1,11 @@
 # ADR 0002：元資料合併策略（只補空欄、覆蓋需複核、手動鎖定）
 
-- 狀態：**Proposed**
+- 狀態：**Accepted**（威廉於 2026-12-02 同意）
 - 日期：2026-12-01
 - 追蹤：Issue [#77](https://github.com/william563214/intelligent-dam/issues/77)
 - 相關：[#97](https://github.com/william563214/intelligent-dam/issues/97)（來源優先序）、[#103](https://github.com/william563214/intelligent-dam/issues/103)（多筆結果挑選）、[#108](https://github.com/william563214/intelligent-dam/issues/108)（來源 ID）、[#110](https://github.com/william563214/intelligent-dam/issues/110)（批次編輯）、[#72](https://github.com/william563214/intelligent-dam/issues/72)（Unicode 正規化精神）、ADR [0001](./0001-mcp-cli.md)
 - 授權限制：參考 Stash／peach-mitao/peach（AGPL-3.0）——**只參考概念，不得複製其程式碼，以 Rust 自行重寫**。
-- 本 ADR 僅決策規則與資料模型方向；**待威廉同意後再實作**。實作另開 PR，不以本文件合入視為功能完成。
+- 本 ADR 僅決策規則與資料模型方向；威廉已於 2026-12-02 同意本文件。實作另開 PR，不以本文件合入視為功能完成。
 - Schema 現況：程式在 #108 合入前為 **v8**（#73 `OrganizeBatches`／`OrganizeBatchItems`）。#108 占用 **v9**（`ScrapeSourceIds`）；本 ADR（#77）實作升 **v10**。詳見第 8 節。
 
 ## 背景
@@ -64,15 +64,15 @@
 
 對每一適用欄位：
 
-1. 若該欄 **`locked = 1`／origin = `manual`**（見第 4 節）：刮削不得**覆寫**非空現值。手動鎖定的**空欄**是否也永遠不自動補空 → 見「待定 (b)」，本節不定案。
-2. 否則若現值為空、且候選非空：寫入候選，provenance 記為對應 `source`（如 `avdc`／`stashdb`／`theporndb`）。
+1. 若該欄 **`locked = 1`**（見第 4 節）且現值**非空**：刮削**絕對不得覆寫**。若 `locked = 1` 且現值為**空**、候選非空：仍可只補空寫入（定案 **B2**；鎖定表達「非空內容別動」，不是「空欄也永遠不補」）。
+2. 否則若現值為空、且候選非空：寫入候選，provenance 記為對應 `source`（如 `avdc`／`stashdb`／`theporndb`）。對原為 `locked = 1` 的空欄：補空後 **`locked` 維持 1**（後續刮削不得再覆寫此非空值），`origin` 改記實際刮削來源。
 3. 否則若現值非空、候選非空、且正規化後**相等**：不改值；可更新 provenance 的 `updated_at`，但不產生複核項。
 4. 否則若現值非空、候選非空、且**不相等**：列入差異並**持久化**（第 3.1 節），**不自動覆寫**；須經複核後才寫入。
 
 **集合欄位的「補空」語意（初版）**
 
-- 現值為空：以候選集合整組寫入（去空白、依比對鍵去重，保留來源順序）。
-- 現值非空：初版**不**自動聯集／差集合併。候選與現值集合（不分順序、依比對鍵）不同即視為衝突，進複核。複核可選「保留現值」「改用候選」「聯集（並集）」三種套用方式；最小 UI 至少支援前兩種，聯集可列為同屏進階選項。
+- 現值為空：以候選集合整組寫入（去空白、依比對鍵去重，保留來源順序）。即使 `locked = 1`，空集合仍可依 B2 補空。
+- 現值非空：初版**不**自動聯集／差集合併。候選與現值集合（不分順序、依比對鍵）不同即視為衝突，進複核。`locked = 1` 且非空時不得自動覆寫，也不因衝突改寫現值（可不寫 pending，或寫 pending 僅供人檢視但預設動作只能保留現值；實作擇一，不得靜默覆寫）。複核可選「保留現值」「改用候選」「聯集（並集）」三種套用方式；最小 UI 至少支援前兩種，聯集可列為同屏進階選項。
 - **名稱比對鍵**（對齊 #72 的 Unicode 正規化精神，用於相等／去重，**不**改寫使用者可見原字）：
   1. trim
   2. Unicode **NFC**
@@ -143,24 +143,29 @@ metadata_merge_pending (
 
 | 刮削寫入型態 | 對齊 0001 | 確認 | 還原 |
 |---|---|---|---|
-| **只補空欄**（現值空→寫入候選；無覆寫） | **低風險寫入** | 可**自動**執行，不需預覽→確認 | 是否納入可還原 batch log → **待定 (a)**；若 (a) 採「要能還原」，則仍記 log，但不阻擋自動寫入 |
+| **只補空欄**（現值空→寫入候選；無覆寫） | **低風險寫入** | 可**自動**執行，不需預覽→確認 | **要能還原（定案 A1）**：只補空也寫入 metadata 變更 batch log，可一鍵還原清空該次補上的欄位／連結；仍不阻擋自動寫入 |
 | **覆寫已有值**（複核後套用） | **高風險寫入** | **必須**人類確認（GUI／MCP elicitation／CLI 互動）；AI 不得代簽 | **必須可還原**：套用時寫入 metadata 變更 batch log（可新表 `MetadataChangeBatches`／`MetadataChangeItems`，或擴充 #73 批次 log 概念專用於 metadata；實作選一種）。一鍵還原恢復欄位值、`FileTags` 連結（含 `confidence`）、與 `field_provenance` |
 | 手動／#110 編輯 | 低風險寫入（0001：改 DB metadata、不覆寫刮削欄位的人類編輯） | 不需刮削複核 UI | 建議記 batch log 以便還原（與 0001 低風險「應可經批次 log 還原」一致） |
 
 「預覽」對覆寫場景的對應物＝複核清單中的現值／建議值對照；確認後才寫入。
+
+只補空與覆寫套用共用同一套 metadata 變更 batch log 機制；差異僅在確認門檻（只補空可自動；覆寫須人類確認）。還原時依 batch 回復該次寫入前的欄位值、集合連結與 provenance（含 `locked`）。
 
 ### 4. 欄位來源與手動鎖定
 
 **規則**
 
 - 使用者在詳情頁修改任一適用欄位，或透過 #110 批次編輯標籤／演員／廠商：該欄（集合則整個 category 集合視為一欄）標記為 `origin = manual`、`locked = 1`。
-- `locked = 1` 欄位：刮削不得覆寫其非空現值。空欄是否也封鎖自動補空 → **待定 (b)**。
-- **解鎖語意（定案）**：僅能由使用者明確操作（例如「允許刮削再次填寫此欄」）。解鎖時：
+- `locked = 1` 欄位（定案 **B2**）：
+  - 現值**非空**：刮削絕對不得覆寫。
+  - 現值**為空**：仍可自動只補空；補空後 `locked` 維持 1，`origin` 記實際刮削來源（見第 3 節）。
+  - UI 應區分「鎖定非空值（不可被刮削改）」與「空欄仍允許補空」的語意，避免使用者誤以為鎖定＝永遠不自動填。
+- **解鎖語意（定案 C1）**：僅能由使用者明確操作（例如「允許刮削再次填寫此欄」）。解鎖時：
   - 將該欄 `locked` 設為 `0`
   - 將 `origin` 設為 `unlocked`（不再是 `manual`）
   - 更新 `updated_at`
   - **不**在解鎖當下改寫欄位值本身
-  - 解鎖後是否立刻允許下一輪／同一輪自動補空 → **待定 (c)**；在 (c) 定案前，實作不得擅自「解鎖即同步刮削填入」。
+  - **不**在解鎖當下立刻填入快取建議或同步重跑合併；解鎖後回到一般只補空／衝突複核規則，**等下次刮削**（或使用者另按「立即刮削此欄」之類明確動作）再處理
 - **既有片庫遷移（定案）**：為每部已有 `Metadata`／`FileTags` 的檔案回填 `field_provenance` 時，適用欄位的 `origin` **一律**為 `unknown`，`locked = 0`。不推測哪些曾是手動；不使用 `import`／`manual` 作為遷移預設。之後使用者一改就變 `manual`。
 
 **資料模型建議（二擇一，建議 A）**
@@ -172,7 +177,7 @@ field_provenance (
   file_id     INTEGER NOT NULL,
   field       TEXT NOT NULL,   -- title studio release_date summary cover_image tags actors
   origin      TEXT NOT NULL,   -- manual unlocked avdc stashdb theporndb unknown ...
-  locked      INTEGER NOT NULL DEFAULT 0,  -- 1 = 封鎖刮削覆寫；manual 時必為 1
+  locked      INTEGER NOT NULL DEFAULT 0,  -- 1 = 封鎖刮削覆寫非空值；manual 時必為 1；B2 下空欄仍可補空
   updated_at  TEXT NOT NULL,
   PRIMARY KEY (file_id, field),
   FOREIGN KEY (file_id) REFERENCES Files(id) ON DELETE CASCADE
@@ -181,7 +186,7 @@ field_provenance (
 
 - **ON DELETE**：`FOREIGN KEY (file_id) REFERENCES Files(id) ON DELETE CASCADE`——刪除 `Files` 列時一併刪除該檔所有 provenance（與建議的 `metadata_merge_pending`、#108 來源 ID 表一致，避免孤兒列）。
 - 優點：不膨脹 `Metadata` 列、集合欄也能記一筆、易查「全部手動欄」。
-- `locked` 與 `origin='manual'` 應維持不變式：寫入路徑統一經 helper；`origin='manual'` ⇒ `locked=1`；解鎖後不得留下 `origin='manual'`。
+- `locked` 與 `origin` 不變式：寫入路徑統一經 helper；`origin='manual'` ⇒ `locked=1`；解鎖後不得留下 `origin='manual'`。`locked=1` 且 `origin` 為刮削來源時，表示曾依 B2 對空欄補空並維持鎖定（非空後不得再被刮削覆寫）。
 
 **(B) 備選：`Metadata` 加 JSON／平行欄**
 
@@ -206,7 +211,7 @@ field_provenance (
 
 **交易邊界（DB）**
 
-- 單檔「配對成功 → 寫 remote_id → 只補空 → 寫 pending 差異 → 更新 `source_type`／`status=ready`」建議同一 `BEGIN IMMEDIATE`（或明確拆成「先 commit remote_id、再 commit 合併」兩段，但 remote_id **不得**晚於合併結果才寫；**禁止**等複核結束才寫 remote_id）。失敗則該段 ROLLBACK。
+- 單檔「配對成功 → 寫 remote_id → 只補空（含寫入 metadata 變更 batch log）→ 寫 pending 差異 → 更新 `source_type`／`status=ready`」建議同一 `BEGIN IMMEDIATE`（或明確拆成「先 commit remote_id、再 commit 合併」兩段，但 remote_id **不得**晚於合併結果才寫；**禁止**等複核結束才寫 remote_id）。失敗則該段 ROLLBACK。
 - 複核套用：另一次交易，寫入使用者確認的欄位＋metadata 變更 batch log＋刪除對應 pending；未確認欄位不動。
 - #110 批次編輯：單一交易寫入多檔；失敗整批回滾；並標記受影響欄位為 `manual`／`locked=1`。
 
@@ -222,14 +227,17 @@ field_provenance (
 
 - 空值定義：`NULL`／`""`／空白／缺列可補；非空白不自動覆寫。
 - 候選為空不清除現值。
-- `manual`／`locked` 不被刮削覆寫；待定 (b)(c) 定案後補對應案例。
+- `locked = 1` 且非空：刮削不得覆寫（B2）。
+- `locked = 1` 且為空：刮削可只補空；補空後 `locked` 仍為 1、`origin` 為刮削來源；再刮不得覆寫該非空值（B2）。
+- 解鎖：僅清 `locked`／改 `origin=unlocked`，不改欄位值、不解鎖當下填入；下次刮削才依一般規則處理（C1）。
+- 只補空寫入必須進 metadata 變更 batch log，且可一鍵還原該次補上的欄位／連結／provenance（A1）。
 - 多來源：僅高優先非空欄勝出；低優先不覆蓋高優先建議值。
 - 衝突寫入 `metadata_merge_pending` 後重開 DB 仍在；確認前顯示欄不變。
 - 部分補空＋pending 後 `status=ready`、`source_type` 非空，且 `is_already_scraped` 為真。
 - 複核採用建議後值、provenance、`confidence` 正確；保留現值則刪 pending 且值不變。
 - 集合比對：NFC／全形半形／大小寫摺疊視為同一鍵；非空衝突不 `clear_file_tags` 誤刪。
 - 聯集時既有 `confidence` 保留、新建為 `1.0`。
-- 交易：合併寫入中途失敗則 metadata／FileTags／provenance／pending／source id 回滾邊界符合第 6 節。
+- 交易：合併寫入中途失敗則 metadata／FileTags／provenance／pending／source id／變更 log 回滾邊界符合第 6 節。
 - #108：配對成功後、複核完成前即可讀到 `remote_id`；#103 挑選後立即有 ID。
 - 刪除 `Files` 列後 `field_provenance`／pending／來源 ID 無孤兒（CASCADE）。
 - 既有庫遷移：provenance 回填皆為 `unknown`、`locked=0`。
@@ -245,38 +253,36 @@ field_provenance (
 - **#77 實作**占用 **v10**：`field_provenance`、`metadata_merge_pending`、（若同期實作）metadata 變更 batch log。不得再把這些表塞進 v9，也不得把 #108 的來源 ID 表延後到 v10。
 - 合併交易仍須在開頭／同交易寫入 remote_id（見第 5／6 節）；只是來源 ID 表先以 v9 落地，provenance／pending 隨 #77 實作升 v10。
 
-## 待定（等威廉決定；此處不定案）
+## 定案：(a)(b)(c)
 
-下列三點列出選項與建議，**不在本 ADR 自行定案**：
+威廉於 2026-12-02 選定如下（原「待定」節改為定案紀錄）：
 
-### (a) 只補空欄的寫入要不要能還原
+### (a) 只補空欄的寫入要不要能還原 → **A1**
 
 | 選項 | 說明 |
 |---|---|
-| A1 | 要。只補空也寫入 metadata 變更 batch log，可一鍵還原清空該次補上的欄位／連結 |
+| **A1（採納）** | 要。只補空也寫入 metadata 變更 batch log，可一鍵還原清空該次補上的欄位／連結 |
 | A2 | 不要。只補空視為低風險自動充填，不提供還原；僅覆寫套用可還原 |
 
-- **建議（非正式）**：A1——與 0001「低風險寫入仍應可經批次 log 還原」較一致；代價是 log 量變大。
+- 與 ADR 0001「低風險寫入仍應可經批次 log 還原」一致；只補空仍可自動執行，不因記 log 而改為需確認。
 
-### (b) 使用者手動鎖定的空欄，是否永遠不自動補
+### (b) 使用者手動鎖定的空欄，是否永遠不自動補 → **B2**
 
 | 選項 | 說明 |
 |---|---|
 | B1 | 是。`locked=1` 時即使現值為空，刮削也不自動補 |
-| B2 | 否。`locked=1` 只阻止覆寫非空值；空欄仍可只補空（鎖定表達的是「非空內容別動」） |
+| **B2（採納）** | 否。`locked=1` 只阻止覆寫非空值；空欄仍可只補空（鎖定表達的是「非空內容別動」） |
 
-- **建議（非正式）**：B1——「我清空並鎖定」應被尊重；若採 B2 需在 UI 區分「鎖定值」與「允許補空」。
+- UI 需區分「鎖定值」與「允許補空」；補空後維持 `locked=1`，後續刮削不得覆寫已填入的非空值。
 
-### (c) 解鎖後要不要立刻允許補空
+### (c) 解鎖後要不要立刻允許補空 → **C1**
 
 | 選項 | 說明 |
 |---|---|
-| C1 | 解鎖僅清 `locked`；要等下一次刮削（或使用者按「立即刮削此欄」）才補空 |
+| **C1（採納）** | 解鎖僅清 `locked`；要等下一次刮削（或使用者按「立即刮削此欄」）才補空 |
 | C2 | 解鎖當下若有快取的本輪建議值或可同步重跑合併，立刻只補空寫入 |
 
-- **建議（非正式）**：C1——解鎖與寫入解耦，較好預測；C2 較省一步但易讓使用者意外看到欄位被填。
-
-威廉選定後，將結論寫回本節並把狀態改為 Accepted（或等效），再開實作 PR。
+- 解鎖與寫入解耦；解鎖當下不改欄位值、不立刻填入。
 
 ## 備選方案與取捨
 
@@ -292,13 +298,13 @@ field_provenance (
 
 ## 後果
 
-- 需改 `update_metadata`／`apply_scraped_tags`／`persist_scrape_success` 的語意：刮削路徑改走「配對寫 ID → 合併計畫 → 只補空寫入／pending 持久化 → `ready`」。
-- `apply_scraped_tags` 的「先 clear 再寫」不可再用於已有非空或 locked 的集合欄。
-- 前端需最小複核 UI（讀 pending 表）；詳情編輯與 #110 必須寫 provenance。
+- 需改 `update_metadata`／`apply_scraped_tags`／`persist_scrape_success` 的語意：刮削路徑改走「配對寫 ID → 合併計畫 → 只補空寫入（含 batch log）／pending 持久化 → `ready`」。
+- `apply_scraped_tags` 的「先 clear 再寫」不可再用於已有**非空**的集合欄；`locked = 1` 且非空絕對不得覆寫；`locked = 1` 且為空仍可只補空（B2）。
+- 前端需最小複核 UI（讀 pending 表）；詳情編輯與 #110 必須寫 provenance；鎖定／解鎖 UI 須反映 B2／C1。
 - schema：#108 先升 **v9**（`ScrapeSourceIds`）；本 ADR（#77）實作再升 **v10**（provenance／pending／變更 log；見第 8 節）。
-- 覆寫套用必須可經 batch log 還原；只補空是否可還原見待定 (a)。
-- ADR 0001 風險分級在本決策下對刮削細分為「只補空＝低風險自動／覆寫＝高風險需確認」。
-- **本文件 Status=Proposed**：合入 docs 不等於可實作行為變更；待定 (a)(b)(c) 與整體同意後再開工實作 PR（Refs #77，實作 PR 可另 Closes／完成驗收）。
+- 只補空與覆寫套用皆須可經 metadata 變更 batch log 還原（A1）。
+- ADR 0001 風險分級在本決策下對刮削細分為「只補空＝低風險自動（仍記 log 可還原）／覆寫＝高風險需確認（必須可還原）」。
+- **本文件 Status=Accepted**（威廉於 2026-12-02 同意）：合入 docs 仍不等於行為變更；實作另開 PR（Refs #77，實作 PR 可另 Closes／完成驗收）。
 
 ## 非目標
 
@@ -307,4 +313,4 @@ field_provenance (
 - 不引入 Stash／peach 程式碼或 AGPL 衍生實作。
 - 不定義 ThePornDB／StashDB 具體 HTTP 請求（屬 #97／#103）。
 - 不定義批次編輯 UI 細節（屬 #110）；僅約束其寫入須標 `manual`／`locked=1`。
-- 不定案待定 (a)(b)(c)。
+- 不更動 tag／release 流程。
