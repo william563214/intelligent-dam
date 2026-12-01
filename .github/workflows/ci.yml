@@ -13,8 +13,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  # Keep false while diagnosing macOS jobs that cancel before getting a runner
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   test:
