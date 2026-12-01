@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   enqueuePipelineJobs,
   executeBatchOrganize,
@@ -12,6 +13,7 @@ import type {
   FileWithMetadata,
   OrganizeBatch,
   OrganizePreviewResult,
+  ScanPhashProgressEvent,
 } from "../types";
 import {
   handle_resolve_suspected,
@@ -26,6 +28,7 @@ import {
   handle_confirm_batch_undo,
   plans_from_preview_items,
 } from "../utils/batchOrganizeConfirm";
+import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import VideoCard from "./VideoCard";
 
 export default function FileBrowser() {
@@ -41,10 +44,68 @@ export default function FileBrowser() {
   const [undoableBatch, setUndoableBatch] = useState<OrganizeBatch | null>(
     null
   );
+  const [scanPhashProgress, setScanPhashProgress] =
+    useState<ScanPhashProgressEvent | null>(null);
+  const refresh_timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clear_progress_timer = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
 
   useEffect(() => {
     loadFiles();
     void refreshUndoable();
+  }, []);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<ScanPhashProgressEvent>("scan-phash-progress", (event) => {
+      const payload = event.payload;
+      setScanPhashProgress(payload);
+      if (refresh_timer.current) {
+        clearTimeout(refresh_timer.current);
+      }
+      // Throttle list refresh so mid-scan cards leave processing promptly
+      refresh_timer.current = setTimeout(() => {
+        void getAllFiles()
+          .then((data) => {
+            setFiles(data);
+            setSelected((prev) => {
+              const valid = new Set(data.map((f) => f.file.id));
+              return new Set([...prev].filter((id) => valid.has(id)));
+            });
+          })
+          .catch((err) => {
+            console.error("Failed to refresh files during scan:", err);
+          });
+      }, 250);
+      if (payload.phase === "finished" || payload.phase === "failed") {
+        if (clear_progress_timer.current) {
+          clearTimeout(clear_progress_timer.current);
+        }
+        clear_progress_timer.current = setTimeout(() => {
+          setScanPhashProgress(null);
+          clear_progress_timer.current = null;
+        }, 1500);
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch((err) => {
+        console.error("Failed to listen scan-phash-progress:", err);
+      });
+
+    return () => {
+      if (unlisten) {
+        unlisten();
+      }
+      if (refresh_timer.current) {
+        clearTimeout(refresh_timer.current);
+      }
+      if (clear_progress_timer.current) {
+        clearTimeout(clear_progress_timer.current);
+      }
+    };
   }, []);
 
   const loadFiles = async () => {
@@ -411,6 +472,14 @@ export default function FileBrowser() {
         <p className="mb-4 text-sm text-gray-700">{batchMessage}</p>
       )}
 
+      {scanPhashProgress && scanPhashProgress.total > 0 && (
+        <p className="mb-4 text-sm text-amber-800">
+          掃描 phash：
+          {format_scan_phash_progress(scanPhashProgress) ??
+            `${scanPhashProgress.completed}/${scanPhashProgress.total}`}
+        </p>
+      )}
+
       {loading && (
         <div className="flex items-center justify-center h-64">
           <div className="text-gray-500">載入中...</div>
@@ -448,6 +517,7 @@ export default function FileBrowser() {
                   onResolveSuspected={handleResolveSuspected}
                   onResolvePathCollision={handleResolvePathCollision}
                   resolveBusy={resolveBusyId === item.file.id}
+                  scanPhashProgress={scanPhashProgress}
                 />
               </div>
             );

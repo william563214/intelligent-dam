@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { MouseEvent } from "react";
-import type { FileWithMetadata } from "../types";
-import { status_badge_class, status_label } from "../utils/fileStatus";
+import type { FileWithMetadata, ScanPhashProgressEvent } from "../types";
+import { status_badge_class } from "../utils/fileStatus";
+import { processing_label_with_scan_progress } from "../utils/scanPhashProgress";
 import {
   cue_at_progress,
   load_sprite_preview,
@@ -23,6 +24,7 @@ interface VideoCardProps {
     desiredPath: string
   ) => Promise<void>;
   resolveBusy?: boolean;
+  scanPhashProgress?: ScanPhashProgressEvent | null;
 }
 
 export default function VideoCard({
@@ -30,6 +32,7 @@ export default function VideoCard({
   onResolveSuspected,
   onResolvePathCollision,
   resolveBusy = false,
+  scanPhashProgress = null,
 }: VideoCardProps) {
   const { file, metadata, tags, suspectedDuplicate, pathCollision } =
     fileWithMetadata;
@@ -198,7 +201,7 @@ export default function VideoCard({
             className={`shrink-0 px-2 py-0.5 text-xs rounded ${status_badge_class(file.status)}`}
             title={file.status}
           >
-            {status_label(file.status)}
+            {processing_label_with_scan_progress(file.status, scanPhashProgress)}
           </span>
         </div>
         {metadata?.studio && (

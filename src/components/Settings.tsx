@@ -20,11 +20,13 @@ import type {
   ConnectivityReport,
   DuplicateTombstone,
   PipelineProgressEvent,
+  ScanPhashProgressEvent,
   TaskQueueProgressEvent,
   TaskQueueStatus,
   WatcherFileEvent,
   WatcherStatus,
 } from "../types";
+import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   refresh_tombstone_list,
   remove_tombstone_and_refresh,
@@ -72,6 +74,8 @@ export default function Settings() {
   const [newDirectory, setNewDirectory] = useState("");
   const [scanning, setScanning] = useState(false);
   const [scanResult, setScanResult] = useState<string | null>(null);
+  const [scanPhashProgress, setScanPhashProgress] =
+    useState<ScanPhashProgressEvent | null>(null);
   const [ffmpegAvailable, setFFmpegAvailable] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -136,6 +140,7 @@ export default function Settings() {
     let unlistenFile: (() => void) | undefined;
     let unlistenPipeline: (() => void) | undefined;
     let unlistenQueue: (() => void) | undefined;
+    let unlistenScan: (() => void) | undefined;
 
     listen<WatcherFileEvent>("watcher-file-detected", (event) => {
       const payload = event.payload;
@@ -192,6 +197,16 @@ export default function Settings() {
         console.error("Failed to listen task-queue events:", err);
       });
 
+    listen<ScanPhashProgressEvent>("scan-phash-progress", (event) => {
+      setScanPhashProgress(event.payload);
+    })
+      .then((fn) => {
+        unlistenScan = fn;
+      })
+      .catch((err) => {
+        console.error("Failed to listen scan-phash-progress:", err);
+      });
+
     return () => {
       if (unlistenFile) {
         unlistenFile();
@@ -201,6 +216,9 @@ export default function Settings() {
       }
       if (unlistenQueue) {
         unlistenQueue();
+      }
+      if (unlistenScan) {
+        unlistenScan();
       }
     };
   }, []);
@@ -512,6 +530,7 @@ export default function Settings() {
     try {
       setScanning(true);
       setScanResult(null);
+      setScanPhashProgress(null);
       await saveSettings(settings);
       const result = await scanMultipleDirectories(settings.scanDirectories);
       setScanResult(
@@ -523,6 +542,7 @@ export default function Settings() {
       );
     } finally {
       setScanning(false);
+      setScanPhashProgress(null);
     }
   };
 
@@ -617,9 +637,18 @@ export default function Settings() {
               }
               className="w-full px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 disabled:bg-gray-400"
             >
-              {scanning ? "掃描中..." : `掃描 ${settings.scanDirectories.length} 個目錄`}
+              {scanning
+                ? scanPhashProgress && scanPhashProgress.total > 0
+                  ? `掃描中 ${scanPhashProgress.completed}/${scanPhashProgress.total}`
+                  : "掃描中..."
+                : `掃描 ${settings.scanDirectories.length} 個目錄`}
             </button>
           </div>
+          {scanning && format_scan_phash_progress(scanPhashProgress) && (
+            <p className="mt-2 text-sm text-amber-800">
+              {format_scan_phash_progress(scanPhashProgress)}
+            </p>
+          )}
           {scanResult && (
             <p
               className={`mt-2 text-sm ${
@@ -630,7 +659,8 @@ export default function Settings() {
             </p>
           )}
           <p className="mt-1 text-xs text-gray-500">
-            可以添加多個目錄，系統會遞迴掃描每個目錄及其所有子資料夾
+            可以添加多個目錄，系統會遞迴掃描每個目錄及其所有子資料夾。phash
+            會分批寫入（預設每批 1 支，可用 IDAM_PHASH_BATCH_SIZE 調整），中斷後重掃只補未寫入的檔。
           </p>
         </div>
 

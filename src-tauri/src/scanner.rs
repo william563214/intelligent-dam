@@ -3,8 +3,78 @@ use crate::file_status;
 use crate::path_suppression::PathSuppression;
 use crate::phash;
 use anyhow::{Context, Result};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+
+#[allow(non_upper_case_globals)]
+const env_phash_batch_size: &str = "IDAM_PHASH_BATCH_SIZE";
+
+#[allow(non_upper_case_globals)]
+const default_phash_batch_size: usize = 1;
+
+/// Env `IDAM_PHASH_BATCH_SIZE` (default 1, minimum 1).
+pub fn phash_batch_size_from_env() -> usize {
+    phash_batch_size_from_value(std::env::var(env_phash_batch_size).ok().as_deref())
+}
+
+/// Pure parse for tests (no process env).
+pub fn phash_batch_size_from_value(raw: Option<&str>) -> usize {
+    match raw {
+        Some(v) => match v.trim().parse::<usize>() {
+            Ok(n) if n >= 1 => n,
+            Ok(_) => {
+                eprintln!(
+                    "warn: {env_phash_batch_size} must be >= 1; using {default_phash_batch_size}"
+                );
+                default_phash_batch_size
+            }
+            Err(_) => {
+                eprintln!(
+                    "warn: invalid {env_phash_batch_size}={v:?}; using {default_phash_batch_size}"
+                );
+                default_phash_batch_size
+            }
+        },
+        None => default_phash_batch_size,
+    }
+}
+
+/// UI / observer payload while scan import computes phashes in batches.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanPhashProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub current_path: Option<String>,
+    pub file_id: Option<i64>,
+    /// started | batch | finished | failed
+    pub phase: String,
+}
+
+/// Terminal progress after batched phash work (success or error).
+/// Callers must emit this even when [`process_phash_jobs_in_batches`] fails
+/// so the UI does not hang on the last `batch` event.
+pub fn scan_phash_terminal_progress(
+    completed: usize,
+    total: usize,
+    failed: bool,
+) -> ScanPhashProgressEvent {
+    ScanPhashProgressEvent {
+        completed,
+        total,
+        current_path: None,
+        file_id: None,
+        phase: if failed {
+            "failed".into()
+        } else {
+            "finished".into()
+        },
+    }
+}
+
+#[allow(non_upper_case_globals)]
+pub const scan_phash_progress_event: &str = "scan-phash-progress";
 
 #[derive(Debug, Clone)]
 pub struct ScannedFile {
@@ -492,10 +562,88 @@ pub fn import_files_pending_phash(
                 file_id: record.id,
                 path: file.path.clone(),
             });
+        } else if !needs_phash && record.status == file_status::processing {
+            // Crash after phash write but before clearing processing
+            let next = file_status::after_transient_work(file_status::processing);
+            if let Err(e) = db.update_file_status(record.id, next) {
+                eprintln!(
+                    "Failed to recover processing→ready for hashed {}: {}",
+                    path_str, e
+                );
+            }
         }
     }
 
     Ok((imported, jobs))
+}
+
+/// Clear `processing` on rows that already have a phash (interrupted write_phashes).
+/// Rows still lacking phash stay `processing` so a later import can re-queue them.
+pub fn recover_interrupted_phash_processing(db: &Database) -> Result<usize> {
+    Ok(db.recover_processing_rows_with_phash()?)
+}
+
+/// Progress hook for [`process_phash_jobs_in_batches`].
+#[derive(Debug, Clone)]
+pub struct PhashBatchProgress<'a> {
+    pub completed: usize,
+    pub total: usize,
+    pub current_path: Option<&'a Path>,
+    pub file_id: Option<i64>,
+    /// before_batch | after_batch
+    pub phase: &'static str,
+}
+
+/// Compute phashes in batches and call `write_phashes` after each batch so
+/// near-dup comparisons see hashes already committed by earlier batches.
+///
+/// ffmpeg work runs **without** holding `db`; only `write_phashes` locks briefly.
+pub fn process_phash_jobs_in_batches<F>(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    jobs: &[PhashJob],
+    suppressions: Option<&PathSuppression>,
+    max_distance: u32,
+    batch_size: usize,
+    mut on_progress: F,
+) -> Result<Vec<(i64, PhashApplyOutcome)>>
+where
+    F: FnMut(PhashBatchProgress<'_>),
+{
+    let batch_size = batch_size.max(1);
+    let total = jobs.len();
+    let mut all_outcomes = Vec::with_capacity(total);
+    let mut completed = 0usize;
+
+    for chunk in jobs.chunks(batch_size) {
+        let current_path = chunk.first().map(|j| j.path.as_path());
+        let file_id = chunk.first().map(|j| j.file_id);
+        on_progress(PhashBatchProgress {
+            completed,
+            total,
+            current_path,
+            file_id,
+            phase: "before_batch",
+        });
+
+        let results = compute_phash_jobs(chunk.to_vec());
+        let outcomes = {
+            let guard = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
+            write_phashes(&guard, &results, suppressions, max_distance)?
+        };
+        completed = completed.saturating_add(chunk.len());
+        on_progress(PhashBatchProgress {
+            completed,
+            total,
+            current_path,
+            file_id,
+            phase: "after_batch",
+        });
+        all_outcomes.extend(outcomes);
+    }
+
+    Ok(all_outcomes)
 }
 
 /// Run ffmpeg phash for pending jobs. No DB access.
@@ -1206,6 +1354,372 @@ mod tests {
         assert!(jobs.is_empty());
         let record = db.get_file_by_id(imported[0].file_id).expect("get");
         assert_eq!(record.phash.as_deref(), Some("1122334455667788"));
+    }
+
+    #[test]
+    fn phash_batch_size_defaults_and_clamps() {
+        assert_eq!(phash_batch_size_from_value(None), 1);
+        assert_eq!(phash_batch_size_from_value(Some("3")), 3);
+        assert_eq!(phash_batch_size_from_value(Some("0")), 1);
+        assert_eq!(phash_batch_size_from_value(Some("nope")), 1);
+        assert_eq!(phash_batch_size_from_value(Some("-1")), 1);
+        assert_eq!(phash_batch_size_from_value(Some("")), 1);
+        assert_eq!(phash_batch_size_from_value(Some("   ")), 1);
+    }
+
+    #[test]
+    fn scan_phash_terminal_progress_finished_vs_failed() {
+        let ok = scan_phash_terminal_progress(4, 4, false);
+        assert_eq!(ok.phase, "finished");
+        assert_eq!(ok.completed, 4);
+        assert_eq!(ok.total, 4);
+        assert!(ok.current_path.is_none());
+
+        let fail = scan_phash_terminal_progress(2, 5, true);
+        assert_eq!(fail.phase, "failed");
+        assert_eq!(fail.completed, 2);
+        assert_eq!(fail.total, 5);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn batch_write_error_still_yields_failed_terminal_progress() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let dir = std::env::temp_dir().join(format!(
+            "idam-batch-fail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("clip.mp4");
+        fs::write(&path, b"x").expect("write");
+        fs::write(
+            PathBuf::from(format!("{}.phash", path.display())),
+            "aaaaaaaaaaaaaaaa",
+        )
+        .expect("sidecar");
+
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let scanned = vec![ScannedFile {
+            path: path.clone(),
+            size: 1,
+            phash: None,
+        }];
+        let (_, jobs) = {
+            let guard = db.lock().expect("lock");
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+                .expect("import")
+        };
+        assert_eq!(jobs.len(), 1);
+
+        // Poison the mutex so write_phashes cannot lock (simulates batch failure).
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = db.lock().expect("lock before poison");
+            panic!("poison db for batch failure test");
+        }));
+
+        let mut completed = 0usize;
+        let total = jobs.len();
+        let outcome = process_phash_jobs_in_batches(
+            &db,
+            &jobs,
+            None,
+            test_near_phash_max_distance,
+            1,
+            |progress| {
+                completed = progress.completed;
+            },
+        );
+        assert!(outcome.is_err(), "poisoned db must fail batch write");
+
+        // Same terminal emit path finish_scan_import uses on Err.
+        let terminal = scan_phash_terminal_progress(completed, total, true);
+        assert_eq!(terminal.phase, "failed");
+        assert_eq!(terminal.total, total);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn batched_phash_writes_before_all_jobs_finish() {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-batch-phash-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let a = dir.join("a.mp4");
+        let b = dir.join("b.mp4");
+        fs::write(&a, b"a").expect("write a");
+        fs::write(&b, b"b").expect("write b");
+        fs::write(PathBuf::from(format!("{}.phash", a.display())), "aaaaaaaaaaaaaaaa")
+            .expect("sidecar a");
+        fs::write(PathBuf::from(format!("{}.phash", b.display())), "bbbbbbbbbbbbbbbb")
+            .expect("sidecar b");
+
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let scanned = vec![
+            ScannedFile {
+                path: a.clone(),
+                size: 1,
+                phash: None,
+            },
+            ScannedFile {
+                path: b.clone(),
+                size: 1,
+                phash: None,
+            },
+        ];
+        let (imported, jobs) = {
+            let guard = db.lock().expect("lock");
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+                .expect("import")
+        };
+        assert_eq!(imported.len(), 2);
+        assert_eq!(jobs.len(), 2);
+
+        let mut saw_partial = false;
+        process_phash_jobs_in_batches(
+            &db,
+            &jobs,
+            None,
+            test_near_phash_max_distance,
+            1,
+            |progress| {
+                if progress.phase == "after_batch" && progress.completed < progress.total {
+                    let guard = db.lock().expect("lock");
+                    let first = guard.get_file_by_id(jobs[0].file_id).expect("first");
+                    assert!(
+                        first
+                            .phash
+                            .as_ref()
+                            .map(|h| !h.trim().is_empty())
+                            .unwrap_or(false),
+                        "first batch must persist phash before remaining jobs finish"
+                    );
+                    let second = guard.get_file_by_id(jobs[1].file_id).expect("second");
+                    assert!(
+                        second
+                            .phash
+                            .as_ref()
+                            .map(|h| h.trim().is_empty())
+                            .unwrap_or(true),
+                        "later jobs must still lack phash mid-scan"
+                    );
+                    saw_partial = true;
+                }
+            },
+        )
+        .expect("batched");
+        assert!(saw_partial);
+        assert_eq!(
+            db.lock()
+                .expect("lock")
+                .get_file_by_id(jobs[1].file_id)
+                .expect("second final")
+                .phash
+                .as_deref(),
+            Some("bbbbbbbbbbbbbbbb")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn interrupt_then_rescan_skips_already_written_phash() {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-interrupt-phash-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let a = dir.join("done.mp4");
+        let b = dir.join("pending.mp4");
+        fs::write(&a, b"a").expect("write a");
+        fs::write(&b, b"b").expect("write b");
+        fs::write(PathBuf::from(format!("{}.phash", a.display())), "1111111111111111")
+            .expect("sidecar a");
+        fs::write(PathBuf::from(format!("{}.phash", b.display())), "2222222222222222")
+            .expect("sidecar b");
+
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let scanned = vec![
+            ScannedFile {
+                path: a.clone(),
+                size: 1,
+                phash: None,
+            },
+            ScannedFile {
+                path: b.clone(),
+                size: 1,
+                phash: None,
+            },
+        ];
+        let (_, jobs) = {
+            let guard = db.lock().expect("lock");
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+                .expect("import")
+        };
+        assert_eq!(jobs.len(), 2);
+
+        // Simulate interrupt after first batch
+        process_phash_jobs_in_batches(
+            &db,
+            &jobs[..1],
+            None,
+            test_near_phash_max_distance,
+            1,
+            |_| {},
+        )
+        .expect("partial");
+        {
+            let guard = db.lock().expect("lock");
+            assert_eq!(
+                guard.get_file_by_id(jobs[0].file_id).unwrap().phash.as_deref(),
+                Some("1111111111111111")
+            );
+            assert!(guard.get_file_by_id(jobs[1].file_id).unwrap().phash.is_none());
+            assert_eq!(
+                guard.get_file_by_id(jobs[1].file_id).unwrap().status,
+                file_status::processing
+            );
+        }
+
+        // Rescan: already-written row skipped; stuck processing without phash re-queued
+        let (_, jobs2) = {
+            let guard = db.lock().expect("lock");
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+                .expect("rescan")
+        };
+        assert_eq!(jobs2.len(), 1);
+        assert_eq!(jobs2[0].file_id, jobs[1].file_id);
+
+        process_phash_jobs_in_batches(
+            &db,
+            &jobs2,
+            None,
+            test_near_phash_max_distance,
+            1,
+            |_| {},
+        )
+        .expect("finish");
+        assert_eq!(
+            db.lock()
+                .expect("lock")
+                .get_file_by_id(jobs[1].file_id)
+                .unwrap()
+                .phash
+                .as_deref(),
+            Some("2222222222222222")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_interrupted_clears_processing_when_phash_present() {
+        let db = open_memory_db();
+        let id = db
+            .insert_file("/tmp/stuck-hashed.mp4", 1, Some("abcdef0123456789".into()))
+            .expect("insert");
+        db.update_file_status(id, file_status::processing)
+            .expect("stuck");
+        let cleared = recover_interrupted_phash_processing(&db).expect("recover");
+        assert_eq!(cleared, 1);
+        assert_eq!(db.get_file_by_id(id).unwrap().status, file_status::ready);
+    }
+
+    #[test]
+    fn recover_interrupted_leaves_processing_without_phash() {
+        let db = open_memory_db();
+        let id = db
+            .insert_file("/tmp/stuck-no-hash.mp4", 1, None)
+            .expect("insert");
+        db.update_file_status(id, file_status::processing)
+            .expect("stuck");
+        let cleared = recover_interrupted_phash_processing(&db).expect("recover");
+        assert_eq!(cleared, 0);
+        let row = db.get_file_by_id(id).unwrap();
+        assert_eq!(row.status, file_status::processing);
+        assert!(row.phash.is_none());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn batched_near_dup_sees_prior_batch_hashes() {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-batch-neardup-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let keeper = dir.join("keeper.mp4");
+        let near = dir.join("near.mp4");
+        fs::write(&keeper, b"k").expect("write keeper");
+        fs::write(&near, b"n").expect("write near");
+        // distance 2 within default threshold 4
+        fs::write(
+            PathBuf::from(format!("{}.phash", keeper.display())),
+            "0000000000000000",
+        )
+        .expect("sidecar keeper");
+        fs::write(
+            PathBuf::from(format!("{}.phash", near.display())),
+            "0000000000000003",
+        )
+        .expect("sidecar near");
+
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let scanned = vec![
+            ScannedFile {
+                path: keeper.clone(),
+                size: 1,
+                phash: None,
+            },
+            ScannedFile {
+                path: near.clone(),
+                size: 1,
+                phash: None,
+            },
+        ];
+        let (_, jobs) = {
+            let guard = db.lock().expect("lock");
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+                .expect("import")
+        };
+        assert_eq!(jobs.len(), 2);
+
+        let outcomes = process_phash_jobs_in_batches(
+            &db,
+            &jobs,
+            None,
+            test_near_phash_max_distance,
+            1,
+            |_| {},
+        )
+        .expect("batched");
+        assert!(
+            outcomes.iter().any(|(_, o)| matches!(
+                o,
+                PhashApplyOutcome::SuspectedDuplicate { .. }
+            )),
+            "second batch must near-match first batch hash: {outcomes:?}"
+        );
+        let near_row = db
+            .lock()
+            .expect("lock")
+            .get_file_by_id(jobs[1].file_id)
+            .expect("near");
+        assert_eq!(near_row.status, file_status::suspected_duplicate);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
