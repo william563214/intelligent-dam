@@ -4181,8 +4181,8 @@ impl Database {
 
     /// 刮削成功後在同一交易寫入 metadata tags、status 與 organized_at
     ///
-    /// When both `tags` and `actors` are empty, existing FileTags are left unchanged
-    /// (#77 fill-empty: do not wipe links just because scrape had nothing new).
+    /// When both `tags` and `actors` are empty existing FileTags are left unchanged
+    /// (transitional fill-empty: do not wipe links just because scrape had nothing new)
     pub fn persist_scrape_success(
         &self,
         metadata: &Metadata,

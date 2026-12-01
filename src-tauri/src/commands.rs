@@ -1393,7 +1393,7 @@ pub async fn scrape_file_command(
             );
             let db_metadata = merge_metadata_fill_empty(existing_meta.as_ref(), &incoming);
 
-            // metadata + tags + status 同一交易寫入（只補空欄；已有 tags 不覆蓋）
+            // metadata + tags + status 同一交易寫入（過渡只補空欄；已有 tags 則整批跳過 tags／actors）
             let saved_tags = {
                 let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
                 let existing_tags = db

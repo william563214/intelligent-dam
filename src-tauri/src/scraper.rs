@@ -124,6 +124,7 @@ pub fn reqwest_json_post_probe(timeout: Duration) -> Result<JsonPostProbe, Strin
 }
 
 /// GraphQL query for phash match (stash-box public schema; not copied from Stash AGPL code).
+/// Prefer `release_date` fall back to deprecated `date`.
 #[allow(non_upper_case_globals)]
 const stashdb_phash_query: &str = r#"
 query FindScenesByPhash($fingerprints: [[FingerprintQueryInput!]!]!) {
@@ -131,6 +132,7 @@ query FindScenesByPhash($fingerprints: [[FingerprintQueryInput!]!]!) {
     id
     title
     details
+    release_date
     date
     studio { name }
     tags { name }
@@ -368,8 +370,10 @@ fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFail
         .and_then(|n| n.as_str())
         .map(|s| s.to_string());
     let release_date = scene
-        .get("date")
+        .get("release_date")
         .and_then(|d| d.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| scene.get("date").and_then(|d| d.as_str()).filter(|s| !s.is_empty()))
         .map(|s| s.to_string());
     let summary = scene
         .get("details")
@@ -616,7 +620,8 @@ pub fn to_database_metadata(
     }
 }
 
-/// #77 / #97：只補空欄，不覆蓋既有非空值。
+/// Transitional fill-empty only: conflicting non-empty values keep the old value
+/// silently. Full merge policy (conflict review, provenance) waits on #77 / ADR 0002.
 pub fn merge_metadata_fill_empty(existing: Option<&Metadata>, incoming: &Metadata) -> Metadata {
     match existing {
         None => incoming.clone(),
@@ -781,8 +786,52 @@ mod tests {
         let scraped = parse_stashdb_graphql_scene(body).unwrap();
         assert_eq!(scraped.remote_id.as_deref(), Some("scene-1"));
         assert_eq!(scraped.title.as_deref(), Some("Graph Title"));
+        assert_eq!(scraped.release_date.as_deref(), Some("2022-03-04"));
         assert_eq!(scraped.actors, vec!["Pat".to_string()]);
         assert_eq!(scraped.cover_image.as_deref(), Some("https://img.test/c.jpg"));
+    }
+
+    #[test]
+    fn parse_graphql_scene_prefers_release_date_over_deprecated_date() {
+        let both = r#"{
+          "data": {
+            "findScenesBySceneFingerprints": [[
+              {
+                "id": "scene-2",
+                "title": "T",
+                "details": null,
+                "release_date": "2024-05-06",
+                "date": "1999-01-01",
+                "studio": null,
+                "tags": [],
+                "performers": [],
+                "images": []
+              }
+            ]]
+          }
+        }"#;
+        let scraped = parse_stashdb_graphql_scene(both).unwrap();
+        assert_eq!(scraped.release_date.as_deref(), Some("2024-05-06"));
+
+        let only_date = r#"{
+          "data": {
+            "findScenesBySceneFingerprints": [[
+              {
+                "id": "scene-3",
+                "title": "T",
+                "details": null,
+                "release_date": null,
+                "date": "2021-02-03",
+                "studio": null,
+                "tags": [],
+                "performers": [],
+                "images": []
+              }
+            ]]
+          }
+        }"#;
+        let scraped = parse_stashdb_graphql_scene(only_date).unwrap();
+        assert_eq!(scraped.release_date.as_deref(), Some("2021-02-03"));
     }
 
     #[test]

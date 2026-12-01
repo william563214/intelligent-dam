@@ -712,7 +712,7 @@ fn step_scrape(
             let (tags, actors) = if existing_tags.is_empty() {
                 (scraped_meta.tags.clone(), scraped_meta.actors.clone())
             } else {
-                // #77: do not replace existing tag links when already present
+                // Transitional: if tags already exist skip tags and actors wholesale
                 (Vec::new(), Vec::new())
             };
             guard.persist_scrape_success(
