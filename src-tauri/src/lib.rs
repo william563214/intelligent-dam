@@ -29,6 +29,16 @@ use tauri::Manager;
 use task_queue::TaskQueue;
 use watcher::WatcherManager;
 
+/// Managed DB type (`app.manage(db)`). Command params must use `State<'_, ManagedDatabase>`.
+pub(crate) type ManagedDatabase = Arc<Mutex<Database>>;
+/// Managed settings type (`app.manage(Mutex::new(settings_store))`).
+/// Command params must use `State<'_, ManagedSettingsStore>` — NOT `Arc<Mutex<...>>`.
+/// A wrong Arc wrapper still compiles (both expose `.lock()`), but Tauri resolves
+/// state by exact TypeId and returns state-not-managed at runtime.
+pub(crate) type ManagedSettingsStore = Mutex<SettingsStore>;
+/// Managed task queue type (`app.manage(queue)`).
+pub(crate) type ManagedTaskQueue = Arc<TaskQueue>;
+
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 
 #[allow(non_upper_case_globals)]
@@ -260,8 +270,11 @@ pub fn run() {
                     }
                 }
             }
+            let db: ManagedDatabase = db;
+            let settings_managed: ManagedSettingsStore = Mutex::new(settings_store);
+            let queue: ManagedTaskQueue = queue;
             app.manage(db);
-            app.manage(Mutex::new(settings_store));
+            app.manage(settings_managed);
             app.manage(WatcherManager::new());
             app.manage(queue);
             Ok(())
@@ -314,9 +327,38 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::format_database_init_error;
+    use super::{
+        format_database_init_error, ManagedDatabase, ManagedSettingsStore, ManagedTaskQueue,
+    };
     use crate::database::Database;
+    use crate::settings::SettingsStore;
+    use crate::task_queue::TaskQueue;
+    use std::any::TypeId;
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn managed_settings_type_is_mutex_not_arc_mutex() {
+        // Guards the B1 footgun: Arc<Mutex<SettingsStore>> compiles in commands
+        // (both have .lock) but try_state / invoke fail at runtime.
+        assert_eq!(
+            TypeId::of::<ManagedSettingsStore>(),
+            TypeId::of::<Mutex<SettingsStore>>()
+        );
+        assert_ne!(
+            TypeId::of::<ManagedSettingsStore>(),
+            TypeId::of::<Arc<Mutex<SettingsStore>>>()
+        );
+        // Same contract pipeline::load_settings relies on via try_state
+        assert_eq!(
+            TypeId::of::<ManagedDatabase>(),
+            TypeId::of::<Arc<Mutex<Database>>>()
+        );
+        assert_eq!(
+            TypeId::of::<ManagedTaskQueue>(),
+            TypeId::of::<Arc<TaskQueue>>()
+        );
+    }
 
     #[test]
     fn format_database_init_error_includes_path_and_error() {

@@ -1350,17 +1350,12 @@ pub async fn scrape_file_command(
     avdc_path: Option<String>,
     stashdb_url: Option<String>,
     db: State<'_, Arc<Mutex<Database>>>,
-    settings: State<'_, Arc<Mutex<SettingsStore>>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<ScrapeResult, String> {
     // 優先使用設定檔中的路徑／URL；參數僅在非空時覆寫
-    let mut persisted = {
-        let store = settings
-            .lock()
-            .map_err(|e| format!("Settings lock error: {}", e))?;
-        store
-            .load()
-            .map_err(|e| format!("Failed to load settings: {}", e))?
-    };
+    // State type MUST be Mutex<SettingsStore> (lib.rs manages Mutex::new(settings_store);
+    // Arc<Mutex<...>> compiles but fails at runtime with state-not-managed).
+    let mut persisted = get_settings(&settings_store)?;
     if let Some(path) = avdc_path.filter(|s| !s.trim().is_empty()) {
         persisted.avdc_path = path;
     }
@@ -2104,6 +2099,34 @@ pub async fn get_last_undoable_organize_batch_command(
     tokio::task::spawn_blocking(move || get_last_undoable_organize_batch(&db))
         .await
         .map_err(|e| format!("get_last_undoable_organize_batch join error: {e}"))?
+}
+
+
+#[cfg(test)]
+mod managed_state_contract_tests {
+    use super::get_settings;
+    use crate::settings::SettingsStore;
+    use std::any::TypeId;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn scrape_settings_state_matches_get_settings_mutex() {
+        // scrape_file_command takes State<'_, Mutex<SettingsStore>> so it can
+        // share get_settings(&Mutex<...>) with other commands. Arc<Mutex<...>>
+        // would still call .lock() at compile time but fail Tauri state lookup.
+        assert_eq!(
+            TypeId::of::<Mutex<SettingsStore>>(),
+            TypeId::of::<crate::ManagedSettingsStore>()
+        );
+        assert_ne!(
+            TypeId::of::<Mutex<SettingsStore>>(),
+            TypeId::of::<Arc<Mutex<SettingsStore>>>()
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Mutex::new(SettingsStore::new(dir.path()));
+        let loaded = get_settings(&store).expect("load defaults");
+        assert!(loaded.theporndb_url.contains("://") || !loaded.theporndb_url.is_empty());
+    }
 }
 
 #[cfg(test)]
