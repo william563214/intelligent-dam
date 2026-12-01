@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import {
+  applyScrapeCandidate,
   getAllFiles,
   scrapeFile,
   updateFileMetadata,
@@ -16,6 +17,7 @@ import type {
   FieldProvenance,
   Metadata,
   MetadataMergePending,
+  ScrapeCandidate,
   Tag,
 } from "../types";
 import { status_badge_class, status_label } from "../utils/fileStatus";
@@ -31,6 +33,8 @@ import {
   provenance_for_field,
   undo_batch_rejected_message,
 } from "../utils/metadataMergeReview";
+import { scrape_result_needs_choice } from "../utils/scrapeCandidatePicker";
+import ScrapeCandidatePicker from "./ScrapeCandidatePicker";
 
 export default function ManualOrganize() {
   const [files, setFiles] = useState<FileWithMetadata[]>([]);
@@ -42,6 +46,7 @@ export default function ManualOrganize() {
   const [pendingAll, setPendingAll] = useState<MetadataMergePending[]>([]);
   const [provenance, setProvenance] = useState<FieldProvenance[]>([]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [candidates, setCandidates] = useState<ScrapeCandidate[] | null>(null);
 
   const refreshPending = useCallback(async () => {
     try {
@@ -120,6 +125,8 @@ export default function ManualOrganize() {
 
     try {
       setScraping(true);
+      setCandidates(null);
+      // 由 Rust 端讀取持久化設定（AVDC / StashDB / ThePornDB）
       const result = await scrapeFile(selectedFile.file.id);
       if (result.success && result.metadata) {
         setFormData(result.metadata);
@@ -131,12 +138,48 @@ export default function ManualOrganize() {
         } else {
           setStatusMessage(`刮削成功！已補空 ${filledN} 欄`);
         }
+      } else if (
+        scrape_result_needs_choice(result) &&
+        result.candidates &&
+        result.candidates.length > 0
+      ) {
+        setCandidates(result.candidates);
+        await loadFiles(selectedFile.file.id);
+        setStatusMessage("刮削找到多筆結果，請選擇一筆套用");
       } else {
         await loadFiles(selectedFile.file.id);
         alert(`刮削失敗: ${result.error || "未知錯誤"}`);
       }
     } catch (err) {
       alert(`刮削錯誤: ${err instanceof Error ? err.message : "未知錯誤"}`);
+    } finally {
+      setScraping(false);
+    }
+  };
+
+  const handlePickCandidate = async (candidate: ScrapeCandidate) => {
+    if (!selectedFile) return;
+    try {
+      setScraping(true);
+      const result = await applyScrapeCandidate(selectedFile.file.id, candidate);
+      if (result.success && result.metadata) {
+        setCandidates(null);
+        setFormData(result.metadata);
+        await loadFiles(selectedFile.file.id);
+        const pendingN = result.pending_count ?? 0;
+        const filledN = result.filled_count ?? 0;
+        if (pendingN > 0) {
+          setStatusMessage(
+            `已套用所選結果：補空 ${filledN} 欄，待複核 ${pendingN} 欄`
+          );
+        } else {
+          setStatusMessage(`已套用所選刮削結果（補空 ${filledN} 欄）`);
+        }
+      } else {
+        alert(`寫入失敗: ${result.error || "未知錯誤"}`);
+      }
+    } catch (err) {
+      alert(`寫入錯誤: ${err instanceof Error ? err.message : "未知錯誤"}`);
     } finally {
       setScraping(false);
     }
@@ -336,7 +379,10 @@ export default function ManualOrganize() {
               return (
                 <div
                   key={file.file.id}
-                  onClick={() => setSelectedFile(file)}
+                  onClick={() => {
+                    setSelectedFile(file);
+                    setCandidates(null);
+                  }}
                   className={`p-3 border-b cursor-pointer hover:bg-gray-50 ${
                     selectedFile?.file.id === file.file.id
                       ? "bg-blue-50 border-blue-500"
@@ -593,6 +639,14 @@ export default function ManualOrganize() {
                   <div className="text-xs text-gray-500">
                     可鎖定欄位：{merge_fields.map(field_label).join("、")}
                   </div>
+                  {candidates && candidates.length > 0 ? (
+                    <ScrapeCandidatePicker
+                      candidates={candidates}
+                      busy={scraping}
+                      onSelect={(c) => void handlePickCandidate(c)}
+                      onCancel={() => setCandidates(null)}
+                    />
+                  ) : null}
                   <div className="flex space-x-2 flex-wrap gap-y-2">
                     {!editing ? (
                       <>

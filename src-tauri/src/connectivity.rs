@@ -303,7 +303,7 @@ pub async fn check_theporndb_with_probe(
     if !settings.theporndb_source.enabled {
         return ConnectivityCheck {
             ok: false,
-            message: "ThePornDB 來源已關閉（實際查詢見 #103）".to_string(),
+            message: "ThePornDB 來源已關閉".to_string(),
         };
     }
 
@@ -323,7 +323,8 @@ pub async fn check_theporndb_with_probe(
         };
     }
 
-    let url = trimmed.trim_end_matches('/').to_string();
+    // Lightweight auth probe (#103): list one site; 401/403 = failure
+    let url = format!("{}/sites?per_page=1", trimmed.trim_end_matches('/'));
     let headers = vec![(
         "Authorization".to_string(),
         format!("Bearer {}", token),

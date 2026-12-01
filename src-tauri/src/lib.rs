@@ -11,6 +11,7 @@ mod path_template;
 mod phash;
 mod pipeline;
 mod scraper;
+mod theporndb;
 mod settings;
 mod task_queue;
 mod watcher;
@@ -270,6 +271,7 @@ pub fn run() {
             commands::scan_multiple_directories_command,
             commands::get_all_files_command,
             commands::scrape_file_command,
+            commands::apply_scrape_candidate_command,
             commands::update_file_metadata_command,
             commands::generate_preview_command,
             commands::generate_thumbnail_command,

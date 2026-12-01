@@ -59,6 +59,20 @@ export interface ScanResult {
   file_ids: number[];
 }
 
+/** Manual pick row when a scrape source returns multiple hits (#103) */
+export interface ScrapeCandidate {
+  sourceId: string;
+  title?: string | null;
+  date?: string | null;
+  studio?: string | null;
+  performers: string[];
+  thumbnailUrl?: string | null;
+  /** scenes | jav */
+  kind: string;
+  summary?: string | null;
+  tags?: string[];
+}
+
 export interface ScrapeResult {
   success: boolean;
   metadata: Metadata | null;
@@ -70,6 +84,9 @@ export interface ScrapeResult {
   pending_count?: number | null;
   /** ADR 0002: metadata change batch id for A1 undo */
   change_batch_id?: number | null;
+  /** Present when the user must pick among multiple scrape hits */
+  candidates?: ScrapeCandidate[] | null;
+  needs_choice?: boolean | null;
 }
 
 /** Durable scrape conflict awaiting keep|adopt (#119) */

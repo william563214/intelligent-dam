@@ -1,5 +1,8 @@
 use crate::metadata_merge::{origin_from_scrape_source, ScrapeMergeInput};
 use crate::settings::{redact_secrets, settings_secrets, AppSettings};
+use crate::theporndb::{
+    self, reqwest_json_get_probe, JsonGetProbe, ScrapeCandidate, ThePornDbOutcome,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -9,6 +12,21 @@ use std::process::Command;
 use std::fs;
 use std::time::Duration;
 use regex::Regex;
+
+/// Result of trying enabled scrape sources in priority order.
+#[derive(Debug, Clone)]
+pub enum ScrapeRunResult {
+    Matched {
+        metadata: ScrapedMetadata,
+        source_type: String,
+    },
+    /// Multiple ThePornDB hits — UI must pick one before merge write (#103).
+    NeedsChoice {
+        /// Scrape source key (currently theporndb)
+        source: String,
+        candidates: Vec<ScrapeCandidate>,
+    },
+}
 
 fn extract_xml_tag(content: &str, tag: &str) -> Option<String> {
     let pattern = format!(r"<{}>(.*?)</{}>", tag, tag);
@@ -67,7 +85,7 @@ pub struct SourceFailure {
 }
 
 impl SourceFailure {
-    fn new(source: &str, message: impl Into<String>, retryable_degrade: bool) -> Self {
+    pub(crate) fn new(source: &str, message: impl Into<String>, retryable_degrade: bool) -> Self {
         Self {
             source: source.to_string(),
             message: message.into(),
@@ -76,12 +94,12 @@ impl SourceFailure {
         }
     }
 
-    fn with_status(mut self, status: u16) -> Self {
+    pub(crate) fn with_status(mut self, status: u16) -> Self {
         self.http_status = Some(status);
         self
     }
 
-    fn log_line(&self) -> String {
+    pub(crate) fn log_line(&self) -> String {
         match self.http_status {
             Some(code) => format!(
                 "{} failed (http={}, degrade={}): {}",
@@ -581,19 +599,22 @@ pub async fn scrape_metadata(
     phash: Option<String>,
     settings: &AppSettings,
     known_source_ids: &[(String, String)],
-) -> Result<(ScrapedMetadata, String)> {
-    let probe = reqwest_json_post_probe(Duration::from_secs(20))
+) -> Result<ScrapeRunResult> {
+    let post = reqwest_json_post_probe(Duration::from_secs(20))
         .map_err(|e| anyhow::anyhow!(e))?;
-    scrape_metadata_with_probe(file_path, phash, settings, known_source_ids, &probe).await
+    let get = reqwest_json_get_probe(Duration::from_secs(20))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    scrape_metadata_with_probes(file_path, phash, settings, known_source_ids, &post, &get).await
 }
 
-pub async fn scrape_metadata_with_probe(
+pub async fn scrape_metadata_with_probes(
     file_path: &Path,
     phash: Option<String>,
     settings: &AppSettings,
     known_source_ids: &[(String, String)],
-    probe: &JsonPostProbe,
-) -> Result<(ScrapedMetadata, String)> {
+    post_probe: &JsonPostProbe,
+    get_probe: &JsonGetProbe,
+) -> Result<ScrapeRunResult> {
     let mut errors: Vec<String> = Vec::new();
     let order = settings.ordered_enabled_sources();
     if order.is_empty() {
@@ -624,7 +645,12 @@ pub async fn scrape_metadata_with_probe(
                     }
                 };
                 match scrape_with_avdc(file_path, avdc).await {
-                    Ok(metadata) => return Ok((metadata, "scraped_avdc".to_string())),
+                    Ok(metadata) => {
+                        return Ok(ScrapeRunResult::Matched {
+                            metadata,
+                            source_type: "scraped_avdc".to_string(),
+                        })
+                    }
                     Err(e) => {
                         let secrets = settings_secrets(settings);
                         let msg = format!(
@@ -647,8 +673,13 @@ pub async fn scrape_metadata_with_probe(
                     eprintln!("{}", msg);
                     errors.push(msg);
                 } else {
-                    match scrape_with_stashdb_graphql(&hash, settings, probe, known).await {
-                        Ok(metadata) => return Ok((metadata, "scraped_stashdb".to_string())),
+                    match scrape_with_stashdb_graphql(&hash, settings, post_probe, known).await {
+                        Ok(metadata) => {
+                            return Ok(ScrapeRunResult::Matched {
+                                metadata,
+                                source_type: "scraped_stashdb".to_string(),
+                            })
+                        }
                         Err(fail) => {
                             let secrets = settings_secrets(settings);
                             let msg = redact_secrets(&fail.log_line(), &secrets);
@@ -661,11 +692,40 @@ pub async fn scrape_metadata_with_probe(
                 }
             }
             "theporndb" => {
-                // Settings-only in #97; actual query is #103
-                let msg =
-                    "ThePornDB skipped: query not implemented yet (see #103)".to_string();
-                eprintln!("{}", msg);
-                errors.push(msg);
+                let known = known_source_ids
+                    .iter()
+                    .find(|(s, _)| s == "theporndb")
+                    .map(|(_, id)| id.as_str());
+                let hash = phash.as_deref();
+                match theporndb::scrape_with_theporndb(
+                    file_path,
+                    hash,
+                    settings,
+                    get_probe,
+                    known,
+                )
+                .await
+                {
+                    Ok(ThePornDbOutcome::Auto(metadata)) => {
+                        return Ok(ScrapeRunResult::Matched {
+                            metadata,
+                            source_type: "scraped_theporndb".to_string(),
+                        })
+                    }
+                    Ok(ThePornDbOutcome::Candidates(candidates)) => {
+                        return Ok(ScrapeRunResult::NeedsChoice {
+                            source: "theporndb".to_string(),
+                            candidates,
+                        })
+                    }
+                    Err(fail) => {
+                        let secrets = settings_secrets(settings);
+                        let msg = redact_secrets(&fail.log_line(), &secrets);
+                        eprintln!("{}", msg);
+                        errors.push(msg);
+                        continue;
+                    }
+                }
             }
             other => {
                 errors.push(format!("Unknown scrape source: {}", other));
@@ -823,23 +883,37 @@ mod tests {
         settings.stashdb_source.request_interval_ms = 0;
         settings.theporndb_source.request_interval_ms = 0;
 
+        let get_calls = Arc::new(Mutex::new(0u32));
+        let get_calls_c = Arc::clone(&get_calls);
+        let get_probe: JsonGetProbe = Box::new(move |_url, _headers| {
+            let get_calls = Arc::clone(&get_calls_c);
+            Box::pin(async move {
+                *get_calls.lock().unwrap() += 1;
+                Ok((401u16, "nope".to_string(), None))
+            })
+        });
+
         let path = PathBuf::from("/tmp/does-not-matter.mp4");
+        settings.theporndb_api_token = "tpdb".to_string();
         let err = rt
-            .block_on(scrape_metadata_with_probe(
+            .block_on(scrape_metadata_with_probes(
                 &path,
                 Some("0123456789abcdef".to_string()),
                 &settings,
                 &[],
                 &probe,
+                &get_probe,
             ))
             .unwrap_err()
             .to_string();
 
         assert!(err.contains("StashDB"));
-        assert!(err.contains("#103") || err.contains("ThePornDB"));
+        assert!(err.contains("ThePornDB"));
         assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(*get_calls.lock().unwrap(), 1);
         // Batch semantics: failure returns Err for this file only; caller continues next file
         assert!(!err.contains("abort"));
+        assert!(!err.contains("tpdb"));
     }
 
     #[test]
@@ -882,16 +956,23 @@ mod tests {
         settings.stashdb_url = "https://stashdb.org".to_string();
         settings.stashdb_source.request_interval_ms = 0;
 
+        let get_probe: JsonGetProbe = Box::new(|_u, _h| {
+            Box::pin(async move { Err("get unused".to_string()) })
+        });
         let path = PathBuf::from("/tmp/x.mp4");
-        let (meta, source) = rt
-            .block_on(scrape_metadata_with_probe(
+        let run = rt
+            .block_on(scrape_metadata_with_probes(
                 &path,
                 Some("0123456789abcdef".to_string()),
                 &settings,
                 &[],
                 &probe,
+                &get_probe,
             ))
             .unwrap();
+        let ScrapeRunResult::Matched { metadata: meta, source_type: source } = run else {
+            panic!("expected matched");
+        };
         assert_eq!(source, "scraped_stashdb");
         assert_eq!(meta.title.as_deref(), Some("Ok"));
         assert_eq!(meta.remote_id.as_deref(), Some("abc"));
@@ -943,22 +1024,71 @@ mod tests {
         settings.theporndb_source.enabled = false;
         settings.stashdb_api_key = "k".to_string();
         settings.stashdb_source.request_interval_ms = 0;
+        let get_probe: JsonGetProbe = Box::new(|_u, _h| {
+            Box::pin(async move { Err("get unused".to_string()) })
+        });
         let path = PathBuf::from("/tmp/x.mp4");
         let known = vec![("stashdb".to_string(), "known-id".to_string())];
-        let (meta, _) = rt
-            .block_on(scrape_metadata_with_probe(
+        let run = rt
+            .block_on(scrape_metadata_with_probes(
                 &path,
                 Some("0123456789abcdef".to_string()),
                 &settings,
                 &known,
                 &probe,
+                &get_probe,
             ))
             .unwrap();
+        let ScrapeRunResult::Matched { metadata: meta, .. } = run else {
+            panic!("expected matched");
+        };
         assert_eq!(meta.title.as_deref(), Some("By Id"));
         assert_eq!(meta.remote_id.as_deref(), Some("known-id"));
         let req = &captured.lock().unwrap()[0];
         assert!(req.contains("FindSceneById") || req.contains("findScene"));
         assert!(!req.contains("findScenesBySceneFingerprints"));
+    }
+
+    #[test]
+    fn theporndb_multiple_results_surface_needs_choice() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let body = r#"{"data":[
+            {"id":"a","title":"One","date":"2020-01-01","site":{"name":"S"},"performers":[],"poster":"https://t/a.jpg"},
+            {"id":"b","title":"Two","date":"2020-02-02","site":{"name":"S"},"performers":[{"name":"X"}],"poster":"https://t/b.jpg"}
+        ]}"#;
+        let get_probe: JsonGetProbe = Box::new(move |_url, _headers| {
+            let body = body.to_string();
+            Box::pin(async move { Ok((200u16, body, None)) })
+        });
+        let post_probe: JsonPostProbe = Box::new(|_u, _h, _b| {
+            Box::pin(async move { Err("post unused".to_string()) })
+        });
+        let mut settings = AppSettings::default();
+        settings.avdc_source.enabled = false;
+        settings.stashdb_source.enabled = false;
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_api_token = "tok".to_string();
+        settings.theporndb_source.request_interval_ms = 0;
+        let run = rt
+            .block_on(scrape_metadata_with_probes(
+                Path::new("/tmp/beach.mp4"),
+                None,
+                &settings,
+                &[],
+                &post_probe,
+                &get_probe,
+            ))
+            .unwrap();
+        match run {
+            ScrapeRunResult::NeedsChoice { source, candidates } => {
+                assert_eq!(source, "theporndb");
+                assert_eq!(candidates.len(), 2);
+            }
+            _ => panic!("expected needs choice"),
+        }
     }
 
 }
