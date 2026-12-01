@@ -4180,6 +4180,9 @@ impl Database {
     }
 
     /// 刮削成功後在同一交易寫入 metadata tags、status 與 organized_at
+    ///
+    /// When both `tags` and `actors` are empty, existing FileTags are left unchanged
+    /// (#77 fill-empty: do not wipe links just because scrape had nothing new).
     pub fn persist_scrape_success(
         &self,
         metadata: &Metadata,
@@ -4190,7 +4193,9 @@ impl Database {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let outcome = (|| -> SqliteResult<Vec<Tag>> {
             self.update_metadata(metadata)?;
-            self.apply_scraped_tags(metadata.file_id, tags, actors)?;
+            if !tags.is_empty() || !actors.is_empty() {
+                self.apply_scraped_tags(metadata.file_id, tags, actors)?;
+            }
             self.update_file_status(metadata.file_id, status)?;
             self.mark_file_organized(metadata.file_id)?;
             self.get_file_tags(metadata.file_id)
