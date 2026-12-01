@@ -36,7 +36,9 @@ pub use crate::path_template::{
     discard_overwrite_backup, is_same_file_identity, move_file_overwrite_via_copy, overwrite_fault,
     read_fs_file_id, FsFileId,
 };
-pub use crate::scanner::recover_interrupted_phash_processing;
+pub use crate::scanner::{
+    log_interrupted_phash_recovery_failure, recover_interrupted_phash_processing,
+};
 pub use crate::pipeline::{
     finalize_move_fault, heal_identity_override, recover_pending_move_for, recover_pending_moves,
     PipelineOptions,
