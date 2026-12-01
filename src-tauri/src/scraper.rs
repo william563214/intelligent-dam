@@ -4,14 +4,14 @@ use crate::theporndb::{
     self, reqwest_json_get_probe, JsonGetProbe, ScrapeCandidate, ThePornDbOutcome,
 };
 use anyhow::{Context, Result};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::fs;
 use std::time::Duration;
-use regex::Regex;
 
 /// Result of trying enabled scrape sources in priority order.
 #[derive(Debug, Clone)]
@@ -39,7 +39,6 @@ fn extract_xml_tag(content: &str, tag: &str) -> Option<String> {
     }
     None
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScrapedMetadata {
@@ -262,11 +261,11 @@ fn find_nfo_file(output_dir: &Path, file_stem: &str) -> Result<PathBuf> {
 fn parse_nfo_content(content: &str) -> ScrapedMetadata {
     let title = extract_xml_tag(content, "title");
     let studio = extract_xml_tag(content, "studio");
-    let release_date = extract_xml_tag(content, "releasedate")
-        .or_else(|| extract_xml_tag(content, "premiered"));
+    let release_date =
+        extract_xml_tag(content, "releasedate").or_else(|| extract_xml_tag(content, "premiered"));
     let summary = extract_xml_tag(content, "plot");
-    let cover_image = extract_xml_tag(content, "thumb")
-        .or_else(|| extract_xml_tag(content, "poster"));
+    let cover_image =
+        extract_xml_tag(content, "thumb").or_else(|| extract_xml_tag(content, "poster"));
 
     let mut tags = Vec::new();
     // AVDC NFO 常見為 <tag> 或 <genre>
@@ -391,7 +390,12 @@ fn scene_value_to_scraped(scene: &serde_json::Value) -> ScrapedMetadata {
         .get("release_date")
         .and_then(|d| d.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| scene.get("date").and_then(|d| d.as_str()).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            scene
+                .get("date")
+                .and_then(|d| d.as_str())
+                .filter(|s| !s.is_empty())
+        })
         .map(|s| s.to_string());
     let summary = scene
         .get("details")
@@ -447,7 +451,11 @@ fn scene_value_to_scraped(scene: &serde_json::Value) -> ScrapedMetadata {
 
 fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFailure> {
     let json: serde_json::Value = serde_json::from_str(body).map_err(|e| {
-        SourceFailure::new("stashdb", format!("Failed to parse StashDB GraphQL JSON: {}", e), true)
+        SourceFailure::new(
+            "stashdb",
+            format!("Failed to parse StashDB GraphQL JSON: {}", e),
+            true,
+        )
     })?;
     stashdb_graphql_errors(&json)?;
 
@@ -474,15 +482,17 @@ fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFail
 
 fn parse_stashdb_graphql_scene_by_id(body: &str) -> Result<ScrapedMetadata, SourceFailure> {
     let json: serde_json::Value = serde_json::from_str(body).map_err(|e| {
-        SourceFailure::new("stashdb", format!("Failed to parse StashDB GraphQL JSON: {}", e), true)
+        SourceFailure::new(
+            "stashdb",
+            format!("Failed to parse StashDB GraphQL JSON: {}", e),
+            true,
+        )
     })?;
     stashdb_graphql_errors(&json)?;
     let scene = json
         .pointer("/data/findScene")
         .filter(|v| !v.is_null())
-        .ok_or_else(|| {
-            SourceFailure::new("stashdb", "StashDB findScene returned null", false)
-        })?;
+        .ok_or_else(|| SourceFailure::new("stashdb", "StashDB findScene returned null", false))?;
     Ok(scene_value_to_scraped(scene))
 }
 
@@ -505,10 +515,7 @@ async fn stashdb_post(
         let secrets = settings_secrets(settings);
         SourceFailure::new(
             "stashdb",
-            format!(
-                "StashDB transport error: {}",
-                redact_secrets(&e, &secrets)
-            ),
+            format!("StashDB transport error: {}", redact_secrets(&e, &secrets)),
             true,
         )
     })?;
@@ -550,12 +557,18 @@ pub async fn scrape_with_stashdb_graphql(
                 Ok(meta) => return Ok(meta),
                 Err(e) => {
                     // Fall through to phash rematch when id lookup misses
-                    eprintln!("StashDB id lookup failed, falling back to phash: {}", e.message);
+                    eprintln!(
+                        "StashDB id lookup failed, falling back to phash: {}",
+                        e.message
+                    );
                 }
             },
             Err(e) if e.http_status == Some(429) || e.retryable_degrade => return Err(e),
             Err(e) => {
-                eprintln!("StashDB id lookup transport failed, falling back to phash: {}", e.message);
+                eprintln!(
+                    "StashDB id lookup transport failed, falling back to phash: {}",
+                    e.message
+                );
             }
         }
     }
@@ -600,10 +613,8 @@ pub async fn scrape_metadata(
     settings: &AppSettings,
     known_source_ids: &[(String, String)],
 ) -> Result<ScrapeRunResult> {
-    let post = reqwest_json_post_probe(Duration::from_secs(20))
-        .map_err(|e| anyhow::anyhow!(e))?;
-    let get = reqwest_json_get_probe(Duration::from_secs(20))
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let post = reqwest_json_post_probe(Duration::from_secs(20)).map_err(|e| anyhow::anyhow!(e))?;
+    let get = reqwest_json_get_probe(Duration::from_secs(20)).map_err(|e| anyhow::anyhow!(e))?;
     scrape_metadata_with_probes(file_path, phash, settings, known_source_ids, &post, &get).await
 }
 
@@ -616,6 +627,8 @@ pub async fn scrape_metadata_with_probes(
     get_probe: &JsonGetProbe,
 ) -> Result<ScrapeRunResult> {
     let mut errors: Vec<String> = Vec::new();
+    // Defer multi-match choice so later sources (AVDC / StashDB) can still win.
+    let mut deferred_choice: Option<(String, Vec<ScrapeCandidate>)> = None;
     let order = settings.ordered_enabled_sources();
     if order.is_empty() {
         anyhow::bail!("No scrape sources enabled");
@@ -697,14 +710,8 @@ pub async fn scrape_metadata_with_probes(
                     .find(|(s, _)| s == "theporndb")
                     .map(|(_, id)| id.as_str());
                 let hash = phash.as_deref();
-                match theporndb::scrape_with_theporndb(
-                    file_path,
-                    hash,
-                    settings,
-                    get_probe,
-                    known,
-                )
-                .await
+                match theporndb::scrape_with_theporndb(file_path, hash, settings, get_probe, known)
+                    .await
                 {
                     Ok(ThePornDbOutcome::Auto(metadata)) => {
                         return Ok(ScrapeRunResult::Matched {
@@ -713,10 +720,18 @@ pub async fn scrape_metadata_with_probes(
                         })
                     }
                     Ok(ThePornDbOutcome::Candidates(candidates)) => {
-                        return Ok(ScrapeRunResult::NeedsChoice {
-                            source: "theporndb".to_string(),
-                            candidates,
-                        })
+                        eprintln!(
+                            "ThePornDB returned {} candidates; continuing to next source",
+                            candidates.len()
+                        );
+                        if deferred_choice.is_none() {
+                            deferred_choice = Some(("theporndb".to_string(), candidates));
+                        }
+                        errors.push(
+                            "ThePornDB multiple matches; deferred for manual pick if no later source succeeds"
+                                .to_string(),
+                        );
+                        continue;
                     }
                     Err(fail) => {
                         let secrets = settings_secrets(settings);
@@ -731,6 +746,10 @@ pub async fn scrape_metadata_with_probes(
                 errors.push(format!("Unknown scrape source: {}", other));
             }
         }
+    }
+
+    if let Some((source, candidates)) = deferred_choice {
+        return Ok(ScrapeRunResult::NeedsChoice { source, candidates });
     }
 
     anyhow::bail!("All scraping methods failed: {}", errors.join("; "))
@@ -810,7 +829,10 @@ mod tests {
         assert_eq!(scraped.title.as_deref(), Some("Graph Title"));
         assert_eq!(scraped.release_date.as_deref(), Some("2022-03-04"));
         assert_eq!(scraped.actors, vec!["Pat".to_string()]);
-        assert_eq!(scraped.cover_image.as_deref(), Some("https://img.test/c.jpg"));
+        assert_eq!(
+            scraped.cover_image.as_deref(),
+            Some("https://img.test/c.jpg")
+        );
     }
 
     #[test]
@@ -956,9 +978,8 @@ mod tests {
         settings.stashdb_url = "https://stashdb.org".to_string();
         settings.stashdb_source.request_interval_ms = 0;
 
-        let get_probe: JsonGetProbe = Box::new(|_u, _h| {
-            Box::pin(async move { Err("get unused".to_string()) })
-        });
+        let get_probe: JsonGetProbe =
+            Box::new(|_u, _h| Box::pin(async move { Err("get unused".to_string()) }));
         let path = PathBuf::from("/tmp/x.mp4");
         let run = rt
             .block_on(scrape_metadata_with_probes(
@@ -970,7 +991,11 @@ mod tests {
                 &get_probe,
             ))
             .unwrap();
-        let ScrapeRunResult::Matched { metadata: meta, source_type: source } = run else {
+        let ScrapeRunResult::Matched {
+            metadata: meta,
+            source_type: source,
+        } = run
+        else {
             panic!("expected matched");
         };
         assert_eq!(source, "scraped_stashdb");
@@ -1024,9 +1049,8 @@ mod tests {
         settings.theporndb_source.enabled = false;
         settings.stashdb_api_key = "k".to_string();
         settings.stashdb_source.request_interval_ms = 0;
-        let get_probe: JsonGetProbe = Box::new(|_u, _h| {
-            Box::pin(async move { Err("get unused".to_string()) })
-        });
+        let get_probe: JsonGetProbe =
+            Box::new(|_u, _h| Box::pin(async move { Err("get unused".to_string()) }));
         let path = PathBuf::from("/tmp/x.mp4");
         let known = vec![("stashdb".to_string(), "known-id".to_string())];
         let run = rt
@@ -1063,9 +1087,8 @@ mod tests {
             let body = body.to_string();
             Box::pin(async move { Ok((200u16, body, None)) })
         });
-        let post_probe: JsonPostProbe = Box::new(|_u, _h, _b| {
-            Box::pin(async move { Err("post unused".to_string()) })
-        });
+        let post_probe: JsonPostProbe =
+            Box::new(|_u, _h, _b| Box::pin(async move { Err("post unused".to_string()) }));
         let mut settings = AppSettings::default();
         settings.avdc_source.enabled = false;
         settings.stashdb_source.enabled = false;
@@ -1091,4 +1114,109 @@ mod tests {
         }
     }
 
+    #[test]
+    fn theporndb_multi_continues_and_avdc_wins_for_pipeline_order() {
+        use std::sync::Mutex as StdMutex;
+        #[allow(non_upper_case_globals)]
+        static cwd_lock: StdMutex<()> = StdMutex::new(());
+        let _cwd_guard = cwd_lock.lock().unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original_cwd = std::env::current_dir().expect("cwd");
+        let original_path = std::env::var_os("PATH");
+        std::env::set_current_dir(dir.path()).expect("chdir");
+
+        // scrape_with_avdc invokes `python`; provide a shim on PATH for CI images
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).expect("bin");
+        let python_shim = bin.join("python");
+        fs::write(&python_shim, "#!/bin/sh\nexec python3 \"$@\"\n").expect("shim");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&python_shim).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&python_shim, perms).expect("chmod");
+        }
+        let mut path = bin.display().to_string();
+        if let Some(existing) = original_path.as_ref() {
+            #[cfg(windows)]
+            path.push(';');
+            #[cfg(not(windows))]
+            path.push(':');
+            path.push_str(&existing.to_string_lossy());
+        }
+        // Windows CI usually has `python`; Unix CI may only have python3
+        std::env::set_var("PATH", &path);
+
+        let video = dir.path().join("clip.mp4");
+        fs::write(&video, b"fake").expect("video");
+        let avdc = dir.path().join("fake_avdc.py");
+        fs::write(
+            &avdc,
+            r#"#!/usr/bin/env python3
+import pathlib, sys
+src = pathlib.Path(sys.argv[1])
+stem = src.stem
+out = pathlib.Path("JAV_output") / stem
+out.mkdir(parents=True, exist_ok=True)
+(out / f"{stem}.nfo").write_text(
+    "<movie><title>FromAVDC</title><studio>AV</studio></movie>",
+    encoding="utf-8",
+)
+"#,
+        )
+        .expect("avdc script");
+
+        let body = r#"{"data":[
+            {"id":"a","title":"One","date":"2020-01-01","site":{"name":"S"},"performers":[],"poster":"https://t/a.jpg"},
+            {"id":"b","title":"Two","date":"2020-02-02","site":{"name":"S"},"performers":[{"name":"X"}],"poster":"https://t/b.jpg"}
+        ]}"#;
+        let get_probe: JsonGetProbe = Box::new(move |_url, _headers| {
+            let body = body.to_string();
+            Box::pin(async move { Ok((200u16, body, None)) })
+        });
+        let post_probe: JsonPostProbe =
+            Box::new(|_u, _h, _b| Box::pin(async move { Err("post unused".to_string()) }));
+
+        let mut settings = AppSettings::default();
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_source.priority = 1;
+        settings.theporndb_api_token = "tok".to_string();
+        settings.theporndb_source.request_interval_ms = 0;
+        settings.avdc_source.enabled = true;
+        settings.avdc_source.priority = 2;
+        settings.avdc_source.request_interval_ms = 0;
+        settings.avdc_path = avdc.to_string_lossy().to_string();
+        settings.stashdb_source.enabled = false;
+
+        let run = rt.block_on(scrape_metadata_with_probes(
+            &video,
+            None,
+            &settings,
+            &[],
+            &post_probe,
+            &get_probe,
+        ));
+        let _ = std::env::set_current_dir(original_cwd);
+        match original_path {
+            Some(p) => std::env::set_var("PATH", p),
+            None => std::env::remove_var("PATH"),
+        }
+        let run = run.expect("scrape should succeed via AVDC");
+        match run {
+            ScrapeRunResult::Matched {
+                metadata,
+                source_type,
+            } => {
+                assert_eq!(source_type, "scraped_avdc");
+                assert_eq!(metadata.title.as_deref(), Some("FromAVDC"));
+            }
+            other => panic!("expected AVDC match, got {:?}", other),
+        }
+    }
 }

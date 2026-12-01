@@ -6,7 +6,7 @@ use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{self, ScanPhashProgressEvent};
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
-use crate::theporndb::{candidate_to_scraped, ScrapeCandidate};
+use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
 use crate::settings::{AppSettings, SettingsStore};
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
 use crate::watcher::{self, WatcherManager, WatcherStatus};
@@ -1522,6 +1522,12 @@ pub async fn apply_scrape_candidate_command(
     candidate: ScrapeCandidate,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<ScrapeResult, String> {
+    let (kind, id) = validate_remote_id(&candidate.source_id).map_err(|e| e.message)?;
+    let mut candidate = candidate;
+    candidate.source_id = format!("{}/{}", kind, id);
+    if candidate.kind != kind {
+        candidate.kind = kind;
+    }
     let scraped_meta = candidate_to_scraped(&candidate);
     let source_type = "scraped_theporndb".to_string();
     let source_remote = scraped_meta
