@@ -6362,6 +6362,32 @@ mod tests {
     }
 
     #[test]
+    fn delete_file_record_cascades_scrape_source_ids() {
+        let db = open_memory_db();
+        assert_eq!(foreign_keys_enabled(&db), 1);
+        let id = db
+            .insert_file("/tmp/cascade-source.mp4", 1, None)
+            .expect("insert");
+        db.upsert_scrape_source_id(id, "stashdb", "remote-cascade-1")
+            .expect("upsert source id");
+        let before = db.get_scrape_source_ids(id).expect("list before");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].remote_id, "remote-cascade-1");
+
+        db.delete_file_record(id).expect("delete");
+        assert_eq!(db.count_files().expect("files"), 0);
+        let leftover: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM ScrapeSourceIds WHERE remote_id = ?1",
+                params!["remote-cascade-1"],
+                |row| row.get(0),
+            )
+            .expect("count scrape source ids");
+        assert_eq!(leftover, 0, "ScrapeSourceIds must CASCADE away with Files");
+    }
+
+    #[test]
     fn error_log_insert_list_and_clear() {
         let db = open_memory_db();
         let id = db.insert_file("/tmp/err.mp4", 1, None).expect("insert");
@@ -7686,6 +7712,55 @@ mod tests {
         .expect("seed v7 complete");
     }
 
+    /// Full v8 shape including OrganizeBatches / OrganizeBatchItems for v8→v9 tests
+    fn write_v8_full_with_batches(path: &Path) {
+        write_v7_pending_complete(path);
+        let conn = Connection::open(path).expect("open");
+        conn.execute_batch(
+            "
+            CREATE TABLE OrganizeBatches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                status TEXT NOT NULL DEFAULT 'executing'
+                    CHECK (status IN (
+                        'executing', 'undoing', 'completed', 'undone', 'partially_undone'
+                    )),
+                note TEXT
+            );
+            CREATE TABLE OrganizeBatchItems (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER NOT NULL,
+                file_id INTEGER,
+                src_path TEXT NOT NULL,
+                dst_path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                phash TEXT,
+                status TEXT NOT NULL DEFAULT 'planned'
+                    CHECK (status IN (
+                        'planned', 'moving', 'moved', 'skipped', 'failed',
+                        'undoing', 'undone', 'undo_refused', 'undo_failed', 'plan_changed'
+                    )),
+                collision TEXT,
+                error TEXT,
+                src_organized_at TEXT,
+                undo_attempts INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (batch_id) REFERENCES OrganizeBatches(id) ON DELETE CASCADE,
+                FOREIGN KEY (file_id) REFERENCES Files(id) ON DELETE SET NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_organize_batch_items_batch_id
+                ON OrganizeBatchItems(batch_id);
+            CREATE INDEX IF NOT EXISTS idx_organize_batches_created_at
+                ON OrganizeBatches(created_at DESC);
+            INSERT INTO OrganizeBatches (id, status, note) VALUES (1, 'completed', 'v8 seed');
+            INSERT INTO OrganizeBatchItems (
+                batch_id, file_id, src_path, dst_path, size, status
+            ) VALUES (1, 1, '/lib/a.mp4', '/lib/out/a.mp4', 100, 'moved');
+            PRAGMA user_version = 8;
+            ",
+        )
+        .expect("seed v8 full");
+    }
+
     #[test]
     fn v7_upgrades_to_v8_organize_batches() {
         let path = temp_db_path("v7-to-v8-batches");
@@ -7721,6 +7796,102 @@ mod tests {
             .create_organize_batch("completed", Some("smoke"))
             .expect("create batch");
         assert!(batch_id > 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v8_full_with_organize_batches_upgrades_to_v9() {
+        let path = temp_db_path("v8-full-to-v9");
+        write_v8_full_with_batches(&path);
+        assert_eq!(raw_user_version(&path), 8);
+        {
+            let conn = Connection::open(&path).expect("raw");
+            let source_n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'table' AND name = 'ScrapeSourceIds'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("precondition count");
+            assert_eq!(source_n, 0, "precondition: no ScrapeSourceIds on v8");
+            let batch_note: String = conn
+                .query_row(
+                    "SELECT note FROM OrganizeBatches WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("seed batch");
+            assert_eq!(batch_note, "v8 seed");
+        }
+
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert_eq!(SCHEMA_USER_VERSION, 9);
+        let source_n: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'ScrapeSourceIds'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("ScrapeSourceIds");
+        assert_eq!(source_n, 1, "migration 9 must create ScrapeSourceIds");
+        let batch = db.get_organize_batch(1).expect("batch survives");
+        assert_eq!(batch.note.as_deref(), Some("v8 seed"));
+        let items = db
+            .list_organize_batch_items(1)
+            .expect("items survive");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].file_id, Some(1));
+        // New table is writable after upgrade
+        db.upsert_scrape_source_id(1, "stashdb", "after-v9")
+            .expect("upsert after upgrade");
+        let rows = db.get_scrape_source_ids(1).expect("list");
+        assert_eq!(rows.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v9_without_scrape_source_ids_table_is_repaired_on_open() {
+        let path = temp_db_path("v9-no-source-table");
+        write_v8_full_with_batches(&path);
+        {
+            let conn = Connection::open(&path).expect("raw");
+            conn.execute_batch("PRAGMA user_version = 9;")
+                .expect("stamp v9 without ScrapeSourceIds");
+        }
+        assert_eq!(raw_user_version(&path), 9);
+        {
+            let conn = Connection::open(&path).expect("raw");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'table' AND name = 'ScrapeSourceIds'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(n, 0, "precondition: no ScrapeSourceIds");
+        }
+
+        let db = Database::new(path.to_str().expect("utf8")).expect("repair");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        let n: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'ScrapeSourceIds'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(n, 1, "ensure_v9_tables must CREATE ScrapeSourceIds");
+        db.upsert_scrape_source_id(1, "stashdb", "repaired")
+            .expect("writable after repair");
+        let batch = db.get_organize_batch(1).expect("batches intact");
+        assert_eq!(batch.note.as_deref(), Some("v8 seed"));
         let _ = std::fs::remove_file(&path);
     }
 
