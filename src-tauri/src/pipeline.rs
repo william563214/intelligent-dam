@@ -11,7 +11,7 @@ use crate::path_suppression::PathSuppression;
 use crate::path_template::{
     self, destination_collides, move_file, render_output_path, rollback_move, TemplateContext,
 };
-use crate::scraper::{merge_metadata_fill_empty, scrape_metadata, to_database_metadata};
+use crate::scraper::scrape_metadata;
 use crate::settings::{AppSettings, SettingsStore};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -676,7 +676,7 @@ fn step_scrape(
     file_id: i64,
     settings: &AppSettings,
 ) -> Result<bool> {
-    let (file_path, phash, existing_sprite) = {
+    let (file_path, phash) = {
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
@@ -686,10 +686,7 @@ fn step_scrape(
             anyhow::bail!("File missing on disk: {}", file.path);
         }
         guard.update_file_status(file_id, file_status::processing)?;
-        let sprite = guard
-            .get_metadata(file_id)?
-            .and_then(|m| m.sprite_sheet_path);
-        (PathBuf::from(&file.path), file.phash.clone(), sprite)
+        (PathBuf::from(&file.path), file.phash.clone())
     };
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -713,31 +710,43 @@ fn step_scrape(
 
     match scrape_outcome {
         Ok((scraped_meta, source_type)) => {
-            let incoming =
-                to_database_metadata(&scraped_meta, file_id, source_type, existing_sprite);
             let guard = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-            let existing = guard.get_metadata(file_id)?;
-            let db_metadata = merge_metadata_fill_empty(existing.as_ref(), &incoming);
-            let existing_tags = guard.get_file_tags(file_id)?;
-            let (tags, actors) = if existing_tags.is_empty() {
-                (scraped_meta.tags.clone(), scraped_meta.actors.clone())
-            } else {
-                // Transitional: if tags already exist skip tags and actors wholesale
-                (Vec::new(), Vec::new())
-            };
+            let proposed_source = crate::metadata_merge::origin_from_scrape_source(
+                scraped_meta.source_key.as_deref(),
+                &source_type,
+            );
             let source_remote = scraped_meta
                 .source_key
                 .as_deref()
                 .zip(scraped_meta.remote_id.as_deref());
-            guard.persist_scrape_success(
-                &db_metadata,
-                &tags,
-                &actors,
-                file_status::ready,
+            let scrape_round_id = format!(
+                "{}-{}",
+                file_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            guard.plan_and_persist_scrape_merge(crate::database::ScrapeMergePersistRequest {
+                file_id,
+                scraped: crate::metadata_merge::ScrapeMergeInput {
+                    title: scraped_meta.title.clone(),
+                    studio: scraped_meta.studio.clone(),
+                    release_date: scraped_meta.release_date.clone(),
+                    summary: scraped_meta.summary.clone(),
+                    cover_image: scraped_meta.cover_image.clone(),
+                    tags: scraped_meta.tags.clone(),
+                    actors: scraped_meta.actors.clone(),
+                    proposed_source,
+                    source_type,
+                    existing_sprite: None,
+                },
                 source_remote,
-            )?;
+                scrape_round_id: &scrape_round_id,
+                status: file_status::ready,
+            })?;
             Ok(true)
         }
         Err(e) => {

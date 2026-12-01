@@ -1,4 +1,3 @@
-use crate::database::Metadata;
 use crate::settings::{redact_secrets, settings_secrets, AppSettings};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -22,20 +21,6 @@ fn extract_xml_tag(content: &str, tag: &str) -> Option<String> {
     None
 }
 
-fn is_blank(value: &Option<String>) -> bool {
-    value
-        .as_ref()
-        .map(|s| s.trim().is_empty())
-        .unwrap_or(true)
-}
-
-fn pick_nonempty(existing: Option<String>, incoming: Option<String>) -> Option<String> {
-    if is_blank(&existing) {
-        incoming.filter(|s| !s.trim().is_empty())
-    } else {
-        existing
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScrapedMetadata {
@@ -673,48 +658,6 @@ pub async fn scrape_metadata_with_probe(
     anyhow::bail!("All scraping methods failed: {}", errors.join("; "))
 }
 
-/// 將 ScrapedMetadata 的純文字欄位轉成資料庫 Metadata
-/// tags / actors 需另外經 Database::apply_scraped_tags 寫入
-/// existing_sprite_sheet_path 用於保留既有預覽路徑 避免刮削覆寫為空
-pub fn to_database_metadata(
-    scraped: &ScrapedMetadata,
-    file_id: i64,
-    source_type: String,
-    existing_sprite_sheet_path: Option<String>,
-) -> Metadata {
-    Metadata {
-        file_id,
-        title: scraped.title.clone(),
-        studio: scraped.studio.clone(),
-        release_date: scraped.release_date.clone(),
-        summary: scraped.summary.clone(),
-        cover_image: scraped.cover_image.clone(),
-        sprite_sheet_path: existing_sprite_sheet_path,
-        source_type: Some(source_type),
-    }
-}
-
-/// Transitional fill-empty only: conflicting non-empty values keep the old value
-/// silently. Full merge policy (conflict review, provenance) waits on #77 / ADR 0002.
-pub fn merge_metadata_fill_empty(existing: Option<&Metadata>, incoming: &Metadata) -> Metadata {
-    match existing {
-        None => incoming.clone(),
-        Some(old) => Metadata {
-            file_id: incoming.file_id,
-            title: pick_nonempty(old.title.clone(), incoming.title.clone()),
-            studio: pick_nonempty(old.studio.clone(), incoming.studio.clone()),
-            release_date: pick_nonempty(old.release_date.clone(), incoming.release_date.clone()),
-            summary: pick_nonempty(old.summary.clone(), incoming.summary.clone()),
-            cover_image: pick_nonempty(old.cover_image.clone(), incoming.cover_image.clone()),
-            sprite_sheet_path: pick_nonempty(
-                old.sprite_sheet_path.clone(),
-                incoming.sprite_sheet_path.clone(),
-            ),
-            source_type: pick_nonempty(old.source_type.clone(), incoming.source_type.clone()),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,79 +695,6 @@ mod tests {
         assert!(scraped.tags.contains(&"Outdoor".to_string()));
         assert!(scraped.tags.contains(&"Beach".to_string()));
         assert_eq!(scraped.actors, vec!["Alice".to_string(), "Bob".to_string()]);
-    }
-
-    #[test]
-    fn to_database_metadata_keeps_core_fields() {
-        let scraped = ScrapedMetadata {
-            title: Some("T".to_string()),
-            studio: Some("S".to_string()),
-            release_date: Some("2020-01-01".to_string()),
-            summary: Some("Sum".to_string()),
-            cover_image: Some("cover.jpg".to_string()),
-            tags: vec!["t1".to_string()],
-            actors: vec!["a1".to_string()],
-            remote_id: None,
-            source_key: Some("avdc".to_string()),
-        };
-        let meta = to_database_metadata(&scraped, 42, "scraped_avdc".to_string(), None);
-        assert_eq!(meta.file_id, 42);
-        assert_eq!(meta.title.as_deref(), Some("T"));
-        assert_eq!(meta.source_type.as_deref(), Some("scraped_avdc"));
-        assert!(meta.sprite_sheet_path.is_none());
-    }
-
-    #[test]
-    fn to_database_metadata_preserves_existing_sprite_path() {
-        let scraped = ScrapedMetadata {
-            title: Some("T".to_string()),
-            studio: None,
-            release_date: None,
-            summary: None,
-            cover_image: None,
-            tags: Vec::new(),
-            actors: Vec::new(),
-            remote_id: None,
-            source_key: Some("stashdb".to_string()),
-        };
-        let meta = to_database_metadata(
-            &scraped,
-            1,
-            "scraped_stashdb".to_string(),
-            Some("/tmp/sprite.jpg".to_string()),
-        );
-        assert_eq!(meta.sprite_sheet_path.as_deref(), Some("/tmp/sprite.jpg"));
-    }
-
-    #[test]
-    fn merge_metadata_fill_empty_keeps_existing_values() {
-        let existing = Metadata {
-            file_id: 1,
-            title: Some("Keep".to_string()),
-            studio: None,
-            release_date: Some("".to_string()),
-            summary: None,
-            cover_image: Some("old.jpg".to_string()),
-            sprite_sheet_path: None,
-            source_type: Some("manual".to_string()),
-        };
-        let incoming = Metadata {
-            file_id: 1,
-            title: Some("Overwrite?".to_string()),
-            studio: Some("NewStudio".to_string()),
-            release_date: Some("2024-01-01".to_string()),
-            summary: Some("Plot".to_string()),
-            cover_image: Some("new.jpg".to_string()),
-            sprite_sheet_path: Some("sprite.jpg".to_string()),
-            source_type: Some("scraped_stashdb".to_string()),
-        };
-        let merged = merge_metadata_fill_empty(Some(&existing), &incoming);
-        assert_eq!(merged.title.as_deref(), Some("Keep"));
-        assert_eq!(merged.studio.as_deref(), Some("NewStudio"));
-        assert_eq!(merged.release_date.as_deref(), Some("2024-01-01"));
-        assert_eq!(merged.cover_image.as_deref(), Some("old.jpg"));
-        assert_eq!(merged.source_type.as_deref(), Some("manual"));
-        assert_eq!(merged.sprite_sheet_path.as_deref(), Some("sprite.jpg"));
     }
 
     #[test]

@@ -64,6 +64,12 @@ export interface ScrapeResult {
   metadata: Metadata | null;
   tags: Tag[] | null;
   error: string | null;
+  /** ADR 0002: number of fields auto-filled this scrape */
+  filled_count?: number | null;
+  /** ADR 0002: durable conflicts awaiting review */
+  pending_count?: number | null;
+  /** ADR 0002: metadata change batch id for A1 undo */
+  change_batch_id?: number | null;
 }
 
 /** Per scrape source toggle / order / throttle (#97) */

@@ -5,7 +5,8 @@ use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{self, ScanPhashProgressEvent};
-use crate::scraper::{merge_metadata_fill_empty, scrape_metadata, to_database_metadata};
+use crate::metadata_merge;
+use crate::scraper::scrape_metadata;
 use crate::settings::{AppSettings, SettingsStore};
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
 use crate::watcher::{self, WatcherManager, WatcherStatus};
@@ -27,6 +28,12 @@ pub struct ScrapeResult {
     pub metadata: Option<Metadata>,
     pub tags: Option<Vec<Tag>>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_batch_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1357,7 +1364,7 @@ pub async fn scrape_file_command(
     }
 
     // 獲取檔案資訊並標為 processing（在 await 之前完成）
-    let (file_path, phash, existing_meta, known_source_ids) = {
+    let (file_path, phash, known_source_ids) = {
         let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
         let file = db.get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
@@ -1369,66 +1376,72 @@ pub async fn scrape_file_command(
                 metadata: None,
                 tags: None,
                 error: Some(format!("File missing on disk: {}", file.path)),
+                filled_count: None,
+                pending_count: None,
+                change_batch_id: None,
             });
         }
         db.update_file_status(file_id, file_status::processing)
             .map_err(|e| format!("Failed to mark processing: {}", e))?;
-        let meta = db
-            .get_metadata(file_id)
-            .map_err(|e| format!("Failed to read metadata: {}", e))?;
         let known = db
             .get_scrape_source_ids(file_id)
             .map_err(|e| format!("Failed to read source ids: {}", e))?
             .into_iter()
             .map(|row| (row.source, row.remote_id))
             .collect::<Vec<_>>();
-        (PathBuf::from(&file.path), file.phash.clone(), meta, known)
+        (PathBuf::from(&file.path), file.phash.clone(), known)
     };
-    let existing_sprite = existing_meta
-        .as_ref()
-        .and_then(|m| m.sprite_sheet_path.clone());
 
     // 執行刮削（不需要持有鎖）
     match scrape_metadata(&file_path, phash, &persisted, &known_source_ids).await {
         Ok((scraped_meta, source_type)) => {
-            let incoming = to_database_metadata(
-                &scraped_meta,
-                file_id,
-                source_type,
-                existing_sprite,
+            let proposed_source = metadata_merge::origin_from_scrape_source(
+                scraped_meta.source_key.as_deref(),
+                &source_type,
             );
-            let db_metadata = merge_metadata_fill_empty(existing_meta.as_ref(), &incoming);
-
-            // metadata + tags + status 同一交易寫入（過渡只補空欄；已有 tags 則整批跳過 tags／actors）
-            let saved_tags = {
+            let source_remote = scraped_meta
+                .source_key
+                .as_deref()
+                .zip(scraped_meta.remote_id.as_deref());
+            let scrape_round_id = format!(
+                "{}-{}",
+                file_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let persisted_result = {
                 let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
-                let existing_tags = db
-                    .get_file_tags(file_id)
-                    .map_err(|e| format!("Failed to read tags: {}", e))?;
-                let (tags, actors) = if existing_tags.is_empty() {
-                    (scraped_meta.tags.clone(), scraped_meta.actors.clone())
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                let source_remote = scraped_meta
-                    .source_key
-                    .as_deref()
-                    .zip(scraped_meta.remote_id.as_deref());
-                db.persist_scrape_success(
-                    &db_metadata,
-                    &tags,
-                    &actors,
-                    file_status::ready,
+                db.plan_and_persist_scrape_merge(crate::database::ScrapeMergePersistRequest {
+                    file_id,
+                    scraped: metadata_merge::ScrapeMergeInput {
+                        title: scraped_meta.title.clone(),
+                        studio: scraped_meta.studio.clone(),
+                        release_date: scraped_meta.release_date.clone(),
+                        summary: scraped_meta.summary.clone(),
+                        cover_image: scraped_meta.cover_image.clone(),
+                        tags: scraped_meta.tags.clone(),
+                        actors: scraped_meta.actors.clone(),
+                        proposed_source,
+                        source_type,
+                        existing_sprite: None,
+                    },
                     source_remote,
-                )
+                    scrape_round_id: &scrape_round_id,
+                    status: file_status::ready,
+                })
                 .map_err(|e| format!("Failed to persist scrape result: {}", e))?
             };
 
             Ok(ScrapeResult {
                 success: true,
-                metadata: Some(db_metadata),
-                tags: Some(saved_tags),
+                metadata: Some(persisted_result.metadata),
+                tags: Some(persisted_result.tags),
                 error: None,
+                filled_count: Some(persisted_result.filled_count),
+                pending_count: Some(persisted_result.pending_count),
+                change_batch_id: persisted_result.change_batch_id,
             })
         }
         Err(e) => {
@@ -1462,6 +1475,9 @@ pub async fn scrape_file_command(
                 metadata: None,
                 tags: None,
                 error: Some(scrape_error),
+                filled_count: None,
+                pending_count: None,
+                change_batch_id: None,
             })
         }
     }
@@ -1474,9 +1490,96 @@ pub async fn update_file_metadata_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
     let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
-    
+    let previous = db
+        .get_metadata(metadata.file_id)
+        .map_err(|e| format!("Failed to read metadata: {}", e))?;
     db.update_metadata(&metadata)
-        .map_err(|e| format!("Failed to update metadata: {}", e))
+        .map_err(|e| format!("Failed to update metadata: {}", e))?;
+    // ADR 0002: manual edits mark scalar fields as manual + locked
+    let prev = previous.unwrap_or(Metadata {
+        file_id: metadata.file_id,
+        title: None,
+        studio: None,
+        release_date: None,
+        summary: None,
+        cover_image: None,
+        sprite_sheet_path: None,
+        source_type: None,
+    });
+    let pairs = [
+        (metadata_merge::field_title, &prev.title, &metadata.title),
+        (metadata_merge::field_studio, &prev.studio, &metadata.studio),
+        (
+            metadata_merge::field_release_date,
+            &prev.release_date,
+            &metadata.release_date,
+        ),
+        (
+            metadata_merge::field_summary,
+            &prev.summary,
+            &metadata.summary,
+        ),
+        (
+            metadata_merge::field_cover_image,
+            &prev.cover_image,
+            &metadata.cover_image,
+        ),
+    ];
+    for (field, before, after) in pairs {
+        if before != after {
+            db.lock_metadata_field_manual(metadata.file_id, field)
+                .map_err(|e| format!("Failed to mark field provenance: {}", e))?;
+        }
+    }
+    Ok(())
+}
+
+/// C1: unlock a merge field without changing its value (next scrape decides)
+#[tauri::command]
+pub async fn unlock_metadata_field_command(
+    file_id: i64,
+    field: String,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<(), String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    db.unlock_metadata_field(file_id, &field)
+        .map_err(|e| format!("Failed to unlock field: {}", e))
+}
+
+#[tauri::command]
+pub async fn list_metadata_merge_pending_command(
+    file_id: Option<i64>,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Vec<crate::database::MetadataMergePendingRow>, String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    db.list_metadata_merge_pending(file_id)
+        .map_err(|e| format!("Failed to list merge pending: {}", e))
+}
+
+#[tauri::command]
+pub async fn get_field_provenance_command(
+    file_id: i64,
+    field: String,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Option<crate::database::FieldProvenanceRow>, String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    db.get_field_provenance(file_id, &field)
+        .map_err(|e| format!("Failed to read field provenance: {}", e))
+}
+
+/// A1: undo the latest applied metadata change batch (fill-empty / review apply)
+#[tauri::command]
+pub async fn undo_last_metadata_change_batch_command(
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<i64, String> {
+    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let batch = db
+        .latest_undoable_metadata_change_batch()
+        .map_err(|e| format!("Failed to load metadata change batch: {}", e))?
+        .ok_or_else(|| "no undoable metadata change batch".to_string())?;
+    db.undo_metadata_change_batch(batch.id)
+        .map_err(|e| format!("Failed to undo metadata change batch: {}", e))?;
+    Ok(batch.id)
 }
 
 #[tauri::command]
