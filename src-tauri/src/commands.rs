@@ -1357,7 +1357,7 @@ pub async fn scrape_file_command(
     }
 
     // 獲取檔案資訊並標為 processing（在 await 之前完成）
-    let (file_path, phash, existing_meta) = {
+    let (file_path, phash, existing_meta, known_source_ids) = {
         let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
         let file = db.get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
@@ -1376,14 +1376,20 @@ pub async fn scrape_file_command(
         let meta = db
             .get_metadata(file_id)
             .map_err(|e| format!("Failed to read metadata: {}", e))?;
-        (PathBuf::from(&file.path), file.phash.clone(), meta)
+        let known = db
+            .get_scrape_source_ids(file_id)
+            .map_err(|e| format!("Failed to read source ids: {}", e))?
+            .into_iter()
+            .map(|row| (row.source, row.remote_id))
+            .collect::<Vec<_>>();
+        (PathBuf::from(&file.path), file.phash.clone(), meta, known)
     };
     let existing_sprite = existing_meta
         .as_ref()
         .and_then(|m| m.sprite_sheet_path.clone());
 
     // 執行刮削（不需要持有鎖）
-    match scrape_metadata(&file_path, phash, &persisted).await {
+    match scrape_metadata(&file_path, phash, &persisted, &known_source_ids).await {
         Ok((scraped_meta, source_type)) => {
             let incoming = to_database_metadata(
                 &scraped_meta,
@@ -1404,11 +1410,16 @@ pub async fn scrape_file_command(
                 } else {
                     (Vec::new(), Vec::new())
                 };
+                let source_remote = scraped_meta
+                    .source_key
+                    .as_deref()
+                    .zip(scraped_meta.remote_id.as_deref());
                 db.persist_scrape_success(
                     &db_metadata,
                     &tags,
                     &actors,
                     file_status::ready,
+                    source_remote,
                 )
                 .map_err(|e| format!("Failed to persist scrape result: {}", e))?
             };

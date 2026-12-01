@@ -231,6 +231,34 @@ export default function VideoCard({
             )}
           </div>
         )}
+        {fileWithMetadata.sourceIds &&
+          fileWithMetadata.sourceIds.length > 0 && (
+            <div className="flex flex-wrap gap-1 mb-2">
+              {fileWithMetadata.sourceIds.map((row) => {
+                const href = row.url || null;
+                return href ? (
+                  <a
+                    key={`${row.source}-${row.remoteId}`}
+                    href={href}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2 py-0.5 bg-slate-100 text-slate-700 text-xs rounded hover:bg-slate-200"
+                    title={row.remoteId}
+                  >
+                    {row.source}
+                  </a>
+                ) : (
+                  <span
+                    key={`${row.source}-${row.remoteId}`}
+                    className="px-2 py-0.5 bg-slate-100 text-slate-700 text-xs rounded"
+                    title={row.remoteId}
+                  >
+                    {row.source}
+                  </span>
+                );
+              })}
+            </div>
+          )}
         <p className="text-xs text-gray-500">{format_file_size(file.size)}</p>
         {file.status === "suspected_duplicate" && suspectedDuplicate && (
           <div className="mt-3 pt-3 border-t border-orange-100">

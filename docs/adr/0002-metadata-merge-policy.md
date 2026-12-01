@@ -6,7 +6,7 @@
 - 相關：[#97](https://github.com/william563214/intelligent-dam/issues/97)（來源優先序）、[#103](https://github.com/william563214/intelligent-dam/issues/103)（多筆結果挑選）、[#108](https://github.com/william563214/intelligent-dam/issues/108)（來源 ID）、[#110](https://github.com/william563214/intelligent-dam/issues/110)（批次編輯）、[#72](https://github.com/william563214/intelligent-dam/issues/72)（Unicode 正規化精神）、ADR [0001](./0001-mcp-cli.md)
 - 授權限制：參考 Stash／peach-mitao/peach（AGPL-3.0）——**只參考概念，不得複製其程式碼，以 Rust 自行重寫**。
 - 本 ADR 僅決策規則與資料模型方向；**待威廉同意後再實作**。實作另開 PR，不以本文件合入視為功能完成。
-- Schema 現況：程式 `SCHEMA_USER_VERSION`＝**v8**（#73 `OrganizeBatches`／`OrganizeBatchItems`）。本 ADR 與 #108 的升版策略見第 8 節。
+- Schema 現況：程式在 #108 合入前為 **v8**（#73 `OrganizeBatches`／`OrganizeBatchItems`）。#108 占用 **v9**（`ScrapeSourceIds`）；本 ADR（#77）實作升 **v10**。詳見第 8 節。
 
 ## 背景
 
@@ -238,11 +238,12 @@ field_provenance (
 
 授權：測試與實作皆不得複製 Stash／peach 原始碼。
 
-### 8. Schema 升版（現況 v8）
+### 8. Schema 升版（#108＝v9；#77＝v10）
 
-- 現況：`SCHEMA_USER_VERSION = 8`。
-- **定案**：`field_provenance`、`metadata_merge_pending`、（若同期實作）metadata 變更 batch log，以及 #108 的來源 ID 表，**做成同一則遷移升到 v9**。理由：remote_id 須在合併交易開頭寫入，與 pending／provenance 同版可避免「只有 ID 表、沒有合併語意」的中間態；實作 PR 可仍分多個 commit，但 user_version 一次跳到 9。
-- 若時程上 #108 **必須**先單獨合入：該 PR 占用 **v9**（僅來源 ID 表），本 ADR 實作再升 **v10**（provenance＋pending＋變更 log）。反向（#77 先合入）則 #77 占 v9、#108 占 v10。**預設偏好同一則 v9**；分拆僅在無法同 PR 交付時啟用，並在實作 PR 註明實際版本號。
+- **定案（DAM 審核）**：#108 與 #77 **分版遷移**，不再做成「v8→v9 同一則遷移」。
+- **#108** 占用 **v9**：僅 `ScrapeSourceIds`（`file_id, source, remote_id, updated_at`；同一來源每檔至多一筆）。
+- **#77 實作**占用 **v10**：`field_provenance`、`metadata_merge_pending`、（若同期實作）metadata 變更 batch log。不得再把這些表塞進 v9，也不得把 #108 的來源 ID 表延後到 v10。
+- 合併交易仍須在開頭／同交易寫入 remote_id（見第 5／6 節）；只是來源 ID 表先以 v9 落地，provenance／pending 隨 #77 實作升 v10。
 
 ## 待定（等威廉決定；此處不定案）
 
@@ -294,7 +295,7 @@ field_provenance (
 - 需改 `update_metadata`／`apply_scraped_tags`／`persist_scrape_success` 的語意：刮削路徑改走「配對寫 ID → 合併計畫 → 只補空寫入／pending 持久化 → `ready`」。
 - `apply_scraped_tags` 的「先 clear 再寫」不可再用於已有非空或 locked 的集合欄。
 - 前端需最小複核 UI（讀 pending 表）；詳情編輯與 #110 必須寫 provenance。
-- schema 自 v8 升 v9（預設與 #108 同遷；見第 8 節）。
+- schema：#108 先升 **v9**（`ScrapeSourceIds`）；本 ADR（#77）實作再升 **v10**（provenance／pending／變更 log；見第 8 節）。
 - 覆寫套用必須可經 batch log 還原；只補空是否可還原見待定 (a)。
 - ADR 0001 風險分級在本決策下對刮削細分為「只補空＝低風險自動／覆寫＝高風險需確認」。
 - **本文件 Status=Proposed**：合入 docs 不等於可實作行為變更；待定 (a)(b)(c) 與整體同意後再開工實作 PR（Refs #77，實作 PR 可另 Closes／完成驗收）。

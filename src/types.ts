@@ -36,10 +36,20 @@ export interface PathCollisionInfo {
   occupantFileId?: number | null;
 }
 
+/** External scrape source id (#108) */
+export interface ScrapeSourceId {
+  fileId: number;
+  source: string;
+  remoteId: string;
+  updatedAt: string;
+  url?: string | null;
+}
+
 export interface FileWithMetadata {
   file: FileRecord;
   metadata: Metadata | null;
   tags: Tag[];
+  sourceIds?: ScrapeSourceId[];
   suspectedDuplicate?: SuspectedDuplicateInfo | null;
   pathCollision?: PathCollisionInfo | null;
 }

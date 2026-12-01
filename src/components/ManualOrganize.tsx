@@ -280,6 +280,39 @@ export default function ManualOrganize() {
                   </label>
                   {renderTagList(otherTags, "尚無標籤")}
                 </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">
+                    來源 ID
+                  </label>
+                  {selectedFile.sourceIds && selectedFile.sourceIds.length > 0 ? (
+                    <ul className="space-y-1 text-sm">
+                      {selectedFile.sourceIds.map((row) => {
+                        const href = row.url || null;
+                        return (
+                          <li key={`${row.source}-${row.remoteId}`}>
+                            <span className="text-gray-600">{row.source}: </span>
+                            {href ? (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-teal-700 underline break-all"
+                              >
+                                {row.remoteId}
+                              </a>
+                            ) : (
+                              <span className="font-mono break-all">
+                                {row.remoteId}
+                              </span>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : (
+                    <p className="text-sm text-gray-400">尚無來源 ID</p>
+                  )}
+                </div>
                 <div className="flex space-x-2">
                   {!editing ? (
                     <>
