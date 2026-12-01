@@ -11,10 +11,20 @@ use intelligent_dam_lib::test_support::{
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Kill the pause-writer child if a mid-test panic skips `wait` (Refs #93)
+struct KillChildOnDrop(Child);
+
+impl Drop for KillChildOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 #[allow(non_upper_case_globals)]
 const poll_interval: Duration = Duration::from_millis(25);
@@ -147,27 +157,30 @@ fn paused_then_resumed_write_ingests_only_after_completion() {
     let _ = fs::remove_file(&mid);
 
     let pause_ms = 1800u64;
-    let mut writer = Command::new(env!("CARGO_BIN_EXE_idam_pause_writer"))
-        .args([
-            dest.to_str().expect("utf8 dest"),
-            &half.to_string(),
-            &pause_ms.to_string(),
-        ])
-        .spawn()
-        .expect("spawn cross-process pause writer");
+    let mut writer = KillChildOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_idam_pause_writer"))
+            .args([
+                dest.to_str().expect("utf8 dest"),
+                &half.to_string(),
+                &pause_ms.to_string(),
+            ])
+            .spawn()
+            .expect("spawn cross-process pause writer"),
+    );
 
     assert!(
         wait_until(ingest_timeout, || mid.exists()),
         "writer should reach mid-pause"
     );
     let pause_started = Instant::now();
-    // Deadline anchored to mid signal (not when main noticed the flag)
+    // Deadline anchored to when the parent observes mid.exists()
+    // not to the child's mid-signal write itself
     let pause_deadline = pause_started + Duration::from_millis(1400);
 
     let mut samples = 0u32;
     while Instant::now() < pause_deadline {
         assert!(
-            writer.try_wait().expect("writer poll").is_none(),
+            writer.0.try_wait().expect("writer poll").is_none(),
             "writer finished earlier than expected"
         );
         assert_eq!(
@@ -180,7 +193,7 @@ fn paused_then_resumed_write_ingests_only_after_completion() {
     }
     assert!(samples >= 10, "need enough pause samples, got {samples}");
 
-    let status = writer.wait().expect("writer wait");
+    let status = writer.0.wait().expect("writer wait");
     assert!(status.success(), "pause writer exit {status}");
 
     assert!(
