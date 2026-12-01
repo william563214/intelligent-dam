@@ -13,7 +13,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep false while diagnosing macOS jobs that cancel before getting a runner
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -98,10 +99,9 @@ jobs:
         run: cargo clippy --locked -- -D warnings
 
   # #63: compile/test macOS-only NFC path normalize without changing ubuntu/windows jobs
-  # Prefer macos-14 over macos-latest when the latest pool queues past ~15m and cancels
   test-macos:
     name: test (macos-latest)
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - name: Checkout
