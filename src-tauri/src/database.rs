@@ -1,7 +1,6 @@
 use crate::file_status;
 use crate::metadata_merge::{
-    self, FieldProvenance as MergeFieldProvenance, MergeConflict, MergeFill, MergePlan,
-    ScrapeMergeInput,
+    self, FieldProvenance as MergeFieldProvenance, MergeConflict, MergeFill, ScrapeMergeInput,
 };
 use crate::path_template::{normalize_db_path, FsFileId};
 use crate::phash;
@@ -1169,6 +1168,14 @@ impl Database {
         let tx_result = (|| -> SqliteResult<()> {
             self.ensure_metadata_merge_schema()?;
             self.backfill_field_provenance_unknown()?;
+            // Fail before PRAGMA user_version so ROLLBACK can undo DDL/backfill
+            #[cfg(any(test, feature = "test-support"))]
+            if migration_10_tx_fault::should_fail_after_backfill() {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some("injected migration_10 fault after backfill".into()),
+                ));
+            }
             self.set_user_version(10)?;
             self.conn.execute("COMMIT", [])?;
             Ok(())
@@ -1253,7 +1260,7 @@ impl Database {
 
     /// Backfill provenance for existing Metadata / FileTags rows as unknown unlocked
     fn backfill_field_provenance_unknown(&self) -> SqliteResult<()> {
-        let now = Self::utc_now_string();
+        let now = self.sql_now()?;
         let origin = metadata_merge::origin_unknown;
         // Scalar fields from Metadata
         self.conn.execute(
@@ -1320,13 +1327,10 @@ impl Database {
         Ok(())
     }
 
-    fn utc_now_string() -> String {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        // SQLite-friendly UTC timestamp without requiring chrono crate
-        format!("{secs}")
+    /// Match SQLite `CURRENT_TIMESTAMP` / `datetime('now')` style used by other tables
+    fn sql_now(&self) -> SqliteResult<String> {
+        self.conn
+            .query_row("SELECT datetime('now')", [], |row| row.get(0))
     }
 
     /// Idempotent v10 table repair when user_version >= 10 but tables missing
@@ -3455,6 +3459,15 @@ impl Database {
         )?;
         self.conn
             .execute("DELETE FROM Files WHERE id = ?1", params![file_id])?;
+        // CASCADE removes MetadataChangeItems for this file; drop leftover empty batches
+        self.conn.execute(
+            "DELETE FROM MetadataChangeBatches
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM MetadataChangeItems i
+                 WHERE i.batch_id = MetadataChangeBatches.id
+             )",
+            [],
+        )?;
 
         for orphan_id in orphan_ids {
             let status: String = self.conn.query_row(
@@ -4611,7 +4624,7 @@ impl Database {
         } else {
             locked
         };
-        let now = Self::utc_now_string();
+        let now = self.sql_now()?;
         self.conn.execute(
             "INSERT INTO field_provenance (file_id, field, origin, locked, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -4637,6 +4650,71 @@ impl Database {
     /// Mark a field as manually edited (origin=manual locked=1)
     pub fn lock_metadata_field_manual(&self, file_id: i64, field: &str) -> SqliteResult<()> {
         self.upsert_field_provenance(file_id, field, metadata_merge::origin_manual, true)
+    }
+
+    fn clear_pending_field(&self, file_id: i64, field: &str) -> SqliteResult<()> {
+        self.conn.execute(
+            "DELETE FROM metadata_merge_pending WHERE file_id = ?1 AND field = ?2",
+            params![file_id, field],
+        )?;
+        Ok(())
+    }
+
+    /// Manual metadata write + provenance lock + clear stale pending in one transaction
+    pub fn update_metadata_manual(&self, metadata: &Metadata) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let outcome = (|| -> SqliteResult<()> {
+            let previous = self.get_metadata(metadata.file_id)?;
+            self.update_metadata(metadata)?;
+            let prev = previous.unwrap_or(Metadata {
+                file_id: metadata.file_id,
+                title: None,
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                sprite_sheet_path: None,
+                source_type: None,
+            });
+            let pairs = [
+                (metadata_merge::field_title, &prev.title, &metadata.title),
+                (metadata_merge::field_studio, &prev.studio, &metadata.studio),
+                (
+                    metadata_merge::field_release_date,
+                    &prev.release_date,
+                    &metadata.release_date,
+                ),
+                (
+                    metadata_merge::field_summary,
+                    &prev.summary,
+                    &metadata.summary,
+                ),
+                (
+                    metadata_merge::field_cover_image,
+                    &prev.cover_image,
+                    &metadata.cover_image,
+                ),
+            ];
+            for (field, before, after) in pairs {
+                if before != after {
+                    self.lock_metadata_field_manual(metadata.file_id, field)?;
+                    self.clear_pending_field(metadata.file_id, field)?;
+                }
+            }
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                self.conn.execute("COMMIT", [])?;
+                Ok(())
+            }
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after update_metadata_manual: {rb}");
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn list_metadata_merge_pending(
@@ -4698,7 +4776,7 @@ impl Database {
             "DELETE FROM metadata_merge_pending WHERE file_id = ?1",
             params![file_id],
         )?;
-        let now = Self::utc_now_string();
+        let now = self.sql_now()?;
         for c in conflicts {
             self.conn.execute(
                 "INSERT INTO metadata_merge_pending (
@@ -4820,8 +4898,44 @@ impl Database {
             "SELECT id, created_at, status, kind, scrape_round_id, note
              FROM MetadataChangeBatches
              WHERE status = 'applied'
+               AND EXISTS (
+                   SELECT 1 FROM MetadataChangeItems i
+                   WHERE i.batch_id = MetadataChangeBatches.id
+               )
              ORDER BY id DESC LIMIT 1",
             [],
+            |row| {
+                Ok(MetadataChangeBatch {
+                    id: row.get(0)?,
+                    created_at: row.get(1)?,
+                    status: row.get(2)?,
+                    kind: row.get(3)?,
+                    scrape_round_id: row.get(4)?,
+                    note: row.get(5)?,
+                })
+            },
+        ) {
+            Ok(b) => Ok(Some(b)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Latest applied batch that still has items for this file
+    pub fn latest_undoable_metadata_change_batch_for_file(
+        &self,
+        file_id: i64,
+    ) -> SqliteResult<Option<MetadataChangeBatch>> {
+        match self.conn.query_row(
+            "SELECT b.id, b.created_at, b.status, b.kind, b.scrape_round_id, b.note
+             FROM MetadataChangeBatches b
+             WHERE b.status = 'applied'
+               AND EXISTS (
+                   SELECT 1 FROM MetadataChangeItems i
+                   WHERE i.batch_id = b.id AND i.file_id = ?1
+               )
+             ORDER BY b.id DESC LIMIT 1",
+            params![file_id],
             |row| {
                 Ok(MetadataChangeBatch {
                     id: row.get(0)?,
@@ -4915,7 +5029,106 @@ impl Database {
         Ok(())
     }
 
-    /// A1: undo the latest applied metadata change batch (restore values + provenance)
+    fn parse_collection_json(raw: Option<&str>) -> SqliteResult<Vec<String>> {
+        match raw {
+            None => Ok(Vec::new()),
+            Some(s) if s.trim().is_empty() => Ok(Vec::new()),
+            Some(s) => serde_json::from_str(s).map_err(|e| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid collection JSON in change log: {e}"),
+                )))
+            }),
+        }
+    }
+
+    fn normalize_optional_scalar(value: Option<&str>) -> Option<String> {
+        value.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+    }
+
+    fn current_scalar_field_value(
+        &self,
+        file_id: i64,
+        field: &str,
+    ) -> SqliteResult<Option<String>> {
+        let meta = self.get_metadata(file_id)?;
+        let Some(meta) = meta else {
+            return Ok(None);
+        };
+        let raw = match field {
+            metadata_merge::field_title => meta.title,
+            metadata_merge::field_studio => meta.studio,
+            metadata_merge::field_release_date => meta.release_date,
+            metadata_merge::field_summary => meta.summary,
+            metadata_merge::field_cover_image => meta.cover_image,
+            _ => {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "not a scalar merge field: {field}"
+                )));
+            }
+        };
+        Ok(Self::normalize_optional_scalar(raw.as_deref()))
+    }
+
+    fn current_collection_names(
+        &self,
+        file_id: i64,
+        category: &str,
+    ) -> SqliteResult<Vec<String>> {
+        let tags = self.get_file_tags(file_id)?;
+        Ok(tags
+            .into_iter()
+            .filter(|t| t.category.as_deref() == Some(category))
+            .map(|t| t.name)
+            .filter(|n| !n.trim().is_empty())
+            .collect())
+    }
+
+    /// True when DB value + provenance still match the batch item's recorded new_* snapshot
+    fn change_item_still_matches_current(&self, item: &MetadataChangeItem) -> SqliteResult<bool> {
+        match item.field.as_str() {
+            metadata_merge::field_tags => {
+                let current = self.current_collection_names(item.file_id, metadata_merge::tag_category)?;
+                let recorded = Self::parse_collection_json(item.new_value.as_deref())?;
+                if !metadata_merge_sets_equal(&current, &recorded) {
+                    return Ok(false);
+                }
+            }
+            metadata_merge::field_actors => {
+                let current =
+                    self.current_collection_names(item.file_id, metadata_merge::actor_category)?;
+                let recorded = Self::parse_collection_json(item.new_value.as_deref())?;
+                if !metadata_merge_sets_equal(&current, &recorded) {
+                    return Ok(false);
+                }
+            }
+            scalar => {
+                let current = self.current_scalar_field_value(item.file_id, scalar)?;
+                let recorded = Self::normalize_optional_scalar(item.new_value.as_deref());
+                if current != recorded {
+                    return Ok(false);
+                }
+            }
+        }
+        let prov = self.get_field_provenance(item.file_id, &item.field)?;
+        let (cur_origin, cur_locked) = match prov {
+            Some(p) => (Some(p.origin), p.locked),
+            None => (None, false),
+        };
+        Ok(cur_origin.as_deref() == item.new_origin.as_deref() && cur_locked == item.new_locked)
+    }
+
+    /// A1: undo an applied metadata change batch
+    ///
+    /// Rejects the whole batch (no partial undo) when any field was edited after
+    /// the recorded fill — current value/provenance must still match new_*.
     pub fn undo_metadata_change_batch(&self, batch_id: i64) -> SqliteResult<()> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let outcome = (|| -> SqliteResult<()> {
@@ -4932,14 +5145,23 @@ impl Database {
                 ));
             }
             let items = self.list_metadata_change_items(batch_id)?;
+            if items.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "metadata change batch has no items".into(),
+                ));
+            }
+            for item in &items {
+                if !self.change_item_still_matches_current(item)? {
+                    return Err(rusqlite::Error::InvalidParameterName(format!(
+                        "refuse undo: field '{}' on file {} changed after batch",
+                        item.field, item.file_id
+                    )));
+                }
+            }
             for item in items {
                 match item.field.as_str() {
                     metadata_merge::field_tags => {
-                        let names: Vec<String> = item
-                            .old_value
-                            .as_deref()
-                            .and_then(|s| serde_json::from_str(s).ok())
-                            .unwrap_or_default();
+                        let names = Self::parse_collection_json(item.old_value.as_deref())?;
                         self.write_collection_names(
                             item.file_id,
                             metadata_merge::tag_category,
@@ -4947,11 +5169,7 @@ impl Database {
                         )?;
                     }
                     metadata_merge::field_actors => {
-                        let names: Vec<String> = item
-                            .old_value
-                            .as_deref()
-                            .and_then(|s| serde_json::from_str(s).ok())
-                            .unwrap_or_default();
+                        let names = Self::parse_collection_json(item.old_value.as_deref())?;
                         self.write_collection_names(
                             item.file_id,
                             metadata_merge::actor_category,
@@ -4959,18 +5177,10 @@ impl Database {
                         )?;
                     }
                     scalar => {
-                        let old = item.old_value.as_deref().and_then(|s| {
-                            let t = s.trim();
-                            if t.is_empty() {
-                                None
-                            } else {
-                                Some(s)
-                            }
-                        });
-                        self.set_scalar_field_value(item.file_id, scalar, old)?;
+                        let old = Self::normalize_optional_scalar(item.old_value.as_deref());
+                        self.set_scalar_field_value(item.file_id, scalar, old.as_deref())?;
                     }
                 }
-                // Restore provenance: if no prior origin remove row when unlocking empty history
                 match (&item.old_origin, item.old_locked) {
                     (Some(origin), locked) => {
                         self.upsert_field_provenance(item.file_id, &item.field, origin, locked)?;
@@ -4982,6 +5192,7 @@ impl Database {
                         )?;
                     }
                 }
+                self.clear_pending_field(item.file_id, &item.field)?;
             }
             self.conn.execute(
                 "UPDATE MetadataChangeBatches SET status = 'undone' WHERE id = ?1",
@@ -4995,29 +5206,44 @@ impl Database {
                 Ok(())
             }
             Err(e) => {
-                let _ = self.conn.execute("ROLLBACK", []);
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after undo_metadata_change_batch: {rb}");
+                }
                 Err(e)
             }
         }
     }
 
-    /// ADR 0002 scrape persist: remote id → fill-empty (+ batch log) → pending → ready
-    pub fn persist_scrape_merge(
+    /// Plan + persist scrape merge; reads current state inside the same transaction
+    pub fn plan_and_persist_scrape_merge(
         &self,
-        plan: &MergePlan,
-        source_remote: Option<(&str, &str)>,
-        scrape_round_id: &str,
-        status: &str,
+        request: ScrapeMergePersistRequest<'_>,
     ) -> SqliteResult<ScrapeMergePersistResult> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let outcome = (|| -> SqliteResult<ScrapeMergePersistResult> {
+            let existing = self.get_metadata(request.file_id)?;
+            let existing_sprite = existing
+                .as_ref()
+                .and_then(|m| m.sprite_sheet_path.clone());
+            let existing_tags = self.get_file_tags(request.file_id)?;
+            let provenance = self.get_field_provenance_map(request.file_id)?;
+            let mut input = request.scraped;
+            if input.existing_sprite.is_none() {
+                input.existing_sprite = existing_sprite;
+            }
+            let plan = metadata_merge::plan_scrape_merge(
+                request.file_id,
+                existing.as_ref(),
+                &existing_tags,
+                &provenance,
+                &input,
+            );
+
             let file_id = plan.metadata.file_id;
-            // #108: write remote id at start of merge transaction
-            if let Some((source, remote_id)) = source_remote {
+            if let Some((source, remote_id)) = request.source_remote {
                 self.upsert_scrape_source_id(file_id, source, remote_id)?;
             }
 
-            // Apply collection fills before writing metadata row so tags match plan
             for fill in &plan.fills {
                 if matches!(
                     fill.field.as_str(),
@@ -5043,17 +5269,25 @@ impl Database {
                 }
             }
 
+            #[cfg(any(test, feature = "test-support"))]
+            if scrape_merge_tx_fault::should_fail_after_fills() {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some("injected scrape merge fault after fills".into()),
+                ));
+            }
+
             let change_batch_id = self.insert_metadata_change_batch(
                 "scrape_fill",
-                Some(scrape_round_id),
+                Some(request.scrape_round_id),
                 None,
                 &plan.fills,
                 file_id,
             )?;
 
-            self.replace_merge_pending_for_file(file_id, scrape_round_id, &plan.conflicts)?;
+            self.replace_merge_pending_for_file(file_id, request.scrape_round_id, &plan.conflicts)?;
 
-            self.update_file_status(file_id, status)?;
+            self.update_file_status(file_id, request.status)?;
             self.mark_file_organized(file_id)?;
             let tags = self.get_file_tags(file_id)?;
             Ok(ScrapeMergePersistResult {
@@ -5070,40 +5304,12 @@ impl Database {
                 Ok(result)
             }
             Err(e) => {
-                let _ = self.conn.execute("ROLLBACK", []);
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after plan_and_persist_scrape_merge: {rb}");
+                }
                 Err(e)
             }
         }
-    }
-
-    /// Plan + persist scrape merge in one call (loads current DB state)
-    pub fn plan_and_persist_scrape_merge(
-        &self,
-        request: ScrapeMergePersistRequest<'_>,
-    ) -> SqliteResult<ScrapeMergePersistResult> {
-        let existing = self.get_metadata(request.file_id)?;
-        let existing_sprite = existing
-            .as_ref()
-            .and_then(|m| m.sprite_sheet_path.clone());
-        let existing_tags = self.get_file_tags(request.file_id)?;
-        let provenance = self.get_field_provenance_map(request.file_id)?;
-        let mut input = request.scraped;
-        if input.existing_sprite.is_none() {
-            input.existing_sprite = existing_sprite;
-        }
-        let plan = metadata_merge::plan_scrape_merge(
-            request.file_id,
-            existing.as_ref(),
-            &existing_tags,
-            &provenance,
-            &input,
-        );
-        self.persist_scrape_merge(
-            &plan,
-            request.source_remote,
-            request.scrape_round_id,
-            request.status,
-        )
     }
 
     /// 刮削成功後在同一交易寫入 metadata tags、status 與 organized_at
@@ -5140,10 +5346,94 @@ impl Database {
                 Ok(saved_tags)
             }
             Err(e) => {
-                let _ = self.conn.execute("ROLLBACK", []);
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after persist_scrape_success: {rb}");
+                }
                 Err(e)
             }
         }
+    }
+}
+
+fn metadata_merge_sets_equal(a: &[String], b: &[String]) -> bool {
+    let mut ka: Vec<String> = a
+        .iter()
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| metadata_merge::collection_compare_key(n))
+        .collect();
+    let mut kb: Vec<String> = b
+        .iter()
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| metadata_merge::collection_compare_key(n))
+        .collect();
+    ka.sort();
+    ka.dedup();
+    kb.sort();
+    kb.dedup();
+    ka == kb
+}
+
+/// Test-only fault injection mid scrape-merge transaction (after fills written)
+#[cfg(any(test, feature = "test-support"))]
+pub mod scrape_merge_tx_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static fail_after_fills: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[allow(dead_code)]
+    pub fn arm_fail_after_fills() {
+        fail_after_fills.with(|f| f.set(true));
+    }
+
+    #[allow(dead_code)]
+    pub fn clear() {
+        fail_after_fills.with(|f| f.set(false));
+    }
+
+    pub fn should_fail_after_fills() -> bool {
+        fail_after_fills.with(|f| {
+            if f.get() {
+                f.set(false);
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+/// Test-only fault injection mid v9→v10 migration (after backfill before user_version)
+#[cfg(any(test, feature = "test-support"))]
+pub mod migration_10_tx_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static fail_after_backfill: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[allow(dead_code)]
+    pub fn arm_fail_after_backfill() {
+        fail_after_backfill.with(|f| f.set(true));
+    }
+
+    #[allow(dead_code)]
+    pub fn clear() {
+        fail_after_backfill.with(|f| f.set(false));
+    }
+
+    pub fn should_fail_after_backfill() -> bool {
+        fail_after_backfill.with(|f| {
+            if f.get() {
+                f.set(false);
+                true
+            } else {
+                false
+            }
+        })
     }
 }
 
@@ -9251,7 +9541,26 @@ mod tests {
             "round-c2",
         ))
         .expect("conflict");
-        assert!(!db.list_metadata_merge_pending(Some(file_id)).unwrap().is_empty());
+        let pend_before = db.list_metadata_merge_pending(Some(file_id)).unwrap();
+        assert!(!pend_before.is_empty());
+        let prov_before: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM field_provenance WHERE file_id = ?1",
+                params![file_id],
+                |row| row.get(0),
+            )
+            .expect("prov before");
+        let change_before: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM MetadataChangeItems WHERE file_id = ?1",
+                params![file_id],
+                |row| row.get(0),
+            )
+            .expect("change before");
+        assert!(prov_before > 0, "precondition: provenance rows exist");
+        assert!(change_before > 0, "precondition: change items exist");
         db.delete_file_record(file_id).expect("delete file");
         let prov_n: i64 = db
             .conn
@@ -9280,6 +9589,486 @@ mod tests {
         assert_eq!(prov_n, 0);
         assert_eq!(pend_n, 0);
         assert_eq!(change_n, 0);
+    }
+
+    #[test]
+    fn undo_rejects_batch_when_manual_edit_after_fill_keeps_manual_and_tags() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-undo-conflict.mp4");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: None,
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed");
+        let result = db
+            .plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                ScrapeMergeInput {
+                    title: Some("Filled".into()),
+                    studio: None,
+                    release_date: None,
+                    summary: None,
+                    cover_image: None,
+                    tags: vec!["KeepTag".into(), "AlsoKeep".into()],
+                    actors: vec!["ActorKeep".into()],
+                    proposed_source: "avdc".into(),
+                    source_type: "scraped_avdc".into(),
+                    existing_sprite: None,
+                },
+                None,
+                "round-undo-conflict",
+            ))
+            .expect("fill");
+        let batch_id = result.change_batch_id.expect("batch");
+
+        // Manual edit after fill — title + leave tags as filled
+        db.update_metadata_manual(&Metadata {
+            file_id,
+            title: Some("ManualTitle".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: Some("scraped_avdc".into()),
+        })
+        .expect("manual");
+
+        let err = db
+            .undo_metadata_change_batch(batch_id)
+            .expect_err("must reject whole batch");
+        assert!(
+            err.to_string().contains("refuse undo") || err.to_string().contains("changed after"),
+            "unexpected err: {err}"
+        );
+
+        let meta = db.get_metadata(file_id).expect("m").expect("p");
+        assert_eq!(meta.title.as_deref(), Some("ManualTitle"));
+        let tags = db.get_file_tags(file_id).expect("tags");
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "KeepTag" && t.category.as_deref() == Some("Tag")),
+            "collection fields must not be wiped on rejected undo"
+        );
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "AlsoKeep" && t.category.as_deref() == Some("Tag"))
+        );
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "ActorKeep" && t.category.as_deref() == Some("Actor"))
+        );
+        let batch = db
+            .get_metadata_change_batch(batch_id)
+            .expect("b")
+            .expect("present");
+        assert_eq!(batch.status, "applied", "rejected undo must not mark undone");
+    }
+
+    #[test]
+    fn deleting_file_prunes_empty_batches_and_exists_skips_them() {
+        let db = open_memory_db();
+        let file_a = insert_test_file(&db, "/tmp/merge-empty-a.mp4");
+        let file_b = insert_test_file(&db, "/tmp/merge-empty-b.mp4");
+        let batch_a = db
+            .plan_and_persist_scrape_merge(merge_request(
+                file_a,
+                ScrapeMergeInput {
+                    title: Some("A".into()),
+                    studio: None,
+                    release_date: None,
+                    summary: None,
+                    cover_image: None,
+                    tags: vec![],
+                    actors: vec![],
+                    proposed_source: "avdc".into(),
+                    source_type: "scraped_avdc".into(),
+                    existing_sprite: None,
+                },
+                None,
+                "round-a",
+            ))
+            .expect("fill a")
+            .change_batch_id
+            .expect("batch a");
+        let batch_b = db
+            .plan_and_persist_scrape_merge(merge_request(
+                file_b,
+                ScrapeMergeInput {
+                    title: Some("B".into()),
+                    studio: None,
+                    release_date: None,
+                    summary: None,
+                    cover_image: None,
+                    tags: vec![],
+                    actors: vec![],
+                    proposed_source: "avdc".into(),
+                    source_type: "scraped_avdc".into(),
+                    existing_sprite: None,
+                },
+                None,
+                "round-b",
+            ))
+            .expect("fill b")
+            .change_batch_id
+            .expect("batch b");
+
+        db.delete_file_record(file_b).expect("delete b");
+        // Empty leftover batch for B must not be the latest undoable
+        let latest = db
+            .latest_undoable_metadata_change_batch()
+            .expect("latest")
+            .expect("must still see A");
+        assert_eq!(latest.id, batch_a);
+        assert_ne!(latest.id, batch_b);
+
+        let empty_left: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM MetadataChangeBatches b
+                 WHERE b.id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM MetadataChangeItems i WHERE i.batch_id = b.id
+                   )",
+                params![batch_b],
+                |row| row.get(0),
+            )
+            .expect("empty count");
+        assert_eq!(empty_left, 0, "delete_file must prune empty batches");
+
+        // Orphan applied batch with no items must also be skipped by EXISTS
+        db.conn
+            .execute(
+                "INSERT INTO MetadataChangeBatches (status, kind) VALUES ('applied', 'orphan')",
+                [],
+            )
+            .expect("orphan batch");
+        let latest2 = db
+            .latest_undoable_metadata_change_batch()
+            .expect("latest2")
+            .expect("still A");
+        assert_eq!(latest2.id, batch_a);
+    }
+
+    #[test]
+    fn undo_invalid_collection_json_returns_err_and_rolls_back() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-bad-json.mp4");
+        let result = db
+            .plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                ScrapeMergeInput {
+                    title: Some("T".into()),
+                    studio: None,
+                    release_date: None,
+                    summary: None,
+                    cover_image: None,
+                    tags: vec!["TagSafe".into()],
+                    actors: vec![],
+                    proposed_source: "avdc".into(),
+                    source_type: "scraped_avdc".into(),
+                    existing_sprite: None,
+                },
+                None,
+                "round-bad-json",
+            ))
+            .expect("fill");
+        let batch_id = result.change_batch_id.expect("batch");
+        db.conn
+            .execute(
+                "UPDATE MetadataChangeItems SET new_value = 'not-json'
+                 WHERE batch_id = ?1 AND field = 'tags'",
+                params![batch_id],
+            )
+            .expect("corrupt");
+
+        let err = db
+            .undo_metadata_change_batch(batch_id)
+            .expect_err("bad json must Err");
+        assert!(
+            err.to_string().contains("invalid collection JSON")
+                || err.to_string().contains("collection"),
+            "unexpected: {err}"
+        );
+        let tags = db.get_file_tags(file_id).expect("tags");
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "TagSafe" && t.category.as_deref() == Some("Tag")),
+            "failed undo must ROLLBACK and keep tags"
+        );
+        let batch = db
+            .get_metadata_change_batch(batch_id)
+            .expect("b")
+            .expect("present");
+        assert_eq!(batch.status, "applied");
+    }
+
+    #[test]
+    fn update_metadata_manual_locks_and_clears_pending_atomically() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-manual-txn.mp4");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("Old".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed");
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: Some("Suggested".into()),
+                studio: Some("Studio".into()),
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "avdc".into(),
+                source_type: "scraped_avdc".into(),
+                existing_sprite: None,
+            },
+            None,
+            "round-manual",
+        ))
+        .expect("conflict pending");
+        assert!(db
+            .list_metadata_merge_pending(Some(file_id))
+            .unwrap()
+            .iter()
+            .any(|p| p.field == "title"));
+
+        db.update_metadata_manual(&Metadata {
+            file_id,
+            title: Some("Edited".into()),
+            studio: Some("Studio".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: Some("scraped_avdc".into()),
+        })
+        .expect("manual txn");
+
+        let meta = db.get_metadata(file_id).expect("m").expect("p");
+        assert_eq!(meta.title.as_deref(), Some("Edited"));
+        let prov = db
+            .get_field_provenance(file_id, "title")
+            .expect("p")
+            .expect("row");
+        assert_eq!(prov.origin, "manual");
+        assert!(prov.locked);
+        assert!(
+            !db.list_metadata_merge_pending(Some(file_id))
+                .unwrap()
+                .iter()
+                .any(|p| p.field == "title"),
+            "stale pending for edited field must clear in same txn"
+        );
+    }
+
+    #[test]
+    fn scrape_merge_mid_tx_fault_rolls_back_all_tables() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-fault.mp4");
+        let status_before = db.get_file_by_id(file_id).expect("f").status;
+        scrape_merge_tx_fault::arm_fail_after_fills();
+        let err = db
+            .plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                ScrapeMergeInput {
+                    title: Some("ShouldRollback".into()),
+                    studio: Some("S".into()),
+                    release_date: None,
+                    summary: None,
+                    cover_image: None,
+                    tags: vec!["T".into()],
+                    actors: vec!["A".into()],
+                    proposed_source: "avdc".into(),
+                    source_type: "scraped_avdc".into(),
+                    existing_sprite: None,
+                },
+                Some(("avdc", "remote-rollback")),
+                "round-fault",
+            ))
+            .expect_err("fault");
+        scrape_merge_tx_fault::clear();
+        assert!(err.to_string().contains("injected scrape merge fault"));
+
+        let meta = db.get_metadata(file_id).expect("m");
+        assert!(
+            meta.as_ref()
+                .and_then(|m| m.title.as_ref())
+                .map(|t| t.trim().is_empty())
+                .unwrap_or(true),
+            "metadata title must roll back"
+        );
+        assert!(db.get_file_tags(file_id).expect("tags").is_empty());
+        assert!(db.get_scrape_source_ids(file_id).expect("ids").is_empty());
+        assert!(db.list_metadata_merge_pending(Some(file_id)).unwrap().is_empty());
+        let prov_n: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM field_provenance WHERE file_id = ?1",
+                params![file_id],
+                |row| row.get(0),
+            )
+            .expect("p");
+        assert_eq!(prov_n, 0);
+        let batch_n: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM MetadataChangeBatches",
+                [],
+                |row| row.get(0),
+            )
+            .expect("b");
+        assert_eq!(batch_n, 0);
+        assert_eq!(db.get_file_by_id(file_id).expect("f").status, status_before);
+    }
+
+    #[test]
+    fn b2_fill_empty_undo_restores_locked_and_original_origin() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-b2-undo.mp4");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: None,
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed");
+        db.lock_metadata_field_manual(file_id, "studio")
+            .expect("lock empty studio");
+        let before = db
+            .get_field_provenance(file_id, "studio")
+            .expect("p")
+            .expect("row");
+        assert_eq!(before.origin, "manual");
+        assert!(before.locked);
+
+        let result = db
+            .plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                ScrapeMergeInput {
+                    title: None,
+                    studio: Some("FilledStudio".into()),
+                    release_date: None,
+                    summary: None,
+                    cover_image: None,
+                    tags: vec![],
+                    actors: vec![],
+                    proposed_source: "stashdb".into(),
+                    source_type: "scraped_stashdb".into(),
+                    existing_sprite: None,
+                },
+                None,
+                "round-b2-undo",
+            ))
+            .expect("fill");
+        let batch_id = result.change_batch_id.expect("batch");
+        let after_fill = db
+            .get_field_provenance(file_id, "studio")
+            .expect("p")
+            .expect("row");
+        assert_eq!(after_fill.origin, "stashdb");
+        assert!(after_fill.locked, "B2 keeps locked after fill");
+
+        db.undo_metadata_change_batch(batch_id).expect("undo");
+        let after_undo = db
+            .get_field_provenance(file_id, "studio")
+            .expect("p")
+            .expect("row");
+        assert_eq!(after_undo.origin, "manual");
+        assert!(after_undo.locked, "undo must restore locked=1");
+        let meta = db.get_metadata(file_id).expect("m").expect("p");
+        assert!(
+            meta.studio
+                .as_ref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        );
+    }
+
+    #[test]
+    fn migration_10_rolls_back_on_mid_failure() {
+        let path = temp_db_path("v9-mig10-rollback");
+        write_v9_full_with_source_ids(&path);
+        assert_eq!(raw_user_version(&path), 9);
+
+        migration_10_tx_fault::arm_fail_after_backfill();
+        let err = match Database::new(path.to_str().expect("utf8")) {
+            Ok(_) => {
+                migration_10_tx_fault::clear();
+                panic!("faulted open must fail");
+            }
+            Err(e) => e,
+        };
+        migration_10_tx_fault::clear();
+        assert!(
+            err.to_string().contains("injected migration_10 fault"),
+            "unexpected: {err}"
+        );
+        assert_eq!(raw_user_version(&path), 9, "user_version must stay 9");
+        {
+            let conn = Connection::open(&path).expect("raw");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'table' AND name = 'field_provenance'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(n, 0, "DDL must roll back with migration fault");
+            let title: String = conn
+                .query_row(
+                    "SELECT title FROM Metadata WHERE file_id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("title");
+            assert_eq!(title, "Legacy Title");
+        }
+
+        // Clean retry succeeds
+        let db = Database::new(path.to_str().expect("utf8")).expect("retry");
+        assert_eq!(db.get_user_version().expect("uv"), 10);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn backfill_actors_for_file_without_metadata_produces_no_provenance() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-no-meta.mp4");
+        // No Metadata row and no FileTags — backfill must not invent provenance
+        let meta = db.get_metadata(file_id).expect("m");
+        assert!(meta.is_none());
+        db.backfill_field_provenance_unknown()
+            .expect("backfill");
+        let n: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM field_provenance WHERE file_id = ?1",
+                params![file_id],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(n, 0, "no Metadata/tags ⇒ no provenance rows");
     }
 
     #[test]

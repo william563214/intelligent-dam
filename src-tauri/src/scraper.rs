@@ -1,3 +1,4 @@
+use crate::metadata_merge::{origin_from_scrape_source, ScrapeMergeInput};
 use crate::settings::{redact_secrets, settings_secrets, AppSettings};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,23 @@ pub struct ScrapedMetadata {
     /// Source key: avdc | stashdb | theporndb
     #[serde(default)]
     pub source_key: Option<String>,
+}
+
+/// Shared scrape → merge input builder used by pipeline and commands
+pub fn to_scrape_merge_input(scraped: &ScrapedMetadata, source_type: String) -> ScrapeMergeInput {
+    let proposed_source = origin_from_scrape_source(scraped.source_key.as_deref(), &source_type);
+    ScrapeMergeInput {
+        title: scraped.title.clone(),
+        studio: scraped.studio.clone(),
+        release_date: scraped.release_date.clone(),
+        summary: scraped.summary.clone(),
+        cover_image: scraped.cover_image.clone(),
+        tags: scraped.tags.clone(),
+        actors: scraped.actors.clone(),
+        proposed_source,
+        source_type,
+        existing_sprite: None,
+    }
 }
 
 /// Soft scrape failure that should degrade to the next source (429 / 5xx / transport).

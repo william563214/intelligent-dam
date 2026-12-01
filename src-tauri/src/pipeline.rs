@@ -11,7 +11,7 @@ use crate::path_suppression::PathSuppression;
 use crate::path_template::{
     self, destination_collides, move_file, render_output_path, rollback_move, TemplateContext,
 };
-use crate::scraper::scrape_metadata;
+use crate::scraper::{scrape_metadata, to_scrape_merge_input};
 use crate::settings::{AppSettings, SettingsStore};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -713,10 +713,6 @@ fn step_scrape(
             let guard = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-            let proposed_source = crate::metadata_merge::origin_from_scrape_source(
-                scraped_meta.source_key.as_deref(),
-                &source_type,
-            );
             let source_remote = scraped_meta
                 .source_key
                 .as_deref()
@@ -731,18 +727,7 @@ fn step_scrape(
             );
             guard.plan_and_persist_scrape_merge(crate::database::ScrapeMergePersistRequest {
                 file_id,
-                scraped: crate::metadata_merge::ScrapeMergeInput {
-                    title: scraped_meta.title.clone(),
-                    studio: scraped_meta.studio.clone(),
-                    release_date: scraped_meta.release_date.clone(),
-                    summary: scraped_meta.summary.clone(),
-                    cover_image: scraped_meta.cover_image.clone(),
-                    tags: scraped_meta.tags.clone(),
-                    actors: scraped_meta.actors.clone(),
-                    proposed_source,
-                    source_type,
-                    existing_sprite: None,
-                },
+                scraped: to_scrape_merge_input(&scraped_meta, source_type),
                 source_remote,
                 scrape_round_id: &scrape_round_id,
                 status: file_status::ready,

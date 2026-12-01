@@ -127,8 +127,11 @@ pub fn collection_compare_key(name: &str) -> String {
 fn normalize_date_for_compare(raw: &str) -> String {
     let t = raw.trim();
     // Accept YYYY-MM-DD or YYYY/MM/DD → YYYY-MM-DD
+    // Use str::get so full-width / multi-byte input never panics on a char boundary
     if t.len() >= 10 {
-        let y = &t[0..4];
+        let Some(y) = t.get(0..4) else {
+            return t.to_string();
+        };
         let sep1 = t.as_bytes().get(4).copied();
         let m = t.get(5..7);
         let sep2 = t.as_bytes().get(7).copied();
@@ -206,10 +209,6 @@ fn provenance_for<'a>(
     map.get(field)
 }
 
-fn locked_nonempty(prov: Option<&FieldProvenance>, value_nonempty: bool) -> bool {
-    prov.map(|p| p.locked).unwrap_or(false) && value_nonempty
-}
-
 fn serialize_scalar(value: &Option<String>) -> Option<String> {
     value.clone()
 }
@@ -240,11 +239,8 @@ fn plan_scalar_field(
         if scalars_equal(field, current_val, &proposed_val) {
             return Some(current_val.clone());
         }
-        // Non-empty vs different proposed
-        if locked {
-            // B2: locked nonempty must never be overwritten
-            return Some(current_val.clone());
-        }
+        // Non-empty vs different proposed: never auto-overwrite
+        // Locked (B2) or unlocked both persist a keep-default conflict for review
         conflicts.push(MergeConflict {
             field: field.to_string(),
             current_value: Some(current_val.clone()),
@@ -298,18 +294,7 @@ fn plan_collection_field(
         if collection_sets_equal(&current_names, &proposed) {
             return;
         }
-        if locked_nonempty(args.provenance, true) {
-            // B2 locked nonempty: no overwrite; optional pending for view only (keep)
-            conflicts.push(MergeConflict {
-                field: args.field.to_string(),
-                current_value: Some(serialize_collection(&current_names)),
-                proposed_value: Some(serialize_collection(&proposed)),
-                current_origin: args.provenance.map(|p| p.origin.clone()),
-                proposed_source: args.proposed_source.to_string(),
-                default_action: default_action_keep.to_string(),
-            });
-            return;
-        }
+        // Locked or unlocked nonempty: never auto-overwrite; same keep-default pending
         conflicts.push(MergeConflict {
             field: args.field.to_string(),
             current_value: Some(serialize_collection(&current_names)),
@@ -627,5 +612,53 @@ mod tests {
             origin_from_scrape_source(None, "scraped_avdc"),
             "avdc"
         );
+    }
+
+    #[test]
+    fn normalize_date_fullwidth_digits_does_not_panic() {
+        // Full-width year digits are multi-byte; byte slicing used to panic
+        let fullwidth = "２０２４-01-01";
+        let got = normalize_date_for_compare(fullwidth);
+        assert_eq!(got, fullwidth.trim());
+        // Valid ASCII still normalizes
+        assert_eq!(normalize_date_for_compare("2024/01/02"), "2024-01-02");
+        // Mixed multi-byte prefix must not panic
+        let emoji_prefix = "😀2024-01-01";
+        let _ = normalize_date_for_compare(emoji_prefix);
+    }
+
+    #[test]
+    fn locked_and_unlocked_nonempty_both_emit_keep_conflict() {
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            field_title.to_string(),
+            prov(field_title, origin_manual, true),
+        );
+        let existing = Metadata {
+            file_id: 1,
+            title: Some("Keep".into()),
+            studio: Some("Studio".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        };
+        let input = ScrapeMergeInput {
+            title: Some("Other".into()),
+            studio: Some("OtherStudio".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            tags: vec![],
+            actors: vec![],
+            proposed_source: "avdc".into(),
+            source_type: "scraped_avdc".into(),
+            existing_sprite: None,
+        };
+        let plan = plan_scrape_merge(1, Some(&existing), &[], &map, &input);
+        assert!(plan.conflicts.iter().any(|c| c.field == field_title));
+        assert!(plan.conflicts.iter().any(|c| c.field == field_studio));
+        assert!(plan.fills.is_empty());
     }
 }

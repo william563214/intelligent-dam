@@ -298,6 +298,8 @@ pub fn run() {
             commands::get_last_undoable_organize_batch_command,
             commands::unlock_metadata_field_command,
             commands::undo_last_metadata_change_batch_command,
+            commands::undo_metadata_change_batch_command,
+            commands::undo_metadata_change_batch_for_file_command,
             commands::list_metadata_merge_pending_command,
             commands::get_field_provenance_command,
         ])
