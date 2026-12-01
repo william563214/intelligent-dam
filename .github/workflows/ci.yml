@@ -98,9 +98,10 @@ jobs:
         run: cargo clippy --locked -- -D warnings
 
   # #63: compile/test macOS-only NFC path normalize without changing ubuntu/windows jobs
+  # Prefer macos-14 over macos-latest when the latest pool queues past ~15m and cancels
   test-macos:
     name: test (macos-latest)
-    runs-on: macos-latest
+    runs-on: macos-14
     timeout-minutes: 45
     steps:
       - name: Checkout
