@@ -4,7 +4,7 @@ use crate::ffmpeg;
 use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
-use crate::scanner;
+use crate::scanner::{self, ScanPhashProgressEvent};
 use crate::scraper::{scrape_metadata, to_database_metadata};
 use crate::settings::{AppSettings, SettingsStore};
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
@@ -13,7 +13,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ScanResult {
@@ -129,11 +129,14 @@ fn log_command_error(
 }
 
 /// Scan one directory and ingest into the shared DB (phash best-effort).
+///
+/// Pass `Some(app)` to emit `scan-phash-progress` events during batched writes.
 pub async fn scan_directory(
     path: String,
     db: &Arc<Mutex<Database>>,
     queue: &TaskQueue,
     settings: &AppSettings,
+    app: Option<&AppHandle>,
 ) -> Result<ScanResult, String> {
     // Directory walk off the async runtime; no DB lock held.
     let scanned = tokio::task::spawn_blocking(move || scanner::scan_directory(path))
@@ -141,15 +144,18 @@ pub async fn scan_directory(
         .map_err(|e| format!("Scan task join failed: {}", e))?
         .map_err(|e| format!("Scan failed: {}", e))?;
 
-    finish_scan_import(db, queue, scanned, settings).await
+    finish_scan_import(db, queue, scanned, settings, app).await
 }
 
 /// Scan multiple directories and ingest. Empty `paths` is an error.
+///
+/// Pass `Some(app)` to emit `scan-phash-progress` events during batched writes.
 pub async fn scan_multiple_directories(
     paths: Vec<String>,
     db: &Arc<Mutex<Database>>,
     queue: &TaskQueue,
     settings: &AppSettings,
+    app: Option<&AppHandle>,
 ) -> Result<ScanResult, String> {
     if paths.is_empty() {
         return Err("No directories provided".to_string());
@@ -159,7 +165,13 @@ pub async fn scan_multiple_directories(
         .await
         .map_err(|e| format!("Scan task join failed: {}", e))?;
 
-    finish_scan_import(db, queue, scanned, settings).await
+    finish_scan_import(db, queue, scanned, settings, app).await
+}
+
+fn emit_scan_phash_progress(app: Option<&AppHandle>, payload: ScanPhashProgressEvent) {
+    if let Some(app) = app {
+        let _ = app.emit(scanner::scan_phash_progress_event, payload);
+    }
 }
 
 async fn finish_scan_import(
@@ -167,11 +179,22 @@ async fn finish_scan_import(
     queue: &TaskQueue,
     scanned: Vec<scanner::ScannedFile>,
     settings: &AppSettings,
+    app: Option<&AppHandle>,
 ) -> Result<ScanResult, String> {
     let suppressions = queue.path_suppressions().ok();
     let supp_ref = suppressions.as_deref();
 
     let max_distance = settings.effective_near_phash_max_distance();
+
+    // Heal rows left processing after a crash that already stored phash.
+    {
+        let db = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        if let Err(e) = scanner::recover_interrupted_phash_processing(&db) {
+            eprintln!("warn: recover interrupted phash processing: {e:#}");
+        }
+    }
 
     // Short lock: insert rows (null phash ok; COALESCE keeps existing).
     let (imported, jobs) = {
@@ -182,18 +205,71 @@ async fn finish_scan_import(
             .map_err(|e| format!("Import failed: {}", e))?
     };
 
-    // ffmpeg phash outside the mutex (~25 frames per file).
-    if !jobs.is_empty() {
-        let results = tokio::task::spawn_blocking(move || scanner::compute_phash_jobs(jobs))
-            .await
-            .map_err(|e| format!("Phash task join failed: {}", e))?;
+    let total = jobs.len();
+    emit_scan_phash_progress(
+        app,
+        ScanPhashProgressEvent {
+            completed: 0,
+            total,
+            current_path: jobs
+                .first()
+                .and_then(|j| j.path.to_str().map(|s| s.to_string())),
+            file_id: jobs.first().map(|j| j.file_id),
+            phase: "started".into(),
+        },
+    );
 
-        let db = db
-            .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        scanner::write_phashes(&db, &results, supp_ref, max_distance)
+    // ffmpeg phash outside the async runtime; each batch writes before the next
+    // compute so near-dup sees prior hashes and crashes keep partial progress.
+    if !jobs.is_empty() {
+        let batch_size = scanner::phash_batch_size_from_env();
+        let db_for_phash = Arc::clone(db);
+        let suppressions_for_phash = suppressions.clone();
+        let app_for_phash = app.cloned();
+        tokio::task::spawn_blocking(move || {
+            scanner::process_phash_jobs_in_batches(
+                &db_for_phash,
+                &jobs,
+                suppressions_for_phash.as_deref(),
+                max_distance,
+                batch_size,
+                |progress| {
+                    // Map helper phases onto the UI event phase name.
+                    let phase = match progress.phase {
+                        "before_batch" | "after_batch" => "batch",
+                        other => other,
+                    };
+                    emit_scan_phash_progress(
+                        app_for_phash.as_ref(),
+                        ScanPhashProgressEvent {
+                            completed: progress.completed,
+                            total: progress.total,
+                            current_path: progress
+                                .current_path
+                                .and_then(|p| p.to_str().map(|s| s.to_string())),
+                            file_id: progress.file_id,
+                            phase: phase.into(),
+                        },
+                    );
+                },
+            )
             .map_err(|e| format!("Failed to write phash: {}", e))?;
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| format!("Phash task join failed: {}", e))??;
     }
+
+    emit_scan_phash_progress(
+        app,
+        ScanPhashProgressEvent {
+            completed: total,
+            total,
+            current_path: None,
+            file_id: None,
+            phase: "finished".into(),
+        },
+    );
 
     // Drop ids removed by phash near-dedup; unique by path upsert
     let file_ids: Vec<i64> = {
@@ -1018,9 +1094,10 @@ pub async fn scan_directory_command(
     db: State<'_, Arc<Mutex<Database>>>,
     queue: State<'_, Arc<TaskQueue>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
+    app: AppHandle,
 ) -> Result<ScanResult, String> {
     let settings = get_settings(&settings_store)?;
-    scan_directory(path, &db, &queue, &settings).await
+    scan_directory(path, &db, &queue, &settings, Some(&app)).await
 }
 
 #[tauri::command]
@@ -1029,9 +1106,10 @@ pub async fn scan_multiple_directories_command(
     db: State<'_, Arc<Mutex<Database>>>,
     queue: State<'_, Arc<TaskQueue>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
+    app: AppHandle,
 ) -> Result<ScanResult, String> {
     let settings = get_settings(&settings_store)?;
-    scan_multiple_directories(paths, &db, &queue, &settings).await
+    scan_multiple_directories(paths, &db, &queue, &settings, Some(&app)).await
 }
 
 #[tauri::command]

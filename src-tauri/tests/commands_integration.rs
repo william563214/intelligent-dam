@@ -92,7 +92,7 @@ async fn scan_ingest_lists_files_and_rejects_empty_multi_scan() {
     fs::write(&ignored, b"skip me").expect("write txt");
 
     let settings = AppSettings::default();
-    let err = scan_multiple_directories(Vec::new(), &fx.db, &fx.queue, &settings)
+    let err = scan_multiple_directories(Vec::new(), &fx.db, &fx.queue, &settings, None)
         .await
         .expect_err("empty paths");
     assert!(err.contains("No directories provided"), "{err}");
@@ -102,6 +102,7 @@ async fn scan_ingest_lists_files_and_rejects_empty_multi_scan() {
         &fx.db,
         &fx.queue,
         &settings,
+        None,
     )
     .await
     .expect("scan");

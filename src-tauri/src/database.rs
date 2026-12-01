@@ -4097,6 +4097,27 @@ impl Database {
         Ok(())
     }
 
+    /// Clear `processing` when phash is already stored (interrupted scan write-back).
+    /// Does **not** run path reconcile — offline disks must not become `missing` here.
+    pub fn recover_processing_rows_with_phash(&self) -> SqliteResult<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM Files
+             WHERE status = ?1
+               AND phash IS NOT NULL AND TRIM(phash) != ''
+             ORDER BY id ASC",
+        )?;
+        let ids = stmt
+            .query_map(params![file_status::processing], |row| row.get::<_, i64>(0))?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        let mut cleared = 0usize;
+        let next = file_status::after_transient_work(file_status::processing);
+        for id in ids {
+            self.update_file_status(id, next)?;
+            cleared += 1;
+        }
+        Ok(cleared)
+    }
+
     /// 依磁碟路徑存在與否調整 missing / ready
     /// 不覆寫 processing 或 scrape_failed 除非路徑已消失
     pub fn reconcile_missing_files(&self) -> SqliteResult<usize> {

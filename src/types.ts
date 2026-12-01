@@ -136,6 +136,16 @@ export interface TaskQueueProgressEvent {
   retryable: boolean;
 }
 
+/** Progress while scan import computes phashes in batches */
+export interface ScanPhashProgressEvent {
+  completed: number;
+  total: number;
+  currentPath: string | null;
+  fileId: number | null;
+  /** started | batch | finished */
+  phase: string;
+}
+
 export interface TaskQueueJobView {
   jobId: number;
   fileId: number;

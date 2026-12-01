@@ -82,7 +82,7 @@ Watcher 寫入完成偵測（`file_stability`）可透過下列變數覆寫；�
 | `IDAM_STABILITY_MISSING_GRACE_MS` | 5000 | 1 | 路徑暫時消失的寬限（毫秒） |
 | `IDAM_STABILITY_HELD_DEGRADE_MS` | 30000 | — | size+mtime 已穩定但 writer probe 仍 Held 時，超過此時間則 warn 後降級為穩定；`0` 關閉降級 |
 
-其他既有覆寫（節錄）：`IDAM_NEAR_PHASH_MAX_DISTANCE`、`IDAM_QUEUE_CONCURRENCY`、`IDAM_PIPELINE_*`。
+其他既有覆寫（節錄）：`IDAM_NEAR_PHASH_MAX_DISTANCE`、`IDAM_QUEUE_CONCURRENCY`、`IDAM_PIPELINE_*`、`IDAM_PHASH_BATCH_SIZE`（掃描匯入時每批寫入幾支 phash，預設 `1`、下限 `1`）。
 
 ## 開發模式
 
