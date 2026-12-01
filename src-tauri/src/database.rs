@@ -1029,6 +1029,7 @@ impl Database {
     }
 
     /// #108 ScrapeSourceIds — one remote id per (file, source)
+    /// Schema bump is v8 to v9 only (#77 provenance stays on v10)
     fn migration_9_scrape_source_ids(&self) -> SqliteResult<()> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<()> {
