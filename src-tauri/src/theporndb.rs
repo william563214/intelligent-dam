@@ -402,24 +402,56 @@ fn outcome_from_scenes(
         }
     }
     match candidates.len() {
-        0 => Err(SourceFailure::new(
-            source_key,
+        0 => Err(soft_miss_failure(
+            SoftMissKind::EmptyResult,
             format!("ThePornDB {kind} search returned no usable scenes"),
-            false,
         )),
         1 => Ok(ThePornDbOutcome::Auto(candidate_to_scraped(&candidates[0]))),
         _ => Ok(ThePornDbOutcome::Candidates(candidates)),
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoftMissKind {
+    NotFound,
+    EmptyResult,
+    SkippedEmpty,
+}
+
+fn soft_miss_failure(kind: SoftMissKind, message: impl Into<String>) -> SourceFailure {
+    let mut err = SourceFailure::new(source_key, message, false);
+    if matches!(kind, SoftMissKind::NotFound) {
+        err.http_status = Some(404);
+    }
+    err
+}
+
 fn is_soft_miss(err: &SourceFailure) -> bool {
     if err.retryable_degrade {
         return false;
     }
-    matches!(err.http_status, Some(404) | None)
-        || err.message.contains("miss")
-        || err.message.contains("no usable")
-        || err.message.contains("404")
+    match err.http_status {
+        Some(404) => true,
+        Some(_) => false,
+        None => {
+            let m = err.message.as_str();
+            m.ends_with("search returned no usable scenes")
+                || m == "ThePornDB id lookup missing data"
+                || m == "ThePornDB id lookup missing scene id"
+                || m == "ThePornDB parse skipped: empty query"
+                || m == "ThePornDB hash skipped: empty phash"
+        }
+    }
+}
+
+fn is_hard_degrade(err: &SourceFailure) -> bool {
+    matches!(err.http_status, Some(401) | Some(403) | Some(429))
+        || (err.retryable_degrade
+            && err
+                .http_status
+                .map(|s| (500..600).contains(&s))
+                .unwrap_or(false))
+        || (err.retryable_degrade && err.http_status.is_none())
 }
 
 async fn pace_same_source(settings: &AppSettings, prior_requests: &mut u32) {
@@ -443,16 +475,22 @@ async fn fetch_by_remote_id(
     let url = format!("{}/{}/{}", base_url(settings), kind, urlencoding_path(&id));
     let (status, text) = get_json(settings, probe, url).await?;
     if status == 404 {
-        return Err(SourceFailure::new(
-            source_key,
+        return Err(soft_miss_failure(
+            SoftMissKind::NotFound,
             "ThePornDB id lookup returned 404",
-            false,
         ));
     }
-    let scene = parse_data_object(&text)?
-        .ok_or_else(|| SourceFailure::new(source_key, "ThePornDB id lookup missing data", false))?;
+    let scene = parse_data_object(&text)?.ok_or_else(|| {
+        soft_miss_failure(
+            SoftMissKind::EmptyResult,
+            "ThePornDB id lookup missing data",
+        )
+    })?;
     let scraped = scene_value_to_scraped(&scene, &kind).ok_or_else(|| {
-        SourceFailure::new(source_key, "ThePornDB id lookup missing scene id", false)
+        soft_miss_failure(
+            SoftMissKind::EmptyResult,
+            "ThePornDB id lookup missing scene id",
+        )
     })?;
     Ok(ThePornDbOutcome::Auto(scraped))
 }
@@ -466,10 +504,9 @@ async fn fetch_by_hash(
 ) -> Result<ThePornDbOutcome, SourceFailure> {
     let hash = phash.trim();
     if hash.is_empty() {
-        return Err(SourceFailure::new(
-            source_key,
+        return Err(soft_miss_failure(
+            SoftMissKind::SkippedEmpty,
             "ThePornDB hash skipped: empty phash",
-            false,
         ));
     }
     pace_same_source(settings, prior_requests).await;
@@ -481,10 +518,9 @@ async fn fetch_by_hash(
     );
     let (status, text) = get_json(settings, probe, url).await?;
     if status == 404 {
-        return Err(SourceFailure::new(
-            source_key,
-            format!("ThePornDB {kind} hash miss"),
-            false,
+        return Err(soft_miss_failure(
+            SoftMissKind::NotFound,
+            format!("ThePornDB {kind} hash not found"),
         ));
     }
     let scenes = parse_data_array(&text)?;
@@ -500,10 +536,9 @@ async fn fetch_by_parse(
 ) -> Result<ThePornDbOutcome, SourceFailure> {
     let q = parse.trim();
     if q.is_empty() {
-        return Err(SourceFailure::new(
-            source_key,
+        return Err(soft_miss_failure(
+            SoftMissKind::SkippedEmpty,
             "ThePornDB parse skipped: empty query",
-            false,
         ));
     }
     pace_same_source(settings, prior_requests).await;
@@ -516,10 +551,9 @@ async fn fetch_by_parse(
     );
     let (status, text) = get_json(settings, probe, url).await?;
     if status == 404 {
-        return Err(SourceFailure::new(
-            source_key,
-            format!("ThePornDB {kind} parse miss"),
-            false,
+        return Err(soft_miss_failure(
+            SoftMissKind::NotFound,
+            format!("ThePornDB {kind} parse not found"),
         ));
     }
     let scenes = parse_data_array(&text)?;
@@ -602,24 +636,30 @@ pub async fn scrape_with_theporndb(
     if let Some(hash) = phash.map(str::trim).filter(|s| !s.is_empty()) {
         match fetch_by_hash(settings, probe, primary_kind, hash, &mut prior_requests).await {
             Ok(outcome) => return Ok(outcome),
-            Err(e)
-                if e.http_status == Some(429)
-                    || e.http_status == Some(401)
-                    || e.http_status == Some(403) =>
-            {
-                return Err(e);
-            }
-            Err(e)
-                if e.retryable_degrade
-                    && e.http_status
-                        .map(|s| (500..600).contains(&s))
-                        .unwrap_or(false) =>
-            {
-                return Err(e);
+            Err(e) if is_hard_degrade(&e) => return Err(e),
+            Err(e) if is_soft_miss(&e) => {
+                eprintln!(
+                    "ThePornDB {} hash soft-miss: {}",
+                    primary_kind,
+                    redact_msg(settings, &e.message)
+                );
+                // Misclassified JAV (or scenes) should retry the other kind once
+                let alt = other_kind(primary_kind);
+                match fetch_by_hash(settings, probe, alt, hash, &mut prior_requests).await {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(e2) if is_hard_degrade(&e2) => return Err(e2),
+                    Err(e2) => {
+                        eprintln!(
+                            "ThePornDB {} hash soft-miss/fail: {}",
+                            alt,
+                            redact_msg(settings, &e2.message)
+                        );
+                    }
+                }
             }
             Err(e) => {
                 eprintln!(
-                    "ThePornDB {} hash miss/fail: {}",
+                    "ThePornDB {} hash fail: {}",
                     primary_kind,
                     redact_msg(settings, &e.message)
                 );
@@ -627,6 +667,7 @@ pub async fn scrape_with_theporndb(
         }
     }
 
+    // Primary kind may use extracted JAV code; alternate kind uses the original stem
     let parse_query = extract_jav_code(&stem).unwrap_or_else(|| stem.clone());
     match fetch_by_parse(
         settings,
@@ -638,13 +679,13 @@ pub async fn scrape_with_theporndb(
     .await
     {
         Ok(outcome) => Ok(outcome),
-        Err(e) if e.http_status == Some(429) || e.retryable_degrade => Err(e),
+        Err(e) if is_hard_degrade(&e) => Err(e),
         Err(e) if is_soft_miss(&e) => {
-            // Filenames like "Part 12" may look like JAV; retry the other kind once.
+            // Filenames like "Part 12" may look like JAV; retry the other kind with stem
             let alt = other_kind(primary_kind);
-            match fetch_by_parse(settings, probe, alt, &parse_query, &mut prior_requests).await {
+            match fetch_by_parse(settings, probe, alt, &stem, &mut prior_requests).await {
                 Ok(outcome) => Ok(outcome),
-                Err(e2) if e2.http_status == Some(429) || e2.retryable_degrade => Err(e2),
+                Err(e2) if is_hard_degrade(&e2) => Err(e2),
                 Err(e2) => Err(SourceFailure::new(
                     source_key,
                     redact_msg(settings, &e2.message),
@@ -970,8 +1011,73 @@ mod tests {
             _ => panic!("expected auto via scenes fallback"),
         }
         let captured = urls.lock().unwrap();
-        assert!(captured.iter().any(|u| u.contains("/jav?")));
-        assert!(captured.iter().any(|u| u.contains("/scenes?")));
+        assert!(captured
+            .iter()
+            .any(|u| u.contains("/jav?") && u.contains("parse=PART-12")));
+        let scenes = captured
+            .iter()
+            .find(|u| u.contains("/scenes?"))
+            .expect("expected /scenes fallback");
+        assert!(
+            scenes.contains("parse=Part+12") && scenes.contains("q=Part+12"),
+            "scenes fallback must use original stem, got {scenes}"
+        );
+        assert!(
+            !scenes.contains("PART-12"),
+            "scenes fallback must not reuse extracted JAV code"
+        );
+    }
+
+    #[test]
+    fn hash_miss_on_jav_retries_scenes_hash() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let urls_c = Arc::clone(&urls);
+        let scene_body =
+            serde_json::json!({ "data": [sample_scene("s-hash", "ByScenesHash")] }).to_string();
+        let probe: JsonGetProbe = Box::new(move |url, _headers| {
+            let urls = Arc::clone(&urls_c);
+            let scene_body = scene_body.clone();
+            Box::pin(async move {
+                urls.lock().unwrap().push(url.clone());
+                if url.contains("/jav/hash/") {
+                    Ok((404u16, r#"{"message":"Not Found"}"#.to_string(), None))
+                } else if url.contains("/scenes/hash/") {
+                    Ok((200u16, scene_body, None))
+                } else {
+                    Ok((404u16, r#"{"message":"Not Found"}"#.to_string(), None))
+                }
+            })
+        });
+        let mut settings = AppSettings::default();
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_api_token = "tok".to_string();
+        settings.theporndb_source.request_interval_ms = 0;
+        let outcome = rt
+            .block_on(scrape_with_theporndb(
+                Path::new("/library/Part 12.mp4"),
+                Some("deadbeef"),
+                &settings,
+                &probe,
+                None,
+            ))
+            .unwrap();
+        match outcome {
+            ThePornDbOutcome::Auto(meta) => {
+                assert_eq!(meta.remote_id.as_deref(), Some("scenes/s-hash"));
+            }
+            _ => panic!("expected auto via scenes hash fallback"),
+        }
+        let captured = urls.lock().unwrap();
+        assert!(captured
+            .iter()
+            .any(|u| u.contains("/jav/hash/deadbeef") && u.contains("type=PHASH")));
+        assert!(captured
+            .iter()
+            .any(|u| u.contains("/scenes/hash/deadbeef") && u.contains("type=PHASH")));
     }
 
     #[test]

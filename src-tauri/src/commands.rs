@@ -1350,11 +1350,11 @@ pub async fn scrape_file_command(
     avdc_path: Option<String>,
     stashdb_url: Option<String>,
     db: State<'_, Arc<Mutex<Database>>>,
-    settings_store: State<'_, Mutex<SettingsStore>>,
+    settings: State<'_, Arc<Mutex<SettingsStore>>>,
 ) -> Result<ScrapeResult, String> {
-    // 未傳入時改讀持久化設定 讓 Rust 端可取得完整設定
+    // 優先使用設定檔中的路徑／URL；參數僅在非空時覆寫
     let mut persisted = {
-        let store = settings_store
+        let store = settings
             .lock()
             .map_err(|e| format!("Settings lock error: {}", e))?;
         store
