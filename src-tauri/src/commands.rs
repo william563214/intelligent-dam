@@ -226,7 +226,9 @@ async fn finish_scan_import(
         let db_for_phash = Arc::clone(db);
         let suppressions_for_phash = suppressions.clone();
         let app_for_phash = app.cloned();
-        tokio::task::spawn_blocking(move || {
+        let completed_shared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed_for_worker = Arc::clone(&completed_shared);
+        let phash_outcome = tokio::task::spawn_blocking(move || {
             scanner::process_phash_jobs_in_batches(
                 &db_for_phash,
                 &jobs,
@@ -234,6 +236,10 @@ async fn finish_scan_import(
                 max_distance,
                 batch_size,
                 |progress| {
+                    completed_for_worker.store(
+                        progress.completed,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
                     // Map helper phases onto the UI event phase name.
                     let phase = match progress.phase {
                         "before_batch" | "after_batch" => "batch",
@@ -253,23 +259,33 @@ async fn finish_scan_import(
                     );
                 },
             )
-            .map_err(|e| format!("Failed to write phash: {}", e))?;
-            Ok::<(), String>(())
+            .map_err(|e| format!("Failed to write phash: {}", e))
         })
         .await
-        .map_err(|e| format!("Phash task join failed: {}", e))??;
-    }
+        .map_err(|e| format!("Phash task join failed: {}", e))?;
 
-    emit_scan_phash_progress(
-        app,
-        ScanPhashProgressEvent {
-            completed: total,
-            total,
-            current_path: None,
-            file_id: None,
-            phase: "finished".into(),
-        },
-    );
+        match phash_outcome {
+            Ok(_outcomes) => {
+                emit_scan_phash_progress(
+                    app,
+                    scanner::scan_phash_terminal_progress(total, total, false),
+                );
+            }
+            Err(e) => {
+                let completed = completed_shared.load(std::sync::atomic::Ordering::SeqCst);
+                emit_scan_phash_progress(
+                    app,
+                    scanner::scan_phash_terminal_progress(completed, total, true),
+                );
+                return Err(e);
+            }
+        }
+    } else {
+        emit_scan_phash_progress(
+            app,
+            scanner::scan_phash_terminal_progress(0, 0, false),
+        );
+    }
 
     // Drop ids removed by phash near-dedup; unique by path upsert
     let file_ids: Vec<i64> = {

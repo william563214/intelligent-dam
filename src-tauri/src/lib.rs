@@ -150,6 +150,27 @@ pub fn run() {
                 }
             }
 
+            // #95: clear processing rows that already have phash after a mid-scan crash
+            // (rows still lacking phash stay processing so the next scan re-queues them)
+            {
+                match db.lock() {
+                    Ok(guard) => match scanner::recover_interrupted_phash_processing(&guard) {
+                        Ok(n) if n > 0 => {
+                            eprintln!(
+                                "info: recovered {n} interrupted phash processing row(s) on startup"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("warn: interrupted phash processing recovery failed: {e:#}");
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("warn: db lock for phash processing recovery: {e}");
+                    }
+                }
+            }
+
             // #73: promote batch items left as moving/undoing after pending recovery
             match batch_organize::reconcile_organize_batches_after_recovery(&db) {
                 Ok(n) if n > 0 => {

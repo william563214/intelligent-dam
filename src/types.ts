@@ -142,7 +142,7 @@ export interface ScanPhashProgressEvent {
   total: number;
   currentPath: string | null;
   fileId: number | null;
-  /** started | batch | finished */
+  /** started | batch | finished | failed */
   phase: string;
 }
 

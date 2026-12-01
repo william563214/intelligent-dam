@@ -12,6 +12,9 @@ export function format_scan_phash_progress(
   if (progress.phase === "finished") {
     return `${base} 完成`;
   }
+  if (progress.phase === "failed") {
+    return `${base} 失敗`;
+  }
   if (progress.currentPath) {
     const name =
       progress.currentPath.split(/[/\\]/).pop() || progress.currentPath;

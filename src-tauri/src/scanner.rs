@@ -48,8 +48,29 @@ pub struct ScanPhashProgressEvent {
     pub total: usize,
     pub current_path: Option<String>,
     pub file_id: Option<i64>,
-    /// started | batch | finished
+    /// started | batch | finished | failed
     pub phase: String,
+}
+
+/// Terminal progress after batched phash work (success or error).
+/// Callers must emit this even when [`process_phash_jobs_in_batches`] fails
+/// so the UI does not hang on the last `batch` event.
+pub fn scan_phash_terminal_progress(
+    completed: usize,
+    total: usize,
+    failed: bool,
+) -> ScanPhashProgressEvent {
+    ScanPhashProgressEvent {
+        completed,
+        total,
+        current_path: None,
+        file_id: None,
+        phase: if failed {
+            "failed".into()
+        } else {
+            "finished".into()
+        },
+    }
 }
 
 #[allow(non_upper_case_globals)]
@@ -1341,6 +1362,84 @@ mod tests {
         assert_eq!(phash_batch_size_from_value(Some("3")), 3);
         assert_eq!(phash_batch_size_from_value(Some("0")), 1);
         assert_eq!(phash_batch_size_from_value(Some("nope")), 1);
+        assert_eq!(phash_batch_size_from_value(Some("-1")), 1);
+        assert_eq!(phash_batch_size_from_value(Some("")), 1);
+        assert_eq!(phash_batch_size_from_value(Some("   ")), 1);
+    }
+
+    #[test]
+    fn scan_phash_terminal_progress_finished_vs_failed() {
+        let ok = scan_phash_terminal_progress(4, 4, false);
+        assert_eq!(ok.phase, "finished");
+        assert_eq!(ok.completed, 4);
+        assert_eq!(ok.total, 4);
+        assert!(ok.current_path.is_none());
+
+        let fail = scan_phash_terminal_progress(2, 5, true);
+        assert_eq!(fail.phase, "failed");
+        assert_eq!(fail.completed, 2);
+        assert_eq!(fail.total, 5);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn batch_write_error_still_yields_failed_terminal_progress() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let dir = std::env::temp_dir().join(format!(
+            "idam-batch-fail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("clip.mp4");
+        fs::write(&path, b"x").expect("write");
+        fs::write(
+            PathBuf::from(format!("{}.phash", path.display())),
+            "aaaaaaaaaaaaaaaa",
+        )
+        .expect("sidecar");
+
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let scanned = vec![ScannedFile {
+            path: path.clone(),
+            size: 1,
+            phash: None,
+        }];
+        let (_, jobs) = {
+            let guard = db.lock().expect("lock");
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+                .expect("import")
+        };
+        assert_eq!(jobs.len(), 1);
+
+        // Poison the mutex so write_phashes cannot lock (simulates batch failure).
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = db.lock().expect("lock before poison");
+            panic!("poison db for batch failure test");
+        }));
+
+        let mut completed = 0usize;
+        let total = jobs.len();
+        let outcome = process_phash_jobs_in_batches(
+            &db,
+            &jobs,
+            None,
+            test_near_phash_max_distance,
+            1,
+            |progress| {
+                completed = progress.completed;
+            },
+        );
+        assert!(outcome.is_err(), "poisoned db must fail batch write");
+
+        // Same terminal emit path finish_scan_import uses on Err.
+        let terminal = scan_phash_terminal_progress(completed, total, true);
+        assert_eq!(terminal.phase, "failed");
+        assert_eq!(terminal.total, total);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "test-support")]
@@ -1534,6 +1633,21 @@ mod tests {
         let cleared = recover_interrupted_phash_processing(&db).expect("recover");
         assert_eq!(cleared, 1);
         assert_eq!(db.get_file_by_id(id).unwrap().status, file_status::ready);
+    }
+
+    #[test]
+    fn recover_interrupted_leaves_processing_without_phash() {
+        let db = open_memory_db();
+        let id = db
+            .insert_file("/tmp/stuck-no-hash.mp4", 1, None)
+            .expect("insert");
+        db.update_file_status(id, file_status::processing)
+            .expect("stuck");
+        let cleared = recover_interrupted_phash_processing(&db).expect("recover");
+        assert_eq!(cleared, 0);
+        let row = db.get_file_by_id(id).unwrap();
+        assert_eq!(row.status, file_status::processing);
+        assert!(row.phash.is_none());
     }
 
     #[cfg(feature = "test-support")]

@@ -27,6 +27,13 @@ describe("scanPhashProgress", () => {
         currentPath: null,
       })
     ).toBe("phash 3/10 完成");
+    expect(
+      format_scan_phash_progress({
+        ...sample,
+        phase: "failed",
+        currentPath: null,
+      })
+    ).toBe("phash 3/10 失敗");
   });
 
   it("shows completed/total on processing cards", () => {
