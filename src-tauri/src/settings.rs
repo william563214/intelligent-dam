@@ -12,8 +12,27 @@ const settings_temp_extension: &str = "json.tmp";
 #[allow(non_upper_case_globals)]
 const settings_backup_extension: &str = "json.bak";
 
+#[allow(non_upper_case_globals)]
+const default_stashdb_graphql_url: &str = "https://stashdb.org/graphql";
+
+#[allow(non_upper_case_globals)]
+const legacy_stashdb_base_url: &str = "https://stashdb.org";
+
+#[allow(non_upper_case_globals)]
+const default_theporndb_url_value: &str = "https://api.theporndb.net";
+
+#[allow(non_upper_case_globals)]
+const default_request_interval_ms_value: u64 = 1000;
+
+#[allow(non_upper_case_globals)]
+const max_request_interval_ms: u64 = 60_000;
+
 fn default_stashdb_url() -> String {
-    "https://stashdb.org".to_string()
+    default_stashdb_graphql_url.to_string()
+}
+
+fn default_theporndb_url() -> String {
+    default_theporndb_url_value.to_string()
 }
 
 fn default_output_template() -> String {
@@ -27,9 +46,105 @@ fn default_near_phash_max_distance_setting() -> u32 {
     crate::phash::default_near_phash_max_distance
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_request_interval_ms() -> u64 {
+    default_request_interval_ms_value
+}
+
+fn default_avdc_priority() -> u32 {
+    1
+}
+
+fn default_stashdb_priority() -> u32 {
+    2
+}
+
+fn default_theporndb_priority() -> u32 {
+    3
+}
+
+fn default_avdc_source() -> ScraperSourceSettings {
+    ScraperSourceSettings {
+        enabled: true,
+        priority: default_avdc_priority(),
+        request_interval_ms: default_request_interval_ms_value,
+    }
+}
+
+fn default_stashdb_source() -> ScraperSourceSettings {
+    ScraperSourceSettings {
+        enabled: true,
+        priority: default_stashdb_priority(),
+        request_interval_ms: default_request_interval_ms_value,
+    }
+}
+
+fn default_theporndb_source() -> ScraperSourceSettings {
+    ScraperSourceSettings {
+        enabled: false,
+        priority: default_theporndb_priority(),
+        request_interval_ms: default_request_interval_ms_value,
+    }
+}
+
 /// Clamp persisted near-phash threshold to a sane Hamming range.
 pub fn clamp_near_phash_max_distance(value: u32) -> u32 {
     crate::phash::clamp_near_phash_max_distance(value)
+}
+
+/// Clamp request interval to avoid runaway sleeps.
+pub fn clamp_request_interval_ms(value: u64) -> u64 {
+    value.min(max_request_interval_ms)
+}
+
+/// Redact secret-looking substrings so keys never land in ErrorLog / logs.
+pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out.contains(trimmed) {
+            out = out.replace(trimmed, "[REDACTED]");
+        }
+    }
+    out
+}
+
+/// Collect configured API secrets for log redaction.
+pub fn settings_secrets(settings: &AppSettings) -> Vec<&str> {
+    let mut secrets = Vec::new();
+    if !settings.stashdb_api_key.trim().is_empty() {
+        secrets.push(settings.stashdb_api_key.as_str());
+    }
+    if !settings.theporndb_api_token.trim().is_empty() {
+        secrets.push(settings.theporndb_api_token.as_str());
+    }
+    secrets
+}
+
+/// Per-source enable / priority / throttle (#97).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScraperSourceSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Lower number = higher priority when choosing scrape order.
+    #[serde(default)]
+    pub priority: u32,
+    /// Delay between requests to this source in milliseconds.
+    #[serde(default = "default_request_interval_ms")]
+    pub request_interval_ms: u64,
+}
+
+impl ScraperSourceSettings {
+    pub fn normalize_for_save(&mut self) {
+        self.request_interval_ms = clamp_request_interval_ms(self.request_interval_ms);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -41,6 +156,20 @@ pub struct AppSettings {
     pub avdc_path: String,
     #[serde(default = "default_stashdb_url")]
     pub stashdb_url: String,
+    /// StashDB / stash-box GraphQL ApiKey header value (local settings.json only).
+    #[serde(default)]
+    pub stashdb_api_key: String,
+    #[serde(default = "default_theporndb_url")]
+    pub theporndb_url: String,
+    /// ThePornDB REST Bearer token (local settings.json only; query wired in #103).
+    #[serde(default)]
+    pub theporndb_api_token: String,
+    #[serde(default = "default_avdc_source")]
+    pub avdc_source: ScraperSourceSettings,
+    #[serde(default = "default_stashdb_source")]
+    pub stashdb_source: ScraperSourceSettings,
+    #[serde(default = "default_theporndb_source")]
+    pub theporndb_source: ScraperSourceSettings,
     #[serde(default = "default_output_template")]
     pub output_template: String,
     /// Max Hamming distance for near-phash suspected matches (default 4).
@@ -55,6 +184,12 @@ impl Default for AppSettings {
             scan_directories: Vec::new(),
             avdc_path: String::new(),
             stashdb_url: default_stashdb_url(),
+            stashdb_api_key: String::new(),
+            theporndb_url: default_theporndb_url(),
+            theporndb_api_token: String::new(),
+            avdc_source: default_avdc_source(),
+            stashdb_source: default_stashdb_source(),
+            theporndb_source: default_theporndb_source(),
             output_template: default_output_template(),
             near_phash_max_distance: default_near_phash_max_distance_setting(),
         }
@@ -71,6 +206,39 @@ impl AppSettings {
     pub fn normalize_for_save(&mut self) {
         self.near_phash_max_distance =
             clamp_near_phash_max_distance(self.near_phash_max_distance);
+        self.avdc_source.normalize_for_save();
+        self.stashdb_source.normalize_for_save();
+        self.theporndb_source.normalize_for_save();
+        // Prefer GraphQL endpoint when legacy base URL is still configured
+        let trimmed = self.stashdb_url.trim().trim_end_matches('/');
+        if trimmed.eq_ignore_ascii_case(legacy_stashdb_base_url) {
+            self.stashdb_url = default_stashdb_url();
+        }
+        if self.avdc_source.priority == 0 {
+            self.avdc_source.priority = default_avdc_priority();
+        }
+        if self.stashdb_source.priority == 0 {
+            self.stashdb_source.priority = default_stashdb_priority();
+        }
+        if self.theporndb_source.priority == 0 {
+            self.theporndb_source.priority = default_theporndb_priority();
+        }
+    }
+
+    /// Enabled sources ordered by ascending priority then stable name.
+    pub fn ordered_enabled_sources(&self) -> Vec<&'static str> {
+        let mut rows: Vec<(u32, &str)> = Vec::new();
+        if self.avdc_source.enabled {
+            rows.push((self.avdc_source.priority, "avdc"));
+        }
+        if self.stashdb_source.enabled {
+            rows.push((self.stashdb_source.priority, "stashdb"));
+        }
+        if self.theporndb_source.enabled {
+            rows.push((self.theporndb_source.priority, "theporndb"));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        rows.into_iter().map(|(_, name)| name).collect()
     }
 }
 
@@ -211,6 +379,10 @@ mod tests {
             "default template should use {{{{ext}}}} got {}",
             settings.output_template
         );
+        assert_eq!(settings.stashdb_url, default_stashdb_graphql_url);
+        assert!(!settings.theporndb_source.enabled);
+        assert!(settings.avdc_source.enabled);
+        assert!(settings.stashdb_source.enabled);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -221,13 +393,23 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.scan_directories = vec!["/videos".to_string(), "/clips".to_string()];
         settings.avdc_path = "/opt/avdc.py".to_string();
-        settings.stashdb_url = "https://example.test".to_string();
+        settings.stashdb_url = "https://example.test/graphql".to_string();
+        settings.stashdb_api_key = "stash-secret".to_string();
+        settings.theporndb_url = "https://api.theporndb.net".to_string();
+        settings.theporndb_api_token = "tpdb-secret".to_string();
+        settings.avdc_source.enabled = false;
+        settings.avdc_source.priority = 5;
+        settings.stashdb_source.request_interval_ms = 2500;
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_source.priority = 1;
         settings.output_template = "{{title}}.mp4".to_string();
         settings.near_phash_max_distance = 3;
         store.save(&settings).unwrap();
         let loaded = store.load().unwrap();
         assert_eq!(loaded, settings);
         assert_eq!(loaded.near_phash_max_distance, 3);
+        assert_eq!(loaded.stashdb_api_key, "stash-secret");
+        assert_eq!(loaded.theporndb_api_token, "tpdb-secret");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -298,6 +480,11 @@ mod tests {
             loaded.near_phash_max_distance,
             crate::phash::default_near_phash_max_distance
         );
+        assert!(loaded.stashdb_api_key.is_empty());
+        assert!(loaded.theporndb_api_token.is_empty());
+        assert!(loaded.avdc_source.enabled);
+        assert_eq!(loaded.avdc_source.priority, 1);
+        assert_eq!(loaded.theporndb_url, default_theporndb_url_value);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -310,6 +497,70 @@ mod tests {
         store.save(&settings).unwrap();
         let loaded = store.load().unwrap();
         assert_eq!(loaded.near_phash_max_distance, 32);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_rewrites_legacy_stashdb_base_url_to_graphql() {
+        let dir = unique_temp_dir("legacy_stashdb");
+        let store = SettingsStore::new(&dir);
+        let mut settings = AppSettings::default();
+        settings.stashdb_url = "https://stashdb.org".to_string();
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.stashdb_url, default_stashdb_graphql_url);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_clamps_request_interval() {
+        let dir = unique_temp_dir("clamp_interval");
+        let store = SettingsStore::new(&dir);
+        let mut settings = AppSettings::default();
+        settings.stashdb_source.request_interval_ms = 999_999;
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.stashdb_source.request_interval_ms, max_request_interval_ms);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ordered_enabled_sources_sorts_by_priority() {
+        let mut settings = AppSettings::default();
+        settings.avdc_source.enabled = true;
+        settings.avdc_source.priority = 3;
+        settings.stashdb_source.enabled = true;
+        settings.stashdb_source.priority = 1;
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_source.priority = 2;
+        assert_eq!(
+            settings.ordered_enabled_sources(),
+            vec!["stashdb", "theporndb", "avdc"]
+        );
+    }
+
+    #[test]
+    fn redact_secrets_masks_keys() {
+        let text = "failed Authorization Bearer tpdb-secret and ApiKey stash-secret";
+        let redacted = redact_secrets(text, &["tpdb-secret", "stash-secret"]);
+        assert!(!redacted.contains("tpdb-secret"));
+        assert!(!redacted.contains("stash-secret"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn keys_persist_in_settings_json_only() {
+        let dir = unique_temp_dir("keys_disk");
+        let store = SettingsStore::new(&dir);
+        let mut settings = AppSettings::default();
+        settings.stashdb_api_key = "keep-me-local".to_string();
+        settings.theporndb_api_token = "also-local".to_string();
+        store.save(&settings).unwrap();
+        let raw = fs::read_to_string(dir.join(settings_filename)).unwrap();
+        assert!(raw.contains("keep-me-local"));
+        assert!(raw.contains("also-local"));
+        assert!(raw.contains("stashdbApiKey"));
+        assert!(raw.contains("theporndbApiToken"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

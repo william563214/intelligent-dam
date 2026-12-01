@@ -32,31 +32,48 @@ import {
   remove_tombstone_and_refresh,
 } from "../utils/tombstoneSettings";
 
+const default_source = {
+  enabled: true,
+  priority: 1,
+  requestIntervalMs: 1000,
+};
+
 const default_settings: AppSettings = {
   scanDirectories: [],
   avdcPath: "",
-  stashdbUrl: "https://stashdb.org",
+  stashdbUrl: "https://stashdb.org/graphql",
+  stashdbApiKey: "",
+  theporndbUrl: "https://api.theporndb.net",
+  theporndbApiToken: "",
+  avdcSource: { ...default_source, priority: 1 },
+  stashdbSource: { ...default_source, priority: 2 },
+  theporndbSource: { ...default_source, enabled: false, priority: 3 },
   outputTemplate: "{{studio}}/{{date}}_{{title}}.{{ext}}",
   nearPhashMaxDistance: 4,
 };
 
 const legacy_settings_key = "intelligent_dam_settings";
 
-function settings_from_response(loaded: {
-  scanDirectories: string[];
-  avdcPath: string;
-  stashdbUrl: string;
-  outputTemplate: string;
-  nearPhashMaxDistance: number;
-  nearPhashEnvOverride?: number | null;
-  effectiveNearPhashMaxDistance?: number;
-}): AppSettings {
+function settings_from_response(loaded: AppSettings): AppSettings {
   return {
-    scanDirectories: loaded.scanDirectories,
-    avdcPath: loaded.avdcPath,
-    stashdbUrl: loaded.stashdbUrl,
-    outputTemplate: loaded.outputTemplate,
-    nearPhashMaxDistance: loaded.nearPhashMaxDistance,
+    scanDirectories: loaded.scanDirectories ?? default_settings.scanDirectories,
+    avdcPath: loaded.avdcPath ?? "",
+    stashdbUrl: loaded.stashdbUrl || default_settings.stashdbUrl,
+    stashdbApiKey: loaded.stashdbApiKey ?? "",
+    theporndbUrl: loaded.theporndbUrl || default_settings.theporndbUrl,
+    theporndbApiToken: loaded.theporndbApiToken ?? "",
+    avdcSource: { ...default_settings.avdcSource, ...loaded.avdcSource },
+    stashdbSource: {
+      ...default_settings.stashdbSource,
+      ...loaded.stashdbSource,
+    },
+    theporndbSource: {
+      ...default_settings.theporndbSource,
+      ...loaded.theporndbSource,
+    },
+    outputTemplate: loaded.outputTemplate || default_settings.outputTemplate,
+    nearPhashMaxDistance:
+      loaded.nearPhashMaxDistance ?? default_settings.nearPhashMaxDistance,
   };
 }
 
@@ -760,48 +777,276 @@ export default function Settings() {
         </div>
 
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
-            AV_Data_Capture 路徑
-          </label>
-          <div className="flex space-x-2">
-            <input
-              type="text"
-              value={settings.avdcPath}
-              onChange={(e) =>
-                setSettings({ ...settings, avdcPath: e.target.value })
-              }
-              placeholder="例如: C:/AV_Data_Capture/AV_Data_Capture.py"
-              className="flex-1 px-3 py-2 border border-gray-300 rounded-md"
-            />
-            <button
-              type="button"
-              onClick={() => void handlePickAvdc()}
-              className="px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700"
-            >
-              瀏覽…
-            </button>
-          </div>
-          <p className="mt-1 text-xs text-gray-500">
-            設定 AV_Data_Capture Python 腳本的完整路徑
+          <h3 className="text-lg font-semibold text-gray-900 mb-2">
+            刮削來源
+          </h3>
+          <p className="mb-3 text-xs text-gray-500">
+            可單獨開關 AVDC／StashDB／ThePornDB，調整優先序（數字愈小愈先）與請求間隔。
+            金鑰只存本機 settings.json，不會寫入錯誤日誌；輸入框為密碼型不明文回顯。
+            ThePornDB 實際查詢見 Issue #103，此處僅設定。
           </p>
-        </div>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
-            StashDB API URL
-          </label>
-          <input
-            type="text"
-            value={settings.stashdbUrl}
-            onChange={(e) =>
-              setSettings({ ...settings, stashdbUrl: e.target.value })
-            }
-            placeholder="https://stashdb.org"
-            className="w-full px-3 py-2 border border-gray-300 rounded-md"
-          />
-          <p className="mt-1 text-xs text-gray-500">
-            StashDB API 的基礎 URL
-          </p>
+          <div className="space-y-4 border border-gray-200 rounded-md p-4">
+            <div>
+              <div className="flex flex-wrap items-center gap-3 mb-2">
+                <label className="inline-flex items-center gap-2 text-sm font-medium text-gray-800">
+                  <input
+                    type="checkbox"
+                    checked={settings.avdcSource.enabled}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        avdcSource: {
+                          ...settings.avdcSource,
+                          enabled: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  AV_Data_Capture
+                </label>
+                <label className="text-xs text-gray-600">
+                  優先序
+                  <input
+                    type="number"
+                    min={1}
+                    value={settings.avdcSource.priority}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        avdcSource: {
+                          ...settings.avdcSource,
+                          priority: Math.max(1, Number(e.target.value) || 1),
+                        },
+                      })
+                    }
+                    className="ml-1 w-16 px-2 py-1 border border-gray-300 rounded"
+                  />
+                </label>
+                <label className="text-xs text-gray-600">
+                  間隔 ms
+                  <input
+                    type="number"
+                    min={0}
+                    max={60000}
+                    value={settings.avdcSource.requestIntervalMs}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        avdcSource: {
+                          ...settings.avdcSource,
+                          requestIntervalMs: Math.max(
+                            0,
+                            Math.min(60000, Number(e.target.value) || 0)
+                          ),
+                        },
+                      })
+                    }
+                    className="ml-1 w-24 px-2 py-1 border border-gray-300 rounded"
+                  />
+                </label>
+              </div>
+              <div className="flex space-x-2">
+                <input
+                  type="text"
+                  value={settings.avdcPath}
+                  onChange={(e) =>
+                    setSettings({ ...settings, avdcPath: e.target.value })
+                  }
+                  placeholder="例如: C:/AV_Data_Capture/AV_Data_Capture.py"
+                  className="flex-1 px-3 py-2 border border-gray-300 rounded-md"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handlePickAvdc()}
+                  className="px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700"
+                >
+                  瀏覽…
+                </button>
+              </div>
+              <p className="mt-1 text-xs text-gray-500">
+                AV_Data_Capture Python 腳本完整路徑
+              </p>
+            </div>
+
+            <div className="border-t border-gray-100 pt-4">
+              <div className="flex flex-wrap items-center gap-3 mb-2">
+                <label className="inline-flex items-center gap-2 text-sm font-medium text-gray-800">
+                  <input
+                    type="checkbox"
+                    checked={settings.stashdbSource.enabled}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        stashdbSource: {
+                          ...settings.stashdbSource,
+                          enabled: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  StashDB
+                </label>
+                <label className="text-xs text-gray-600">
+                  優先序
+                  <input
+                    type="number"
+                    min={1}
+                    value={settings.stashdbSource.priority}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        stashdbSource: {
+                          ...settings.stashdbSource,
+                          priority: Math.max(1, Number(e.target.value) || 1),
+                        },
+                      })
+                    }
+                    className="ml-1 w-16 px-2 py-1 border border-gray-300 rounded"
+                  />
+                </label>
+                <label className="text-xs text-gray-600">
+                  間隔 ms
+                  <input
+                    type="number"
+                    min={0}
+                    max={60000}
+                    value={settings.stashdbSource.requestIntervalMs}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        stashdbSource: {
+                          ...settings.stashdbSource,
+                          requestIntervalMs: Math.max(
+                            0,
+                            Math.min(60000, Number(e.target.value) || 0)
+                          ),
+                        },
+                      })
+                    }
+                    className="ml-1 w-24 px-2 py-1 border border-gray-300 rounded"
+                  />
+                </label>
+              </div>
+              <label className="block text-xs text-gray-600 mb-1">
+                GraphQL URL
+              </label>
+              <input
+                type="text"
+                value={settings.stashdbUrl}
+                onChange={(e) =>
+                  setSettings({ ...settings, stashdbUrl: e.target.value })
+                }
+                placeholder="https://stashdb.org/graphql"
+                className="w-full px-3 py-2 border border-gray-300 rounded-md mb-2"
+              />
+              <label className="block text-xs text-gray-600 mb-1">
+                API key
+              </label>
+              <input
+                type="password"
+                autoComplete="off"
+                value={settings.stashdbApiKey}
+                onChange={(e) =>
+                  setSettings({ ...settings, stashdbApiKey: e.target.value })
+                }
+                placeholder="StashDB GraphQL ApiKey"
+                className="w-full px-3 py-2 border border-gray-300 rounded-md"
+              />
+            </div>
+
+            <div className="border-t border-gray-100 pt-4">
+              <div className="flex flex-wrap items-center gap-3 mb-2">
+                <label className="inline-flex items-center gap-2 text-sm font-medium text-gray-800">
+                  <input
+                    type="checkbox"
+                    checked={settings.theporndbSource.enabled}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        theporndbSource: {
+                          ...settings.theporndbSource,
+                          enabled: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  ThePornDB
+                </label>
+                <label className="text-xs text-gray-600">
+                  優先序
+                  <input
+                    type="number"
+                    min={1}
+                    value={settings.theporndbSource.priority}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        theporndbSource: {
+                          ...settings.theporndbSource,
+                          priority: Math.max(1, Number(e.target.value) || 1),
+                        },
+                      })
+                    }
+                    className="ml-1 w-16 px-2 py-1 border border-gray-300 rounded"
+                  />
+                </label>
+                <label className="text-xs text-gray-600">
+                  間隔 ms
+                  <input
+                    type="number"
+                    min={0}
+                    max={60000}
+                    value={settings.theporndbSource.requestIntervalMs}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        theporndbSource: {
+                          ...settings.theporndbSource,
+                          requestIntervalMs: Math.max(
+                            0,
+                            Math.min(60000, Number(e.target.value) || 0)
+                          ),
+                        },
+                      })
+                    }
+                    className="ml-1 w-24 px-2 py-1 border border-gray-300 rounded"
+                  />
+                </label>
+              </div>
+              <label className="block text-xs text-gray-600 mb-1">
+                REST URL
+              </label>
+              <input
+                type="text"
+                value={settings.theporndbUrl}
+                onChange={(e) =>
+                  setSettings({ ...settings, theporndbUrl: e.target.value })
+                }
+                placeholder="https://api.theporndb.net"
+                className="w-full px-3 py-2 border border-gray-300 rounded-md mb-2"
+              />
+              <label className="block text-xs text-gray-600 mb-1">
+                Bearer token
+              </label>
+              <input
+                type="password"
+                autoComplete="off"
+                value={settings.theporndbApiToken}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    theporndbApiToken: e.target.value,
+                  })
+                }
+                placeholder="ThePornDB API token"
+                className="w-full px-3 py-2 border border-gray-300 rounded-md"
+              />
+              <p className="mt-1 text-xs text-gray-500">
+                僅官方 REST；本 Issue 不做查詢實作（#103）
+              </p>
+            </div>
+          </div>
         </div>
 
         <div>
@@ -983,7 +1228,9 @@ export default function Settings() {
               disabled={connectivityBusy}
               className="px-4 py-2 bg-teal-600 text-white rounded hover:bg-teal-700 disabled:bg-gray-400"
             >
-              {connectivityBusy ? "測試中..." : "測試 FFmpeg／AVDC／StashDB"}
+              {connectivityBusy
+                ? "測試中..."
+                : "測試 FFmpeg／AVDC／StashDB／ThePornDB"}
             </button>
             <button
               type="button"
@@ -993,6 +1240,11 @@ export default function Settings() {
               僅檢查 FFmpeg
             </button>
           </div>
+          {connectivity?.scrapeOrder && connectivity.scrapeOrder.length > 0 && (
+            <p className="mb-2 text-xs text-gray-600">
+              目前啟用來源順序: {connectivity.scrapeOrder.join(" → ")}
+            </p>
+          )}
           <ul className="space-y-2 text-sm">
             <li className="flex items-start gap-2">
               <span
@@ -1056,7 +1308,28 @@ export default function Settings() {
                     : "✗ StashDB"}
               </span>
               <span className="text-gray-600">
-                {connectivity?.stashdb.message || "按上方按鈕測試 URL 可達性"}
+                {connectivity?.stashdb.message || "按上方按鈕測試 URL／ApiKey"}
+              </span>
+            </li>
+            <li className="flex items-start gap-2">
+              <span
+                className={
+                  connectivity == null
+                    ? "text-gray-500"
+                    : connectivity.theporndb.ok
+                      ? "text-green-600"
+                      : "text-red-600"
+                }
+              >
+                {connectivity == null
+                  ? "ThePornDB: 尚未測試"
+                  : connectivity.theporndb.ok
+                    ? "✓ ThePornDB"
+                    : "✗ ThePornDB"}
+              </span>
+              <span className="text-gray-600">
+                {connectivity?.theporndb.message ||
+                  "按上方按鈕測試 URL／Bearer token"}
               </span>
             </li>
           </ul>
