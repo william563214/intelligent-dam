@@ -3457,17 +3457,29 @@ impl Database {
             "DELETE FROM Metadata WHERE file_id = ?1",
             params![file_id],
         )?;
+        // Collect batches that touch this file before CASCADE removes their items
+        let mut batch_stmt = self.conn.prepare(
+            "SELECT DISTINCT batch_id FROM MetadataChangeItems WHERE file_id = ?1",
+        )?;
+        let affected_batch_ids: Vec<i64> = batch_stmt
+            .query_map(params![file_id], |row| row.get(0))?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        drop(batch_stmt);
+
         self.conn
             .execute("DELETE FROM Files WHERE id = ?1", params![file_id])?;
-        // CASCADE removes MetadataChangeItems for this file; drop leftover empty batches
-        self.conn.execute(
-            "DELETE FROM MetadataChangeBatches
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM MetadataChangeItems i
-                 WHERE i.batch_id = MetadataChangeBatches.id
-             )",
-            [],
-        )?;
+        // CASCADE removes MetadataChangeItems for this file; prune only affected empty batches
+        for batch_id in affected_batch_ids {
+            self.conn.execute(
+                "DELETE FROM MetadataChangeBatches
+                 WHERE id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM MetadataChangeItems i
+                       WHERE i.batch_id = ?1
+                   )",
+                params![batch_id],
+            )?;
+        }
 
         for orphan_id in orphan_ids {
             let status: String = self.conn.query_row(
@@ -4661,11 +4673,25 @@ impl Database {
     }
 
     /// Manual metadata write + provenance lock + clear stale pending in one transaction
+    ///
+    /// Compares trim-normalized Option values so empty / whitespace strings are
+    /// treated as None and do not spuriously mark a field as manual.
     pub fn update_metadata_manual(&self, metadata: &Metadata) -> SqliteResult<()> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let outcome = (|| -> SqliteResult<()> {
             let previous = self.get_metadata(metadata.file_id)?;
-            self.update_metadata(metadata)?;
+            // Persist empty strings as NULL so DB matches compare-key emptiness
+            let normalized = Metadata {
+                file_id: metadata.file_id,
+                title: Self::normalize_optional_scalar(metadata.title.as_deref()),
+                studio: Self::normalize_optional_scalar(metadata.studio.as_deref()),
+                release_date: Self::normalize_optional_scalar(metadata.release_date.as_deref()),
+                summary: Self::normalize_optional_scalar(metadata.summary.as_deref()),
+                cover_image: Self::normalize_optional_scalar(metadata.cover_image.as_deref()),
+                sprite_sheet_path: metadata.sprite_sheet_path.clone(),
+                source_type: metadata.source_type.clone(),
+            };
+            self.update_metadata(&normalized)?;
             let prev = previous.unwrap_or(Metadata {
                 file_id: metadata.file_id,
                 title: None,
@@ -4677,22 +4703,30 @@ impl Database {
                 source_type: None,
             });
             let pairs = [
-                (metadata_merge::field_title, &prev.title, &metadata.title),
-                (metadata_merge::field_studio, &prev.studio, &metadata.studio),
+                (
+                    metadata_merge::field_title,
+                    Self::normalize_optional_scalar(prev.title.as_deref()),
+                    Self::normalize_optional_scalar(normalized.title.as_deref()),
+                ),
+                (
+                    metadata_merge::field_studio,
+                    Self::normalize_optional_scalar(prev.studio.as_deref()),
+                    Self::normalize_optional_scalar(normalized.studio.as_deref()),
+                ),
                 (
                     metadata_merge::field_release_date,
-                    &prev.release_date,
-                    &metadata.release_date,
+                    Self::normalize_optional_scalar(prev.release_date.as_deref()),
+                    Self::normalize_optional_scalar(normalized.release_date.as_deref()),
                 ),
                 (
                     metadata_merge::field_summary,
-                    &prev.summary,
-                    &metadata.summary,
+                    Self::normalize_optional_scalar(prev.summary.as_deref()),
+                    Self::normalize_optional_scalar(normalized.summary.as_deref()),
                 ),
                 (
                     metadata_merge::field_cover_image,
-                    &prev.cover_image,
-                    &metadata.cover_image,
+                    Self::normalize_optional_scalar(prev.cover_image.as_deref()),
+                    Self::normalize_optional_scalar(normalized.cover_image.as_deref()),
                 ),
             ];
             for (field, before, after) in pairs {
@@ -4711,6 +4745,159 @@ impl Database {
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
                     eprintln!("warn: ROLLBACK failed after update_metadata_manual: {rb}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Resolve one durable merge pending row: keep current or adopt proposed (ADR 0002 §3.1)
+    ///
+    /// `adopt` refuses locked=1 + non-empty fields (B2). Successful adopt writes a
+    /// `review_adopt` change batch (A1 undo) and sets provenance origin=proposed_source
+    /// with locked=0.
+    pub fn resolve_metadata_merge_pending(
+        &self,
+        file_id: i64,
+        field: &str,
+        action: &str,
+    ) -> SqliteResult<Option<i64>> {
+        if !metadata_merge::merge_fields.contains(&field) {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "unknown merge field: {field}"
+            )));
+        }
+        let action = action.trim();
+        if action != metadata_merge::resolve_action_keep
+            && action != metadata_merge::resolve_action_adopt
+        {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "unknown resolve action: {action} (expected keep|adopt)"
+            )));
+        }
+
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let outcome = (|| -> SqliteResult<Option<i64>> {
+            let pending = self
+                .list_metadata_merge_pending(Some(file_id))?
+                .into_iter()
+                .find(|p| p.field == field)
+                .ok_or_else(|| {
+                    rusqlite::Error::InvalidParameterName(format!(
+                        "no pending merge for file {file_id} field {field}"
+                    ))
+                })?;
+
+            if action == metadata_merge::resolve_action_keep {
+                self.clear_pending_field(file_id, field)?;
+                return Ok(None);
+            }
+
+            // adopt
+            let prov = self.get_field_provenance(file_id, field)?;
+            let locked = prov.as_ref().map(|p| p.locked).unwrap_or(false);
+            let current_nonempty = match field {
+                metadata_merge::field_tags => {
+                    !self
+                        .current_collection_names(file_id, metadata_merge::tag_category)?
+                        .is_empty()
+                }
+                metadata_merge::field_actors => {
+                    !self
+                        .current_collection_names(file_id, metadata_merge::actor_category)?
+                        .is_empty()
+                }
+                _ => self
+                    .current_scalar_field_value(file_id, field)?
+                    .is_some(),
+            };
+            if locked && current_nonempty {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "refuse adopt: field '{field}' is locked and non-empty (B2)"
+                )));
+            }
+
+            let proposed = pending.proposed_value.clone().ok_or_else(|| {
+                rusqlite::Error::InvalidParameterName(
+                    "pending proposed_value is missing".into(),
+                )
+            })?;
+            let old_origin = prov.as_ref().map(|p| p.origin.clone());
+            let old_locked = locked;
+            let old_value = match field {
+                metadata_merge::field_tags => {
+                    let names =
+                        self.current_collection_names(file_id, metadata_merge::tag_category)?;
+                    Some(serde_json::to_string(&names).unwrap_or_else(|_| "[]".into()))
+                }
+                metadata_merge::field_actors => {
+                    let names =
+                        self.current_collection_names(file_id, metadata_merge::actor_category)?;
+                    Some(serde_json::to_string(&names).unwrap_or_else(|_| "[]".into()))
+                }
+                _ => self.current_scalar_field_value(file_id, field)?,
+            };
+
+            let collection_names = match field {
+                metadata_merge::field_tags | metadata_merge::field_actors => {
+                    Some(Self::parse_collection_json(Some(proposed.as_str()))?)
+                }
+                _ => None,
+            };
+
+            match field {
+                metadata_merge::field_tags => {
+                    let names = collection_names.clone().unwrap_or_default();
+                    self.write_collection_names(file_id, metadata_merge::tag_category, &names)?;
+                }
+                metadata_merge::field_actors => {
+                    let names = collection_names.clone().unwrap_or_default();
+                    self.write_collection_names(file_id, metadata_merge::actor_category, &names)?;
+                }
+                scalar => {
+                    let value = Self::normalize_optional_scalar(Some(proposed.as_str()));
+                    self.set_scalar_field_value(file_id, scalar, value.as_deref())?;
+                }
+            }
+
+            // ADR §3.1.6: adopt → origin=proposed_source, locked=0
+            self.upsert_field_provenance(
+                file_id,
+                field,
+                &pending.proposed_source,
+                false,
+            )?;
+
+            let fill = MergeFill {
+                field: field.to_string(),
+                new_value: proposed,
+                old_value,
+                new_origin: pending.proposed_source.clone(),
+                old_origin,
+                new_locked: false,
+                old_locked,
+                collection_names,
+            };
+            let batch_id = self.insert_metadata_change_batch(
+                "review_adopt",
+                Some(&pending.scrape_round_id),
+                None,
+                &[fill],
+                file_id,
+            )?;
+            self.clear_pending_field(file_id, field)?;
+            Ok(batch_id)
+        })();
+        match outcome {
+            Ok(id) => {
+                self.conn.execute("COMMIT", [])?;
+                Ok(id)
+            }
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!(
+                        "warn: ROLLBACK failed after resolve_metadata_merge_pending: {rb}"
+                    );
                 }
                 Err(e)
             }
@@ -5269,14 +5456,6 @@ impl Database {
                 }
             }
 
-            #[cfg(any(test, feature = "test-support"))]
-            if scrape_merge_tx_fault::should_fail_after_fills() {
-                return Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                    Some("injected scrape merge fault after fills".into()),
-                ));
-            }
-
             let change_batch_id = self.insert_metadata_change_batch(
                 "scrape_fill",
                 Some(request.scrape_round_id),
@@ -5286,6 +5465,15 @@ impl Database {
             )?;
 
             self.replace_merge_pending_for_file(file_id, request.scrape_round_id, &plan.conflicts)?;
+
+            // Fail after batch + pending writes so the test verifies those roll back
+            #[cfg(any(test, feature = "test-support"))]
+            if scrape_merge_tx_fault::should_fail_after_fills() {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some("injected scrape merge fault after fills".into()),
+                ));
+            }
 
             self.update_file_status(file_id, request.status)?;
             self.mark_file_organized(file_id)?;
@@ -10054,21 +10242,309 @@ mod tests {
     #[test]
     fn backfill_actors_for_file_without_metadata_produces_no_provenance() {
         let db = open_memory_db();
-        let file_id = insert_test_file(&db, "/tmp/merge-no-meta.mp4");
+        let empty_id = insert_test_file(&db, "/tmp/merge-no-meta.mp4");
         // No Metadata row and no FileTags — backfill must not invent provenance
-        let meta = db.get_metadata(file_id).expect("m");
+        let meta = db.get_metadata(empty_id).expect("m");
         assert!(meta.is_none());
         db.backfill_field_provenance_unknown()
-            .expect("backfill");
+            .expect("backfill empty");
         let n: i64 = db
             .conn
             .query_row(
                 "SELECT COUNT(*) FROM field_provenance WHERE file_id = ?1",
-                params![file_id],
+                params![empty_id],
                 |row| row.get(0),
             )
             .expect("count");
         assert_eq!(n, 0, "no Metadata/tags ⇒ no provenance rows");
+
+        // Actor FileTags without Metadata → actors provenance only (no title)
+        let actor_id = insert_test_file(&db, "/tmp/merge-actor-only.mp4");
+        assert!(db.get_metadata(actor_id).expect("m").is_none());
+        let tag_id = db
+            .get_or_create_tag("SoloActor", Some("Actor".into()))
+            .expect("tag");
+        db.add_file_tag(actor_id, tag_id, 1.0).expect("link");
+        db.backfill_field_provenance_unknown()
+            .expect("backfill actors");
+        let actors_p = db
+            .get_field_provenance(actor_id, "actors")
+            .expect("p")
+            .expect("actors row");
+        assert_eq!(actors_p.origin, "unknown");
+        assert!(!actors_p.locked);
+        assert!(
+            db.get_field_provenance(actor_id, "title")
+                .expect("title")
+                .is_none(),
+            "no Metadata title ⇒ no title provenance"
+        );
+    }
+
+    #[test]
+    fn undo_invalid_old_value_collection_json_returns_err_and_rolls_back() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-bad-old-json.mp4");
+        let result = db
+            .plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                ScrapeMergeInput {
+                    title: Some("T".into()),
+                    studio: None,
+                    release_date: None,
+                    summary: None,
+                    cover_image: None,
+                    tags: vec!["TagSafe".into()],
+                    actors: vec![],
+                    proposed_source: "avdc".into(),
+                    source_type: "scraped_avdc".into(),
+                    existing_sprite: None,
+                },
+                None,
+                "round-bad-old-json",
+            ))
+            .expect("fill");
+        let batch_id = result.change_batch_id.expect("batch");
+        db.conn
+            .execute(
+                "UPDATE MetadataChangeItems SET old_value = 'not-json'
+                 WHERE batch_id = ?1 AND field = 'tags'",
+                params![batch_id],
+            )
+            .expect("corrupt old_value");
+
+        let err = db
+            .undo_metadata_change_batch(batch_id)
+            .expect_err("bad old_value json must Err");
+        assert!(
+            err.to_string().contains("invalid collection JSON")
+                || err.to_string().contains("collection"),
+            "unexpected: {err}"
+        );
+        let tags = db.get_file_tags(file_id).expect("tags");
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "TagSafe" && t.category.as_deref() == Some("Tag")),
+            "failed undo must ROLLBACK and keep tags"
+        );
+        let batch = db
+            .get_metadata_change_batch(batch_id)
+            .expect("b")
+            .expect("present");
+        assert_eq!(batch.status, "applied");
+    }
+
+    #[test]
+    fn update_metadata_manual_empty_string_does_not_mark_manual() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-manual-empty.mp4");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: None,
+            studio: Some("Studio".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed");
+
+        db.update_metadata_manual(&Metadata {
+            file_id,
+            title: Some("   ".into()),
+            studio: Some("Studio".into()),
+            release_date: Some("".into()),
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("manual with empties");
+
+        assert!(
+            db.get_field_provenance(file_id, "title")
+                .expect("p")
+                .is_none(),
+            "whitespace-only title must not become manual"
+        );
+        assert!(
+            db.get_field_provenance(file_id, "release_date")
+                .expect("p")
+                .is_none(),
+            "empty release_date must not become manual"
+        );
+        assert!(
+            db.get_field_provenance(file_id, "studio")
+                .expect("p")
+                .is_none(),
+            "unchanged studio must not become manual"
+        );
+        let meta = db.get_metadata(file_id).expect("m").expect("p");
+        assert!(meta.title.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true));
+        assert_eq!(meta.studio.as_deref(), Some("Studio"));
+    }
+
+    #[test]
+    fn resolve_pending_keep_clears_without_changing_value() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-resolve-keep.mp4");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("KeepMe".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed");
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: Some("Proposed".into()),
+                studio: Some("S".into()),
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "avdc".into(),
+                source_type: "scraped_avdc".into(),
+                existing_sprite: None,
+            },
+            None,
+            "round-keep",
+        ))
+        .expect("pending");
+        assert!(db
+            .list_metadata_merge_pending(Some(file_id))
+            .unwrap()
+            .iter()
+            .any(|p| p.field == "title"));
+
+        let batch = db
+            .resolve_metadata_merge_pending(file_id, "title", "keep")
+            .expect("keep");
+        assert!(batch.is_none());
+        assert!(!db
+            .list_metadata_merge_pending(Some(file_id))
+            .unwrap()
+            .iter()
+            .any(|p| p.field == "title"));
+        let meta = db.get_metadata(file_id).expect("m").expect("p");
+        assert_eq!(meta.title.as_deref(), Some("KeepMe"));
+    }
+
+    #[test]
+    fn resolve_pending_adopt_writes_value_and_batch() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-resolve-adopt.mp4");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("Old".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed");
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: Some("Adopted".into()),
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "stashdb".into(),
+                source_type: "scraped_stashdb".into(),
+                existing_sprite: None,
+            },
+            None,
+            "round-adopt",
+        ))
+        .expect("pending");
+
+        let batch_id = db
+            .resolve_metadata_merge_pending(file_id, "title", "adopt")
+            .expect("adopt")
+            .expect("batch");
+        let meta = db.get_metadata(file_id).expect("m").expect("p");
+        assert_eq!(meta.title.as_deref(), Some("Adopted"));
+        let prov = db
+            .get_field_provenance(file_id, "title")
+            .expect("p")
+            .expect("row");
+        assert_eq!(prov.origin, "stashdb");
+        assert!(!prov.locked);
+        let batch = db
+            .get_metadata_change_batch(batch_id)
+            .expect("b")
+            .expect("present");
+        assert_eq!(batch.kind, "review_adopt");
+        assert!(db
+            .list_metadata_merge_pending(Some(file_id))
+            .unwrap()
+            .iter()
+            .all(|p| p.field != "title"));
+    }
+
+    #[test]
+    fn resolve_pending_adopt_rejects_locked_nonempty() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-resolve-b2.mp4");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("LockedTitle".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed");
+        db.lock_metadata_field_manual(file_id, "title")
+            .expect("lock");
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: Some("Scraped".into()),
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "avdc".into(),
+                source_type: "scraped_avdc".into(),
+                existing_sprite: None,
+            },
+            None,
+            "round-b2-adopt",
+        ))
+        .expect("pending");
+
+        let err = db
+            .resolve_metadata_merge_pending(file_id, "title", "adopt")
+            .expect_err("B2");
+        assert!(
+            err.to_string().contains("locked") && err.to_string().contains("non-empty"),
+            "unexpected: {err}"
+        );
+        let meta = db.get_metadata(file_id).expect("m").expect("p");
+        assert_eq!(meta.title.as_deref(), Some("LockedTitle"));
+        assert!(db
+            .list_metadata_merge_pending(Some(file_id))
+            .unwrap()
+            .iter()
+            .any(|p| p.field == "title"));
     }
 
     #[test]

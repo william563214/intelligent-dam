@@ -72,6 +72,31 @@ export interface ScrapeResult {
   change_batch_id?: number | null;
 }
 
+/** Durable scrape conflict awaiting keep|adopt (#119) */
+export interface MetadataMergePending {
+  id: number;
+  fileId: number;
+  field: string;
+  currentValue?: string | null;
+  proposedValue?: string | null;
+  currentOrigin?: string | null;
+  proposedSource: string;
+  defaultAction: string;
+  scrapeRoundId: string;
+  createdAt: string;
+}
+
+/** Field provenance / lock state (#119) */
+export interface FieldProvenance {
+  fileId: number;
+  field: string;
+  origin: string;
+  locked: boolean;
+  updatedAt: string;
+}
+
+export type MetadataMergeResolveAction = "keep" | "adopt";
+
 /** Per scrape source toggle / order / throttle (#97) */
 export interface ScraperSourceSettings {
   enabled: boolean;

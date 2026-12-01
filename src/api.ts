@@ -5,7 +5,10 @@ import type {
   DuplicateTombstone,
   EnqueueResult,
   ErrorLogEntry,
+  FieldProvenance,
   FileWithMetadata,
+  MetadataMergePending,
+  MetadataMergeResolveAction,
   OrganizeBatch,
   OrganizeExecutePlanItem,
   OrganizeExecuteResult,
@@ -89,6 +92,69 @@ export async function updateFileMetadata(
   metadata: Metadata
 ): Promise<void> {
   return await invoke("update_file_metadata_command", { fileId, metadata });
+}
+
+export async function listMetadataMergePending(
+  fileId?: number | null
+): Promise<MetadataMergePending[]> {
+  return await invoke("list_metadata_merge_pending_command", {
+    fileId: fileId ?? null,
+  });
+}
+
+export async function resolveMetadataMergePending(
+  fileId: number,
+  field: string,
+  action: MetadataMergeResolveAction
+): Promise<number | null> {
+  return await invoke("resolve_metadata_merge_pending_command", {
+    fileId,
+    field,
+    action,
+  });
+}
+
+export async function unlockMetadataField(
+  fileId: number,
+  field: string
+): Promise<void> {
+  return await invoke("unlock_metadata_field_command", { fileId, field });
+}
+
+export async function lockMetadataField(
+  fileId: number,
+  field: string
+): Promise<void> {
+  return await invoke("lock_metadata_field_command", { fileId, field });
+}
+
+export async function listFieldProvenance(
+  fileId: number
+): Promise<FieldProvenance[]> {
+  return await invoke("list_field_provenance_command", { fileId });
+}
+
+export async function getFieldProvenance(
+  fileId: number,
+  field: string
+): Promise<FieldProvenance | null> {
+  return await invoke("get_field_provenance_command", { fileId, field });
+}
+
+export async function undoLastMetadataChangeBatch(): Promise<number> {
+  return await invoke("undo_last_metadata_change_batch_command");
+}
+
+export async function undoMetadataChangeBatch(batchId: number): Promise<void> {
+  return await invoke("undo_metadata_change_batch_command", { batchId });
+}
+
+export async function undoMetadataChangeBatchForFile(
+  fileId: number
+): Promise<number> {
+  return await invoke("undo_metadata_change_batch_for_file_command", {
+    fileId,
+  });
 }
 
 export async function generatePreview(fileId: number): Promise<string> {

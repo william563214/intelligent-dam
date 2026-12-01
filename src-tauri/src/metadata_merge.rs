@@ -46,6 +46,10 @@ pub const actor_category: &str = "Actor";
 
 #[allow(non_upper_case_globals)]
 pub const default_action_keep: &str = "keep";
+#[allow(non_upper_case_globals)]
+pub const resolve_action_keep: &str = "keep";
+#[allow(non_upper_case_globals)]
+pub const resolve_action_adopt: &str = "adopt";
 
 /// Provenance row used while planning a scrape merge
 #[derive(Debug, Clone, PartialEq, Eq)]
