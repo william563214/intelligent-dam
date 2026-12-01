@@ -3,6 +3,7 @@
 //! FFmpeg binary on PATH AVDC script path exists StashDB GraphQL reachable
 //! ThePornDB REST reachable when configured. Network checks accept injected
 //! HTTP probes so unit tests never hit the real network.
+//! StashDB requires ApiKey and uses a light GraphQL POST not a bare GET.
 
 use crate::ffmpeg;
 use crate::settings::{redact_secrets, settings_secrets, AppSettings};
