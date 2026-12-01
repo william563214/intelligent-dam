@@ -5,7 +5,7 @@ use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{self, ScanPhashProgressEvent};
-use crate::scraper::{scrape_metadata, to_database_metadata};
+use crate::scraper::{merge_metadata_fill_empty, scrape_metadata, to_database_metadata};
 use crate::settings::{AppSettings, SettingsStore};
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
 use crate::watcher::{self, WatcherManager, WatcherStatus};
@@ -1341,7 +1341,7 @@ pub async fn scrape_file_command(
     settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<ScrapeResult, String> {
     // 未傳入時改讀持久化設定 讓 Rust 端可取得完整設定
-    let persisted = {
+    let mut persisted = {
         let store = settings_store
             .lock()
             .map_err(|e| format!("Settings lock error: {}", e))?;
@@ -1349,29 +1349,15 @@ pub async fn scrape_file_command(
             .load()
             .map_err(|e| format!("Failed to load settings: {}", e))?
     };
-    let resolved_avdc = avdc_path
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let path = persisted.avdc_path.trim();
-            if path.is_empty() {
-                None
-            } else {
-                Some(path.to_string())
-            }
-        });
-    let resolved_stashdb = stashdb_url
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let url = persisted.stashdb_url.trim();
-            if url.is_empty() {
-                None
-            } else {
-                Some(url.to_string())
-            }
-        });
+    if let Some(path) = avdc_path.filter(|s| !s.trim().is_empty()) {
+        persisted.avdc_path = path;
+    }
+    if let Some(url) = stashdb_url.filter(|s| !s.trim().is_empty()) {
+        persisted.stashdb_url = url;
+    }
 
     // 獲取檔案資訊並標為 processing（在 await 之前完成）
-    let (file_path, phash, existing_sprite) = {
+    let (file_path, phash, existing_meta) = {
         let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
         let file = db.get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
@@ -1387,35 +1373,41 @@ pub async fn scrape_file_command(
         }
         db.update_file_status(file_id, file_status::processing)
             .map_err(|e| format!("Failed to mark processing: {}", e))?;
-        let sprite = db
+        let meta = db
             .get_metadata(file_id)
-            .map_err(|e| format!("Failed to read metadata: {}", e))?
-            .and_then(|m| m.sprite_sheet_path);
-        (PathBuf::from(&file.path), file.phash.clone(), sprite)
+            .map_err(|e| format!("Failed to read metadata: {}", e))?;
+        (PathBuf::from(&file.path), file.phash.clone(), meta)
     };
-    
+    let existing_sprite = existing_meta
+        .as_ref()
+        .and_then(|m| m.sprite_sheet_path.clone());
+
     // 執行刮削（不需要持有鎖）
-    match scrape_metadata(
-        &file_path,
-        phash,
-        resolved_avdc.as_deref(),
-        resolved_stashdb.as_deref(),
-    ).await {
+    match scrape_metadata(&file_path, phash, &persisted).await {
         Ok((scraped_meta, source_type)) => {
-            let db_metadata = to_database_metadata(
+            let incoming = to_database_metadata(
                 &scraped_meta,
                 file_id,
                 source_type,
                 existing_sprite,
             );
+            let db_metadata = merge_metadata_fill_empty(existing_meta.as_ref(), &incoming);
 
-            // metadata + tags + status 同一交易寫入
+            // metadata + tags + status 同一交易寫入（過渡只補空欄；已有 tags 則整批跳過 tags／actors）
             let saved_tags = {
                 let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+                let existing_tags = db
+                    .get_file_tags(file_id)
+                    .map_err(|e| format!("Failed to read tags: {}", e))?;
+                let (tags, actors) = if existing_tags.is_empty() {
+                    (scraped_meta.tags.clone(), scraped_meta.actors.clone())
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 db.persist_scrape_success(
                     &db_metadata,
-                    &scraped_meta.tags,
-                    &scraped_meta.actors,
+                    &tags,
+                    &actors,
                     file_status::ready,
                 )
                 .map_err(|e| format!("Failed to persist scrape result: {}", e))?

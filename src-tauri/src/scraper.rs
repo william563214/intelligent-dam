@@ -1,9 +1,13 @@
 use crate::database::Metadata;
+use crate::settings::{redact_secrets, settings_secrets, AppSettings};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::fs;
+use std::time::Duration;
 use regex::Regex;
 
 fn extract_xml_tag(content: &str, tag: &str) -> Option<String> {
@@ -18,7 +22,22 @@ fn extract_xml_tag(content: &str, tag: &str) -> Option<String> {
     None
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn is_blank(value: &Option<String>) -> bool {
+    value
+        .as_ref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+}
+
+fn pick_nonempty(existing: Option<String>, incoming: Option<String>) -> Option<String> {
+    if is_blank(&existing) {
+        incoming.filter(|s| !s.trim().is_empty())
+    } else {
+        existing
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScrapedMetadata {
     pub title: Option<String>,
     pub studio: Option<String>,
@@ -27,7 +46,101 @@ pub struct ScrapedMetadata {
     pub cover_image: Option<String>,
     pub tags: Vec<String>,
     pub actors: Vec<String>,
+    /// External scene id from the successful source (StashDB scene id etc).
+    #[serde(default)]
+    pub remote_id: Option<String>,
+    /// Source key: avdc | stashdb | theporndb
+    #[serde(default)]
+    pub source_key: Option<String>,
 }
+
+/// Soft scrape failure that should degrade to the next source (429 / 5xx / transport).
+#[derive(Debug, Clone)]
+pub struct SourceFailure {
+    pub source: String,
+    pub message: String,
+    pub retryable_degrade: bool,
+    pub http_status: Option<u16>,
+}
+
+impl SourceFailure {
+    fn new(source: &str, message: impl Into<String>, retryable_degrade: bool) -> Self {
+        Self {
+            source: source.to_string(),
+            message: message.into(),
+            retryable_degrade,
+            http_status: None,
+        }
+    }
+
+    fn with_status(mut self, status: u16) -> Self {
+        self.http_status = Some(status);
+        self
+    }
+
+    fn log_line(&self) -> String {
+        match self.http_status {
+            Some(code) => format!(
+                "{} failed (http={}, degrade={}): {}",
+                self.source, code, self.retryable_degrade, self.message
+            ),
+            None => format!(
+                "{} failed (degrade={}): {}",
+                self.source, self.retryable_degrade, self.message
+            ),
+        }
+    }
+}
+
+/// JSON POST probe for GraphQL / REST scrapers (mockable in tests).
+pub type JsonPostProbe = Box<
+    dyn Fn(
+            String,
+            Vec<(String, String)>,
+            String,
+        ) -> Pin<Box<dyn Future<Output = Result<(u16, String), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub fn reqwest_json_post_probe(timeout: Duration) -> Result<JsonPostProbe, String> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("無法建立 HTTP 客戶端: {}", e))?;
+    Ok(Box::new(move |url, headers, body| {
+        let client = client.clone();
+        Box::pin(async move {
+            let mut req = client.post(&url).header("Content-Type", "application/json");
+            for (name, value) in &headers {
+                req = req.header(name, value);
+            }
+            let resp = req.body(body).send().await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.map_err(|e| e.to_string())?;
+            Ok((status, text))
+        })
+    }))
+}
+
+/// GraphQL query for phash match (stash-box public schema; not copied from Stash AGPL code).
+/// Prefer `release_date` fall back to deprecated `date`.
+#[allow(non_upper_case_globals)]
+const stashdb_phash_query: &str = r#"
+query FindScenesByPhash($fingerprints: [[FingerprintQueryInput!]!]!) {
+  findScenesBySceneFingerprints(fingerprints: $fingerprints) {
+    id
+    title
+    details
+    release_date
+    date
+    studio { name }
+    tags { name }
+    performers { performer { name } }
+    images { url }
+  }
+}
+"#;
 
 // AV_Data_Capture 整合
 pub async fn scrape_with_avdc(
@@ -61,9 +174,11 @@ pub async fn scrape_with_avdc(
 
     // 查找對應的 NFO 檔案
     let nfo_path = find_nfo_file(&output_dir, file_stem)?;
-    
+
     // 解析 NFO 檔案
-    parse_nfo_file(&nfo_path)
+    let mut metadata = parse_nfo_file(&nfo_path)?;
+    metadata.source_key = Some("avdc".to_string());
+    Ok(metadata)
 }
 
 fn find_nfo_file(output_dir: &Path, file_stem: &str) -> Result<PathBuf> {
@@ -74,14 +189,14 @@ fn find_nfo_file(output_dir: &Path, file_stem: &str) -> Result<PathBuf> {
     {
         let entry = entry?;
         let path = entry.path();
-        
+
         if path.is_dir() {
             // 在子目錄中查找 NFO
             let nfo_path = path.join(format!("{}.nfo", file_stem));
             if nfo_path.exists() {
                 return Ok(nfo_path);
             }
-            
+
             // 或者查找目錄中第一個 NFO 檔案
             if let Ok(entries) = fs::read_dir(&path) {
                 for nfo_entry in entries.flatten() {
@@ -93,7 +208,8 @@ fn find_nfo_file(output_dir: &Path, file_stem: &str) -> Result<PathBuf> {
             }
         } else if path.extension().and_then(|e| e.to_str()) == Some("nfo") {
             // 直接在輸出目錄中的 NFO
-            if path.file_stem()
+            if path
+                .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .contains(file_stem)
@@ -152,6 +268,8 @@ fn parse_nfo_content(content: &str) -> ScrapedMetadata {
         cover_image,
         tags,
         actors,
+        remote_id: None,
+        source_key: Some("avdc".to_string()),
     }
 }
 
@@ -184,51 +302,93 @@ fn parse_nfo_file(nfo_path: &Path) -> Result<ScrapedMetadata> {
     Ok(metadata)
 }
 
-// StashDB API 整合
-pub async fn scrape_with_stashdb(phash: &str, api_url: Option<&str>) -> Result<ScrapedMetadata> {
-    let base_url = api_url.unwrap_or("https://stashdb.org");
-    let url = format!("{}/api/v1/scenes?phash={}", base_url, phash);
+fn normalize_stashdb_graphql_url(api_url: &str) -> String {
+    let trimmed = api_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://stashdb.org/graphql".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("https://stashdb.org")
+        || trimmed.eq_ignore_ascii_case("http://stashdb.org")
+    {
+        return format!("{}/graphql", trimmed);
+    }
+    if trimmed.ends_with("/graphql") {
+        return trimmed.to_string();
+    }
+    // Custom stash-box hosts still expect /graphql
+    if !trimmed.contains("/graphql") {
+        return format!("{}/graphql", trimmed);
+    }
+    trimmed.to_string()
+}
 
-    let client = reqwest::Client::new();
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| "Failed to request StashDB API")?;
+fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFailure> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| {
+        SourceFailure::new("stashdb", format!("Failed to parse StashDB GraphQL JSON: {}", e), true)
+    })?;
 
-    if !response.status().is_success() {
-        anyhow::bail!("StashDB API returned error: {}", response.status());
+    if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
+        if !errors.is_empty() {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(SourceFailure::new(
+                "stashdb",
+                format!("StashDB GraphQL errors: {}", msg),
+                true,
+            ));
+        }
     }
 
-    let json: serde_json::Value = response
-        .json()
-        .await
-        .with_context(|| "Failed to parse StashDB response")?;
+    let scenes = json
+        .pointer("/data/findScenesBySceneFingerprints")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            SourceFailure::new(
+                "stashdb",
+                "StashDB GraphQL response missing findScenesBySceneFingerprints",
+                true,
+            )
+        })?;
 
-    // 解析 StashDB JSON 回應
-    let scene = json
-        .get("data")
-        .and_then(|d| d.as_array())
+    // Response is [[Scene!]!]! — take first scene of first fingerprint group
+    let scene = scenes
+        .first()
+        .and_then(|group| group.as_array())
         .and_then(|arr| arr.first())
-        .ok_or_else(|| anyhow::anyhow!("No scene found in StashDB response"))?;
+        .ok_or_else(|| SourceFailure::new("stashdb", "No scene found in StashDB GraphQL", false))?;
 
-    let title = scene.get("title").and_then(|t| t.as_str()).map(|s| s.to_string());
+    let title = scene
+        .get("title")
+        .and_then(|t| t.as_str())
+        .map(|s| s.to_string());
     let studio = scene
         .get("studio")
         .and_then(|s| s.get("name"))
         .and_then(|n| n.as_str())
         .map(|s| s.to_string());
     let release_date = scene
-        .get("date")
+        .get("release_date")
         .and_then(|d| d.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| scene.get("date").and_then(|d| d.as_str()).filter(|s| !s.is_empty()))
         .map(|s| s.to_string());
     let summary = scene
         .get("details")
         .and_then(|d| d.as_str())
         .map(|s| s.to_string());
     let cover_image = scene
-        .get("image")
-        .and_then(|i| i.as_str())
+        .get("images")
+        .and_then(|i| i.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|img| img.get("url"))
+        .and_then(|u| u.as_str())
+        .map(|s| s.to_string());
+    let remote_id = scene
+        .get("id")
+        .and_then(|id| id.as_str())
         .map(|s| s.to_string());
 
     let mut tags = Vec::new();
@@ -243,7 +403,12 @@ pub async fn scrape_with_stashdb(phash: &str, api_url: Option<&str>) -> Result<S
     let mut actors = Vec::new();
     if let Some(performers_array) = scene.get("performers").and_then(|p| p.as_array()) {
         for performer in performers_array {
-            if let Some(name) = performer.get("name").and_then(|n| n.as_str()) {
+            let name = performer
+                .get("performer")
+                .and_then(|p| p.get("name"))
+                .and_then(|n| n.as_str())
+                .or_else(|| performer.get("name").and_then(|n| n.as_str()));
+            if let Some(name) = name {
                 actors.push(name.to_string());
             }
         }
@@ -257,44 +422,177 @@ pub async fn scrape_with_stashdb(phash: &str, api_url: Option<&str>) -> Result<S
         cover_image,
         tags,
         actors,
+        remote_id,
+        source_key: Some("stashdb".to_string()),
     })
 }
 
-// 刮削策略：優先 AV_Data_Capture，失敗後嘗試 StashDB
+/// StashDB official GraphQL + ApiKey header. Invalid REST /api/v1/scenes?phash= removed.
+pub async fn scrape_with_stashdb_graphql(
+    phash: &str,
+    settings: &AppSettings,
+    probe: &JsonPostProbe,
+) -> Result<ScrapedMetadata, SourceFailure> {
+    let url = normalize_stashdb_graphql_url(&settings.stashdb_url);
+    let key = settings.stashdb_api_key.trim();
+    if key.is_empty() {
+        return Err(SourceFailure::new(
+            "stashdb",
+            "StashDB API key not configured",
+            false,
+        ));
+    }
+
+    let hash = phash.trim();
+    if hash.is_empty() {
+        return Err(SourceFailure::new(
+            "stashdb",
+            "StashDB skipped: phash not available",
+            false,
+        ));
+    }
+
+    let variables = serde_json::json!({
+        "fingerprints": [[{
+            "hash": hash,
+            "algorithm": "PHASH"
+        }]]
+    });
+    let body = serde_json::json!({
+        "query": stashdb_phash_query,
+        "variables": variables
+    })
+    .to_string();
+
+    let headers = vec![("ApiKey".to_string(), key.to_string())];
+    let (status, text) = probe(url, headers, body).await.map_err(|e| {
+        let secrets = settings_secrets(settings);
+        SourceFailure::new(
+            "stashdb",
+            format!(
+                "StashDB transport error: {}",
+                redact_secrets(&e, &secrets)
+            ),
+            true,
+        )
+    })?;
+
+    if status == 429 || (500..600).contains(&status) {
+        return Err(SourceFailure::new(
+            "stashdb",
+            format!("StashDB HTTP {} — degrade to next source", status),
+            true,
+        )
+        .with_status(status));
+    }
+    if !(200..300).contains(&status) {
+        return Err(SourceFailure::new(
+            "stashdb",
+            format!("StashDB HTTP {}", status),
+            status == 401 || status == 403 || status == 408,
+        )
+        .with_status(status));
+    }
+
+    parse_stashdb_graphql_scene(&text)
+}
+
+async fn maybe_wait_interval(ms: u64) {
+    if ms == 0 {
+        return;
+    }
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+/// 刮削策略：依 Settings 優先序嘗試已啟用來源；429／失敗降級下一來源不中斷。
 pub async fn scrape_metadata(
     file_path: &Path,
     phash: Option<String>,
-    avdc_path: Option<&str>,
-    stashdb_url: Option<&str>,
+    settings: &AppSettings,
+) -> Result<(ScrapedMetadata, String)> {
+    let probe = reqwest_json_post_probe(Duration::from_secs(20))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    scrape_metadata_with_probe(file_path, phash, settings, &probe).await
+}
+
+pub async fn scrape_metadata_with_probe(
+    file_path: &Path,
+    phash: Option<String>,
+    settings: &AppSettings,
+    probe: &JsonPostProbe,
 ) -> Result<(ScrapedMetadata, String)> {
     let mut errors: Vec<String> = Vec::new();
-
-    // 優先嘗試 AV_Data_Capture
-    match scrape_with_avdc(file_path, avdc_path).await {
-        Ok(metadata) => return Ok((metadata, "scraped_avdc".to_string())),
-        Err(e) => {
-            let msg = format!("AV_Data_Capture failed: {}", e);
-            eprintln!("{}", msg);
-            errors.push(msg);
-        }
+    let order = settings.ordered_enabled_sources();
+    if order.is_empty() {
+        anyhow::bail!("No scrape sources enabled");
     }
 
-    // AVDC 失敗後 fallback 到 StashDB（需要 phash）
-    match &phash {
-        Some(hash) if !hash.trim().is_empty() => {
-            match scrape_with_stashdb(hash, stashdb_url).await {
-                Ok(metadata) => return Ok((metadata, "scraped_stashdb".to_string())),
-                Err(e) => {
-                    let msg = format!("StashDB failed: {}", e);
+    for (idx, source) in order.iter().enumerate() {
+        if idx > 0 {
+            // Use the previous source interval as spacing before the next attempt
+            let prev = order[idx - 1];
+            let wait_ms = match prev {
+                "avdc" => settings.avdc_source.request_interval_ms,
+                "stashdb" => settings.stashdb_source.request_interval_ms,
+                "theporndb" => settings.theporndb_source.request_interval_ms,
+                _ => 0,
+            };
+            maybe_wait_interval(wait_ms).await;
+        }
+
+        match *source {
+            "avdc" => {
+                let avdc = {
+                    let t = settings.avdc_path.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t)
+                    }
+                };
+                match scrape_with_avdc(file_path, avdc).await {
+                    Ok(metadata) => return Ok((metadata, "scraped_avdc".to_string())),
+                    Err(e) => {
+                        let secrets = settings_secrets(settings);
+                        let msg = format!(
+                            "AV_Data_Capture failed: {}",
+                            redact_secrets(&e.to_string(), &secrets)
+                        );
+                        eprintln!("{}", msg);
+                        errors.push(msg);
+                    }
+                }
+            }
+            "stashdb" => match &phash {
+                Some(hash) if !hash.trim().is_empty() => {
+                    match scrape_with_stashdb_graphql(hash, settings, probe).await {
+                        Ok(metadata) => return Ok((metadata, "scraped_stashdb".to_string())),
+                        Err(fail) => {
+                            let secrets = settings_secrets(settings);
+                            let msg = redact_secrets(&fail.log_line(), &secrets);
+                            eprintln!("{}", msg);
+                            errors.push(msg);
+                            // Always continue to next source on failure / 429
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    let msg = "StashDB skipped: phash not available".to_string();
                     eprintln!("{}", msg);
                     errors.push(msg);
                 }
+            },
+            "theporndb" => {
+                // Settings-only in #97; actual query is #103
+                let msg =
+                    "ThePornDB skipped: query not implemented yet (see #103)".to_string();
+                eprintln!("{}", msg);
+                errors.push(msg);
             }
-        }
-        _ => {
-            let msg = "StashDB skipped: phash not available".to_string();
-            eprintln!("{}", msg);
-            errors.push(msg);
+            other => {
+                errors.push(format!("Unknown scrape source: {}", other));
+            }
         }
     }
 
@@ -322,9 +620,31 @@ pub fn to_database_metadata(
     }
 }
 
+/// Transitional fill-empty only: conflicting non-empty values keep the old value
+/// silently. Full merge policy (conflict review, provenance) waits on #77 / ADR 0002.
+pub fn merge_metadata_fill_empty(existing: Option<&Metadata>, incoming: &Metadata) -> Metadata {
+    match existing {
+        None => incoming.clone(),
+        Some(old) => Metadata {
+            file_id: incoming.file_id,
+            title: pick_nonempty(old.title.clone(), incoming.title.clone()),
+            studio: pick_nonempty(old.studio.clone(), incoming.studio.clone()),
+            release_date: pick_nonempty(old.release_date.clone(), incoming.release_date.clone()),
+            summary: pick_nonempty(old.summary.clone(), incoming.summary.clone()),
+            cover_image: pick_nonempty(old.cover_image.clone(), incoming.cover_image.clone()),
+            sprite_sheet_path: pick_nonempty(
+                old.sprite_sheet_path.clone(),
+                incoming.sprite_sheet_path.clone(),
+            ),
+            source_type: pick_nonempty(old.source_type.clone(), incoming.source_type.clone()),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn parse_nfo_content_extracts_title_tags_and_actors() {
@@ -351,7 +671,10 @@ mod tests {
         assert_eq!(scraped.title.as_deref(), Some("Sample Title"));
         assert_eq!(scraped.studio.as_deref(), Some("Demo Studio"));
         assert_eq!(scraped.release_date.as_deref(), Some("2024-01-02"));
-        assert_eq!(scraped.cover_image.as_deref(), Some("https://example.test/cover.jpg"));
+        assert_eq!(
+            scraped.cover_image.as_deref(),
+            Some("https://example.test/cover.jpg")
+        );
         assert!(scraped.tags.contains(&"Outdoor".to_string()));
         assert!(scraped.tags.contains(&"Beach".to_string()));
         assert_eq!(scraped.actors, vec!["Alice".to_string(), "Bob".to_string()]);
@@ -367,6 +690,8 @@ mod tests {
             cover_image: Some("cover.jpg".to_string()),
             tags: vec!["t1".to_string()],
             actors: vec!["a1".to_string()],
+            remote_id: None,
+            source_key: Some("avdc".to_string()),
         };
         let meta = to_database_metadata(&scraped, 42, "scraped_avdc".to_string(), None);
         assert_eq!(meta.file_id, 42);
@@ -385,6 +710,8 @@ mod tests {
             cover_image: None,
             tags: Vec::new(),
             actors: Vec::new(),
+            remote_id: None,
+            source_key: Some("stashdb".to_string()),
         };
         let meta = to_database_metadata(
             &scraped,
@@ -394,5 +721,226 @@ mod tests {
         );
         assert_eq!(meta.sprite_sheet_path.as_deref(), Some("/tmp/sprite.jpg"));
     }
-}
 
+    #[test]
+    fn merge_metadata_fill_empty_keeps_existing_values() {
+        let existing = Metadata {
+            file_id: 1,
+            title: Some("Keep".to_string()),
+            studio: None,
+            release_date: Some("".to_string()),
+            summary: None,
+            cover_image: Some("old.jpg".to_string()),
+            sprite_sheet_path: None,
+            source_type: Some("manual".to_string()),
+        };
+        let incoming = Metadata {
+            file_id: 1,
+            title: Some("Overwrite?".to_string()),
+            studio: Some("NewStudio".to_string()),
+            release_date: Some("2024-01-01".to_string()),
+            summary: Some("Plot".to_string()),
+            cover_image: Some("new.jpg".to_string()),
+            sprite_sheet_path: Some("sprite.jpg".to_string()),
+            source_type: Some("scraped_stashdb".to_string()),
+        };
+        let merged = merge_metadata_fill_empty(Some(&existing), &incoming);
+        assert_eq!(merged.title.as_deref(), Some("Keep"));
+        assert_eq!(merged.studio.as_deref(), Some("NewStudio"));
+        assert_eq!(merged.release_date.as_deref(), Some("2024-01-01"));
+        assert_eq!(merged.cover_image.as_deref(), Some("old.jpg"));
+        assert_eq!(merged.source_type.as_deref(), Some("manual"));
+        assert_eq!(merged.sprite_sheet_path.as_deref(), Some("sprite.jpg"));
+    }
+
+    #[test]
+    fn normalize_stashdb_url_appends_graphql() {
+        assert_eq!(
+            normalize_stashdb_graphql_url("https://stashdb.org"),
+            "https://stashdb.org/graphql"
+        );
+        assert_eq!(
+            normalize_stashdb_graphql_url("https://stashdb.org/graphql"),
+            "https://stashdb.org/graphql"
+        );
+    }
+
+    #[test]
+    fn parse_graphql_scene_reads_nested_performers_and_id() {
+        let body = r#"{
+          "data": {
+            "findScenesBySceneFingerprints": [[
+              {
+                "id": "scene-1",
+                "title": "Graph Title",
+                "details": "Details",
+                "date": "2022-03-04",
+                "studio": {"name": "StudioG"},
+                "tags": [{"name": "TagA"}],
+                "performers": [{"performer": {"name": "Pat"}}],
+                "images": [{"url": "https://img.test/c.jpg"}]
+              }
+            ]]
+          }
+        }"#;
+        let scraped = parse_stashdb_graphql_scene(body).unwrap();
+        assert_eq!(scraped.remote_id.as_deref(), Some("scene-1"));
+        assert_eq!(scraped.title.as_deref(), Some("Graph Title"));
+        assert_eq!(scraped.release_date.as_deref(), Some("2022-03-04"));
+        assert_eq!(scraped.actors, vec!["Pat".to_string()]);
+        assert_eq!(scraped.cover_image.as_deref(), Some("https://img.test/c.jpg"));
+    }
+
+    #[test]
+    fn parse_graphql_scene_prefers_release_date_over_deprecated_date() {
+        let both = r#"{
+          "data": {
+            "findScenesBySceneFingerprints": [[
+              {
+                "id": "scene-2",
+                "title": "T",
+                "details": null,
+                "release_date": "2024-05-06",
+                "date": "1999-01-01",
+                "studio": null,
+                "tags": [],
+                "performers": [],
+                "images": []
+              }
+            ]]
+          }
+        }"#;
+        let scraped = parse_stashdb_graphql_scene(both).unwrap();
+        assert_eq!(scraped.release_date.as_deref(), Some("2024-05-06"));
+
+        let only_date = r#"{
+          "data": {
+            "findScenesBySceneFingerprints": [[
+              {
+                "id": "scene-3",
+                "title": "T",
+                "details": null,
+                "release_date": null,
+                "date": "2021-02-03",
+                "studio": null,
+                "tags": [],
+                "performers": [],
+                "images": []
+              }
+            ]]
+          }
+        }"#;
+        let scraped = parse_stashdb_graphql_scene(only_date).unwrap();
+        assert_eq!(scraped.release_date.as_deref(), Some("2021-02-03"));
+    }
+
+    #[test]
+    fn stashdb_429_degrades_to_next_source_without_aborting_batch_semantics() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let calls = Arc::new(Mutex::new(0u32));
+        let calls_clone = Arc::clone(&calls);
+        let probe: JsonPostProbe = Box::new(move |_url, _headers, _body| {
+            let calls = Arc::clone(&calls_clone);
+            Box::pin(async move {
+                *calls.lock().unwrap() += 1;
+                Ok((429u16, "rate limited".to_string()))
+            })
+        });
+
+        let mut settings = AppSettings::default();
+        settings.avdc_source.enabled = false;
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_source.priority = 2;
+        settings.stashdb_source.enabled = true;
+        settings.stashdb_source.priority = 1;
+        settings.stashdb_api_key = "k".to_string();
+        settings.stashdb_source.request_interval_ms = 0;
+        settings.theporndb_source.request_interval_ms = 0;
+
+        let path = PathBuf::from("/tmp/does-not-matter.mp4");
+        let err = rt
+            .block_on(scrape_metadata_with_probe(
+                &path,
+                Some("0123456789abcdef".to_string()),
+                &settings,
+                &probe,
+            ))
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("StashDB"));
+        assert!(err.contains("#103") || err.contains("ThePornDB"));
+        assert_eq!(*calls.lock().unwrap(), 1);
+        // Batch semantics: failure returns Err for this file only; caller continues next file
+        assert!(!err.contains("abort"));
+    }
+
+    #[test]
+    fn stashdb_graphql_success_from_mock_probe() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let body = r#"{
+          "data": {
+            "findScenesBySceneFingerprints": [[
+              {
+                "id": "abc",
+                "title": "Ok",
+                "details": null,
+                "date": null,
+                "studio": null,
+                "tags": [],
+                "performers": [],
+                "images": []
+              }
+            ]]
+          }
+        }"#;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_c = Arc::clone(&captured);
+        let probe: JsonPostProbe = Box::new(move |url, headers, req_body| {
+            let captured = Arc::clone(&captured_c);
+            let body = body.to_string();
+            Box::pin(async move {
+                captured.lock().unwrap().push((url, headers, req_body));
+                Ok((200u16, body))
+            })
+        });
+
+        let mut settings = AppSettings::default();
+        settings.avdc_source.enabled = false;
+        settings.theporndb_source.enabled = false;
+        settings.stashdb_api_key = "secret-api".to_string();
+        settings.stashdb_url = "https://stashdb.org".to_string();
+        settings.stashdb_source.request_interval_ms = 0;
+
+        let path = PathBuf::from("/tmp/x.mp4");
+        let (meta, source) = rt
+            .block_on(scrape_metadata_with_probe(
+                &path,
+                Some("0123456789abcdef".to_string()),
+                &settings,
+                &probe,
+            ))
+            .unwrap();
+        assert_eq!(source, "scraped_stashdb");
+        assert_eq!(meta.title.as_deref(), Some("Ok"));
+        assert_eq!(meta.remote_id.as_deref(), Some("abc"));
+
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, "https://stashdb.org/graphql");
+        assert!(captured[0]
+            .1
+            .iter()
+            .any(|(k, v)| k == "ApiKey" && v == "secret-api"));
+        assert!(!captured[0].2.contains("/api/v1/scenes"));
+        assert!(captured[0].2.contains("findScenesBySceneFingerprints"));
+        assert!(captured[0].2.contains("PHASH"));
+    }
+}

@@ -11,7 +11,7 @@ use crate::path_suppression::PathSuppression;
 use crate::path_template::{
     self, destination_collides, move_file, render_output_path, rollback_move, TemplateContext,
 };
-use crate::scraper::{scrape_metadata, to_database_metadata};
+use crate::scraper::{merge_metadata_fill_empty, scrape_metadata, to_database_metadata};
 use crate::settings::{AppSettings, SettingsStore};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -692,42 +692,33 @@ fn step_scrape(
         (PathBuf::from(&file.path), file.phash.clone(), sprite)
     };
 
-    let avdc = {
-        let t = settings.avdc_path.trim();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t)
-        }
-    };
-    let stashdb = {
-        let t = settings.stashdb_url.trim();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t)
-        }
-    };
-
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("Failed to create tokio runtime for scrape")?;
 
-    let scrape_outcome =
-        runtime.block_on(scrape_metadata(&file_path, phash, avdc, stashdb));
+    let scrape_outcome = runtime.block_on(scrape_metadata(&file_path, phash, settings));
 
     match scrape_outcome {
         Ok((scraped_meta, source_type)) => {
-            let db_metadata =
+            let incoming =
                 to_database_metadata(&scraped_meta, file_id, source_type, existing_sprite);
             let guard = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+            let existing = guard.get_metadata(file_id)?;
+            let db_metadata = merge_metadata_fill_empty(existing.as_ref(), &incoming);
+            let existing_tags = guard.get_file_tags(file_id)?;
+            let (tags, actors) = if existing_tags.is_empty() {
+                (scraped_meta.tags.clone(), scraped_meta.actors.clone())
+            } else {
+                // Transitional: if tags already exist skip tags and actors wholesale
+                (Vec::new(), Vec::new())
+            };
             guard.persist_scrape_success(
                 &db_metadata,
-                &scraped_meta.tags,
-                &scraped_meta.actors,
+                &tags,
+                &actors,
                 file_status::ready,
             )?;
             Ok(true)
