@@ -1,6 +1,6 @@
 [package]
 name = "intelligent-dam"
-version = "0.1.0"
+version = "0.1.1"
 description = "Intelligent Digital Asset Management System"
 authors = ["william"]
 edition = "2021"
