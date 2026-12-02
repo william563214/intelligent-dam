@@ -93,13 +93,16 @@ pub fn filter_organize_file_ids(
     if file_ids.is_empty() || settings.organize_exclude_paths.is_empty() {
         return Ok(file_ids);
     }
+    // Resolve exclude roots once for the whole batch (#126 nit)
+    let exclude_roots = path_template::prepare_path_roots(&settings.organize_exclude_paths);
     let paths = db
         .get_file_paths_by_ids(&file_ids)
         .context("load file paths for organize exclude filter")?;
     let mut filtered = Vec::with_capacity(file_ids.len());
     for id in file_ids {
         match paths.get(&id) {
-            Some(path) if settings.is_organize_path_excluded(path) => {}
+            Some(path)
+                if path_template::path_is_under_any_prepared(path, &exclude_roots) => {}
             // Fail-open: keep ids with no Files row so preview/enqueue can
             // report missing/error rather than hide the id (#126 N6)
             _ => filtered.push(id),
@@ -350,6 +353,8 @@ pub fn execute_batch_organize(
     let mut new_items: Vec<PendingBatchRow> = Vec::with_capacity(plans.len());
     let mut plan_changed = 0usize;
     let mut skipped = 0usize;
+    // Resolve exclude roots once for the execute batch (#126 nit)
+    let exclude_roots = path_template::prepare_path_roots(&settings.organize_exclude_paths);
 
     for plan in &plans {
         let planned_dst = path_template::normalize_db_path(&plan.dst_path);
@@ -369,7 +374,7 @@ pub fn execute_batch_organize(
 
         // #126 S2: excluded paths stay put (same as step_move Unchanged)
         if let Some(ref path) = src_path {
-            if settings.is_organize_path_excluded(path) {
+            if path_template::path_is_under_any_prepared(path, &exclude_roots) {
                 skipped += 1;
                 new_items.push(PendingBatchRow {
                     preview: OrganizePreviewItem {

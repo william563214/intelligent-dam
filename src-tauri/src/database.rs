@@ -3501,29 +3501,50 @@ impl Database {
         )
     }
 
+    /// Default `IN (...)` chunk size for [`Self::get_file_paths_by_ids`] (#126 S4)
+    ///
+    /// SQLite caps bound variables (~32766); keep well under that limit.
+    #[allow(non_upper_case_globals)]
+    pub const file_paths_by_ids_chunk_size: usize = 500;
+
     /// Batch-load `(id, path)` for organize exclude filtering (avoids N+1) (#126 N5)
+    ///
+    /// Queries in chunks of [`Self::file_paths_by_ids_chunk_size`] so large id
+    /// lists do not hit SQLite's bound-variable limit (#126 S4).
     pub fn get_file_paths_by_ids(
         &self,
         ids: &[i64],
+    ) -> SqliteResult<std::collections::HashMap<i64, String>> {
+        self.get_file_paths_by_ids_chunked(ids, Self::file_paths_by_ids_chunk_size)
+    }
+
+    /// Same as [`Self::get_file_paths_by_ids`] with an explicit chunk size (tests)
+    pub fn get_file_paths_by_ids_chunked(
+        &self,
+        ids: &[i64],
+        chunk_size: usize,
     ) -> SqliteResult<std::collections::HashMap<i64, String>> {
         let mut out = std::collections::HashMap::with_capacity(ids.len());
         if ids.is_empty() {
             return Ok(out);
         }
-        let placeholders = ids
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", i + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!("SELECT id, path FROM Files WHERE id IN ({placeholders})");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, path) = row?;
-            out.insert(id, path);
+        let chunk_size = chunk_size.max(1);
+        for chunk in ids.chunks(chunk_size) {
+            let placeholders = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT id, path FROM Files WHERE id IN ({placeholders})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, path) = row?;
+                out.insert(id, path);
+            }
         }
         Ok(out)
     }
@@ -7814,6 +7835,39 @@ mod tests {
             .expect("miss");
         let ids = db.list_organizable_file_ids().expect("list");
         assert_eq!(ids, vec![a]);
+    }
+
+    #[test]
+    fn get_file_paths_by_ids_chunked_crosses_boundaries() {
+        // #126 S4: small chunk size must still return the full mapping
+        let db = open_memory_db();
+        let mut ids = Vec::new();
+        let mut expected = HashMap::new();
+        for i in 0..5 {
+            let path = format!("/tmp/chunk-{i}.mp4");
+            let id = db.insert_file(&path, 1, None).expect("insert");
+            ids.push(id);
+            expected.insert(id, normalize_db_path(&path));
+        }
+        // Include a missing id so the map size can differ from the request length
+        let missing_id = ids.iter().copied().max().unwrap_or(0) + 1000;
+        ids.push(missing_id);
+
+        let got = db
+            .get_file_paths_by_ids_chunked(&ids, 2)
+            .expect("chunked");
+        assert_eq!(got.len(), expected.len());
+        for (id, path) in &expected {
+            assert_eq!(
+                got.get(id).map(|p| normalize_db_path(p)),
+                Some(path.clone()),
+                "id {id} path mismatch"
+            );
+        }
+        assert!(!got.contains_key(&missing_id));
+
+        let got_default = db.get_file_paths_by_ids(&ids[..5]).expect("default");
+        assert_eq!(got_default.len(), 5);
     }
 
     #[test]
