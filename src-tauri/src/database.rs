@@ -3501,6 +3501,33 @@ impl Database {
         )
     }
 
+    /// Batch-load `(id, path)` for organize exclude filtering (avoids N+1) (#126 N5)
+    pub fn get_file_paths_by_ids(
+        &self,
+        ids: &[i64],
+    ) -> SqliteResult<std::collections::HashMap<i64, String>> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = ids
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT id, path FROM Files WHERE id IN ({placeholders})");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, path) = row?;
+            out.insert(id, path);
+        }
+        Ok(out)
+    }
+
     pub fn get_file_by_path(&self, path: &str) -> SqliteResult<Option<FileRecord>> {
         let path = normalize_db_path(path);
         match self.conn.query_row(

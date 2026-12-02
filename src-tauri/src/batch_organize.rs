@@ -80,6 +80,34 @@ pub struct OrganizeUndoResult {
     pub items: Vec<OrganizeBatchItem>,
 }
 
+/// Drop file ids that sit under organize exclude paths (#124 / #126 N5)
+///
+/// Uses one batch path lookup instead of per-id `get_file_by_id`. Ids whose
+/// Files row is missing are kept (fail-open) so callers can surface a clearer
+/// missing/error outcome instead of silently dropping them.
+pub fn filter_organize_file_ids(
+    db: &Database,
+    settings: &AppSettings,
+    file_ids: Vec<i64>,
+) -> Result<Vec<i64>> {
+    if file_ids.is_empty() || settings.organize_exclude_paths.is_empty() {
+        return Ok(file_ids);
+    }
+    let paths = db
+        .get_file_paths_by_ids(&file_ids)
+        .context("load file paths for organize exclude filter")?;
+    let mut filtered = Vec::with_capacity(file_ids.len());
+    for id in file_ids {
+        match paths.get(&id) {
+            Some(path) if settings.is_organize_path_excluded(path) => {}
+            // Fail-open: keep ids with no Files row so preview/enqueue can
+            // report missing/error rather than hide the id (#126 N6)
+            _ => filtered.push(id),
+        }
+    }
+    Ok(filtered)
+}
+
 /// Read-only preview of template moves for the given file ids (or all organizable)
 pub fn preview_batch_organize(
     db: &Arc<Mutex<Database>>,
@@ -100,14 +128,7 @@ pub fn preview_batch_organize(
             _ => guard.list_organizable_file_ids()?,
         };
         // #124 exclude paths never enter preview
-        let mut filtered = Vec::with_capacity(raw.len());
-        for file_id in raw {
-            match guard.get_file_by_id(file_id) {
-                Ok(file) if settings.is_organize_path_excluded(&file.path) => continue,
-                _ => filtered.push(file_id),
-            }
-        }
-        filtered
+        filter_organize_file_ids(&guard, settings, raw)?
     };
 
     let mut items = Vec::with_capacity(ids.len());
@@ -332,20 +353,43 @@ pub fn execute_batch_organize(
 
     for plan in &plans {
         let planned_dst = path_template::normalize_db_path(&plan.dst_path);
-        let file_exists = {
+        let (file_exists, src_path, src_organized_at) = {
             let guard = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-            guard.file_row_exists(plan.file_id)?
+            let exists = guard.file_row_exists(plan.file_id)?;
+            if !exists {
+                (false, None, None)
+            } else {
+                let file = guard.get_file_by_id(plan.file_id)?;
+                let organized_at = guard.get_file_organized_at(plan.file_id)?;
+                (true, Some(file.path), organized_at)
+            }
         };
-        let src_organized_at = if file_exists {
-            let guard = db
-                .lock()
-                .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-            guard.get_file_organized_at(plan.file_id)?
-        } else {
-            None
-        };
+
+        // #126 S2: excluded paths stay put (same as step_move Unchanged)
+        if let Some(ref path) = src_path {
+            if settings.is_organize_path_excluded(path) {
+                skipped += 1;
+                new_items.push(PendingBatchRow {
+                    preview: OrganizePreviewItem {
+                        file_id: plan.file_id,
+                        src_path: path.clone(),
+                        dst_path: planned_dst,
+                        size: 0,
+                        phash: None,
+                        outcome: OUTCOME_NOOP.to_string(),
+                        detail: Some("path excluded from organize".into()),
+                        occupant_file_id: None,
+                    },
+                    status: "skipped",
+                    collision: None,
+                    src_organized_at,
+                    file_id: Some(plan.file_id),
+                });
+                continue;
+            }
+        }
 
         let Some(live) = preview_by_id.get(&plan.file_id) else {
             skipped += 1;
@@ -865,7 +909,9 @@ pub fn reconcile_organize_batches_after_recovery(db: &Arc<Mutex<Database>>) -> R
 mod tests {
     use super::*;
     use crate::database::Metadata;
-    use crate::pipeline::{finalize_move_fault, recover_pending_moves};
+    use crate::pipeline::{
+        self, finalize_move_fault, recover_pending_moves, PipelineOptions,
+    };
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1053,6 +1099,72 @@ mod tests {
         assert_eq!(preview.items.len(), 1);
         assert_eq!(preview.items[0].file_id, keep_id);
         assert!(keep.is_file() && skip.is_file(), "preview must not move");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_and_options_agree_leftover_needs_move_when_root_set() {
+        // #126 B1: preview MOVE and one-click options enable_move must agree
+        let root = temp_root("b1-agree");
+        let db = open_db(&root);
+        let out_root = root.join("library");
+        let leftover = root.join("inbox").join("Studio").join("One.mp4");
+        fs::create_dir_all(leftover.parent().unwrap()).expect("mkdir");
+        fs::create_dir_all(&out_root).expect("mkdir out");
+        let id = seed_file(&db, &leftover, "One");
+        let mut settings = settings_with_template("{{studio}}/{{title}}.{{ext}}");
+        settings.organize_output_root = out_root.to_string_lossy().to_string();
+
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        assert_eq!(preview.items.len(), 1);
+        assert_eq!(preview.items[0].outcome, OUTCOME_MOVE);
+        assert!(
+            preview.items[0].dst_path.contains("library"),
+            "dst should sit under organize root: {}",
+            preview.items[0].dst_path
+        );
+
+        let guard = db.lock().unwrap();
+        assert!(
+            !pipeline::destination_equals_source(&guard, id, &settings).expect("eq"),
+            "destination_equals_source must be false for leftover"
+        );
+        let opts = pipeline::options_for_existing_file(
+            &guard,
+            id,
+            &PipelineOptions::default(),
+            Some(&settings),
+        )
+        .expect("opts");
+        assert!(opts.enable_move, "one-click must still plan a move");
+        drop(guard);
+        assert!(leftover.is_file(), "preview must not move");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_skips_organize_exclude_paths() {
+        // #126 S2
+        let root = temp_root("exec-exclude");
+        let db = open_db(&root);
+        let skip = root.join("games").join("skip.mp4");
+        fs::create_dir_all(skip.parent().unwrap()).expect("mkdir");
+        let skip_id = seed_file(&db, &skip, "Skip");
+        let mut settings = settings_with_template("{{studio}}/{{title}}.{{ext}}");
+        settings.organize_exclude_paths = vec![root.join("games").to_string_lossy().to_string()];
+
+        let plans = vec![OrganizeExecutePlanItem {
+            file_id: skip_id,
+            dst_path: root
+                .join("Studio")
+                .join("Skip.mp4")
+                .to_string_lossy()
+                .to_string(),
+        }];
+        let exec = execute_batch_organize(&db, &settings, plans, None).expect("exec");
+        assert_eq!(exec.moved, 0);
+        assert!(exec.skipped >= 1);
+        assert!(skip.is_file(), "excluded file must not move");
         let _ = fs::remove_dir_all(&root);
     }
 

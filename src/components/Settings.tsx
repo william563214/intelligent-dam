@@ -26,6 +26,10 @@ import type {
   WatcherFileEvent,
   WatcherStatus,
 } from "../types";
+import {
+  is_absolute_path,
+  organize_paths_absolute_error,
+} from "../utils/absolutePath";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   refresh_tombstone_list,
@@ -315,8 +319,23 @@ export default function Settings() {
     }
   };
 
+  const assertOrganizePathsAbsolute = (): boolean => {
+    const error = organize_paths_absolute_error(
+      settings.organizeOutputRoot,
+      settings.organizeExcludePaths
+    );
+    if (error) {
+      alert(error);
+      return false;
+    }
+    return true;
+  };
+
   const handleSaveSettings = async () => {
     if (loadError) {
+      return;
+    }
+    if (!assertOrganizePathsAbsolute()) {
       return;
     }
     try {
@@ -389,6 +408,9 @@ export default function Settings() {
     }
     if (settings.scanDirectories.length === 0) {
       alert("請先添加至少一個掃描目錄");
+      return;
+    }
+    if (!assertOrganizePathsAbsolute()) {
       return;
     }
     try {
@@ -518,6 +540,9 @@ export default function Settings() {
       setConnectivityBusy(true);
       // 先把目前表單寫入 讓測試讀到最新路徑／URL
       if (!loadError) {
+        if (!assertOrganizePathsAbsolute()) {
+          return;
+        }
         await saveSettings(settings);
       }
       const report = await testConnectivity();
@@ -584,6 +609,12 @@ export default function Settings() {
     if (!path) {
       return;
     }
+    if (!is_absolute_path(path)) {
+      alert(
+        `整理排除路徑必須是絕對路徑（例如 /media/games 或 H:/DL/遊戲）: ${path}`
+      );
+      return;
+    }
     if (settings.organizeExcludePaths.includes(path)) {
       alert("此路徑已在排除清單中");
       setNewExcludePath("");
@@ -642,6 +673,9 @@ export default function Settings() {
     }
     if (settings.scanDirectories.length === 0) {
       alert("請先添加至少一個掃描目錄");
+      return;
+    }
+    if (!assertOrganizePathsAbsolute()) {
       return;
     }
 

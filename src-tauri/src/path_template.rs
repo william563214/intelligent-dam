@@ -763,10 +763,51 @@ pub fn is_absolute_template(template: &str) -> bool {
     is_absolute_rendered(&trimmed)
 }
 
+/// Resolve `..` / `.` lexically without touching the filesystem (#126 S3)
+fn lexically_normalize_path(path: &str) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Prefer canonicalize when both paths exist otherwise resolve `..` lexically
+fn resolve_path_pair_for_under(path: &str, root: &str) -> (String, String) {
+    let path_raw = path.trim();
+    let root_raw = root.trim();
+    if path_raw.is_empty() || root_raw.is_empty() {
+        return (String::new(), String::new());
+    }
+    let path_p = Path::new(path_raw);
+    let root_p = Path::new(root_raw);
+    if path_p.exists() && root_p.exists() {
+        if let (Ok(cp), Ok(cr)) = (path_p.canonicalize(), root_p.canonicalize()) {
+            return (
+                normalize_db_path(&cp.to_string_lossy()),
+                normalize_db_path(&cr.to_string_lossy()),
+            );
+        }
+    }
+    (
+        normalize_db_path(&lexically_normalize_path(path_raw).to_string_lossy()),
+        normalize_db_path(&lexically_normalize_path(root_raw).to_string_lossy()),
+    )
+}
+
 /// True when `path` equals `root` or is a descendant after `normalize_db_path` (#124)
+///
+/// Root forms that already end with a separator (`/` `H:\`) must not gain another
+/// separator or prefix matching breaks (#126 S3)
 pub fn path_is_under(path: &str, root: &str) -> bool {
-    let path = normalize_db_path(path);
-    let root = normalize_db_path(root);
+    let (path, root) = resolve_path_pair_for_under(path, root);
     if path.is_empty() || root.is_empty() {
         return false;
     }
@@ -778,7 +819,11 @@ pub fn path_is_under(path: &str, root: &str) -> bool {
             return true;
         }
         let sep = std::path::MAIN_SEPARATOR;
-        let prefix = format!("{root_cmp}{sep}");
+        let prefix = if root_cmp.ends_with(sep) {
+            root_cmp
+        } else {
+            format!("{root_cmp}{sep}")
+        };
         path_cmp.starts_with(&prefix)
     }
     #[cfg(not(windows))]
@@ -787,7 +832,11 @@ pub fn path_is_under(path: &str, root: &str) -> bool {
             return true;
         }
         let sep = std::path::MAIN_SEPARATOR;
-        let prefix = format!("{root}{sep}");
+        let prefix = if root.ends_with(sep) {
+            root
+        } else {
+            format!("{root}{sep}")
+        };
         path.starts_with(&prefix)
     }
 }
@@ -795,6 +844,15 @@ pub fn path_is_under(path: &str, root: &str) -> bool {
 /// True when `path` is under any of the given roots (#124)
 pub fn path_is_under_any(path: &str, roots: &[impl AsRef<str>]) -> bool {
     roots.iter().any(|root| path_is_under(path, root.as_ref()))
+}
+
+/// True when `path` is absolute for the host OS (Windows includes UNC) (#126 S1)
+pub fn is_absolute_user_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    Path::new(trimmed).is_absolute()
 }
 
 fn windows_drive_prefix(rendered: &str) -> Option<char> {
@@ -1549,6 +1607,48 @@ mod tests {
             &["/tmp", "/lib/games"]
         ));
         assert!(!path_is_under_any("/lib/a.mp4", &["/lib/games", "/tmp/x"]));
+    }
+
+    #[test]
+    fn path_is_under_handles_filesystem_roots() {
+        #[cfg(not(windows))]
+        {
+            assert!(path_is_under("/library/a.mp4", "/"));
+            assert!(path_is_under("/", "/"));
+            // N3: path escaping the root via .. must not match
+            assert!(!path_is_under("/library/../etc/passwd", "/library"));
+            assert!(!path_is_under("/library/foo/../../etc/passwd", "/library"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(path_is_under(r"H:\library\a.mp4", r"H:\"));
+            assert!(path_is_under(r"H:\", r"H:\"));
+            assert!(path_is_under(r"\\server\share\a.mp4", r"\\server\share"));
+            assert!(path_is_under(r"\\server\share", r"\\server\share"));
+            assert!(!path_is_under(r"\\server\other\a.mp4", r"\\server\share"));
+            // N3: path escaping the root via .. must not match
+            assert!(!path_is_under(r"H:\library\..\Windows\a.mp4", r"H:\library"));
+        }
+    }
+
+    #[test]
+    fn is_absolute_user_path_accepts_platform_roots() {
+        let abs = std::env::temp_dir();
+        assert!(is_absolute_user_path(&abs.to_string_lossy()));
+        assert!(!is_absolute_user_path("relative/path"));
+        assert!(!is_absolute_user_path(""));
+        assert!(!is_absolute_user_path("   "));
+        #[cfg(windows)]
+        {
+            assert!(is_absolute_user_path(r"C:\Library"));
+            assert!(is_absolute_user_path(r"\\server\share\folder"));
+            assert!(!is_absolute_user_path(r"C:relative"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(is_absolute_user_path("/media/library"));
+            assert!(!is_absolute_user_path("media/library"));
+        }
     }
 
     #[test]
