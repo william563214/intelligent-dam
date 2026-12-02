@@ -26,6 +26,10 @@ import type {
   WatcherFileEvent,
   WatcherStatus,
 } from "../types";
+import {
+  is_absolute_path,
+  organize_paths_absolute_error,
+} from "../utils/absolutePath";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   refresh_tombstone_list,
@@ -49,6 +53,8 @@ const default_settings: AppSettings = {
   stashdbSource: { ...default_source, priority: 2 },
   theporndbSource: { ...default_source, enabled: false, priority: 3 },
   outputTemplate: "{{studio}}/{{date}}_{{title}}.{{ext}}",
+  organizeOutputRoot: "",
+  organizeExcludePaths: [],
   nearPhashMaxDistance: 4,
 };
 
@@ -72,6 +78,8 @@ function settings_from_response(loaded: AppSettings): AppSettings {
       ...loaded.theporndbSource,
     },
     outputTemplate: loaded.outputTemplate || default_settings.outputTemplate,
+    organizeOutputRoot: loaded.organizeOutputRoot ?? "",
+    organizeExcludePaths: loaded.organizeExcludePaths ?? [],
     nearPhashMaxDistance:
       loaded.nearPhashMaxDistance ?? default_settings.nearPhashMaxDistance,
   };
@@ -89,6 +97,7 @@ export default function Settings() {
     default_settings.nearPhashMaxDistance
   );
   const [newDirectory, setNewDirectory] = useState("");
+  const [newExcludePath, setNewExcludePath] = useState("");
   const [scanning, setScanning] = useState(false);
   const [scanResult, setScanResult] = useState<string | null>(null);
   const [scanPhashProgress, setScanPhashProgress] =
@@ -310,8 +319,23 @@ export default function Settings() {
     }
   };
 
+  const assertOrganizePathsAbsolute = (): boolean => {
+    const error = organize_paths_absolute_error(
+      settings.organizeOutputRoot,
+      settings.organizeExcludePaths
+    );
+    if (error) {
+      alert(error);
+      return false;
+    }
+    return true;
+  };
+
   const handleSaveSettings = async () => {
     if (loadError) {
+      return;
+    }
+    if (!assertOrganizePathsAbsolute()) {
       return;
     }
     try {
@@ -384,6 +408,9 @@ export default function Settings() {
     }
     if (settings.scanDirectories.length === 0) {
       alert("請先添加至少一個掃描目錄");
+      return;
+    }
+    if (!assertOrganizePathsAbsolute()) {
       return;
     }
     try {
@@ -513,6 +540,9 @@ export default function Settings() {
       setConnectivityBusy(true);
       // 先把目前表單寫入 讓測試讀到最新路徑／URL
       if (!loadError) {
+        if (!assertOrganizePathsAbsolute()) {
+          return;
+        }
         await saveSettings(settings);
       }
       const report = await testConnectivity();
@@ -534,6 +564,108 @@ export default function Settings() {
     });
   };
 
+  const canonicalize_or_raw = async (raw: string): Promise<string> => {
+    let path = raw.trim();
+    if (!path) {
+      return "";
+    }
+    try {
+      path = await canonicalizePath(path);
+    } catch (err) {
+      console.error("canonicalize failed", err);
+    }
+    return path;
+  };
+
+  const handlePickOrganizeRoot = async () => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "選擇整理輸出根目錄",
+      });
+      if (selected == null) {
+        return;
+      }
+      const raw = typeof selected === "string" ? selected : String(selected);
+      const path = await canonicalize_or_raw(raw);
+      if (!path) {
+        return;
+      }
+      setSettings({ ...settings, organizeOutputRoot: path });
+    } catch (err) {
+      alert(
+        `選擇資料夾失敗: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  };
+
+  const handleClearOrganizeRoot = () => {
+    setSettings({ ...settings, organizeOutputRoot: "" });
+  };
+
+  const handleAddExcludePath = async () => {
+    const path = await canonicalize_or_raw(newExcludePath);
+    if (!path) {
+      return;
+    }
+    if (!is_absolute_path(path)) {
+      alert(
+        `整理排除路徑必須是絕對路徑（例如 /media/games 或 H:/DL/遊戲）: ${path}`
+      );
+      return;
+    }
+    if (settings.organizeExcludePaths.includes(path)) {
+      alert("此路徑已在排除清單中");
+      setNewExcludePath("");
+      return;
+    }
+    setSettings({
+      ...settings,
+      organizeExcludePaths: [...settings.organizeExcludePaths, path],
+    });
+    setNewExcludePath("");
+  };
+
+  const handlePickExcludePath = async () => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "選擇整理排除路徑",
+      });
+      if (selected == null) {
+        return;
+      }
+      const raw = typeof selected === "string" ? selected : String(selected);
+      const path = await canonicalize_or_raw(raw);
+      if (!path) {
+        return;
+      }
+      if (settings.organizeExcludePaths.includes(path)) {
+        alert("此路徑已在排除清單中");
+        return;
+      }
+      setSettings({
+        ...settings,
+        organizeExcludePaths: [...settings.organizeExcludePaths, path],
+      });
+    } catch (err) {
+      alert(
+        `選擇資料夾失敗: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  };
+
+  const handleRemoveExcludePath = (index: number) => {
+    setSettings({
+      ...settings,
+      organizeExcludePaths: settings.organizeExcludePaths.filter(
+        (_, i) => i !== index
+      ),
+    });
+  };
+
   const handleScan = async () => {
     if (loadError) {
       alert("設定載入失敗 無法儲存或掃描 請先重新載入");
@@ -541,6 +673,9 @@ export default function Settings() {
     }
     if (settings.scanDirectories.length === 0) {
       alert("請先添加至少一個掃描目錄");
+      return;
+    }
+    if (!assertOrganizePathsAbsolute()) {
       return;
     }
 
@@ -1051,6 +1186,105 @@ export default function Settings() {
 
         <div>
           <label className="block text-sm font-medium text-gray-700 mb-2">
+            整理輸出根目錄
+          </label>
+          <div className="flex space-x-2">
+            <input
+              type="text"
+              value={settings.organizeOutputRoot}
+              onChange={(e) =>
+                setSettings({
+                  ...settings,
+                  organizeOutputRoot: e.target.value,
+                })
+              }
+              placeholder="例如: H:/Library 或 /media/library"
+              className="flex-1 px-3 py-2 border border-gray-300 rounded-md"
+            />
+            <button
+              type="button"
+              onClick={() => void handlePickOrganizeRoot()}
+              className="px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700"
+            >
+              瀏覽…
+            </button>
+            <button
+              type="button"
+              onClick={handleClearOrganizeRoot}
+              disabled={!settings.organizeOutputRoot.trim()}
+              className="px-4 py-2 bg-gray-200 text-gray-700 rounded hover:bg-gray-300 disabled:bg-gray-100 disabled:text-gray-400"
+            >
+              清除
+            </button>
+          </div>
+          <p className="mt-1 text-xs text-gray-500">
+            相對輸出模板會接到此絕對根目錄，同一片商只會有一個子資料夾。留空則維持舊行為（以來源檔父目錄為基準）。絕對路徑模板不受此設定影響。
+          </p>
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">
+            整理排除路徑
+          </label>
+          <div className="space-y-2">
+            <div className="flex space-x-2">
+              <input
+                type="text"
+                value={newExcludePath}
+                onChange={(e) => setNewExcludePath(e.target.value)}
+                onKeyPress={(e) => {
+                  if (e.key === "Enter") {
+                    void handleAddExcludePath();
+                  }
+                }}
+                placeholder="例如: H:/DL/遊戲"
+                className="flex-1 px-3 py-2 border border-gray-300 rounded-md"
+              />
+              <button
+                type="button"
+                onClick={() => void handlePickExcludePath()}
+                className="px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700"
+              >
+                瀏覽…
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleAddExcludePath()}
+                disabled={!newExcludePath.trim()}
+                className="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600 disabled:bg-gray-400"
+              >
+                添加
+              </button>
+            </div>
+            {settings.organizeExcludePaths.length > 0 && (
+              <div className="space-y-1">
+                {settings.organizeExcludePaths.map((dir, index) => (
+                  <div
+                    key={`${dir}-${index}`}
+                    className="flex items-center justify-between px-3 py-2 bg-gray-50 rounded-md"
+                  >
+                    <span className="text-sm text-gray-700 flex-1 truncate mr-2">
+                      {dir}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveExcludePath(index)}
+                      className="px-2 py-1 text-sm text-red-600 hover:text-red-800"
+                    >
+                      移除
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          <p className="mt-1 text-xs text-gray-500">
+            排除路徑下的檔案不會出現在整理預覽，也不會進入一鍵整理。
+          </p>
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">
             輸出模板 (Handlebars)
           </label>
           <input
@@ -1065,9 +1299,8 @@ export default function Settings() {
           <p className="mt-1 text-xs text-gray-500">
             Handlebars 變數: studio date title number filename ext actor。
             Helpers: upper lower titlecase truncate default format_date
-            sanitize／path_safe。相對路徑以來源檔所在目錄為基準；搬回監控樹內時會抑制
-            notify 重入並略過已刮削檔。建議設定絕對圖書館根目錄以免與下載目錄重疊。
-            目的地已存在時會暫停並在影片庫選擇加後綴／跳過／覆蓋。
+            sanitize／path_safe。相對路徑以整理輸出根目錄為基準（未設定時以來源檔父目錄）；搬回監控樹內時會抑制
+            notify 重入並略過已刮削檔。目的地已存在時會暫停並在影片庫選擇加後綴／跳過／覆蓋。
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <button
@@ -1079,7 +1312,9 @@ export default function Settings() {
                     setTemplatePreviewBusy(true);
                     setTemplatePreviewError(null);
                     const base =
-                      settings.scanDirectories[0]?.trim() || "/library";
+                      settings.organizeOutputRoot.trim() ||
+                      settings.scanDirectories[0]?.trim() ||
+                      "/library";
                     const result = await previewOutputTemplate(
                       settings.outputTemplate,
                       base

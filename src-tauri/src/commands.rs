@@ -1018,6 +1018,25 @@ pub fn get_settings(settings_store: &Mutex<SettingsStore>) -> Result<AppSettings
         .map_err(|e| format!("Failed to load settings: {}", e))
 }
 
+/// Reject relative organize root / exclude paths (#126 S1)
+fn validate_organize_absolute_paths(settings: &AppSettings) -> Result<(), String> {
+    if !settings.organize_output_root.is_empty()
+        && !crate::path_template::is_absolute_user_path(&settings.organize_output_root)
+    {
+        return Err(
+            "organize_output_root must be an absolute path (Windows drive or UNC included)".into(),
+        );
+    }
+    for path in &settings.organize_exclude_paths {
+        if !crate::path_template::is_absolute_user_path(path) {
+            return Err(format!(
+                "organize exclude path must be absolute (Windows drive or UNC included): {path}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Normalize and persist settings. Returns the stored snapshot.
 pub fn save_settings(
     settings_store: &Mutex<SettingsStore>,
@@ -1028,6 +1047,7 @@ pub fn save_settings(
         settings.avdc_path = canonicalize_user_path(&settings.avdc_path);
     }
     settings.normalize_for_save();
+    validate_organize_absolute_paths(&settings)?;
 
     {
         let store = settings_store
@@ -1890,9 +1910,12 @@ pub fn organize_eligible_files_command(
         let guard = db
             .lock()
             .map_err(|e| format!("Database lock error: {}", e))?;
-        guard
+        let raw = guard
             .list_organizable_file_ids()
-            .map_err(|e| format!("Failed to list files: {}", e))?
+            .map_err(|e| format!("Failed to list files: {}", e))?;
+        // #124 skip excluded paths for one-click organize
+        crate::batch_organize::filter_organize_file_ids(&guard, &settings, raw)
+            .map_err(|e| format!("Failed to filter excluded paths: {e}"))?
     };
 
     enqueue_pipeline_jobs(
@@ -2131,8 +2154,13 @@ mod managed_state_contract_tests {
 
 #[cfg(test)]
 mod path_tests {
-    use super::{canonicalize_user_path, normalize_scan_directories};
+    use super::{
+        canonicalize_user_path, normalize_scan_directories, save_settings,
+        validate_organize_absolute_paths,
+    };
+    use crate::settings::{AppSettings, SettingsStore};
     use std::fs;
+    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -2157,6 +2185,56 @@ mod path_tests {
         let normalized = normalize_scan_directories(&dirs);
         assert_eq!(normalized.len(), 1, "{:?}", normalized);
         assert_eq!(normalized[0], canon);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_organize_paths_rejects_relative() {
+        // #126 S1
+        let mut settings = AppSettings::default();
+        settings.organize_output_root = "relative/root".to_string();
+        settings.normalize_for_save();
+        let err = validate_organize_absolute_paths(&settings).expect_err("relative root");
+        assert!(err.contains("absolute"), "{err}");
+
+        let mut settings = AppSettings::default();
+        settings.organize_exclude_paths = vec!["relative/exclude".to_string()];
+        settings.normalize_for_save();
+        let err = validate_organize_absolute_paths(&settings).expect_err("relative exclude");
+        assert!(err.contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn save_settings_rejects_relative_organize_paths() {
+        // #126 S1
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "idam_save_abs_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Mutex::new(SettingsStore::new(&dir));
+
+        let mut settings = AppSettings::default();
+        settings.organize_output_root = "not/absolute".to_string();
+        let err = save_settings(&store, settings).expect_err("reject relative root");
+        assert!(err.contains("absolute"), "{err}");
+
+        let mut settings = AppSettings::default();
+        settings.organize_output_root = dir.to_string_lossy().to_string();
+        settings.organize_exclude_paths = vec!["also/relative".to_string()];
+        let err = save_settings(&store, settings).expect_err("reject relative exclude");
+        assert!(err.contains("absolute"), "{err}");
+
+        let mut settings = AppSettings::default();
+        settings.organize_output_root = dir.to_string_lossy().to_string();
+        settings.organize_exclude_paths = vec![dir.join("games").to_string_lossy().to_string()];
+        let saved = save_settings(&store, settings).expect("absolute ok");
+        assert!(!saved.organize_output_root.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
