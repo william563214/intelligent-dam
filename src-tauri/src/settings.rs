@@ -466,16 +466,29 @@ mod tests {
         settings.near_phash_max_distance = 3;
         store.save(&settings).unwrap();
         let loaded = store.load().unwrap();
-        assert_eq!(loaded.near_phash_max_distance, 3);
-        assert_eq!(loaded.stashdb_api_key, "stash-secret");
-        assert_eq!(loaded.theporndb_api_token, "tpdb-secret");
-        assert_eq!(
-            loaded.organize_output_root,
-            crate::path_template::normalize_db_path("/library/organized")
-        );
-        assert_eq!(loaded.organize_exclude_paths.len(), 2);
+        // N1: compare against the normalized expected snapshot
+        let mut expected = settings.clone();
+        expected.normalize_for_save();
+        assert_eq!(loaded, expected);
         assert!(loaded.is_organize_path_excluded("/library/games/foo.mp4"));
         assert!(!loaded.is_organize_path_excluded("/library/clips/foo.mp4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_legacy_json_missing_organize_fields_uses_defaults() {
+        // N2: old settings.json without organizeOutputRoot / organizeExcludePaths
+        let dir = unique_temp_dir("legacy_organize");
+        let store = SettingsStore::new(&dir);
+        fs::write(
+            dir.join(settings_filename),
+            r#"{"scanDirectories":[],"avdcPath":"","stashdbUrl":"https://stashdb.org/graphql","outputTemplate":"{{studio}}/{{title}}.{{ext}}"}"#,
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.organize_output_root, "");
+        assert!(loaded.organize_exclude_paths.is_empty());
+        assert_eq!(loaded.output_template, "{{studio}}/{{title}}.{{ext}}");
         let _ = fs::remove_dir_all(&dir);
     }
 
