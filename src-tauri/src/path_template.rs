@@ -763,6 +763,40 @@ pub fn is_absolute_template(template: &str) -> bool {
     is_absolute_rendered(&trimmed)
 }
 
+/// True when `path` equals `root` or is a descendant after `normalize_db_path` (#124)
+pub fn path_is_under(path: &str, root: &str) -> bool {
+    let path = normalize_db_path(path);
+    let root = normalize_db_path(root);
+    if path.is_empty() || root.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let path_cmp = path.to_ascii_lowercase();
+        let root_cmp = root.to_ascii_lowercase();
+        if path_cmp == root_cmp {
+            return true;
+        }
+        let sep = std::path::MAIN_SEPARATOR;
+        let prefix = format!("{root_cmp}{sep}");
+        path_cmp.starts_with(&prefix)
+    }
+    #[cfg(not(windows))]
+    {
+        if path == root {
+            return true;
+        }
+        let sep = std::path::MAIN_SEPARATOR;
+        let prefix = format!("{root}{sep}");
+        path.starts_with(&prefix)
+    }
+}
+
+/// True when `path` is under any of the given roots (#124)
+pub fn path_is_under_any(path: &str, roots: &[impl AsRef<str>]) -> bool {
+    roots.iter().any(|root| path_is_under(path, root.as_ref()))
+}
+
 fn windows_drive_prefix(rendered: &str) -> Option<char> {
     let mut chars = rendered.chars();
     let drive = chars.next()?;
@@ -1491,6 +1525,30 @@ mod tests {
             dest,
             PathBuf::from("/library/StudioX/2024-01-02_Hello World.mp4")
         );
+    }
+
+    #[test]
+    fn path_is_under_matches_self_and_descendants() {
+        #[cfg(windows)]
+        {
+            assert!(path_is_under(r"C:\lib\games\a.mp4", r"C:\lib\games"));
+            assert!(path_is_under(r"C:\lib\games", r"C:\lib\games"));
+            assert!(!path_is_under(r"C:\lib\games2\a.mp4", r"C:\lib\games"));
+            assert!(!path_is_under(r"C:\lib\other\a.mp4", r"C:\lib\games"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(path_is_under("/lib/games/a.mp4", "/lib/games"));
+            assert!(path_is_under("/lib/games", "/lib/games"));
+            assert!(!path_is_under("/lib/games2/a.mp4", "/lib/games"));
+            assert!(!path_is_under("/lib/other/a.mp4", "/lib/games"));
+        }
+        assert!(!path_is_under("/lib/a.mp4", ""));
+        assert!(path_is_under_any(
+            "/lib/games/a.mp4",
+            &["/tmp", "/lib/games"]
+        ));
+        assert!(!path_is_under_any("/lib/a.mp4", &["/lib/games", "/tmp/x"]));
     }
 
     #[test]

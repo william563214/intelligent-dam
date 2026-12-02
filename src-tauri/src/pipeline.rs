@@ -200,10 +200,7 @@ pub fn destination_equals_source(
         meta.as_ref().and_then(|m| m.title.as_deref()),
         first_actor,
     );
-    let base_dir = source
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base_dir = settings.organize_base_dir_for(&source);
     let desired = render_output_path(template, &ctx, &base_dir)?;
     if path_template::paths_equal(&source, &desired) {
         return Ok(true);
@@ -1330,10 +1327,8 @@ fn step_move(
             meta.as_ref().and_then(|m| m.title.as_deref()),
             first_actor,
         );
-        let base_dir = source
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+        // #124 relative templates join organize_output_root when configured
+        let base_dir = settings.organize_base_dir_for(&source);
         (source, ctx, base_dir)
     };
 

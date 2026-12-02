@@ -1890,9 +1890,19 @@ pub fn organize_eligible_files_command(
         let guard = db
             .lock()
             .map_err(|e| format!("Database lock error: {}", e))?;
-        guard
+        let raw = guard
             .list_organizable_file_ids()
-            .map_err(|e| format!("Failed to list files: {}", e))?
+            .map_err(|e| format!("Failed to list files: {}", e))?;
+        // #124 skip excluded paths for one-click organize
+        let mut filtered = Vec::with_capacity(raw.len());
+        for file_id in raw {
+            match guard.get_file_by_id(file_id) {
+                Ok(file) if settings.is_organize_path_excluded(&file.path) => continue,
+                Ok(_) => filtered.push(file_id),
+                Err(_) => filtered.push(file_id),
+            }
+        }
+        filtered
     };
 
     enqueue_pipeline_jobs(
