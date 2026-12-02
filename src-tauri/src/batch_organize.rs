@@ -95,15 +95,24 @@ pub fn preview_batch_organize(
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        match file_ids {
+        let raw = match file_ids {
             Some(ids) if !ids.is_empty() => ids,
             _ => guard.list_organizable_file_ids()?,
+        };
+        // #124 exclude paths never enter preview
+        let mut filtered = Vec::with_capacity(raw.len());
+        for file_id in raw {
+            match guard.get_file_by_id(file_id) {
+                Ok(file) if settings.is_organize_path_excluded(&file.path) => continue,
+                _ => filtered.push(file_id),
+            }
         }
+        filtered
     };
 
     let mut items = Vec::with_capacity(ids.len());
     for file_id in ids {
-        items.push(preview_one(db, template, file_id)?);
+        items.push(preview_one(db, settings, file_id)?);
     }
     dedupe_batch_destinations(&mut items);
     let move_count = items.iter().filter(|i| i.outcome == OUTCOME_MOVE).count();
@@ -156,9 +165,10 @@ fn dedupe_plans(plans: Vec<OrganizeExecutePlanItem>) -> Vec<OrganizeExecutePlanI
 
 fn preview_one(
     db: &Arc<Mutex<Database>>,
-    template: &str,
+    settings: &AppSettings,
     file_id: i64,
 ) -> Result<OrganizePreviewItem> {
+    let template = settings.output_template.trim();
     let guard = db
         .lock()
         .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
@@ -218,10 +228,8 @@ fn preview_one(
         meta.as_ref().and_then(|m| m.title.as_deref()),
         first_actor,
     );
-    let base_dir = source
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
+    // #124 relative templates join organize_output_root when configured
+    let base_dir = settings.organize_base_dir_for(&source);
 
     let desired = match path_template::render_output_path(template, &ctx, &base_dir) {
         Ok(p) => p,
@@ -943,6 +951,109 @@ mod tests {
         assert_eq!(out[0].file_id, 1);
         assert_eq!(out[0].dst_path, "/a");
         assert_eq!(out[1].file_id, 2);
+    }
+
+    #[test]
+    fn preview_relative_template_uses_organize_output_root() {
+        let root = temp_root("preview-root");
+        let db = open_db(&root);
+        let out_root = root.join("library");
+        fs::create_dir_all(&out_root).expect("mkdir out");
+        let src_a = root.join("inbox").join("a").join("one.mp4");
+        let src_b = root.join("inbox").join("b").join("two.mp4");
+        fs::create_dir_all(src_a.parent().unwrap()).expect("mkdir a");
+        fs::create_dir_all(src_b.parent().unwrap()).expect("mkdir b");
+        let id_a = seed_file(&db, &src_a, "One");
+        let id_b = seed_file(&db, &src_b, "Two");
+        let mut settings = settings_with_template("{{studio}}/{{title}}.{{ext}}");
+        settings.organize_output_root = out_root.to_string_lossy().to_string();
+
+        let preview =
+            preview_batch_organize(&db, &settings, Some(vec![id_a, id_b])).expect("preview");
+        assert_eq!(preview.move_count, 2);
+        let expected_prefix = path_template::normalize_db_path(
+            out_root.join("Studio").to_str().expect("utf8"),
+        );
+        for item in &preview.items {
+            assert_eq!(item.outcome, OUTCOME_MOVE);
+            assert!(
+                item.dst_path.starts_with(&expected_prefix),
+                "dst {} must sit under organize root studio folder {}",
+                item.dst_path,
+                expected_prefix
+            );
+            assert!(
+                !item.dst_path.contains("inbox"),
+                "dst must not follow source parent: {}",
+                item.dst_path
+            );
+        }
+        // Same studio → one shared folder under the root
+        let dir_a = PathBuf::from(&preview.items[0].dst_path)
+            .parent()
+            .map(|p| p.to_path_buf());
+        let dir_b = PathBuf::from(&preview.items[1].dst_path)
+            .parent()
+            .map(|p| p.to_path_buf());
+        assert_eq!(dir_a, dir_b);
+        assert!(src_a.is_file() && src_b.is_file(), "preview must not move");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_absolute_template_ignores_organize_output_root() {
+        let root = temp_root("preview-abs");
+        let db = open_db(&root);
+        let src = root.join("inbox").join("clip.mp4");
+        fs::create_dir_all(src.parent().unwrap()).expect("mkdir");
+        let id = seed_file(&db, &src, "Clip");
+        let abs_dest_root = root.join("absolute-out");
+        fs::create_dir_all(&abs_dest_root).expect("mkdir abs");
+        let template = format!(
+            "{}/{{{{studio}}}}/{{{{title}}}}.{{{{ext}}}}",
+            abs_dest_root.to_string_lossy().replace('\\', "/")
+        );
+        let mut settings = settings_with_template(&template);
+        settings.organize_output_root = root.join("ignored-root").to_string_lossy().to_string();
+
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        assert_eq!(preview.move_count, 1);
+        let dst = &preview.items[0].dst_path;
+        let expected = path_template::normalize_db_path(
+            abs_dest_root
+                .join("Studio")
+                .join("Clip.mp4")
+                .to_str()
+                .expect("utf8"),
+        );
+        assert_eq!(dst, &expected);
+        assert!(
+            !dst.contains("ignored-root"),
+            "absolute template must ignore organize root: {dst}"
+        );
+        assert!(src.is_file(), "preview must not move");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_skips_organize_exclude_paths() {
+        let root = temp_root("preview-exclude");
+        let db = open_db(&root);
+        let keep = root.join("keep").join("clip.mp4");
+        let skip = root.join("games").join("skip.mp4");
+        fs::create_dir_all(keep.parent().unwrap()).expect("mkdir keep");
+        fs::create_dir_all(skip.parent().unwrap()).expect("mkdir games");
+        let keep_id = seed_file(&db, &keep, "Keep");
+        let skip_id = seed_file(&db, &skip, "Skip");
+        let mut settings = settings_with_template("{{studio}}/{{title}}.{{ext}}");
+        settings.organize_exclude_paths = vec![root.join("games").to_string_lossy().to_string()];
+
+        let preview = preview_batch_organize(&db, &settings, Some(vec![keep_id, skip_id]))
+            .expect("preview");
+        assert_eq!(preview.items.len(), 1);
+        assert_eq!(preview.items[0].file_id, keep_id);
+        assert!(keep.is_file() && skip.is_file(), "preview must not move");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
