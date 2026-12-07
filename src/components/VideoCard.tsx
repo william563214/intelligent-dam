@@ -8,6 +8,7 @@ import {
   load_sprite_preview,
   path_to_asset_url,
   scrub_background_style,
+  sprite_preview_should_load,
   type sprite_cue,
   type sprite_preview,
 } from "../utils/spritePreview";
@@ -38,6 +39,7 @@ export default function VideoCard({
     fileWithMetadata;
   const media_ref = useRef<HTMLDivElement>(null);
   const [is_hovering, set_is_hovering] = useState(false);
+  const [has_hovered, set_has_hovered] = useState(false);
   const [cover_url, set_cover_url] = useState<string | null>(null);
   const [preview, set_preview] = useState<sprite_preview | null>(null);
   const [sprite_url, set_sprite_url] = useState<string | null>(null);
@@ -68,12 +70,18 @@ export default function VideoCard({
   }, [cover_image]);
 
   useEffect(() => {
-    let cancelled = false;
+    set_has_hovered(false);
     set_preview(null);
     set_sprite_url(null);
     set_active_cue(null);
     set_preview_failed(false);
+  }, [sprite_sheet_path]);
 
+  useEffect(() => {
+    let cancelled = false;
+    if (!sprite_preview_should_load(has_hovered, sprite_sheet_path)) {
+      return;
+    }
     if (!sprite_sheet_path) return;
 
     (async () => {
@@ -96,7 +104,7 @@ export default function VideoCard({
     return () => {
       cancelled = true;
     };
-  }, [sprite_sheet_path]);
+  }, [has_hovered, sprite_sheet_path]);
 
   const update_scrub = (client_x: number) => {
     const el = media_ref.current;
@@ -110,6 +118,7 @@ export default function VideoCard({
 
   const handle_mouse_enter = (event: MouseEvent<HTMLDivElement>) => {
     set_is_hovering(true);
+    set_has_hovered(true);
     if (preview && sprite_url && !preview_failed) {
       update_scrub(event.clientX);
     }

@@ -1,19 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   enqueuePipelineJobs,
   executeBatchOrganize,
-  getAllFiles,
   getLastUndoableOrganizeBatch,
+  getSettings,
+  listStudios,
+  listTags,
   organizeEligibleFiles,
   previewBatchOrganize,
+  queryLibrary,
   undoLastOrganizeBatch,
 } from "../api";
 import type {
   FileWithMetadata,
+  LibraryQueryResult,
   OrganizeBatch,
   OrganizePreviewResult,
   ScanPhashProgressEvent,
+  Tag,
 } from "../types";
 import {
   handle_resolve_suspected,
@@ -29,10 +34,32 @@ import {
   plans_from_preview_items,
 } from "../utils/batchOrganizeConfirm";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
+import {
+  default_library_filter_draft,
+  draft_to_library_query,
+  library_empty_message,
+  library_filters_active,
+  library_metadata_options,
+  library_sort_options,
+  library_status_options,
+  library_total_pages,
+  next_library_request_id,
+  should_apply_library_response,
+  toggle_tag_id,
+  type LibraryFilterDraft,
+} from "../utils/libraryQuery";
 import VideoCard from "./VideoCard";
 
 export default function FileBrowser() {
   const [files, setFiles] = useState<FileWithMetadata[]>([]);
+  const [total, setTotal] = useState(0);
+  const [filter, setFilter] = useState<LibraryFilterDraft>(() =>
+    default_library_filter_draft()
+  );
+  const [titleInput, setTitleInput] = useState("");
+  const [availableTags, setAvailableTags] = useState<Tag[]>([]);
+  const [availableStudios, setAvailableStudios] = useState<string[]>([]);
+  const [scanRoots, setScanRoots] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -50,11 +77,78 @@ export default function FileBrowser() {
   const clear_progress_timer = useRef<ReturnType<typeof setTimeout> | null>(
     null
   );
+  const search_timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const filter_ref = useRef(filter);
+  filter_ref.current = filter;
+  const request_id_ref = useRef(0);
+
+  const applyLibraryResult = useCallback((result: LibraryQueryResult) => {
+    setFiles(result.items);
+    setTotal(result.total);
+    setFilter((prev) => ({
+      ...prev,
+      page: result.page,
+      pageSize: result.pageSize,
+    }));
+    setSelected((prev) => {
+      const valid = new Set(result.items.map((f) => f.file.id));
+      return new Set([...prev].filter((id) => valid.has(id)));
+    });
+    // Clear loading here so a scan refresh that superseded loadFiles
+    // does not leave the UI stuck on 載入中
+    setLoading(false);
+  }, []);
+
+  const loadFilterOptions = useCallback(async () => {
+    try {
+      const [tags, studios, settings] = await Promise.all([
+        listTags(),
+        listStudios(),
+        getSettings(),
+      ]);
+      setAvailableTags(tags);
+      setAvailableStudios(studios);
+      setScanRoots(settings.scanDirectories || []);
+    } catch (err) {
+      console.error("Failed to load library filter options:", err);
+    }
+  }, []);
+
+  const loadFiles = useCallback(
+    async (draft: LibraryFilterDraft) => {
+      const request_id = next_library_request_id(request_id_ref.current);
+      request_id_ref.current = request_id;
+      try {
+        setLoading(true);
+        setError(null);
+        const result = await queryLibrary(draft_to_library_query(draft));
+        if (
+          !should_apply_library_response(request_id, request_id_ref.current)
+        ) {
+          return;
+        }
+        applyLibraryResult(result);
+      } catch (err) {
+        if (
+          !should_apply_library_response(request_id, request_id_ref.current)
+        ) {
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Failed to load files");
+      } finally {
+        if (should_apply_library_response(request_id, request_id_ref.current)) {
+          setLoading(false);
+        }
+      }
+    },
+    [applyLibraryResult]
+  );
 
   useEffect(() => {
-    loadFiles();
+    void loadFiles(filter_ref.current);
+    void loadFilterOptions();
     void refreshUndoable();
-  }, []);
+  }, [loadFiles, loadFilterOptions]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -64,17 +158,27 @@ export default function FileBrowser() {
       if (refresh_timer.current) {
         clearTimeout(refresh_timer.current);
       }
-      // Throttle list refresh so mid-scan cards leave processing promptly
       refresh_timer.current = setTimeout(() => {
-        void getAllFiles()
-          .then((data) => {
-            setFiles(data);
-            setSelected((prev) => {
-              const valid = new Set(data.map((f) => f.file.id));
-              return new Set([...prev].filter((id) => valid.has(id)));
-            });
+        const request_id = next_library_request_id(request_id_ref.current);
+        request_id_ref.current = request_id;
+        void queryLibrary(draft_to_library_query(filter_ref.current))
+          .then((result) => {
+            if (
+              !should_apply_library_response(
+                request_id,
+                request_id_ref.current
+              )
+            ) {
+              return;
+            }
+            applyLibraryResult(result);
           })
           .catch((err) => {
+            if (
+              should_apply_library_response(request_id, request_id_ref.current)
+            ) {
+              setLoading(false);
+            }
             console.error("Failed to refresh files during scan:", err);
           });
       }, 250);
@@ -105,24 +209,40 @@ export default function FileBrowser() {
       if (clear_progress_timer.current) {
         clearTimeout(clear_progress_timer.current);
       }
+      if (search_timer.current) {
+        clearTimeout(search_timer.current);
+      }
     };
   }, []);
 
-  const loadFiles = async () => {
-    try {
-      setLoading(true);
-      setError(null);
-      const data = await getAllFiles();
-      setFiles(data);
-      setSelected((prev) => {
-        const valid = new Set(data.map((f) => f.file.id));
-        return new Set([...prev].filter((id) => valid.has(id)));
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load files");
-    } finally {
-      setLoading(false);
+  const applyFilterPatch = (patch: Partial<LibraryFilterDraft>) => {
+    const next: LibraryFilterDraft = {
+      ...filter_ref.current,
+      ...patch,
+      page: patch.page ?? 1,
+    };
+    if (patch.page !== undefined) {
+      next.page = patch.page;
     }
+    setFilter(next);
+    void loadFiles(next);
+  };
+
+  const onTitleInputChange = (value: string) => {
+    setTitleInput(value);
+    if (search_timer.current) {
+      clearTimeout(search_timer.current);
+    }
+    search_timer.current = setTimeout(() => {
+      applyFilterPatch({ titleContains: value, page: 1 });
+    }, 250);
+  };
+
+  const clearFilters = () => {
+    const next = default_library_filter_draft(filter.pageSize);
+    setTitleInput("");
+    setFilter(next);
+    void loadFiles(next);
   };
 
   const toggleSelect = (fileId: number) => {
@@ -188,7 +308,7 @@ export default function FileBrowser() {
       setResolveBusyId(null);
       return;
     }
-    await loadFiles();
+    await loadFiles(filter_ref.current);
     const enqueued =
       result.outcome.kind === "ignored"
         ? result.outcome.pipelineEnqueued
@@ -216,7 +336,7 @@ export default function FileBrowser() {
       setResolveBusyId(null);
       return;
     }
-    await loadFiles();
+    await loadFiles(filter_ref.current);
     const newPath =
       result.outcome.kind === "suffix" || result.outcome.kind === "overwrite"
         ? result.outcome.newPath
@@ -261,8 +381,7 @@ export default function FileBrowser() {
     try {
       setBatchBusy(true);
       setBatchMessage(null);
-      const ids =
-        selected.size > 0 ? [...selected] : undefined;
+      const ids = selected.size > 0 ? [...selected] : undefined;
       const preview = await previewBatchOrganize(ids);
       setOrganizePreview(preview);
       setBatchMessage(
@@ -297,7 +416,7 @@ export default function FileBrowser() {
       setBatchMessage(
         `批次整理完成：成功 ${result.moved}，略過 ${result.skipped}，計畫變更 ${result.planChanged}，失敗 ${result.failed}（batch #${result.batchId}）`
       );
-      await loadFiles();
+      await loadFiles(filter_ref.current);
       await refreshUndoable();
     } catch (err) {
       setBatchMessage(
@@ -320,7 +439,7 @@ export default function FileBrowser() {
       setBatchMessage(
         `還原完成：成功 ${result.undone}，拒絕 ${result.refused}（batch #${result.batchId}，狀態 ${result.batch.status}）${hint}`
       );
-      await loadFiles();
+      await loadFiles(filter_ref.current);
       await refreshUndoable();
     } catch (err) {
       setBatchMessage(
@@ -330,6 +449,10 @@ export default function FileBrowser() {
       setBatchBusy(false);
     }
   };
+
+  const filtersActive = library_filters_active(filter);
+  const emptyMessage = library_empty_message(total, filtersActive);
+  const totalPages = library_total_pages(total, filter.pageSize);
 
   return (
     <div className="p-6">
@@ -347,7 +470,9 @@ export default function FileBrowser() {
           <button
             type="button"
             onClick={() => void handleConfirmOrganize()}
-            disabled={batchBusy || !organizePreview || organizePreview.moveCount === 0}
+            disabled={
+              batchBusy || !organizePreview || organizePreview.moveCount === 0
+            }
             className="px-4 py-2 bg-teal-800 text-white rounded hover:bg-teal-900 disabled:bg-gray-400"
           >
             確認執行
@@ -375,13 +500,189 @@ export default function FileBrowser() {
           </button>
           <button
             onClick={() => {
-              void loadFiles();
+              void loadFiles(filter_ref.current);
+              void loadFilterOptions();
               void refreshUndoable();
             }}
             className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
           >
             重新整理
           </button>
+        </div>
+      </div>
+
+      <div className="mb-4 space-y-3 rounded-lg bg-white p-3 shadow">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="search"
+            value={titleInput}
+            onChange={(e) => onTitleInputChange(e.target.value)}
+            placeholder="搜尋標題或檔名"
+            className="min-w-[12rem] flex-1 rounded border border-gray-300 px-3 py-1.5 text-sm"
+          />
+          <select
+            value={filter.status}
+            onChange={(e) =>
+              applyFilterPatch({ status: e.target.value, page: 1 })
+            }
+            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+          >
+            {library_status_options.map((opt) => (
+              <option key={opt.value || "all"} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          <select
+            value={filter.studio}
+            onChange={(e) =>
+              applyFilterPatch({ studio: e.target.value, page: 1 })
+            }
+            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+          >
+            <option value="">全部廠商</option>
+            {availableStudios.map((studio) => (
+              <option key={studio} value={studio}>
+                {studio}
+              </option>
+            ))}
+          </select>
+          <select
+            value={filter.pathPrefix}
+            onChange={(e) =>
+              applyFilterPatch({ pathPrefix: e.target.value, page: 1 })
+            }
+            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+          >
+            <option value="">全部路徑</option>
+            {scanRoots.map((root) => (
+              <option key={root} value={root}>
+                {root}
+              </option>
+            ))}
+          </select>
+          <select
+            value={filter.hasMetadata}
+            onChange={(e) =>
+              applyFilterPatch({
+                hasMetadata: e.target.value as "" | "yes" | "no",
+                page: 1,
+              })
+            }
+            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+          >
+            {library_metadata_options.map((opt) => (
+              <option key={opt.value || "any"} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          <select
+            value={filter.sortBy}
+            onChange={(e) =>
+              applyFilterPatch({
+                sortBy: e.target.value as LibraryFilterDraft["sortBy"],
+                page: 1,
+              })
+            }
+            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+          >
+            {library_sort_options.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                排序：{opt.label}
+              </option>
+            ))}
+          </select>
+          <select
+            value={filter.sortDir}
+            onChange={(e) =>
+              applyFilterPatch({
+                sortDir: e.target.value as LibraryFilterDraft["sortDir"],
+                page: 1,
+              })
+            }
+            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+          >
+            <option value="desc">降序</option>
+            <option value="asc">升序</option>
+          </select>
+          <button
+            type="button"
+            onClick={clearFilters}
+            disabled={!filtersActive}
+            className="px-3 py-1.5 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
+          >
+            清除條件
+          </button>
+        </div>
+        {availableTags.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {availableTags.map((tag) => {
+              const active = filter.tagIds.includes(tag.id);
+              return (
+                <button
+                  key={tag.id}
+                  type="button"
+                  onClick={() =>
+                    applyFilterPatch({
+                      tagIds: toggle_tag_id(filter.tagIds, tag.id),
+                      page: 1,
+                    })
+                  }
+                  className={`px-2 py-1 text-xs rounded border ${
+                    active
+                      ? "bg-blue-600 text-white border-blue-600"
+                      : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
+                  }`}
+                  title={tag.category || undefined}
+                >
+                  {tag.name}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-gray-600">
+          <span>
+            共 {total} 筆，本頁 {files.length} 筆（第 {filter.page} /{" "}
+            {totalPages} 頁）
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={filter.page <= 1 || loading}
+              onClick={() =>
+                applyFilterPatch({ page: Math.max(1, filter.page - 1) })
+              }
+              className="px-3 py-1 bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
+            >
+              上一頁
+            </button>
+            <button
+              type="button"
+              disabled={filter.page >= totalPages || loading}
+              onClick={() => applyFilterPatch({ page: filter.page + 1 })}
+              className="px-3 py-1 bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
+            >
+              下一頁
+            </button>
+            <select
+              value={filter.pageSize}
+              onChange={(e) =>
+                applyFilterPatch({
+                  pageSize: Number(e.target.value) || 40,
+                  page: 1,
+                })
+              }
+              className="rounded border border-gray-300 px-2 py-1 text-sm"
+            >
+              {[20, 40, 80, 120].map((size) => (
+                <option key={size} value={size}>
+                  每頁 {size}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </div>
 
@@ -492,9 +793,9 @@ export default function FileBrowser() {
         </div>
       )}
 
-      {!loading && !error && files.length === 0 && (
+      {!loading && !error && emptyMessage && (
         <div className="flex items-center justify-center h-64">
-          <div className="text-gray-500">尚無檔案，請先掃描目錄</div>
+          <div className="text-gray-500">{emptyMessage}</div>
         </div>
       )}
 

@@ -1811,7 +1811,7 @@ mod tests {
         let root = temp_root("schema-v8");
         let db = open_db(&root);
         let guard = db.lock().expect("lock");
-        assert_eq!(guard.read_user_version().unwrap(), 10);
+        assert_eq!(guard.read_user_version().unwrap(), 11);
         let batch = guard.create_organize_batch("completed", None).unwrap();
         assert!(batch > 0);
         let _ = fs::remove_dir_all(&root);

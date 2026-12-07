@@ -7,6 +7,8 @@ import type {
   ErrorLogEntry,
   FieldProvenance,
   FileWithMetadata,
+  LibraryQuery,
+  LibraryQueryResult,
   MetadataMergePending,
   MetadataMergeResolveAction,
   OrganizeBatch,
@@ -23,6 +25,7 @@ import type {
   ScrapeResult,
   SettingsResponse,
   Metadata,
+  Tag,
   WatcherStatus,
   TaskQueueStatus,
 } from "./types";
@@ -37,6 +40,25 @@ export async function scanMultipleDirectories(paths: string[]): Promise<ScanResu
 
 export async function getAllFiles(): Promise<FileWithMetadata[]> {
   return await invoke("get_all_files_command");
+}
+
+/** #99 filtered / sorted / paginated library query */
+export async function queryLibrary(
+  query: LibraryQuery = {}
+): Promise<LibraryQueryResult> {
+  return await invoke("query_library_command", { query });
+}
+
+/** #99 / #101 foundation: list tags for filter toolbar */
+export async function listTags(category?: string | null): Promise<Tag[]> {
+  return await invoke("list_tags_command", {
+    category: category ?? null,
+  });
+}
+
+/** #99 / #101 foundation: distinct studios */
+export async function listStudios(): Promise<string[]> {
+  return await invoke("list_studios_command");
 }
 
 /** Confirm or ignore a near-phash suspected duplicate. */

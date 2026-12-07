@@ -1,5 +1,7 @@
 use crate::connectivity::{self, ConnectivityReport};
-use crate::database::{Database, ErrorLogEntry, FileWithMetadata, Metadata, Tag};
+use crate::database::{
+    Database, ErrorLogEntry, FileWithMetadata, LibraryQuery, LibraryQueryResult, Metadata, Tag,
+};
 use crate::ffmpeg;
 use crate::file_status;
 use crate::path_template::{self, TemplateContext};
@@ -337,6 +339,40 @@ pub fn get_all_files(db: &Arc<Mutex<Database>>) -> Result<Vec<FileWithMetadata>,
         .map_err(|e| format!("Database lock error: {}", e))?;
     db.get_files_with_metadata()
         .map_err(|e| format!("Failed to get files: {}", e))
+}
+
+/// Filtered / sorted / paginated library query (#99)
+pub fn query_library(
+    db: &Arc<Mutex<Database>>,
+    query: LibraryQuery,
+) -> Result<LibraryQueryResult, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.query_library(&query)
+        .map_err(|e| format!("Failed to query library: {}", e))
+}
+
+/// List tags for library filter toolbar (#99 / #101 foundation)
+pub fn list_tags(
+    db: &Arc<Mutex<Database>>,
+    category: Option<String>,
+) -> Result<Vec<Tag>, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    let category_ref = category.as_deref();
+    db.list_tags(category_ref)
+        .map_err(|e| format!("Failed to list tags: {}", e))
+}
+
+/// List distinct studios for library filter toolbar (#99 / #101 foundation)
+pub fn list_studios(db: &Arc<Mutex<Database>>) -> Result<Vec<String>, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.list_studios()
+        .map_err(|e| format!("Failed to list studios: {}", e))
 }
 
 /// Outcome of confirming or ignoring a near-phash suspicion.
@@ -1177,6 +1213,29 @@ pub async fn get_all_files_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<FileWithMetadata>, String> {
     get_all_files(&db)
+}
+
+#[tauri::command]
+pub async fn query_library_command(
+    query: LibraryQuery,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<LibraryQueryResult, String> {
+    query_library(&db, query)
+}
+
+#[tauri::command]
+pub async fn list_tags_command(
+    category: Option<String>,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Vec<Tag>, String> {
+    list_tags(&db, category)
+}
+
+#[tauri::command]
+pub async fn list_studios_command(
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Vec<String>, String> {
+    list_studios(&db)
 }
 
 #[tauri::command]
