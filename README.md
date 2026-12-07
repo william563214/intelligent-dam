@@ -20,7 +20,7 @@ Intelligent DAM 是一款 Windows 平台下的高效能桌面應用程式，用�
 
 ## 系統需求
 
-- Windows 10/11 (或 macOS/Linux，Tauri 支援跨平台)
+- **支援平台**：Windows 10/11（正式產品／發行目標）。Linux 僅由 CI（`ubuntu-latest`）編譯與測試，不提供 macOS 支援或發行。
 - Node.js 18+ 和 npm
 - Rust 1.83+（與 `src-tauri/Cargo.toml` 的 `rust-version` 一致；依賴樹中 `pest`／`icu_*` 等宣告的最低版本）。**MSRV 1.83 僅在使用已提交的 `src-tauri/Cargo.lock` 並以 `cargo … --locked` 建置時成立**；未鎖定解析時依賴可能拉取較新的 `rust-version`）
 - Python 3.x (用於 AV_Data_Capture)
@@ -42,30 +42,13 @@ npm install
 **Windows:**
 - 下載 FFmpeg 並解壓到系統路徑，或使用 Chocolatey: `choco install ffmpeg`
 
-**macOS:**
-```bash
-brew install ffmpeg
-```
-
-**Linux:**
+**Linux（僅 CI／開發建置）:**
 ```bash
 sudo apt-get install ffmpeg  # Debian/Ubuntu
 sudo yum install ffmpeg      # CentOS/RHEL
 ```
 
-### 3. macOS 安裝（`.dmg`，未簽章）
-
-1. 安裝 FFmpeg（應用執行時需要）：`brew install ffmpeg`
-2. 從 [Releases](https://github.com/william563214/intelligent-dam/releases) 下載 `.dmg`（校驗：`SHA256SUMS-macos.txt`），開啟後將 **Intelligent DAM** 拖入「應用程式」
-3. 本安裝包**未簽章／未公證**。若系統擋下 App，請至 **系統設定 → 隱私權與安全性 → 強制打開**，或在終端機執行：
-
-```bash
-xattr -dr com.apple.quarantine "/Applications/Intelligent DAM.app"
-```
-
-> macOS 15+ 已無法再靠 Finder 右鍵「打開」繞過 Gatekeeper。
-
-### 4. 設定 AV_Data_Capture (可選)
+### 3. 設定 AV_Data_Capture (可選)
 
 1. 下載 [AV_Data_Capture](https://github.com/YEreed/AV_Data_Capture)
 2. 在應用程式的「設定」頁面中配置 AV_Data_Capture 的路徑
