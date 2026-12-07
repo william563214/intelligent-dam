@@ -136,6 +136,10 @@ export interface AppSettings {
   stashdbSource: ScraperSourceSettings;
   theporndbSource: ScraperSourceSettings;
   outputTemplate: string;
+  /** Absolute root for relative organize templates (#124) */
+  organizeOutputRoot: string;
+  /** Paths excluded from organize preview and one-click organize (#124) */
+  organizeExcludePaths: string[];
   /** Max Hamming distance for near-phash suspected matches (default 4) */
   nearPhashMaxDistance: number;
 }

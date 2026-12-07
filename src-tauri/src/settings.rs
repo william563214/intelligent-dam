@@ -36,9 +36,10 @@ fn default_theporndb_url() -> String {
 }
 
 fn default_output_template() -> String {
-    // Relative templates resolve against the source file's parent Prefer an
-    // absolute library root in Settings when possible Moves under a recursive
-    // watch tree are suppressed + skip-already-organized so loops are safe
+    // Relative templates resolve against organize_output_root when set
+    // otherwise the source file parent Prefer an absolute organize root so
+    // the same studio lands in one folder Moves under a recursive watch tree
+    // are suppressed + skip-already-organized so loops are safe
     "{{studio}}/{{date}}_{{title}}.{{ext}}".to_string()
 }
 
@@ -172,6 +173,13 @@ pub struct AppSettings {
     pub theporndb_source: ScraperSourceSettings,
     #[serde(default = "default_output_template")]
     pub output_template: String,
+    /// Absolute root for relative output templates (#124).
+    /// When empty relative templates still resolve against the source parent.
+    #[serde(default)]
+    pub organize_output_root: String,
+    /// Paths excluded from organize preview and one-click organize (#124).
+    #[serde(default)]
+    pub organize_exclude_paths: Vec<String>,
     /// Max Hamming distance for near-phash suspected matches (default 4).
     /// Env `IDAM_NEAR_PHASH_MAX_DISTANCE` overrides at resolve time.
     #[serde(default = "default_near_phash_max_distance_setting")]
@@ -191,6 +199,8 @@ impl Default for AppSettings {
             stashdb_source: default_stashdb_source(),
             theporndb_source: default_theporndb_source(),
             output_template: default_output_template(),
+            organize_output_root: String::new(),
+            organize_exclude_paths: Vec::new(),
             near_phash_max_distance: default_near_phash_max_distance_setting(),
         }
     }
@@ -223,6 +233,40 @@ impl AppSettings {
         if self.theporndb_source.priority == 0 {
             self.theporndb_source.priority = default_theporndb_priority();
         }
+        self.organize_output_root = self.organize_output_root.trim().to_string();
+        if !self.organize_output_root.is_empty() {
+            self.organize_output_root =
+                crate::path_template::normalize_db_path(&self.organize_output_root);
+        }
+        self.organize_exclude_paths = self
+            .organize_exclude_paths
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .map(crate::path_template::normalize_db_path)
+            .collect();
+        self.organize_exclude_paths.sort();
+        self.organize_exclude_paths.dedup();
+    }
+
+    /// Base directory for relative `output_template` rendering (#124)
+    ///
+    /// Uses `organize_output_root` when set so the same studio shares one folder
+    /// Falls back to the source file parent when the root is empty
+    pub fn organize_base_dir_for(&self, source: &std::path::Path) -> std::path::PathBuf {
+        let root = self.organize_output_root.trim();
+        if !root.is_empty() {
+            return std::path::PathBuf::from(crate::path_template::normalize_db_path(root));
+        }
+        source
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+    }
+
+    /// True when `path` sits under any configured organize exclude path (#124)
+    pub fn is_organize_path_excluded(&self, path: &str) -> bool {
+        crate::path_template::path_is_under_any(path, &self.organize_exclude_paths)
     }
 
     /// Enabled sources ordered by ascending priority then stable name.
@@ -416,14 +460,51 @@ mod tests {
         settings.theporndb_source.enabled = true;
         settings.theporndb_source.priority = 1;
         settings.output_template = "{{title}}.mp4".to_string();
+        settings.organize_output_root = "/library/organized".to_string();
+        settings.organize_exclude_paths =
+            vec!["/library/games".to_string(), " /library/tmp ".to_string()];
         settings.near_phash_max_distance = 3;
         store.save(&settings).unwrap();
         let loaded = store.load().unwrap();
-        assert_eq!(loaded, settings);
-        assert_eq!(loaded.near_phash_max_distance, 3);
-        assert_eq!(loaded.stashdb_api_key, "stash-secret");
-        assert_eq!(loaded.theporndb_api_token, "tpdb-secret");
+        // N1: compare against the normalized expected snapshot
+        let mut expected = settings.clone();
+        expected.normalize_for_save();
+        assert_eq!(loaded, expected);
+        assert!(loaded.is_organize_path_excluded("/library/games/foo.mp4"));
+        assert!(!loaded.is_organize_path_excluded("/library/clips/foo.mp4"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_legacy_json_missing_organize_fields_uses_defaults() {
+        // N2: old settings.json without organizeOutputRoot / organizeExcludePaths
+        let dir = unique_temp_dir("legacy_organize");
+        let store = SettingsStore::new(&dir);
+        fs::write(
+            dir.join(settings_filename),
+            r#"{"scanDirectories":[],"avdcPath":"","stashdbUrl":"https://stashdb.org/graphql","outputTemplate":"{{studio}}/{{title}}.{{ext}}"}"#,
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.organize_output_root, "");
+        assert!(loaded.organize_exclude_paths.is_empty());
+        assert_eq!(loaded.output_template, "{{studio}}/{{title}}.{{ext}}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn organize_base_dir_prefers_configured_root() {
+        let mut settings = AppSettings::default();
+        let source = std::path::Path::new("/inbox/a/clip.mp4");
+        assert_eq!(
+            settings.organize_base_dir_for(source),
+            std::path::PathBuf::from("/inbox/a")
+        );
+        settings.organize_output_root = "/library/root".to_string();
+        assert_eq!(
+            settings.organize_base_dir_for(source),
+            std::path::PathBuf::from(crate::path_template::normalize_db_path("/library/root"))
+        );
     }
 
     #[test]

@@ -200,10 +200,7 @@ pub fn destination_equals_source(
         meta.as_ref().and_then(|m| m.title.as_deref()),
         first_actor,
     );
-    let base_dir = source
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base_dir = settings.organize_base_dir_for(&source);
     let desired = render_output_path(template, &ctx, &base_dir)?;
     if path_template::paths_equal(&source, &desired) {
         return Ok(true);
@@ -211,7 +208,11 @@ pub fn destination_equals_source(
 
     // Relative template: file may already sit at .../<rendered relative>
     // after a prior organize; re-render from parent would nest another level
-    if !path_template::is_absolute_template(template) {
+    // When organize_output_root is set skip this ends_with heuristic — leftover
+    // files under the old source-parent layout must still move (#124 / #126 B1)
+    if settings.organize_output_root.trim().is_empty()
+        && !path_template::is_absolute_template(template)
+    {
         let relative = render_output_path(template, &ctx, Path::new(""))?;
         if !relative.as_os_str().is_empty() && source.ends_with(&relative) {
             return Ok(true);
@@ -240,7 +241,11 @@ pub fn options_for_existing_file(
     }
     if opts.enable_move {
         if let Some(settings) = settings {
-            if destination_equals_source(db, file_id, settings)? {
+            let file = db.get_file_by_id(file_id)?;
+            // Excluded paths never organize via pipeline / manual enqueue (#126 S2)
+            if settings.is_organize_path_excluded(&file.path)
+                || destination_equals_source(db, file_id, settings)?
+            {
                 opts.enable_move = false;
             }
         }
@@ -1315,6 +1320,10 @@ fn step_move(
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
         let file = guard.get_file_by_id(file_id)?;
+        // #126 S2: excluded paths stay put
+        if settings.is_organize_path_excluded(&file.path) {
+            return Ok(MoveStepOutcome::Unchanged);
+        }
         let source = PathBuf::from(&file.path);
         let meta = guard.get_metadata(file_id)?;
         let tags = guard.get_file_tags(file_id).unwrap_or_default();
@@ -1330,10 +1339,8 @@ fn step_move(
             meta.as_ref().and_then(|m| m.title.as_deref()),
             first_actor,
         );
-        let base_dir = source
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+        // #124 relative templates join organize_output_root when configured
+        let base_dir = settings.organize_base_dir_for(&source);
         (source, ctx, base_dir)
     };
 
@@ -1704,6 +1711,99 @@ mod tests {
         };
         assert!(noop.is_noop());
         assert!(planned_steps(&noop).is_empty());
+    }
+
+    #[test]
+    fn destination_equals_source_false_for_leftover_under_old_layout_when_root_set() {
+        // #126 B1: organize root /library leftover at /inbox/Studio/One.mp4
+        // must NOT be judged already-organized via ends_with
+        let dir = unique_temp_dir("b1_leftover");
+        let out_root = dir.join("library");
+        let leftover = dir.join("inbox").join("Studio").join("One.mp4");
+        fs::create_dir_all(leftover.parent().unwrap()).unwrap();
+        fs::create_dir_all(&out_root).unwrap();
+        fs::write(&leftover, b"payload").unwrap();
+
+        let db = open_db();
+        let file_id = db
+            .insert_file(leftover.to_str().unwrap(), 7, None)
+            .expect("insert");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("One".to_string()),
+            studio: Some("Studio".to_string()),
+            release_date: Some("2024-01-01".to_string()),
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: Some("test".to_string()),
+        })
+        .unwrap();
+
+        let settings = AppSettings {
+            output_template: "{{studio}}/{{title}}.{{ext}}".to_string(),
+            organize_output_root: out_root.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
+
+        assert!(
+            !destination_equals_source(&db, file_id, &settings).expect("check"),
+            "leftover under old inbox layout must still need a move"
+        );
+        let opts = options_for_existing_file(
+            &db,
+            file_id,
+            &PipelineOptions::default(),
+            Some(&settings),
+        )
+        .expect("opts");
+        assert!(
+            opts.enable_move,
+            "one-click / manual enqueue must keep move enabled"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_move_unchanged_when_path_excluded() {
+        // #126 S2
+        let dir = unique_temp_dir("move_exclude");
+        let games = dir.join("games").join("skip.mp4");
+        fs::create_dir_all(games.parent().unwrap()).unwrap();
+        fs::write(&games, b"payload").unwrap();
+
+        let db = open_db();
+        let file_id = db
+            .insert_file(games.to_str().unwrap(), 7, None)
+            .expect("insert");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("Skip".to_string()),
+            studio: Some("Studio".to_string()),
+            release_date: Some("2024-01-01".to_string()),
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: Some("test".to_string()),
+        })
+        .unwrap();
+
+        let settings = AppSettings {
+            output_template: "{{studio}}/{{title}}.{{ext}}".to_string(),
+            organize_exclude_paths: vec![dir.join("games").to_string_lossy().to_string()],
+            ..AppSettings::default()
+        };
+        let arc = Arc::new(Mutex::new(db));
+        let outcome = step_move(&arc, file_id, &settings, None).expect("move");
+        assert_eq!(outcome, MoveStepOutcome::Unchanged);
+        assert!(games.is_file(), "excluded file must stay");
+        let guard = arc.lock().unwrap();
+        let file = guard.get_file_by_id(file_id).unwrap();
+        assert_eq!(
+            path_template::normalize_db_path(&file.path),
+            path_template::normalize_db_path(games.to_str().unwrap())
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

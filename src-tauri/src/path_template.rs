@@ -763,6 +763,141 @@ pub fn is_absolute_template(template: &str) -> bool {
     is_absolute_rendered(&trimmed)
 }
 
+/// Resolve `..` / `.` lexically without touching the filesystem (#126 S3)
+fn lexically_normalize_path(path: &str) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Canonicalize when the path exists otherwise resolve `..` lexically
+fn resolve_single_path_for_under(path: &str) -> String {
+    let path_raw = path.trim();
+    if path_raw.is_empty() {
+        return String::new();
+    }
+    let path_p = Path::new(path_raw);
+    if path_p.exists() {
+        if let Ok(canonical) = path_p.canonicalize() {
+            return normalize_db_path(&canonical.to_string_lossy());
+        }
+    }
+    normalize_db_path(&lexically_normalize_path(path_raw).to_string_lossy())
+}
+
+/// Prefer canonicalize when both paths exist otherwise resolve `..` lexically
+fn resolve_path_pair_for_under(path: &str, root: &str) -> (String, String) {
+    let path_raw = path.trim();
+    let root_raw = root.trim();
+    if path_raw.is_empty() || root_raw.is_empty() {
+        return (String::new(), String::new());
+    }
+    let path_p = Path::new(path_raw);
+    let root_p = Path::new(root_raw);
+    if path_p.exists() && root_p.exists() {
+        if let (Ok(cp), Ok(cr)) = (path_p.canonicalize(), root_p.canonicalize()) {
+            return (
+                normalize_db_path(&cp.to_string_lossy()),
+                normalize_db_path(&cr.to_string_lossy()),
+            );
+        }
+    }
+    (
+        normalize_db_path(&lexically_normalize_path(path_raw).to_string_lossy()),
+        normalize_db_path(&lexically_normalize_path(root_raw).to_string_lossy()),
+    )
+}
+
+/// Compare already-resolved path / root strings (#126 S3)
+fn path_is_under_resolved(path: &str, root: &str) -> bool {
+    if path.is_empty() || root.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let path_cmp = path.to_ascii_lowercase();
+        let root_cmp = root.to_ascii_lowercase();
+        if path_cmp == root_cmp {
+            return true;
+        }
+        let sep = std::path::MAIN_SEPARATOR;
+        let prefix = if root_cmp.ends_with(sep) {
+            root_cmp
+        } else {
+            format!("{root_cmp}{sep}")
+        };
+        path_cmp.starts_with(&prefix)
+    }
+    #[cfg(not(windows))]
+    {
+        if path == root {
+            return true;
+        }
+        let sep = std::path::MAIN_SEPARATOR;
+        let prefix = if root.ends_with(sep) {
+            root.to_string()
+        } else {
+            format!("{root}{sep}")
+        };
+        path.starts_with(&prefix)
+    }
+}
+
+/// True when `path` equals `root` or is a descendant after `normalize_db_path` (#124)
+///
+/// Root forms that already end with a separator (`/` `H:\`) must not gain another
+/// separator or prefix matching breaks (#126 S3)
+pub fn path_is_under(path: &str, root: &str) -> bool {
+    let (path, root) = resolve_path_pair_for_under(path, root);
+    path_is_under_resolved(&path, &root)
+}
+
+/// Resolve exclude / under roots once for a batch (#126 nit)
+pub fn prepare_path_roots(roots: &[impl AsRef<str>]) -> Vec<String> {
+    let mut out = Vec::with_capacity(roots.len());
+    for root in roots {
+        let resolved = resolve_single_path_for_under(root.as_ref());
+        if !resolved.is_empty() {
+            out.push(resolved);
+        }
+    }
+    out
+}
+
+/// True when `path` is under any prepared root (roots already resolved) (#126 nit)
+pub fn path_is_under_any_prepared(path: &str, prepared_roots: &[String]) -> bool {
+    if prepared_roots.is_empty() {
+        return false;
+    }
+    let path = resolve_single_path_for_under(path);
+    prepared_roots
+        .iter()
+        .any(|root| path_is_under_resolved(&path, root))
+}
+
+/// True when `path` is under any of the given roots (#124)
+pub fn path_is_under_any(path: &str, roots: &[impl AsRef<str>]) -> bool {
+    roots.iter().any(|root| path_is_under(path, root.as_ref()))
+}
+
+/// True when `path` is absolute for the host OS (Windows includes UNC) (#126 S1)
+pub fn is_absolute_user_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    Path::new(trimmed).is_absolute()
+}
+
 fn windows_drive_prefix(rendered: &str) -> Option<char> {
     let mut chars = rendered.chars();
     let drive = chars.next()?;
@@ -1491,6 +1626,86 @@ mod tests {
             dest,
             PathBuf::from("/library/StudioX/2024-01-02_Hello World.mp4")
         );
+    }
+
+    #[test]
+    fn path_is_under_matches_self_and_descendants() {
+        #[cfg(windows)]
+        {
+            assert!(path_is_under(r"C:\lib\games\a.mp4", r"C:\lib\games"));
+            assert!(path_is_under(r"C:\lib\games", r"C:\lib\games"));
+            assert!(!path_is_under(r"C:\lib\games2\a.mp4", r"C:\lib\games"));
+            assert!(!path_is_under(r"C:\lib\other\a.mp4", r"C:\lib\games"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(path_is_under("/lib/games/a.mp4", "/lib/games"));
+            assert!(path_is_under("/lib/games", "/lib/games"));
+            assert!(!path_is_under("/lib/games2/a.mp4", "/lib/games"));
+            assert!(!path_is_under("/lib/other/a.mp4", "/lib/games"));
+        }
+        assert!(!path_is_under("/lib/a.mp4", ""));
+        assert!(path_is_under_any(
+            "/lib/games/a.mp4",
+            &["/tmp", "/lib/games"]
+        ));
+        assert!(!path_is_under_any("/lib/a.mp4", &["/lib/games", "/tmp/x"]));
+    }
+
+    #[test]
+    fn prepare_path_roots_reused_for_batch_checks() {
+        // #126 nit: prepared roots match per-call path_is_under
+        let roots = prepare_path_roots(&["/lib/games", " /lib/tmp ", ""]);
+        assert_eq!(roots.len(), 2);
+        assert!(path_is_under_any_prepared("/lib/games/a.mp4", &roots));
+        assert!(path_is_under_any_prepared("/lib/tmp/b.mp4", &roots));
+        assert!(!path_is_under_any_prepared("/lib/other/c.mp4", &roots));
+        assert_eq!(
+            path_is_under_any("/lib/games/a.mp4", &["/lib/games", "/lib/tmp"]),
+            path_is_under_any_prepared("/lib/games/a.mp4", &roots)
+        );
+    }
+
+    #[test]
+    fn path_is_under_handles_filesystem_roots() {
+        #[cfg(not(windows))]
+        {
+            assert!(path_is_under("/library/a.mp4", "/"));
+            assert!(path_is_under("/", "/"));
+            // N3: path escaping the root via .. must not match
+            assert!(!path_is_under("/library/../etc/passwd", "/library"));
+            assert!(!path_is_under("/library/foo/../../etc/passwd", "/library"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(path_is_under(r"H:\library\a.mp4", r"H:\"));
+            assert!(path_is_under(r"H:\", r"H:\"));
+            assert!(path_is_under(r"\\server\share\a.mp4", r"\\server\share"));
+            assert!(path_is_under(r"\\server\share", r"\\server\share"));
+            assert!(!path_is_under(r"\\server\other\a.mp4", r"\\server\share"));
+            // N3: path escaping the root via .. must not match
+            assert!(!path_is_under(r"H:\library\..\Windows\a.mp4", r"H:\library"));
+        }
+    }
+
+    #[test]
+    fn is_absolute_user_path_accepts_platform_roots() {
+        let abs = std::env::temp_dir();
+        assert!(is_absolute_user_path(&abs.to_string_lossy()));
+        assert!(!is_absolute_user_path("relative/path"));
+        assert!(!is_absolute_user_path(""));
+        assert!(!is_absolute_user_path("   "));
+        #[cfg(windows)]
+        {
+            assert!(is_absolute_user_path(r"C:\Library"));
+            assert!(is_absolute_user_path(r"\\server\share\folder"));
+            assert!(!is_absolute_user_path(r"C:relative"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(is_absolute_user_path("/media/library"));
+            assert!(!is_absolute_user_path("media/library"));
+        }
     }
 
     #[test]
