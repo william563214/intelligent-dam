@@ -1,4 +1,5 @@
-use crate::database::Database;
+use crate::database::{Database, FileMediaInfoUpdate};
+use crate::ffmpeg::{self, MediaInfo};
 use crate::file_status;
 use crate::path_suppression::PathSuppression;
 use crate::phash;
@@ -52,6 +53,21 @@ pub struct ScanPhashProgressEvent {
     pub phase: String,
 }
 
+/// UI / observer payload while scan import probes media info (#130 S1).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanMediaInfoProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub current_path: Option<String>,
+    pub file_id: Option<i64>,
+    /// started | batch | finished | failed
+    pub phase: String,
+}
+
+#[allow(non_upper_case_globals)]
+pub const scan_media_info_progress_event: &str = "scan-media-info-progress";
+
 /// Terminal progress after batched phash work (success or error).
 /// Callers must emit this even when [`process_phash_jobs_in_batches`] fails
 /// so the UI does not hang on the last `batch` event.
@@ -81,11 +97,20 @@ pub struct ScannedFile {
     pub path: PathBuf,
     pub size: u64,
     pub phash: Option<String>,
+    /// Filesystem mtime as unix seconds when known (#130)
+    pub mtime: Option<i64>,
 }
 
 /// File row that still needs ffmpeg phash (computed outside DB lock).
 #[derive(Debug, Clone)]
 pub struct PhashJob {
+    pub file_id: i64,
+    pub path: PathBuf,
+}
+
+/// File row that still needs ffprobe media info (computed outside DB lock).
+#[derive(Debug, Clone)]
+pub struct MediaInfoJob {
     pub file_id: i64,
     pub path: PathBuf,
 }
@@ -173,10 +198,17 @@ pub fn scan_directory<P: AsRef<Path>>(path: P) -> Result<Vec<ScannedFile>> {
             let metadata = std::fs::metadata(path)
                 .with_context(|| format!("Failed to read metadata for {:?}", path))?;
 
+            let mtime = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok());
+
             files.push(ScannedFile {
                 path: path.to_path_buf(),
                 size: metadata.len(),
                 phash: None,
+                mtime,
             });
         }
     }
@@ -475,13 +507,14 @@ pub fn import_files_pending_phash(
             .clone()
             .filter(|h| !h.trim().is_empty());
 
-        let (file_id, is_new) = match db.upsert_file(path_str, file.size, insert_phash) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("Failed to import file {:?}: {}", file.path, e);
-                continue;
-            }
-        };
+        let (file_id, is_new) =
+            match db.upsert_file_with_mtime(path_str, file.size, insert_phash, file.mtime) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to import file {:?}: {}", file.path, e);
+                    continue;
+                }
+            };
 
         let record = match db.get_file_by_id(file_id) {
             Ok(r) => r,
@@ -575,6 +608,275 @@ pub fn import_files_pending_phash(
     }
 
     Ok((imported, jobs))
+}
+
+/// Collect media-info jobs for imported rows that still need a probe (#130 B1/S2).
+pub fn media_info_jobs_for_imported(
+    db: &Database,
+    imported: &[ImportedFile],
+) -> Vec<MediaInfoJob> {
+    let mut jobs = Vec::new();
+    for entry in imported {
+        let record = match db.get_file_by_id(entry.file_id) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !Database::record_needs_media_info(&record) {
+            continue;
+        }
+        jobs.push(MediaInfoJob {
+            file_id: record.id,
+            path: PathBuf::from(&record.path),
+        });
+    }
+    jobs
+}
+
+/// One probe attempt outcome (ffprobe runs outside any DB lock).
+#[derive(Debug, Clone)]
+pub struct MediaProbeResult {
+    pub file_id: i64,
+    pub path: PathBuf,
+    pub info: MediaInfo,
+    pub mtime: Option<i64>,
+    /// True when probe produced at least one media field
+    pub filled: bool,
+    pub error: Option<String>,
+    /// False when the probe tool itself is unavailable (SF2: do not stamp)
+    pub should_stamp: bool,
+    /// True when classification is spawn / tool-missing (batch ErrorLog once)
+    pub tool_unavailable: bool,
+}
+
+/// Probe ffprobe for pending jobs (no DB). Bad-file / per-file timeout stamp; tool missing does not.
+pub fn compute_media_info_jobs(jobs: &[MediaInfoJob]) -> Vec<MediaProbeResult> {
+    compute_media_info_jobs_with_progress(jobs, |_| {})
+}
+
+/// Same as [`compute_media_info_jobs`] with a progress callback (#130 S1).
+pub fn compute_media_info_jobs_with_progress<F>(
+    jobs: &[MediaInfoJob],
+    on_progress: F,
+) -> Vec<MediaProbeResult>
+where
+    F: FnMut(ScanMediaInfoProgressEvent),
+{
+    compute_media_info_jobs_with_probe_gate(jobs, on_progress, ffmpeg::check_ffprobe_available())
+}
+
+/// Testable entry: `probe_ok` overrides the ffprobe availability check (#130 SF2).
+pub fn compute_media_info_jobs_with_probe_gate<F>(
+    jobs: &[MediaInfoJob],
+    mut on_progress: F,
+    probe_ok: bool,
+) -> Vec<MediaProbeResult>
+where
+    F: FnMut(ScanMediaInfoProgressEvent),
+{
+    let total = jobs.len();
+    let mut results = Vec::with_capacity(total);
+    if !probe_ok {
+        eprintln!("media info: ffprobe unavailable; skipping probe without stamping");
+    }
+    on_progress(ScanMediaInfoProgressEvent {
+        completed: 0,
+        total,
+        current_path: jobs
+            .first()
+            .and_then(|j| j.path.to_str().map(|s| s.to_string())),
+        file_id: jobs.first().map(|j| j.file_id),
+        phase: "started".into(),
+    });
+    for (idx, job) in jobs.iter().enumerate() {
+        let mtime = ffmpeg::file_mtime_unix(&job.path);
+        let (info, error, should_stamp, tool_unavailable) = if !probe_ok {
+            (
+                MediaInfo::default(),
+                Some("ffprobe unavailable".to_string()),
+                false,
+                true,
+            )
+        } else {
+            match ffmpeg::probe_media_info(&job.path) {
+                Ok(info) => (info, None, true, false),
+                Err(e) => {
+                    let unavailable = e.is_tool_unavailable();
+                    let msg = e.to_string();
+                    if unavailable {
+                        eprintln!(
+                            "media info tool error for {:?}: {} (no stamp)",
+                            job.path, msg
+                        );
+                    } else {
+                        eprintln!(
+                            "media info skipped for {:?}: {} (import continues; probe stamped)",
+                            job.path, msg
+                        );
+                    }
+                    (MediaInfo::default(), Some(msg), !unavailable, unavailable)
+                }
+            }
+        };
+        let filled = info.has_any();
+        results.push(MediaProbeResult {
+            file_id: job.file_id,
+            path: job.path.clone(),
+            info,
+            mtime,
+            filled,
+            error,
+            should_stamp,
+            tool_unavailable,
+        });
+        on_progress(ScanMediaInfoProgressEvent {
+            completed: idx + 1,
+            total,
+            current_path: job.path.to_str().map(|s| s.to_string()),
+            file_id: Some(job.file_id),
+            phase: "batch".into(),
+        });
+    }
+    on_progress(ScanMediaInfoProgressEvent {
+        completed: total,
+        total,
+        current_path: None,
+        file_id: None,
+        phase: "finished".into(),
+    });
+    results
+}
+
+/// Persist probe stamps + media fields in short batched transactions (#130 S3).
+/// Returns count of rows that gained at least one media field (not mtime-only stamps).
+pub fn write_media_info(db: &Database, results: &[MediaProbeResult]) -> Result<usize> {
+    if results.is_empty() {
+        return Ok(0);
+    }
+
+    // SF2: tool missing → one ErrorLog for the batch, no permanent stamps
+    let tool_unavailable = results.iter().any(|r| r.tool_unavailable);
+    if tool_unavailable {
+        let n = results.iter().filter(|r| r.tool_unavailable).count();
+        if let Err(log_err) = db.insert_error_log(
+            "ffprobe",
+            None,
+            None,
+            "ffprobe unavailable; media probe skipped for batch",
+            Some(&format!("files={n}")),
+        ) {
+            eprintln!("warn: ErrorLog after ffprobe unavailable: {log_err}");
+        }
+    }
+
+    let updates: Vec<(i64, FileMediaInfoUpdate, bool)> = results
+        .iter()
+        .filter(|r| r.should_stamp)
+        .filter_map(|r| {
+            // Prefer FS mtime; fall back to existing DB mtime so stamp matches column
+            // Never invent 0 — without a real mtime leave unstamped (rare FS edge)
+            let probed_mtime = r.mtime.or_else(|| {
+                db.get_file_by_id(r.file_id)
+                    .ok()
+                    .and_then(|row| row.mtime)
+            })?;
+            let update = FileMediaInfoUpdate {
+                duration: r.info.duration,
+                width: r.info.width,
+                height: r.info.height,
+                video_codec: r.info.video_codec.clone(),
+                audio_codec: r.info.audio_codec.clone(),
+                bitrate: r.info.bitrate,
+                framerate: r.info.framerate,
+                mtime: r.mtime.or(Some(probed_mtime)),
+                media_probed_mtime: Some(probed_mtime),
+            };
+            Some((r.file_id, update, r.filled))
+        })
+        .collect();
+
+    // N6 / SF2: per-file ErrorLog only for stamped failures (bad file / timeout)
+    for r in results {
+        if !r.should_stamp {
+            continue;
+        }
+        if let Some(ref err) = r.error {
+            if let Err(log_err) = db.insert_error_log(
+                "ffprobe",
+                Some(r.file_id),
+                r.path.to_str(),
+                &format!("media probe failed: {err}"),
+                None,
+            ) {
+                eprintln!("warn: ErrorLog after ffprobe failure: {log_err}");
+            }
+        }
+    }
+
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    Ok(db.write_file_media_info_batch(&updates)?)
+}
+
+/// Probe + write media info for imported rows. Never fails the scan on ffprobe errors.
+pub fn fill_media_info_for_imported(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    imported: &[ImportedFile],
+) -> Result<usize> {
+    fill_media_info_for_imported_with_progress(db, imported, |_| {})
+}
+
+/// Same as [`fill_media_info_for_imported`] with progress callbacks (#130 S1).
+pub fn fill_media_info_for_imported_with_progress<F>(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    imported: &[ImportedFile],
+    on_progress: F,
+) -> Result<usize>
+where
+    F: FnMut(ScanMediaInfoProgressEvent),
+{
+    let jobs = {
+        let guard = db
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
+        media_info_jobs_for_imported(&guard, imported)
+    };
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    let results = compute_media_info_jobs_with_progress(&jobs, on_progress);
+    let guard = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
+    write_media_info(&guard, &results)
+}
+
+/// Backfill up to `limit` rows still needing a probe (#130).
+pub fn backfill_media_info(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    limit: usize,
+) -> Result<usize> {
+    let jobs = {
+        let guard = db
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
+        guard
+            .list_files_needing_media_info(limit)?
+            .into_iter()
+            .map(|(file_id, path)| MediaInfoJob {
+                file_id,
+                path: PathBuf::from(path),
+            })
+            .collect::<Vec<_>>()
+    };
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    let results = compute_media_info_jobs(&jobs);
+    let guard = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
+    write_media_info(&guard, &results)
 }
 
 /// Clear `processing` on rows that already have a phash (interrupted write_phashes).
@@ -1478,11 +1780,13 @@ mod tests {
                 path: PathBuf::from("/tmp/path-once.mp4"),
                 size: 10,
                 phash: None,
+                mtime: None,
             },
             ScannedFile {
                 path: PathBuf::from("/tmp/path-once.mp4"),
                 size: 20,
                 phash: None,
+                mtime: None,
             },
         ];
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
@@ -1510,6 +1814,7 @@ mod tests {
             path: PathBuf::from("/tmp/phash-dup.mp4"),
             size: 2,
             phash: Some("0000000000000000".into()),
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(
             &db,
@@ -1544,6 +1849,7 @@ mod tests {
             path: PathBuf::from("/tmp/phash-near.mp4"),
             size: 2,
             phash: Some("000000000000000f".into()),
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(
             &db,
@@ -1582,6 +1888,7 @@ mod tests {
             path: orphan.clone(),
             size: 2,
             phash: Some("0000000000000000".into()),
+            mtime: None,
         }];
 
         let (imported, jobs) = import_files_pending_phash(
@@ -1659,6 +1966,7 @@ mod tests {
             path: PathBuf::from("/tmp/write-dup.mp4"),
             size: 3,
             phash: Some("ffffffffffffffff".into()),
+            mtime: None,
         }];
         let (imp, _) = import_files_pending_phash(
             &db,
@@ -1839,6 +2147,7 @@ mod tests {
             path: video.clone(),
             size,
             phash: None,
+            mtime: None,
         }];
 
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
@@ -1865,6 +2174,7 @@ mod tests {
             path: missing,
             size: 1,
             phash: None,
+            mtime: None,
         }];
 
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
@@ -1896,6 +2206,7 @@ mod tests {
             path: PathBuf::from(path),
             size: 11,
             phash: None,
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
         assert_eq!(imported.len(), 1);
@@ -1929,6 +2240,7 @@ mod tests {
             path: PathBuf::from("/tmp/prehashed.mp4"),
             size: 42,
             phash: Some("abcdef0123456789".to_string()),
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
         assert!(jobs.is_empty());
@@ -1946,6 +2258,7 @@ mod tests {
             path: PathBuf::from("/tmp/already.mp4"),
             size: 11,
             phash: None,
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
         assert_eq!(imported.len(), 1);
@@ -2020,6 +2333,7 @@ mod tests {
             path: path.clone(),
             size: 1,
             phash: None,
+            mtime: None,
         }];
         let (_, jobs) = {
             let guard = db.lock().expect("lock");
@@ -2081,11 +2395,13 @@ mod tests {
                 path: a.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
             ScannedFile {
                 path: b.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
         ];
         let (imported, jobs) = {
@@ -2168,11 +2484,13 @@ mod tests {
                 path: a.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
             ScannedFile {
                 path: b.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
         ];
         let (_, jobs) = {
@@ -2314,11 +2632,13 @@ mod tests {
                 path: keeper.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
             ScannedFile {
                 path: near.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
         ];
         let (_, jobs) = {
@@ -2376,6 +2696,7 @@ mod tests {
             path: video,
             size,
             phash: None,
+            mtime: None,
         }];
 
         let (imported, jobs) = {
@@ -3096,6 +3417,7 @@ mod tests {
             path: PathBuf::from(path),
             size: 1,
             phash: Some("000000000000000f".into()),
+            mtime: None,
         }];
         let (imported, _) =
             import_files_pending_phash(&db, &scanned, Some(&supp), test_near_phash_max_distance)
@@ -3117,6 +3439,7 @@ mod tests {
             path: PathBuf::from("/tmp/ignore-near.mp4"),
             size: 2,
             phash: Some("000000000000000f".into()),
+            mtime: None,
         }];
         let (imported, _) = import_files_pending_phash(
             &db,
@@ -3197,6 +3520,7 @@ mod tests {
             path: PathBuf::from("/tmp/rev-keeper.mp4"),
             size: 1,
             phash: Some("0000000000000000".into()),
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(
             &db,
@@ -3212,5 +3536,299 @@ mod tests {
             .get_pending_suspected_duplicate(keeper)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn fill_media_info_failed_probe_stamps_and_does_not_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-media-fail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let junk = dir.join("not-a-video.mp4");
+        fs::write(&junk, b"this is not a media container").expect("write");
+        let mtime = crate::ffmpeg::file_mtime_unix(&junk);
+
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let file_id = {
+            let guard = db.lock().expect("lock");
+            guard
+                .upsert_file_with_mtime(
+                    junk.to_str().expect("utf8"),
+                    32,
+                    None,
+                    mtime,
+                )
+                .expect("upsert")
+                .0
+        };
+        let imported = vec![ImportedFile {
+            file_id,
+            is_new: true,
+        }];
+
+        let filled = fill_media_info_for_imported(&db, &imported).expect("fill");
+        assert_eq!(filled, 0, "failed probe must not count as media fill");
+        {
+            let guard = db.lock().expect("lock");
+            let row = guard.get_file_by_id(file_id).expect("row");
+            assert!(
+                row.media_probed_mtime.is_some(),
+                "failed probe must stamp media_probed_mtime"
+            );
+            assert!(!Database::record_needs_media_info(&row));
+            assert!(
+                media_info_jobs_for_imported(&guard, &imported).is_empty(),
+                "second pass must not re-queue"
+            );
+            let logs = guard.list_error_logs(10).expect("logs");
+            assert!(
+                logs.iter().any(|e| e.category == "ffprobe"),
+                "bad file should write ErrorLog"
+            );
+        }
+        let filled_again = fill_media_info_for_imported(&db, &imported).expect("refill");
+        assert_eq!(filled_again, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_ffprobe_does_not_stamp_and_logs_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-media-unavail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let a = dir.join("a.mp4");
+        let b = dir.join("b.mp4");
+        fs::write(&a, b"x").expect("a");
+        fs::write(&b, b"y").expect("b");
+        let db = open_memory_db();
+        let id_a = db
+            .upsert_file_with_mtime(a.to_str().unwrap(), 1, None, Some(11))
+            .expect("a")
+            .0;
+        let id_b = db
+            .upsert_file_with_mtime(b.to_str().unwrap(), 1, None, Some(22))
+            .expect("b")
+            .0;
+        let jobs = vec![
+            MediaInfoJob {
+                file_id: id_a,
+                path: a.clone(),
+            },
+            MediaInfoJob {
+                file_id: id_b,
+                path: b.clone(),
+            },
+        ];
+        let results = compute_media_info_jobs_with_probe_gate(&jobs, |_| {}, false);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| !r.should_stamp));
+        let filled = write_media_info(&db, &results).expect("write");
+        assert_eq!(filled, 0);
+        let row_a = db.get_file_by_id(id_a).expect("a");
+        let row_b = db.get_file_by_id(id_b).expect("b");
+        assert!(row_a.media_probed_mtime.is_none());
+        assert!(row_b.media_probed_mtime.is_none());
+        assert!(Database::record_needs_media_info(&row_a));
+        assert!(Database::record_needs_media_info(&row_b));
+        let logs = db.list_error_logs(20).expect("logs");
+        let ffprobe_logs: Vec<_> = logs.iter().filter(|e| e.category == "ffprobe").collect();
+        assert_eq!(
+            ffprobe_logs.len(),
+            1,
+            "tool missing must write exactly one ErrorLog, got {ffprobe_logs:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_timeout_probe_is_not_unavailable_and_stamps() {
+        if !crate::ffmpeg::check_ffmpeg_available() || !crate::ffmpeg::check_ffprobe_available() {
+            eprintln!("skip: ffmpeg/ffprobe unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "idam-media-timeout-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let clip = make_test_clip(&dir);
+        if !clip.is_file() {
+            eprintln!("skip: could not build test clip");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let mtime = crate::ffmpeg::file_mtime_unix(&clip).expect("mtime");
+        let err = crate::ffmpeg::probe_media_info_with_timeout(
+            &clip,
+            std::time::Duration::from_secs(0),
+        )
+        .expect_err("zero timeout must fail");
+        assert!(
+            err.is_timed_out(),
+            "expected TimedOut, got {err:?}"
+        );
+        assert!(
+            !err.is_tool_unavailable(),
+            "timeout must not be classified as tool unavailable: {err}"
+        );
+
+        let db = open_memory_db();
+        let id = db
+            .upsert_file_with_mtime(clip.to_str().unwrap(), 100, None, Some(mtime))
+            .expect("upsert")
+            .0;
+        let results = vec![MediaProbeResult {
+            file_id: id,
+            path: clip.clone(),
+            info: MediaInfo::default(),
+            mtime: Some(mtime),
+            filled: false,
+            error: Some(err.to_string()),
+            should_stamp: !err.is_tool_unavailable(),
+            tool_unavailable: err.is_tool_unavailable(),
+        }];
+        assert!(results[0].should_stamp);
+        assert!(!results[0].tool_unavailable);
+        let filled = write_media_info(&db, &results).expect("write");
+        assert_eq!(filled, 0);
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.media_probed_mtime, Some(mtime));
+        assert!(!Database::record_needs_media_info(&row));
+        let logs = db.list_error_logs(5).expect("logs");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].category, "ffprobe");
+        assert!(
+            !logs[0].message.contains("unavailable"),
+            "timeout must not log batch-unavailable: {:?}",
+            logs[0].message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_ffprobe_binary_is_unavailable_and_does_not_stamp() {
+        let err = crate::ffmpeg::run_command_with_timeout_for_test(
+            "idam-ffprobe-bin-that-does-not-exist",
+            &[],
+            std::time::Duration::from_secs(1),
+        )
+        .expect_err("missing binary");
+        let probe_err = crate::ffmpeg::ProbeError::from(err);
+        assert!(
+            probe_err.is_tool_unavailable(),
+            "spawn NotFound must be tool unavailable: {probe_err}"
+        );
+        assert!(!probe_err.is_timed_out());
+
+        let db = open_memory_db();
+        let id = db
+            .upsert_file_with_mtime("/tmp/missing-bin.mp4", 1, None, Some(42))
+            .expect("id")
+            .0;
+        let results = vec![MediaProbeResult {
+            file_id: id,
+            path: PathBuf::from("/tmp/missing-bin.mp4"),
+            info: MediaInfo::default(),
+            mtime: Some(42),
+            filled: false,
+            error: Some(probe_err.to_string()),
+            should_stamp: !probe_err.is_tool_unavailable(),
+            tool_unavailable: probe_err.is_tool_unavailable(),
+        }];
+        assert!(!results[0].should_stamp);
+        assert!(results[0].tool_unavailable);
+        let filled = write_media_info(&db, &results).expect("write");
+        assert_eq!(filled, 0);
+        let row = db.get_file_by_id(id).expect("row");
+        assert!(row.media_probed_mtime.is_none());
+        assert!(Database::record_needs_media_info(&row));
+        let logs = db.list_error_logs(5).expect("logs");
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].message.contains("unavailable"));
+    }
+
+    #[test]
+    fn backfill_media_info_skips_stamped_failures_and_continues() {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-media-backfill-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let bad = dir.join("bad.mp4");
+        fs::write(&bad, b"not media").expect("bad");
+        let good_clip = make_test_clip(&dir);
+        if !good_clip.is_file() {
+            eprintln!("skip: ffmpeg unavailable for backfill media test");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let (bad_id, good_id) = {
+            let guard = db.lock().expect("lock");
+            let bad_mtime = crate::ffmpeg::file_mtime_unix(&bad);
+            let bad_id = guard
+                .upsert_file_with_mtime(bad.to_str().unwrap(), 9, None, bad_mtime)
+                .expect("bad")
+                .0;
+            // Stamp failure so backfill must skip this id
+            guard
+                .update_file_media_info(
+                    bad_id,
+                    &FileMediaInfoUpdate {
+                        mtime: bad_mtime,
+                        media_probed_mtime: Some(bad_mtime.unwrap_or(0)),
+                        ..FileMediaInfoUpdate::default()
+                    },
+                )
+                .expect("stamp");
+            let good_mtime = crate::ffmpeg::file_mtime_unix(&good_clip);
+            let good_id = guard
+                .upsert_file_with_mtime(
+                    good_clip.to_str().unwrap(),
+                    100,
+                    None,
+                    good_mtime,
+                )
+                .expect("good")
+                .0;
+            (bad_id, good_id)
+        };
+
+        let filled = backfill_media_info(&db, 10).expect("backfill");
+        assert!(
+            filled >= 1,
+            "backfill must probe past stamped failure and fill good file"
+        );
+        let guard = db.lock().expect("lock");
+        let bad_row = guard.get_file_by_id(bad_id).expect("bad");
+        let good_row = guard.get_file_by_id(good_id).expect("good");
+        assert!(!Database::record_needs_media_info(&bad_row));
+        assert!(
+            good_row.media_probed_mtime.is_some(),
+            "good file must be stamped"
+        );
+        assert!(
+            good_row.duration.is_some() || good_row.video_codec.is_some(),
+            "good file should gain media fields"
+        );
+        let needing = guard.list_files_needing_media_info(10).expect("need");
+        assert!(needing.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,12 +1,15 @@
 use crate::connectivity::{self, ConnectivityReport};
 use crate::database::{
-    Database, ErrorLogEntry, FileWithMetadata, LibraryQuery, LibraryQueryResult, Metadata, Tag,
+    CodecDistribution, Database, ErrorLogEntry, FileWithMetadata, LibraryQuery, LibraryQueryResult,
+    Metadata, Tag,
 };
 use crate::ffmpeg;
 use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
-use crate::scanner::{self, ScanCoverProgressEvent, ScanPhashProgressEvent};
+use crate::scanner::{
+    self, ScanCoverProgressEvent, ScanMediaInfoProgressEvent, ScanPhashProgressEvent,
+};
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
 use crate::settings::{AppSettings, SettingsStore};
@@ -204,6 +207,12 @@ fn resolve_cover_output_dir(app: Option<&AppHandle>) -> PathBuf {
     scanner::cover_output_dir(&std::env::temp_dir().join("intelligent_dam_appdata"))
 }
 
+fn emit_scan_media_info_progress(app: Option<&AppHandle>, payload: ScanMediaInfoProgressEvent) {
+    if let Some(app) = app {
+        let _ = app.emit(scanner::scan_media_info_progress_event, payload);
+    }
+}
+
 async fn finish_scan_import(
     db: &Arc<Mutex<Database>>,
     queue: &TaskQueue,
@@ -234,6 +243,30 @@ async fn finish_scan_import(
         scanner::import_files_pending_phash(&db, &scanned, supp_ref, max_distance)
             .map_err(|e| format!("Import failed: {}", e))?
     };
+
+    // ffprobe media info outside the async runtime; failures leave fields empty (#130)
+    {
+        let db_for_media = Arc::clone(db);
+        let imported_for_media = imported.clone();
+        let app_for_media = app.cloned();
+        let media_result = tokio::task::spawn_blocking(move || {
+            scanner::fill_media_info_for_imported_with_progress(
+                &db_for_media,
+                &imported_for_media,
+                |progress| emit_scan_media_info_progress(app_for_media.as_ref(), progress),
+            )
+        })
+        .await;
+        match media_result {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                eprintln!("warn: scan media info fill failed: {e:#}");
+            }
+            Err(e) => {
+                eprintln!("warn: scan media info task join failed: {e}");
+            }
+        }
+    }
 
     let total = jobs.len();
     emit_scan_phash_progress(
@@ -481,6 +514,35 @@ pub fn list_studios(db: &Arc<Mutex<Database>>) -> Result<Vec<String>, String> {
         .map_err(|e| format!("Database lock error: {}", e))?;
     db.list_studios()
         .map_err(|e| format!("Failed to list studios: {}", e))
+}
+
+/// Default / max batch size for media-info backfill (#130)
+#[allow(non_upper_case_globals)]
+const default_media_info_backfill_limit: usize = 50;
+#[allow(non_upper_case_globals)]
+const max_media_info_backfill_limit: usize = 500;
+
+/// Backfill ffprobe media fields for rows that still lack them (#130).
+/// Settings UI toggle lands in #96; this command is the backend hook.
+pub fn backfill_media_info(
+    db: &Arc<Mutex<Database>>,
+    limit: Option<usize>,
+) -> Result<usize, String> {
+    let limit = limit
+        .unwrap_or(default_media_info_backfill_limit)
+        .clamp(1, max_media_info_backfill_limit);
+    scanner::backfill_media_info(db, limit).map_err(|e| format!("Media info backfill failed: {e}"))
+}
+
+/// Aggregate video / audio codec and container counts (#130).
+pub fn query_codec_distribution(
+    db: &Arc<Mutex<Database>>,
+) -> Result<CodecDistribution, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.query_codec_distribution()
+        .map_err(|e| format!("Failed to query codec distribution: {e}"))
 }
 
 /// Outcome of confirming or ignoring a near-phash suspicion.
@@ -1329,6 +1391,24 @@ pub async fn query_library_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<LibraryQueryResult, String> {
     query_library(&db, query)
+}
+
+#[tauri::command]
+pub async fn backfill_media_info_command(
+    limit: Option<usize>,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<usize, String> {
+    let db_arc = Arc::clone(&db);
+    tokio::task::spawn_blocking(move || backfill_media_info(&db_arc, limit))
+        .await
+        .map_err(|e| format!("Media info backfill join failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn query_codec_distribution_command(
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<CodecDistribution, String> {
+    query_codec_distribution(&db)
 }
 
 #[tauri::command]

@@ -566,6 +566,14 @@ fn ingest_worker(
         let file_id = entry.file_id;
         let is_new = entry.is_new;
 
+        // ffprobe media info outside DB lock; failures leave fields empty (#130)
+        if let Err(e) = scanner::fill_media_info_for_imported(&db, &[entry.clone()]) {
+            eprintln!(
+                "watcher: media info fill failed for file {}: {:#}",
+                file_id, e
+            );
+        }
+
         let _ = emit_event(
             app.as_ref(),
             WatcherFileEvent {
@@ -729,10 +737,13 @@ where
         return Ok(None);
     }
 
+    let mtime = crate::ffmpeg::file_mtime_unix(path);
+
     Ok(Some(ScannedFile {
         path: path.to_path_buf(),
         size,
         phash: None,
+        mtime,
     }))
 }
 

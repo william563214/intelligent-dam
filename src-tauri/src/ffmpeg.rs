@@ -1,9 +1,63 @@
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use std::ffi::OsStr;
+use std::io;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Typed failure from [`run_command_with_timeout`] (shared by cover / sprite / probe)
+#[derive(Debug, thiserror::Error)]
+pub enum ExternalCommandError {
+    #[error("Failed to spawn {program}: {source}")]
+    Spawn {
+        program: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{program} timed out after {secs}s")]
+    TimedOut { program: String, secs: u64 },
+    #[error("{program} wait failed: {source}")]
+    Wait {
+        program: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Failed to read {program} {stream}: {source}")]
+    PipeIo {
+        program: String,
+        stream: &'static str,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Typed ffprobe probe failure (#130) — classify without string matching
+#[derive(Debug, thiserror::Error)]
+pub enum ProbeError {
+    #[error(transparent)]
+    Command(#[from] ExternalCommandError),
+    #[error("ffprobe failed: {0}")]
+    NonZeroExit(String),
+    #[error("Failed to parse ffprobe JSON")]
+    Parse(#[from] serde_json::Error),
+}
+
+impl ProbeError {
+    /// Only spawn failures mean the tool itself is missing / unusable
+    pub fn is_tool_unavailable(&self) -> bool {
+        matches!(self, ProbeError::Command(ExternalCommandError::Spawn { .. }))
+    }
+
+    #[allow(dead_code)]
+    pub fn is_timed_out(&self) -> bool {
+        matches!(
+            self,
+            ProbeError::Command(ExternalCommandError::TimedOut { .. })
+        )
+    }
+}
 
 /// Default sprite sheet grid (shared concept with frontend idle first-cell)
 #[allow(non_upper_case_globals)]
@@ -19,12 +73,86 @@ pub const sprite_cell_height: u32 = 90;
 #[allow(non_upper_case_globals)]
 pub const ffmpeg_short_timeout: Duration = Duration::from_secs(30);
 
+/// Alias kept for #130 call sites (same wall-clock budget as cover extract)
+#[allow(non_upper_case_globals)]
+pub const ffprobe_timeout: Duration = ffmpeg_short_timeout;
+
 /// Long timeout for 10x10 sprite sheet generation (must not use the cover timeout)
 #[allow(non_upper_case_globals)]
 pub const ffmpeg_sprite_timeout: Duration = Duration::from_secs(600);
 
 #[allow(non_upper_case_globals)]
 const ffmpeg_poll_interval: Duration = Duration::from_millis(100);
+
+/// Media metadata collected via ffprobe (#130)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MediaInfo {
+    pub duration: Option<f64>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub bitrate: Option<i64>,
+    pub framerate: Option<f64>,
+}
+
+impl MediaInfo {
+    /// True when at least one probe field landed (failed probes stay empty)
+    pub fn has_any(&self) -> bool {
+        self.duration.is_some()
+            || self.width.is_some()
+            || self.height.is_some()
+            || self.video_codec.is_some()
+            || self.audio_codec.is_some()
+            || self.bitrate.is_some()
+            || self.framerate.is_some()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    #[serde(default)]
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStream {
+    #[serde(default)]
+    codec_type: Option<String>,
+    #[serde(default)]
+    codec_name: Option<String>,
+    #[serde(default)]
+    width: Option<i32>,
+    #[serde(default)]
+    height: Option<i32>,
+    #[serde(default)]
+    r_frame_rate: Option<String>,
+    #[serde(default)]
+    avg_frame_rate: Option<String>,
+    #[serde(default)]
+    bit_rate: Option<serde_json::Value>,
+    #[serde(default)]
+    duration: Option<serde_json::Value>,
+    #[serde(default)]
+    disposition: Option<FfprobeDisposition>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct FfprobeDisposition {
+    #[serde(default)]
+    attached_pic: i32,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFormat {
+    #[serde(default)]
+    duration: Option<serde_json::Value>,
+    #[serde(default)]
+    bit_rate: Option<serde_json::Value>,
+}
+
 
 pub async fn generate_thumbnail(
     video_path: &Path,
@@ -158,33 +286,167 @@ pub fn generate_sprite_sheet_blocking(
 }
 
 pub fn get_video_duration(video_path: &Path) -> Result<f64> {
+    if let Some(duration) = probe_media_info(video_path)?.duration {
+        return Ok(duration);
+    }
+    anyhow::bail!("ffprobe returned no duration");
+}
+
+/// Probe duration / resolution / codecs via one ffprobe JSON call (#130)
+pub fn probe_media_info(video_path: &Path) -> std::result::Result<MediaInfo, ProbeError> {
+    probe_media_info_with_timeout(video_path, ffprobe_timeout)
+}
+
+/// Same as [`probe_media_info`] with an explicit timeout (tests / callers)
+pub fn probe_media_info_with_timeout(
+    video_path: &Path,
+    timeout: Duration,
+) -> std::result::Result<MediaInfo, ProbeError> {
+    // Shared spawn+timeout helper with cover/sprite (#139); include -i (N3)
+    // SF1: stream=...,disposition does not emit disposition; use stream_disposition=
+    let show_entries = "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,bit_rate,duration:stream_disposition=attached_pic:format=duration,bit_rate";
     let output = run_command_with_timeout(
         "ffprobe",
         [
             OsStr::new("-v"),
             OsStr::new("error"),
             OsStr::new("-show_entries"),
-            OsStr::new("format=duration"),
+            OsStr::new(show_entries),
             OsStr::new("-of"),
-            OsStr::new("default=noprint_wrappers=1:nokey=1"),
+            OsStr::new("json"),
+            OsStr::new("-i"),
             video_path.as_os_str(),
         ],
-        ffmpeg_short_timeout,
-    )
-    .with_context(|| "Failed to execute ffprobe")?;
+        timeout,
+    )?;
 
     if !output.status.success() {
-        anyhow::bail!("ffprobe failed to get video duration");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ProbeError::NonZeroExit(stderr.trim().to_string()));
     }
 
-    let duration_str = String::from_utf8_lossy(&output.stdout);
-    let duration = duration_str
-        .trim()
-        .parse::<f64>()
-        .with_context(|| format!("Failed to parse duration: {}", duration_str))?;
-
-    Ok(duration)
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ffprobe_json(&stdout)
 }
+
+/// Parse ffprobe `-of json` output into [`MediaInfo`] (unit-tested)
+pub fn parse_ffprobe_json(json: &str) -> std::result::Result<MediaInfo, ProbeError> {
+    let parsed: FfprobeOutput = serde_json::from_str(json)?;
+
+    let mut info = MediaInfo::default();
+
+    if let Some(format) = parsed.format.as_ref() {
+        info.duration = json_value_as_f64(format.duration.as_ref());
+        info.bitrate = json_value_as_i64(format.bit_rate.as_ref());
+    }
+
+    let mut saw_video = false;
+    let mut saw_audio = false;
+    for stream in &parsed.streams {
+        // N2: skip embedded cover / attached picture streams
+        if stream
+            .disposition
+            .as_ref()
+            .map(|d| d.attached_pic != 0)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let codec_type = stream
+            .codec_type
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match codec_type.as_str() {
+            "video" if !saw_video => {
+                saw_video = true;
+                info.video_codec = nonempty_codec(stream.codec_name.as_deref());
+                info.width = stream.width.filter(|w| *w > 0);
+                info.height = stream.height.filter(|h| *h > 0);
+                // N1: avg_frame_rate 0/0 falls back to r_frame_rate
+                info.framerate = parse_frame_rate(stream.avg_frame_rate.as_deref())
+                    .or_else(|| parse_frame_rate(stream.r_frame_rate.as_deref()));
+                if info.duration.is_none() {
+                    info.duration = json_value_as_f64(stream.duration.as_ref());
+                }
+                if info.bitrate.is_none() {
+                    info.bitrate = json_value_as_i64(stream.bit_rate.as_ref());
+                }
+            }
+            "audio" if !saw_audio => {
+                saw_audio = true;
+                info.audio_codec = nonempty_codec(stream.codec_name.as_deref());
+            }
+            _ => {}
+        }
+    }
+
+    Ok(info)
+}
+
+fn nonempty_codec(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn json_value_as_f64(value: Option<&serde_json::Value>) -> Option<f64> {
+    match value? {
+        serde_json::Value::Number(n) => n.as_f64().filter(|v| v.is_finite() && *v >= 0.0),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+                return None;
+            }
+            trimmed.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+        }
+        _ => None,
+    }
+}
+
+fn json_value_as_i64(value: Option<&serde_json::Value>) -> Option<i64> {
+    match value? {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .filter(|v| *v >= 0),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+                return None;
+            }
+            trimmed
+                .parse::<i64>()
+                .ok()
+                .or_else(|| trimmed.parse::<f64>().ok().map(|f| f as i64))
+                .filter(|v| *v >= 0)
+        }
+        _ => None,
+    }
+}
+
+/// Parse ffprobe frame-rate fractions such as `24000/1001` or `30/1`
+pub fn parse_frame_rate(raw: Option<&str>) -> Option<f64> {
+    let raw = raw?.trim();
+    if raw.is_empty() || raw == "0/0" {
+        return None;
+    }
+    if let Some((num, den)) = raw.split_once('/') {
+        let num: f64 = num.trim().parse().ok()?;
+        let den: f64 = den.trim().parse().ok()?;
+        if den == 0.0 || !num.is_finite() || !den.is_finite() {
+            return None;
+        }
+        let fps = num / den;
+        return (fps.is_finite() && fps > 0.0).then_some(fps);
+    }
+    raw.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+
 
 /// Extract a single scaled frame at `timestamp` seconds (accurate seek).
 pub fn extract_frame_at(
@@ -288,14 +550,49 @@ pub fn check_ffmpeg_available() -> bool {
     .unwrap_or(false)
 }
 
+pub fn check_ffprobe_available() -> bool {
+    run_command_with_timeout(
+        "ffprobe",
+        [OsStr::new("-version")],
+        ffmpeg_short_timeout,
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
+}
+
+/// Best-effort filesystem mtime as unix seconds (None when unavailable)
+pub fn file_mtime_unix(path: &Path) -> Option<i64> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let duration = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    i64::try_from(duration.as_secs()).ok()
+}
+
 fn path_to_utf8_string(path: &Path) -> Result<String> {
     path.to_str()
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow::anyhow!("path is not valid utf-8: {:?}", path))
 }
 
+/// Test helper for typed command errors (missing binary / forced timeout)
+#[cfg(test)]
+pub fn run_command_with_timeout_for_test(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> std::result::Result<Output, ExternalCommandError> {
+    let os_args: Vec<&OsStr> = args.iter().map(|s| OsStr::new(*s)).collect();
+    run_command_with_timeout(program, os_args, timeout)
+}
+
 /// Run an external command and kill it if it exceeds `timeout`.
-fn run_command_with_timeout<I, S>(program: &str, args: I, timeout: Duration) -> Result<Output>
+fn run_command_with_timeout<I, S>(
+    program: &str,
+    args: I,
+    timeout: Duration,
+) -> std::result::Result<Output, ExternalCommandError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -308,7 +605,10 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("Failed to spawn {program}"))?;
+        .map_err(|source| ExternalCommandError::Spawn {
+            program: program.to_string(),
+            source,
+        })?;
 
     let started = Instant::now();
     loop {
@@ -318,13 +618,19 @@ where
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    anyhow::bail!("{program} timed out after {}s", timeout.as_secs());
+                    return Err(ExternalCommandError::TimedOut {
+                        program: program.to_string(),
+                        secs: timeout.as_secs().max(1),
+                    });
                 }
                 thread::sleep(ffmpeg_poll_interval);
             }
             Err(e) => {
                 let _ = child.kill();
-                anyhow::bail!("{program} wait failed: {e}");
+                return Err(ExternalCommandError::Wait {
+                    program: program.to_string(),
+                    source: e,
+                });
             }
         }
     }
@@ -333,15 +639,24 @@ where
     let mut stderr = Vec::new();
     if let Some(mut out) = child.stdout.take() {
         out.read_to_end(&mut stdout)
-            .with_context(|| format!("Failed to read {program} stdout"))?;
+            .map_err(|source| ExternalCommandError::PipeIo {
+                program: program.to_string(),
+                stream: "stdout",
+                source,
+            })?;
     }
     if let Some(mut err) = child.stderr.take() {
         err.read_to_end(&mut stderr)
-            .with_context(|| format!("Failed to read {program} stderr"))?;
+            .map_err(|source| ExternalCommandError::PipeIo {
+                program: program.to_string(),
+                stream: "stderr",
+                source,
+            })?;
     }
-    let status = child
-        .wait()
-        .with_context(|| format!("Failed to reap {program}"))?;
+    let status = child.wait().map_err(|source| ExternalCommandError::Wait {
+        program: program.to_string(),
+        source,
+    })?;
     Ok(Output {
         status,
         stdout,
@@ -379,4 +694,315 @@ mod tests {
             "sprite and cover timeouts must stay distinct"
         );
     }
+#[test]
+    fn parse_ffprobe_json_reads_video_audio_and_format() {
+        let json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "r_frame_rate": "30000/1001",
+                    "avg_frame_rate": "24000/1001",
+                    "bit_rate": "5000000"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "bit_rate": "192000"
+                }
+            ],
+            "format": {
+                "duration": "125.5",
+                "bit_rate": "5200000"
+            }
+        }"#;
+        let info = parse_ffprobe_json(json).expect("parse");
+        assert_eq!(info.duration, Some(125.5));
+        assert_eq!(info.width, Some(1920));
+        assert_eq!(info.height, Some(1080));
+        assert_eq!(info.video_codec.as_deref(), Some("h264"));
+        assert_eq!(info.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(info.bitrate, Some(5_200_000));
+        let fps = info.framerate.expect("fps");
+        assert!((fps - (24000.0 / 1001.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_ffprobe_json_uses_first_av_streams_only() {
+        let json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 1280,
+                    "height": 720,
+                    "r_frame_rate": "25/1"
+                },
+                {
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "width": 320,
+                    "height": 180,
+                    "r_frame_rate": "0/0"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "opus"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "ac3"
+                }
+            ],
+            "format": { "duration": 10 }
+        }"#;
+        let info = parse_ffprobe_json(json).expect("parse");
+        assert_eq!(info.video_codec.as_deref(), Some("hevc"));
+        assert_eq!(info.audio_codec.as_deref(), Some("opus"));
+        assert_eq!(info.width, Some(1280));
+        assert_eq!(info.height, Some(720));
+        assert_eq!(info.duration, Some(10.0));
+        assert_eq!(info.framerate, Some(25.0));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_tolerates_na_and_missing_fields() {
+        let json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "vp9",
+                    "width": 0,
+                    "height": null,
+                    "r_frame_rate": "0/0",
+                    "bit_rate": "N/A",
+                    "duration": "N/A"
+                }
+            ],
+            "format": {
+                "duration": "N/A",
+                "bit_rate": ""
+            }
+        }"#;
+        let info = parse_ffprobe_json(json).expect("parse");
+        assert_eq!(info.video_codec.as_deref(), Some("vp9"));
+        assert_eq!(info.width, None);
+        assert_eq!(info.height, None);
+        assert_eq!(info.duration, None);
+        assert_eq!(info.bitrate, None);
+        assert_eq!(info.framerate, None);
+        assert_eq!(info.audio_codec, None);
+    }
+
+    #[test]
+    fn parse_ffprobe_json_rejects_invalid_json() {
+        let err = parse_ffprobe_json("{not-json").expect_err("must fail");
+        assert!(
+            matches!(err, ProbeError::Parse(_))
+                || err.to_string().contains("Failed to parse ffprobe JSON")
+                || err.to_string().to_lowercase().contains("json"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn short_timeout_is_timed_out_not_tool_unavailable() {
+        #[cfg(windows)]
+        let err = run_command_with_timeout_for_test(
+            "ping",
+            &["-n", "20", "127.0.0.1"],
+            Duration::from_secs(0),
+        );
+        #[cfg(not(windows))]
+        let err = run_command_with_timeout_for_test("sleep", &["30"], Duration::from_secs(0));
+        let err = err.expect_err("zero timeout must fail");
+        assert!(
+            matches!(err, ExternalCommandError::TimedOut { .. }),
+            "expected TimedOut, got {err:?}"
+        );
+        let probe_err = ProbeError::from(err);
+        assert!(probe_err.is_timed_out());
+        assert!(!probe_err.is_tool_unavailable());
+    }
+
+    #[test]
+    fn missing_binary_spawn_is_tool_unavailable() {
+        let err = run_command_with_timeout_for_test(
+            "idam-ffprobe-bin-that-does-not-exist",
+            &[],
+            Duration::from_secs(1),
+        )
+        .expect_err("missing binary");
+        assert!(
+            matches!(
+                err,
+                ExternalCommandError::Spawn {
+                    source: ref s,
+                    ..
+                } if s.kind() == io::ErrorKind::NotFound
+            ),
+            "expected Spawn(NotFound), got {err:?}"
+        );
+        let probe_err = ProbeError::from(err);
+        assert!(probe_err.is_tool_unavailable());
+        assert!(!probe_err.is_timed_out());
+    }
+
+    #[test]
+    fn parse_ffprobe_json_audio_only_and_empty_object() {
+        let audio_only = r#"{
+            "streams": [
+                { "codec_type": "audio", "codec_name": "flac" }
+            ],
+            "format": { "duration": "3.5", "bit_rate": "900000" }
+        }"#;
+        let info = parse_ffprobe_json(audio_only).expect("audio");
+        assert_eq!(info.audio_codec.as_deref(), Some("flac"));
+        assert_eq!(info.video_codec, None);
+        assert_eq!(info.width, None);
+        assert_eq!(info.duration, Some(3.5));
+        assert_eq!(info.bitrate, Some(900_000));
+
+        let empty = parse_ffprobe_json("{}").expect("empty");
+        assert_eq!(empty, MediaInfo::default());
+        assert!(!empty.has_any());
+    }
+
+    #[test]
+    fn parse_ffprobe_json_skips_attached_pic_and_falls_back_frame_rate() {
+        // Shape matches real ffprobe output with stream_disposition=attached_pic
+        let json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "width": 64,
+                    "height": 64,
+                    "r_frame_rate": "90000/1",
+                    "avg_frame_rate": "0/0",
+                    "disposition": { "attached_pic": 1 }
+                },
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1280,
+                    "height": 720,
+                    "avg_frame_rate": "0/0",
+                    "r_frame_rate": "24/1",
+                    "disposition": { "attached_pic": 0 }
+                }
+            ],
+            "format": { "duration": "1.0" }
+        }"#;
+        let info = parse_ffprobe_json(json).expect("parse");
+        assert_eq!(info.video_codec.as_deref(), Some("h264"));
+        assert_eq!(info.width, Some(1280));
+        assert_eq!(info.framerate, Some(24.0));
+        assert_ne!(info.framerate, Some(90000.0));
+    }
+
+    /// Build a tiny mp3 with embedded cover and probe via real ffprobe (#130 SF1).
+    #[test]
+    fn probe_media_info_skips_attached_pic_from_real_ffprobe() {
+        if !check_ffmpeg_available() || !check_ffprobe_available() {
+            eprintln!("skip: ffmpeg/ffprobe unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "idam-cover-mp3-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let cover = dir.join("cover.jpg");
+        let mp3 = dir.join("covered.mp3");
+        let cover_status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=0.1",
+                "-frames:v",
+                "1",
+                "-y",
+            ])
+            .arg(&cover)
+            .status()
+            .expect("spawn cover ffmpeg");
+        assert!(cover_status.success(), "cover jpeg");
+        let mp3_status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:d=1",
+                "-i",
+            ])
+            .arg(&cover)
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "libmp3lame",
+                "-c:v",
+                "mjpeg",
+                "-disposition:v",
+                "attached_pic",
+                "-y",
+            ])
+            .arg(&mp3)
+            .status()
+            .expect("spawn covered mp3");
+        assert!(mp3_status.success(), "covered mp3");
+
+        let info = probe_media_info(&mp3).expect("probe");
+        assert_eq!(info.audio_codec.as_deref(), Some("mp3"));
+        assert!(
+            info.video_codec.is_none(),
+            "attached_pic must not become video_codec, got {:?}",
+            info.video_codec
+        );
+        assert_eq!(info.width, None, "cover width must not leak");
+        assert_eq!(info.height, None, "cover height must not leak");
+        assert!(
+            info.framerate.is_none() || info.framerate != Some(90000.0),
+            "cover r_frame_rate must not set framerate, got {:?}",
+            info.framerate
+        );
+        assert!(info.duration.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_frame_rate_handles_fraction_and_plain() {
+        assert_eq!(parse_frame_rate(Some("30/1")), Some(30.0));
+        assert_eq!(parse_frame_rate(Some("0/0")), None);
+        assert_eq!(parse_frame_rate(Some("")), None);
+        assert_eq!(parse_frame_rate(None), None);
+        let fps = parse_frame_rate(Some("29.97")).expect("plain");
+        assert!((fps - 29.97).abs() < 1e-9);
+    }
+
+    #[test]
+    fn media_info_has_any_detects_empty() {
+        assert!(!MediaInfo::default().has_any());
+        assert!(MediaInfo {
+            duration: Some(1.0),
+            ..MediaInfo::default()
+        }
+        .has_any());
+    }
 }
+

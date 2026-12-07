@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
+  CodecDistribution,
   ConnectivityReport,
   DuplicateTombstone,
   EnqueueResult,
@@ -47,6 +48,18 @@ export async function queryLibrary(
   query: LibraryQuery = {}
 ): Promise<LibraryQueryResult> {
   return await invoke("query_library_command", { query });
+}
+
+/** #130 backfill ffprobe media fields for rows still missing them */
+export async function backfillMediaInfo(limit?: number | null): Promise<number> {
+  return await invoke("backfill_media_info_command", {
+    limit: limit ?? null,
+  });
+}
+
+/** #130 aggregate video / audio codec and container counts */
+export async function queryCodecDistribution(): Promise<CodecDistribution> {
+  return await invoke("query_codec_distribution_command");
 }
 
 /** #99 / #101 foundation: list tags for filter toolbar */
