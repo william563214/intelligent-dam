@@ -17,6 +17,18 @@ export interface FileRecord {
   framerate?: number | null;
   /** Filesystem mtime as unix seconds */
   mtime?: number | null;
+  /** FS mtime stamped on last ffprobe attempt (success or failure) */
+  media_probed_mtime?: number | null;
+}
+
+/** #130 scan-time media probe progress */
+export interface ScanMediaInfoProgressEvent {
+  completed: number;
+  total: number;
+  currentPath?: string | null;
+  fileId?: number | null;
+  /** started | batch | finished | failed */
+  phase: string;
 }
 
 /** Aggregated codec / container counts (#130) */

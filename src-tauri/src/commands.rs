@@ -7,7 +7,9 @@ use crate::ffmpeg;
 use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
-use crate::scanner::{self, ScanCoverProgressEvent, ScanPhashProgressEvent};
+use crate::scanner::{
+    self, ScanCoverProgressEvent, ScanMediaInfoProgressEvent, ScanPhashProgressEvent,
+};
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
 use crate::settings::{AppSettings, SettingsStore};
@@ -205,6 +207,12 @@ fn resolve_cover_output_dir(app: Option<&AppHandle>) -> PathBuf {
     scanner::cover_output_dir(&std::env::temp_dir().join("intelligent_dam_appdata"))
 }
 
+fn emit_scan_media_info_progress(app: Option<&AppHandle>, payload: ScanMediaInfoProgressEvent) {
+    if let Some(app) = app {
+        let _ = app.emit(scanner::scan_media_info_progress_event, payload);
+    }
+}
+
 async fn finish_scan_import(
     db: &Arc<Mutex<Database>>,
     queue: &TaskQueue,
@@ -240,8 +248,13 @@ async fn finish_scan_import(
     {
         let db_for_media = Arc::clone(db);
         let imported_for_media = imported.clone();
+        let app_for_media = app.cloned();
         let media_result = tokio::task::spawn_blocking(move || {
-            scanner::fill_media_info_for_imported(&db_for_media, &imported_for_media)
+            scanner::fill_media_info_for_imported_with_progress(
+                &db_for_media,
+                &imported_for_media,
+                |progress| emit_scan_media_info_progress(app_for_media.as_ref(), progress),
+            )
         })
         .await;
         match media_result {

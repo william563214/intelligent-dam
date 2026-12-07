@@ -38,11 +38,14 @@ pub struct FileRecord {
     /// Filesystem mtime as unix seconds
     #[serde(default)]
     pub mtime: Option<i64>,
+    /// FS mtime stamped when ffprobe was last attempted (success or failure) (#130 B1)
+    #[serde(default)]
+    pub media_probed_mtime: Option<i64>,
 }
 
 /// Columns selected for [`FileRecord`] mapping (order matches [`map_file_record`])
 #[allow(non_upper_case_globals)]
-const file_select_columns: &str = "id, path, size, created_at, phash, status, duration, width, height, video_codec, audio_codec, bitrate, framerate, mtime";
+const file_select_columns: &str = "id, path, size, created_at, phash, status, duration, width, height, video_codec, audio_codec, bitrate, framerate, mtime, media_probed_mtime";
 
 fn map_file_record(row: &rusqlite::Row<'_>) -> SqliteResult<FileRecord> {
     Ok(FileRecord {
@@ -60,6 +63,7 @@ fn map_file_record(row: &rusqlite::Row<'_>) -> SqliteResult<FileRecord> {
         bitrate: row.get(11)?,
         framerate: row.get(12)?,
         mtime: row.get(13)?,
+        media_probed_mtime: row.get(14)?,
     })
 }
 
@@ -74,7 +78,13 @@ pub struct FileMediaInfoUpdate {
     pub bitrate: Option<i64>,
     pub framerate: Option<f64>,
     pub mtime: Option<i64>,
+    /// Always set on probe attempt (even when media fields stay empty)
+    pub media_probed_mtime: Option<i64>,
 }
+
+/// Rows per BEGIN/COMMIT when writing media probe results (#130 S3)
+#[allow(non_upper_case_globals)]
+pub const media_write_batch_size: usize = 250;
 
 /// Aggregated codec / container counts for playback strategy (#130)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1461,6 +1471,7 @@ impl Database {
             ("bitrate", "INTEGER"),
             ("framerate", "REAL"),
             ("mtime", "INTEGER"),
+            ("media_probed_mtime", "INTEGER"),
         ];
         for (name, sql_type) in columns {
             if !self.files_column_exists(name)? {
@@ -1468,14 +1479,14 @@ impl Database {
                     .execute(&format!("ALTER TABLE Files ADD COLUMN {name} {sql_type}"), [])?;
             }
         }
+        // Drop unused codec indexes from early drafts (#130 S4)
         self.conn.execute_batch(
             "
-            CREATE INDEX IF NOT EXISTS idx_files_video_codec
-                ON Files(video_codec)
-                WHERE video_codec IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS idx_files_audio_codec
-                ON Files(audio_codec)
-                WHERE audio_codec IS NOT NULL;
+            DROP INDEX IF EXISTS idx_files_video_codec;
+            DROP INDEX IF EXISTS idx_files_audio_codec;
+            CREATE INDEX IF NOT EXISTS idx_files_media_unprobed
+                ON Files(id)
+                WHERE media_probed_mtime IS NULL;
             ",
         )?;
         Ok(())
@@ -1490,17 +1501,16 @@ impl Database {
             || !self.files_column_exists("audio_codec")?
             || !self.files_column_exists("bitrate")?
             || !self.files_column_exists("framerate")?
-            || !self.files_column_exists("mtime")?;
+            || !self.files_column_exists("mtime")?
+            || !self.files_column_exists("media_probed_mtime")?;
         if !need_repair {
-            // Still ensure indexes (cheap IF NOT EXISTS)
             self.conn.execute_batch(
                 "
-                CREATE INDEX IF NOT EXISTS idx_files_video_codec
-                    ON Files(video_codec)
-                    WHERE video_codec IS NOT NULL;
-                CREATE INDEX IF NOT EXISTS idx_files_audio_codec
-                    ON Files(audio_codec)
-                    WHERE audio_codec IS NOT NULL;
+                DROP INDEX IF EXISTS idx_files_video_codec;
+                DROP INDEX IF EXISTS idx_files_audio_codec;
+                CREATE INDEX IF NOT EXISTS idx_files_media_unprobed
+                    ON Files(id)
+                    WHERE media_probed_mtime IS NULL;
                 ",
             )?;
             return Ok(());
@@ -2664,8 +2674,8 @@ impl Database {
     }
 
     /// Persist ffprobe media fields for a Files row (#130).
-    /// Does not clear existing non-null fields when the update value is None
-    /// (partial probe / mtime-only writes stay additive).
+    /// Media fields use COALESCE (additive). `media_probed_mtime` is always
+    /// overwritten when provided so failed probes still stamp and skip re-runs.
     pub fn update_file_media_info(
         &self,
         file_id: i64,
@@ -2680,8 +2690,9 @@ impl Database {
                audio_codec = COALESCE(?5, audio_codec),
                bitrate = COALESCE(?6, bitrate),
                framerate = COALESCE(?7, framerate),
-               mtime = COALESCE(?8, mtime)
-             WHERE id = ?9",
+               mtime = COALESCE(?8, mtime),
+               media_probed_mtime = COALESCE(?9, media_probed_mtime)
+             WHERE id = ?10",
             params![
                 info.duration,
                 info.width,
@@ -2691,29 +2702,64 @@ impl Database {
                 info.bitrate,
                 info.framerate,
                 info.mtime,
+                info.media_probed_mtime,
                 file_id
             ],
         )?;
         Ok(())
     }
 
-    /// True when the row still lacks core media probe fields (eligible for backfill).
+    /// Write many probe results in batches of [`media_write_batch_size`] (#130 S3).
+    /// Returns how many rows received at least one new media field (`has_any`).
+    pub fn write_file_media_info_batch(
+        &self,
+        updates: &[(i64, FileMediaInfoUpdate, bool)],
+    ) -> SqliteResult<usize> {
+        let mut media_filled = 0usize;
+        for chunk in updates.chunks(media_write_batch_size.max(1)) {
+            self.conn.execute("BEGIN IMMEDIATE", [])?;
+            let tx_result = (|| -> SqliteResult<()> {
+                for (file_id, info, filled) in chunk {
+                    self.update_file_media_info(*file_id, info)?;
+                    if *filled {
+                        media_filled += 1;
+                    }
+                }
+                self.conn.execute("COMMIT", [])?;
+                Ok(())
+            })();
+            match tx_result {
+                Ok(()) => {}
+                Err(e) => {
+                    if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                        eprintln!(
+                            "warn: ROLLBACK failed after media info batch write: {rb}"
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(media_filled)
+    }
+
+    /// True when the row still needs an ffprobe attempt (#130 B1 / S2).
     #[cfg(any(test, feature = "test-support"))]
     pub fn file_needs_media_info(&self, file_id: i64) -> SqliteResult<bool> {
         let row = self.get_file_by_id(file_id)?;
         Ok(Self::record_needs_media_info(&row))
     }
 
-    /// Core media fields missing → allow scan / backfill to probe again.
+    /// Needs probe when never stamped, or FS mtime changed since last attempt.
     pub fn record_needs_media_info(row: &FileRecord) -> bool {
-        row.duration.is_none()
-            && row.width.is_none()
-            && row.height.is_none()
-            && row.video_codec.is_none()
-            && row.audio_codec.is_none()
+        match (row.media_probed_mtime, row.mtime) {
+            (None, _) => true,
+            (Some(probed), Some(current)) => probed != current,
+            (Some(_), None) => false,
+        }
     }
 
-    /// Paths still missing media info for background / command backfill (#130).
+    /// Paths still needing a probe attempt for background / command backfill (#130).
     pub fn list_files_needing_media_info(
         &self,
         limit: usize,
@@ -2721,12 +2767,11 @@ impl Database {
         let limit = limit.max(1) as i64;
         let mut stmt = self.conn.prepare(
             "SELECT id, path FROM Files
-             WHERE duration IS NULL
-               AND width IS NULL
-               AND height IS NULL
-               AND video_codec IS NULL
-               AND audio_codec IS NULL
-               AND status != ?1
+             WHERE status != ?1
+               AND (
+                 media_probed_mtime IS NULL
+                 OR (mtime IS NOT NULL AND media_probed_mtime != mtime)
+               )
              ORDER BY id ASC
              LIMIT ?2",
         )?;
@@ -4410,7 +4455,7 @@ impl Database {
         let list_sql = format!(
             "SELECT f.id, f.path, f.size, f.created_at, f.phash, f.status,
                     f.duration, f.width, f.height, f.video_codec, f.audio_codec,
-                    f.bitrate, f.framerate, f.mtime
+                    f.bitrate, f.framerate, f.mtime, f.media_probed_mtime
              FROM Files f
              LEFT JOIN Metadata m ON m.file_id = f.id
              {where_sql}
@@ -8422,6 +8467,7 @@ mod tests {
                 bitrate: None,
                 framerate: None,
                 mtime: None,
+                media_probed_mtime: None,
             },
             metadata: None,
             tags: Vec::new(),
@@ -13091,6 +13137,7 @@ mod tests {
                     "
                     DROP INDEX IF EXISTS idx_files_video_codec;
                     DROP INDEX IF EXISTS idx_files_audio_codec;
+                    DROP INDEX IF EXISTS idx_files_media_unprobed;
                     ALTER TABLE Files DROP COLUMN duration;
                     ALTER TABLE Files DROP COLUMN width;
                     ALTER TABLE Files DROP COLUMN height;
@@ -13099,6 +13146,7 @@ mod tests {
                     ALTER TABLE Files DROP COLUMN bitrate;
                     ALTER TABLE Files DROP COLUMN framerate;
                     ALTER TABLE Files DROP COLUMN mtime;
+                    ALTER TABLE Files DROP COLUMN media_probed_mtime;
                     ",
                 )
                 .expect("drop media columns");
@@ -13129,6 +13177,7 @@ mod tests {
                 "bitrate",
                 "framerate",
                 "mtime",
+                "media_probed_mtime",
             ] {
                 assert!(
                     !cols.iter().any(|c| c == name),
@@ -13152,11 +13201,13 @@ mod tests {
             "bitrate",
             "framerate",
             "mtime",
+            "media_probed_mtime",
         ] {
             assert!(files_has_column(&db, name), "missing column {name}");
         }
-        assert_eq!(library_index_count(&db, "idx_files_video_codec"), 1);
-        assert_eq!(library_index_count(&db, "idx_files_audio_codec"), 1);
+        assert_eq!(library_index_count(&db, "idx_files_media_unprobed"), 1);
+        assert_eq!(library_index_count(&db, "idx_files_video_codec"), 0);
+        assert_eq!(library_index_count(&db, "idx_files_audio_codec"), 0);
         let row = db.get_file_by_id(1).expect("row");
         assert_eq!(row.path, normalize_db_path("/lib/keep/v11-seed.mp4"));
         assert!(Database::record_needs_media_info(&row));
@@ -13165,6 +13216,7 @@ mod tests {
         let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
         assert_eq!(db2.get_user_version().expect("uv"), 12);
         assert!(files_has_column(&db2, "duration"));
+        assert!(files_has_column(&db2, "media_probed_mtime"));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -13225,6 +13277,7 @@ mod tests {
                 ALTER TABLE Files ADD COLUMN bitrate INTEGER;
                 ALTER TABLE Files ADD COLUMN framerate REAL;
                 ALTER TABLE Files ADD COLUMN mtime INTEGER;
+                ALTER TABLE Files ADD COLUMN media_probed_mtime INTEGER;
                 ",
             )
             .expect("pre-add columns");
@@ -13233,6 +13286,7 @@ mod tests {
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         assert!(files_has_column(&db, "video_codec"));
+        assert!(files_has_column(&db, "media_probed_mtime"));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -13257,6 +13311,7 @@ mod tests {
                 bitrate: Some(5_000_000),
                 framerate: Some(23.976),
                 mtime: Some(1_700_000_000),
+                media_probed_mtime: Some(1_700_000_000),
             },
         )
         .expect("update a");
@@ -13271,6 +13326,7 @@ mod tests {
                 bitrate: None,
                 framerate: Some(30.0),
                 mtime: Some(1_700_000_001),
+                media_probed_mtime: Some(1_700_000_001),
             },
         )
         .expect("update b");
@@ -13279,6 +13335,7 @@ mod tests {
         assert_eq!(row.duration, Some(12.5));
         assert_eq!(row.video_codec.as_deref(), Some("h264"));
         assert_eq!(row.mtime, Some(1_700_000_000));
+        assert_eq!(row.media_probed_mtime, Some(1_700_000_000));
         assert!(!Database::record_needs_media_info(&row));
 
         let needing = db.list_files_needing_media_info(10).expect("need");
@@ -13323,5 +13380,79 @@ mod tests {
             .expect("item a");
         assert_eq!(item.file.width, Some(1920));
         assert_eq!(item.file.audio_codec.as_deref(), Some("aac"));
+    }
+
+    #[test]
+    fn record_needs_media_info_uses_probed_mtime_and_mtime_change() {
+        let mut row = FileRecord {
+            id: 1,
+            path: "/x.mp4".into(),
+            size: 1,
+            created_at: "t".into(),
+            phash: None,
+            status: file_status::ready.to_string(),
+            duration: None,
+            width: None,
+            height: None,
+            video_codec: None,
+            audio_codec: None,
+            bitrate: None,
+            framerate: None,
+            mtime: Some(100),
+            media_probed_mtime: None,
+        };
+        assert!(Database::record_needs_media_info(&row));
+        row.media_probed_mtime = Some(100);
+        assert!(!Database::record_needs_media_info(&row));
+        row.mtime = Some(200);
+        assert!(Database::record_needs_media_info(&row));
+        row.mtime = None;
+        assert!(!Database::record_needs_media_info(&row));
+    }
+
+    #[test]
+    fn list_files_needing_media_info_skips_failed_probe_stamps() {
+        let db = open_memory_db();
+        let bad = db.insert_file("/lib/bad.mp4", 1, None).expect("bad");
+        let good = db.insert_file("/lib/good.mp4", 2, None).expect("good");
+        db.update_file_media_info(
+            bad,
+            &FileMediaInfoUpdate {
+                mtime: Some(10),
+                media_probed_mtime: Some(10),
+                ..FileMediaInfoUpdate::default()
+            },
+        )
+        .expect("stamp bad");
+        let needing = db.list_files_needing_media_info(10).expect("list");
+        assert_eq!(needing.len(), 1);
+        assert_eq!(needing[0].0, good);
+    }
+
+    #[test]
+    fn media_unprobed_index_used_by_null_probe_query_plan() {
+        let db = open_memory_db();
+        for i in 0..40 {
+            db.insert_file(&format!("/lib/u{i}.mp4"), i as u64, None)
+                .expect("seed");
+        }
+        assert_eq!(library_index_count(&db, "idx_files_media_unprobed"), 1);
+        let mut stmt = db
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM Files WHERE media_probed_mtime IS NULL",
+            )
+            .expect("prepare");
+        let plan: Vec<String> = stmt
+            .query_map([], |row| Ok(row.get::<_, String>(3)?))
+            .expect("map")
+            .map(|r| r.expect("row"))
+            .collect();
+        let joined = plan.join(" | ").to_ascii_lowercase();
+        assert!(
+            joined.contains("idx_files_media_unprobed") || joined.contains("media_unprobed"),
+            "expected unprobed index in plan, got {joined}"
+        );
     }
 }

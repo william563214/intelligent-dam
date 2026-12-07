@@ -53,6 +53,21 @@ pub struct ScanPhashProgressEvent {
     pub phase: String,
 }
 
+/// UI / observer payload while scan import probes media info (#130 S1).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanMediaInfoProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub current_path: Option<String>,
+    pub file_id: Option<i64>,
+    /// started | batch | finished | failed
+    pub phase: String,
+}
+
+#[allow(non_upper_case_globals)]
+pub const scan_media_info_progress_event: &str = "scan-media-info-progress";
+
 /// Terminal progress after batched phash work (success or error).
 /// Callers must emit this even when [`process_phash_jobs_in_batches`] fails
 /// so the UI does not hang on the last `batch` event.
@@ -595,7 +610,7 @@ pub fn import_files_pending_phash(
     Ok((imported, jobs))
 }
 
-/// Collect media-info jobs for imported rows that still lack probe fields (#130).
+/// Collect media-info jobs for imported rows that still need a probe (#130 B1/S2).
 pub fn media_info_jobs_for_imported(
     db: &Database,
     imported: &[ImportedFile],
@@ -617,58 +632,132 @@ pub fn media_info_jobs_for_imported(
     jobs
 }
 
-/// Probe ffprobe for pending jobs (no DB). Failures become empty MediaInfo.
-pub fn compute_media_info_jobs(jobs: &[MediaInfoJob]) -> Vec<(i64, MediaInfo, Option<i64>)> {
-    let mut results = Vec::with_capacity(jobs.len());
+/// One probe attempt outcome (ffprobe runs outside any DB lock).
+#[derive(Debug, Clone)]
+pub struct MediaProbeResult {
+    pub file_id: i64,
+    pub path: PathBuf,
+    pub info: MediaInfo,
+    pub mtime: Option<i64>,
+    /// True when probe produced at least one media field
+    pub filled: bool,
+    pub error: Option<String>,
+}
+
+/// Probe ffprobe for pending jobs (no DB). Failures become empty MediaInfo + stamp.
+pub fn compute_media_info_jobs(jobs: &[MediaInfoJob]) -> Vec<MediaProbeResult> {
+    compute_media_info_jobs_with_progress(jobs, |_| {})
+}
+
+/// Same as [`compute_media_info_jobs`] with a progress callback (#130 S1).
+pub fn compute_media_info_jobs_with_progress<F>(
+    jobs: &[MediaInfoJob],
+    mut on_progress: F,
+) -> Vec<MediaProbeResult>
+where
+    F: FnMut(ScanMediaInfoProgressEvent),
+{
+    let total = jobs.len();
+    let mut results = Vec::with_capacity(total);
     let probe_ok = ffmpeg::check_ffprobe_available();
     if !probe_ok {
-        eprintln!("media info: ffprobe unavailable; leaving media fields empty");
+        eprintln!("media info: ffprobe unavailable; stamping probed without media fields");
     }
-    for job in jobs {
+    on_progress(ScanMediaInfoProgressEvent {
+        completed: 0,
+        total,
+        current_path: jobs
+            .first()
+            .and_then(|j| j.path.to_str().map(|s| s.to_string())),
+        file_id: jobs.first().map(|j| j.file_id),
+        phase: "started".into(),
+    });
+    for (idx, job) in jobs.iter().enumerate() {
         let mtime = ffmpeg::file_mtime_unix(&job.path);
-        let info = if !probe_ok {
-            MediaInfo::default()
+        let (info, error) = if !probe_ok {
+            (
+                MediaInfo::default(),
+                Some("ffprobe unavailable".to_string()),
+            )
         } else {
             match ffmpeg::probe_media_info(&job.path) {
-                Ok(info) => info,
+                Ok(info) => (info, None),
                 Err(e) => {
+                    let msg = format!("{e:#}");
                     eprintln!(
-                        "media info skipped for {:?}: {:#} (import continues without media fields)",
-                        job.path, e
+                        "media info skipped for {:?}: {} (import continues; probe stamped)",
+                        job.path, msg
                     );
-                    MediaInfo::default()
+                    (MediaInfo::default(), Some(msg))
                 }
             }
         };
-        results.push((job.file_id, info, mtime));
+        let filled = info.has_any();
+        results.push(MediaProbeResult {
+            file_id: job.file_id,
+            path: job.path.clone(),
+            info,
+            mtime,
+            filled,
+            error,
+        });
+        on_progress(ScanMediaInfoProgressEvent {
+            completed: idx + 1,
+            total,
+            current_path: job.path.to_str().map(|s| s.to_string()),
+            file_id: Some(job.file_id),
+            phase: "batch".into(),
+        });
     }
+    on_progress(ScanMediaInfoProgressEvent {
+        completed: total,
+        total,
+        current_path: None,
+        file_id: None,
+        phase: "finished".into(),
+    });
     results
 }
 
-/// Write probed media fields under a short DB lock.
-pub fn write_media_info(
-    db: &Database,
-    results: &[(i64, MediaInfo, Option<i64>)],
-) -> Result<usize> {
-    let mut written = 0usize;
-    for (file_id, info, mtime) in results {
-        if !info.has_any() && mtime.is_none() {
-            continue;
-        }
-        let update = FileMediaInfoUpdate {
-            duration: info.duration,
-            width: info.width,
-            height: info.height,
-            video_codec: info.video_codec.clone(),
-            audio_codec: info.audio_codec.clone(),
-            bitrate: info.bitrate,
-            framerate: info.framerate,
-            mtime: *mtime,
-        };
-        db.update_file_media_info(*file_id, &update)?;
-        written += 1;
+/// Persist probe stamps + media fields in short batched transactions (#130 S3).
+/// Returns count of rows that gained at least one media field (not mtime-only stamps).
+pub fn write_media_info(db: &Database, results: &[MediaProbeResult]) -> Result<usize> {
+    if results.is_empty() {
+        return Ok(0);
     }
-    Ok(written)
+    let updates: Vec<(i64, FileMediaInfoUpdate, bool)> = results
+        .iter()
+        .map(|r| {
+            let probed_mtime = r.mtime.unwrap_or(0);
+            let update = FileMediaInfoUpdate {
+                duration: r.info.duration,
+                width: r.info.width,
+                height: r.info.height,
+                video_codec: r.info.video_codec.clone(),
+                audio_codec: r.info.audio_codec.clone(),
+                bitrate: r.info.bitrate,
+                framerate: r.info.framerate,
+                mtime: r.mtime,
+                media_probed_mtime: Some(probed_mtime),
+            };
+            (r.file_id, update, r.filled)
+        })
+        .collect();
+    // N6: durable ErrorLog for failed probes
+    for r in results {
+        if let Some(ref err) = r.error {
+            if let Err(log_err) = db.insert_error_log(
+                "ffprobe",
+                Some(r.file_id),
+                r.path.to_str(),
+                &format!("media probe failed: {err}"),
+                None,
+            ) {
+                eprintln!("warn: ErrorLog after ffprobe failure: {log_err}");
+            }
+        }
+    }
+    Ok(db.write_file_media_info_batch(&updates)?)
 }
 
 /// Probe + write media info for imported rows. Never fails the scan on ffprobe errors.
@@ -676,6 +765,18 @@ pub fn fill_media_info_for_imported(
     db: &std::sync::Arc<std::sync::Mutex<Database>>,
     imported: &[ImportedFile],
 ) -> Result<usize> {
+    fill_media_info_for_imported_with_progress(db, imported, |_| {})
+}
+
+/// Same as [`fill_media_info_for_imported`] with progress callbacks (#130 S1).
+pub fn fill_media_info_for_imported_with_progress<F>(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    imported: &[ImportedFile],
+    on_progress: F,
+) -> Result<usize>
+where
+    F: FnMut(ScanMediaInfoProgressEvent),
+{
     let jobs = {
         let guard = db
             .lock()
@@ -685,14 +786,14 @@ pub fn fill_media_info_for_imported(
     if jobs.is_empty() {
         return Ok(0);
     }
-    let results = compute_media_info_jobs(&jobs);
+    let results = compute_media_info_jobs_with_progress(&jobs, on_progress);
     let guard = db
         .lock()
         .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
     write_media_info(&guard, &results)
 }
 
-/// Backfill up to `limit` rows still missing media info (#130).
+/// Backfill up to `limit` rows still needing a probe (#130).
 pub fn backfill_media_info(
     db: &std::sync::Arc<std::sync::Mutex<Database>>,
     limit: usize,
@@ -3377,5 +3478,130 @@ mod tests {
             .get_pending_suspected_duplicate(keeper)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn fill_media_info_failed_probe_stamps_and_does_not_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-media-fail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let junk = dir.join("not-a-video.mp4");
+        fs::write(&junk, b"this is not a media container").expect("write");
+        let mtime = crate::ffmpeg::file_mtime_unix(&junk);
+
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let file_id = {
+            let guard = db.lock().expect("lock");
+            guard
+                .upsert_file_with_mtime(
+                    junk.to_str().expect("utf8"),
+                    32,
+                    None,
+                    mtime,
+                )
+                .expect("upsert")
+                .0
+        };
+        let imported = vec![ImportedFile {
+            file_id,
+            is_new: true,
+        }];
+
+        let filled = fill_media_info_for_imported(&db, &imported).expect("fill");
+        assert_eq!(filled, 0, "failed probe must not count as media fill");
+        {
+            let guard = db.lock().expect("lock");
+            let row = guard.get_file_by_id(file_id).expect("row");
+            assert!(
+                row.media_probed_mtime.is_some(),
+                "failed probe must stamp media_probed_mtime"
+            );
+            assert!(!Database::record_needs_media_info(&row));
+            assert!(
+                media_info_jobs_for_imported(&guard, &imported).is_empty(),
+                "second pass must not re-queue"
+            );
+        }
+        let filled_again = fill_media_info_for_imported(&db, &imported).expect("refill");
+        assert_eq!(filled_again, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backfill_media_info_skips_stamped_failures_and_continues() {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-media-backfill-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let bad = dir.join("bad.mp4");
+        fs::write(&bad, b"not media").expect("bad");
+        let good_clip = make_test_clip(&dir);
+        if !good_clip.is_file() {
+            eprintln!("skip: ffmpeg unavailable for backfill media test");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let (bad_id, good_id) = {
+            let guard = db.lock().expect("lock");
+            let bad_mtime = crate::ffmpeg::file_mtime_unix(&bad);
+            let bad_id = guard
+                .upsert_file_with_mtime(bad.to_str().unwrap(), 9, None, bad_mtime)
+                .expect("bad")
+                .0;
+            // Stamp failure so backfill must skip this id
+            guard
+                .update_file_media_info(
+                    bad_id,
+                    &FileMediaInfoUpdate {
+                        mtime: bad_mtime,
+                        media_probed_mtime: Some(bad_mtime.unwrap_or(0)),
+                        ..FileMediaInfoUpdate::default()
+                    },
+                )
+                .expect("stamp");
+            let good_mtime = crate::ffmpeg::file_mtime_unix(&good_clip);
+            let good_id = guard
+                .upsert_file_with_mtime(
+                    good_clip.to_str().unwrap(),
+                    100,
+                    None,
+                    good_mtime,
+                )
+                .expect("good")
+                .0;
+            (bad_id, good_id)
+        };
+
+        let filled = backfill_media_info(&db, 10).expect("backfill");
+        assert!(
+            filled >= 1,
+            "backfill must probe past stamped failure and fill good file"
+        );
+        let guard = db.lock().expect("lock");
+        let bad_row = guard.get_file_by_id(bad_id).expect("bad");
+        let good_row = guard.get_file_by_id(good_id).expect("good");
+        assert!(!Database::record_needs_media_info(&bad_row));
+        assert!(
+            good_row.media_probed_mtime.is_some(),
+            "good file must be stamped"
+        );
+        assert!(
+            good_row.duration.is_some() || good_row.video_codec.is_some(),
+            "good file should gain media fields"
+        );
+        let needing = guard.list_files_needing_media_info(10).expect("need");
+        assert!(needing.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
