@@ -5,6 +5,8 @@ import {
   library_empty_message,
   library_filters_active,
   library_total_pages,
+  next_library_request_id,
+  should_apply_library_response,
   toggle_tag_id,
 } from "./libraryQuery";
 
@@ -67,5 +69,15 @@ describe("libraryQuery helpers", () => {
     const draft = default_library_filter_draft();
     draft.tagIds = [9];
     expect(library_filters_active(draft)).toBe(true);
+  });
+
+  it("stale response does not overwrite newer one", () => {
+    let latest = 0;
+    const first = next_library_request_id(latest);
+    latest = first;
+    const second = next_library_request_id(latest);
+    latest = second;
+    expect(should_apply_library_response(first, latest)).toBe(false);
+    expect(should_apply_library_response(second, latest)).toBe(true);
   });
 });

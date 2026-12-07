@@ -14,6 +14,7 @@ import {
 } from "../api";
 import type {
   FileWithMetadata,
+  LibraryQueryResult,
   OrganizeBatch,
   OrganizePreviewResult,
   ScanPhashProgressEvent,
@@ -42,6 +43,8 @@ import {
   library_sort_options,
   library_status_options,
   library_total_pages,
+  next_library_request_id,
+  should_apply_library_response,
   toggle_tag_id,
   type LibraryFilterDraft,
 } from "../utils/libraryQuery";
@@ -77,6 +80,21 @@ export default function FileBrowser() {
   const search_timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const filter_ref = useRef(filter);
   filter_ref.current = filter;
+  const request_id_ref = useRef(0);
+
+  const applyLibraryResult = useCallback((result: LibraryQueryResult) => {
+    setFiles(result.items);
+    setTotal(result.total);
+    setFilter((prev) => ({
+      ...prev,
+      page: result.page,
+      pageSize: result.pageSize,
+    }));
+    setSelected((prev) => {
+      const valid = new Set(result.items.map((f) => f.file.id));
+      return new Set([...prev].filter((id) => valid.has(id)));
+    });
+  }, []);
 
   const loadFilterOptions = useCallback(async () => {
     try {
@@ -93,28 +111,35 @@ export default function FileBrowser() {
     }
   }, []);
 
-  const loadFiles = useCallback(async (draft: LibraryFilterDraft) => {
-    try {
-      setLoading(true);
-      setError(null);
-      const result = await queryLibrary(draft_to_library_query(draft));
-      setFiles(result.items);
-      setTotal(result.total);
-      setFilter((prev) => ({
-        ...prev,
-        page: result.page,
-        pageSize: result.pageSize,
-      }));
-      setSelected((prev) => {
-        const valid = new Set(result.items.map((f) => f.file.id));
-        return new Set([...prev].filter((id) => valid.has(id)));
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load files");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadFiles = useCallback(
+    async (draft: LibraryFilterDraft) => {
+      const request_id = next_library_request_id(request_id_ref.current);
+      request_id_ref.current = request_id;
+      try {
+        setLoading(true);
+        setError(null);
+        const result = await queryLibrary(draft_to_library_query(draft));
+        if (
+          !should_apply_library_response(request_id, request_id_ref.current)
+        ) {
+          return;
+        }
+        applyLibraryResult(result);
+      } catch (err) {
+        if (
+          !should_apply_library_response(request_id, request_id_ref.current)
+        ) {
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Failed to load files");
+      } finally {
+        if (should_apply_library_response(request_id, request_id_ref.current)) {
+          setLoading(false);
+        }
+      }
+    },
+    [applyLibraryResult]
+  );
 
   useEffect(() => {
     void loadFiles(filter_ref.current);
@@ -131,14 +156,19 @@ export default function FileBrowser() {
         clearTimeout(refresh_timer.current);
       }
       refresh_timer.current = setTimeout(() => {
+        const request_id = next_library_request_id(request_id_ref.current);
+        request_id_ref.current = request_id;
         void queryLibrary(draft_to_library_query(filter_ref.current))
           .then((result) => {
-            setFiles(result.items);
-            setTotal(result.total);
-            setSelected((prev) => {
-              const valid = new Set(result.items.map((f) => f.file.id));
-              return new Set([...prev].filter((id) => valid.has(id)));
-            });
+            if (
+              !should_apply_library_response(
+                request_id,
+                request_id_ref.current
+              )
+            ) {
+              return;
+            }
+            applyLibraryResult(result);
           })
           .catch((err) => {
             console.error("Failed to refresh files during scan:", err);

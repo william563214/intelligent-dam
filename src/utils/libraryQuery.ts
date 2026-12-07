@@ -116,3 +116,16 @@ export function toggle_tag_id(selected: number[], tagId: number): number[] {
   }
   return [...selected, tagId];
 }
+
+/** Incrementing request id so stale library responses can be dropped */
+export function next_library_request_id(current: number): number {
+  return current + 1;
+}
+
+/** Only the latest in-flight library request may apply its response */
+export function should_apply_library_response(
+  response_id: number,
+  latest_id: number
+): boolean {
+  return response_id === latest_id;
+}

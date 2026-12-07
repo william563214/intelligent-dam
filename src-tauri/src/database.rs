@@ -84,6 +84,17 @@ fn escape_like_pattern(raw: &str) -> String {
     out
 }
 
+/// LIKE pattern for path_prefix so filesystem roots (`/` / `H:\`) are not double-separated
+fn path_prefix_like_pattern(prefix: &str) -> String {
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let escaped = escape_like_pattern(prefix);
+    if prefix.ends_with(sep) {
+        format!("{escaped}%")
+    } else {
+        format!("{escaped}{}%", escape_like_pattern(&sep.to_string()))
+    }
+}
+
 /// Public URL for a stored source id (UI links; not copied from Stash).
 pub fn scrape_source_public_url(source: &str, remote_id: &str) -> Option<String> {
     let id = remote_id.trim();
@@ -1305,6 +1316,13 @@ impl Database {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<()> {
             self.ensure_library_query_indexes()?;
+            #[cfg(any(test, feature = "test-support"))]
+            if migration_11_tx_fault::should_fail_after_indexes() {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some("injected migration_11 fault after indexes".into()),
+                ));
+            }
             self.set_user_version(11)?;
             self.conn.execute("COMMIT", [])?;
             Ok(())
@@ -1324,13 +1342,15 @@ impl Database {
     }
 
     fn ensure_library_query_indexes(&self) -> SqliteResult<()> {
+        // Drop prior PR-draft defs (DESC created_at / unused title index) then recreate
         self.conn.execute_batch(
             "
-            CREATE INDEX IF NOT EXISTS idx_files_created_at ON Files(created_at DESC);
+            DROP INDEX IF EXISTS idx_files_created_at;
+            DROP INDEX IF EXISTS idx_metadata_title;
+            CREATE INDEX IF NOT EXISTS idx_files_created_at ON Files(created_at);
             CREATE INDEX IF NOT EXISTS idx_files_status ON Files(status);
             CREATE INDEX IF NOT EXISTS idx_files_size ON Files(size);
             CREATE INDEX IF NOT EXISTS idx_metadata_studio ON Metadata(studio);
-            CREATE INDEX IF NOT EXISTS idx_metadata_title ON Metadata(title);
             CREATE INDEX IF NOT EXISTS idx_file_tags_tag_id ON FileTags(tag_id);
             ",
         )?;
@@ -3948,12 +3968,7 @@ impl Database {
             .filter(|s| !s.is_empty())
         {
             let prefix = normalize_db_path(&raw_prefix);
-            let sep = if cfg!(windows) { '\\' } else { '/' };
-            let like_pat = format!(
-                "{}{}%",
-                escape_like_pattern(&prefix),
-                escape_like_pattern(&sep.to_string())
-            );
+            let like_pat = path_prefix_like_pattern(&prefix);
             where_parts.push("(f.path = ? OR f.path LIKE ? ESCAPE '\\')".into());
             bind_values.push(Value::Text(prefix));
             bind_values.push(Value::Text(like_pat));
@@ -3992,13 +4007,14 @@ impl Database {
         }
 
         if !tag_ids.is_empty() {
+            // Prefer idx_file_tags_tag_id via tag_id IN (temp) rather than joining PK
             where_parts.push(format!(
                 "f.id IN (
-                    SELECT ft.file_id
-                    FROM FileTags ft
-                    INNER JOIN {library_temp_tag_table} q ON q.tag_id = ft.tag_id
-                    GROUP BY ft.file_id
-                    HAVING COUNT(DISTINCT ft.tag_id) = (SELECT COUNT(*) FROM {library_temp_tag_table})
+                    SELECT file_id
+                    FROM FileTags
+                    WHERE tag_id IN (SELECT tag_id FROM {library_temp_tag_table})
+                    GROUP BY file_id
+                    HAVING COUNT(*) = (SELECT COUNT(*) FROM {library_temp_tag_table})
                 )"
             ));
         }
@@ -6143,6 +6159,38 @@ pub mod migration_10_tx_fault {
 
     pub fn should_fail_after_backfill() -> bool {
         fail_after_backfill.with(|f| {
+            if f.get() {
+                f.set(false);
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+/// Test-only fault injection mid v10→v11 migration (after indexes before user_version)
+#[cfg(any(test, feature = "test-support"))]
+pub mod migration_11_tx_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static fail_after_indexes: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[allow(dead_code)]
+    pub fn arm_fail_after_indexes() {
+        fail_after_indexes.with(|f| f.set(true));
+    }
+
+    #[allow(dead_code)]
+    pub fn clear() {
+        fail_after_indexes.with(|f| f.set(false));
+    }
+
+    pub fn should_fail_after_indexes() -> bool {
+        fail_after_indexes.with(|f| {
             if f.get() {
                 f.set(false);
                 true
@@ -12326,7 +12374,6 @@ mod tests {
             "idx_files_status",
             "idx_files_size",
             "idx_metadata_studio",
-            "idx_metadata_title",
             "idx_file_tags_tag_id",
         ] {
             let n: i64 = db
@@ -12339,5 +12386,225 @@ mod tests {
                 .expect("index");
             assert_eq!(n, 1, "missing index {name}");
         }
+        let title_idx: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_metadata_title'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("title idx");
+        assert_eq!(title_idx, 0, "idx_metadata_title must not exist");
+    }
+
+    fn library_index_count(db: &Database, name: &str) -> i64 {
+        db.conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .expect("index count")
+    }
+
+    fn stamp_v10_without_library_indexes(path: &Path) {
+        {
+            let db = Database::new(path.to_str().expect("utf8")).expect("fresh");
+            let file_id = db
+                .insert_file("/lib/keep/v10-seed.mp4", 42, None)
+                .expect("seed file");
+            db.update_metadata(&Metadata {
+                file_id,
+                title: Some("V10 Seed".into()),
+                studio: Some("StudioSeed".into()),
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                sprite_sheet_path: None,
+                source_type: None,
+            })
+            .expect("seed meta");
+            db.conn
+                .execute_batch(
+                    "
+                    DROP INDEX IF EXISTS idx_files_created_at;
+                    DROP INDEX IF EXISTS idx_files_status;
+                    DROP INDEX IF EXISTS idx_files_size;
+                    DROP INDEX IF EXISTS idx_metadata_studio;
+                    DROP INDEX IF EXISTS idx_metadata_title;
+                    DROP INDEX IF EXISTS idx_file_tags_tag_id;
+                    ",
+                )
+                .expect("drop library indexes");
+            db.set_user_version(10).expect("stamp v10");
+        }
+        assert_eq!(raw_user_version(path), 10);
+    }
+
+    #[test]
+    fn migration_11_upgrades_from_v10_preserves_data_and_is_idempotent() {
+        let path = temp_db_path("v10-to-v11-upgrade");
+        stamp_v10_without_library_indexes(&path);
+        {
+            let conn = Connection::open(&path).expect("raw");
+            let idx: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'index' AND name = 'idx_files_created_at'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("pre");
+            assert_eq!(idx, 0, "precondition: no library indexes on stamped v10");
+            let title: String = conn
+                .query_row("SELECT title FROM Metadata WHERE file_id = 1", [], |row| {
+                    row.get(0)
+                })
+                .expect("seed title");
+            assert_eq!(title, "V10 Seed");
+        }
+
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), 11);
+        assert_eq!(library_index_count(&db, "idx_files_created_at"), 1);
+        assert_eq!(library_index_count(&db, "idx_file_tags_tag_id"), 1);
+        assert_eq!(library_index_count(&db, "idx_metadata_title"), 0);
+        let meta = db.get_metadata(1).expect("meta").expect("row");
+        assert_eq!(meta.title.as_deref(), Some("V10 Seed"));
+        assert_eq!(meta.studio.as_deref(), Some("StudioSeed"));
+        drop(db);
+
+        let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
+        assert_eq!(db2.get_user_version().expect("uv"), 11);
+        assert_eq!(library_index_count(&db2, "idx_files_created_at"), 1);
+        let meta2 = db2.get_metadata(1).expect("meta").expect("row");
+        assert_eq!(meta2.title.as_deref(), Some("V10 Seed"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_11_rolls_back_on_mid_failure() {
+        let path = temp_db_path("v10-mig11-rollback");
+        stamp_v10_without_library_indexes(&path);
+        assert_eq!(raw_user_version(&path), 10);
+
+        migration_11_tx_fault::arm_fail_after_indexes();
+        let err = match Database::new(path.to_str().expect("utf8")) {
+            Ok(_) => {
+                migration_11_tx_fault::clear();
+                panic!("faulted open must fail");
+            }
+            Err(e) => e,
+        };
+        migration_11_tx_fault::clear();
+        assert!(
+            err.to_string().contains("injected migration_11 fault"),
+            "unexpected: {err}"
+        );
+        assert_eq!(raw_user_version(&path), 10, "user_version must stay 10");
+        {
+            let conn = Connection::open(&path).expect("raw");
+            let idx: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'index' AND name = 'idx_files_created_at'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("idx");
+            assert_eq!(idx, 0, "DDL must roll back with migration fault");
+            let title: String = conn
+                .query_row("SELECT title FROM Metadata WHERE file_id = 1", [], |row| {
+                    row.get(0)
+                })
+                .expect("title");
+            assert_eq!(title, "V10 Seed");
+        }
+
+        let db = Database::new(path.to_str().expect("utf8")).expect("retry");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert_eq!(library_index_count(&db, "idx_files_created_at"), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn path_prefix_like_pattern_does_not_double_root_separator() {
+        #[cfg(windows)]
+        {
+            assert_eq!(path_prefix_like_pattern("H:\\"), "H:\\\\%");
+            assert_eq!(path_prefix_like_pattern("C:\\lib"), "C:\\\\lib\\\\%");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(path_prefix_like_pattern("/"), "/%");
+            assert_eq!(path_prefix_like_pattern("/lib"), "/lib/%");
+        }
+    }
+
+    #[test]
+    fn query_library_path_prefix_matches_filesystem_root() {
+        let db = open_memory_db();
+        let root = ensure_temp_tests_dir().join(format!(
+            "lib-root-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        #[cfg(windows)]
+        let prefix = {
+            // Use the drive root of the temp path (e.g. C:\)
+            let drive = root
+                .components()
+                .next()
+                .expect("drive")
+                .as_os_str()
+                .to_string_lossy()
+                .to_string();
+            format!(r"{drive}\")
+        };
+        #[cfg(not(windows))]
+        let prefix = "/".to_string();
+
+        let nested = root.join("nested").join("clip.mp4");
+        let id = seed_library_file(&db, &nested, 10, "2024-01-01 00:00:00", "ready");
+        let result = db
+            .query_library(&LibraryQuery {
+                path_prefix: Some(prefix),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("root prefix");
+        assert!(
+            result.items.iter().any(|item| item.file.id == id),
+            "filesystem root prefix must include nested file"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn created_at_index_is_used_for_default_sort() {
+        let db = open_memory_db();
+        let mut stmt = db
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT f.id FROM Files f
+                 ORDER BY f.created_at DESC, f.id DESC
+                 LIMIT 10",
+            )
+            .expect("prepare");
+        let plans: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("map")
+            .map(|r| r.expect("row"))
+            .collect();
+        let joined = plans.join(" | ");
+        assert!(
+            joined.to_lowercase().contains("idx_files_created_at")
+                || !joined.to_uppercase().contains("TEMP B-TREE"),
+            "expected created_at index to avoid TEMP B-TREE sort, plan={joined}"
+        );
     }
 }
