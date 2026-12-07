@@ -1,0 +1,71 @@
+import { describe, expect, it } from "vitest";
+import {
+  default_library_filter_draft,
+  draft_to_library_query,
+  library_empty_message,
+  library_filters_active,
+  library_total_pages,
+  toggle_tag_id,
+} from "./libraryQuery";
+
+describe("libraryQuery helpers", () => {
+  it("builds default draft and detects inactive filters", () => {
+    const draft = default_library_filter_draft(40);
+    expect(draft.page).toBe(1);
+    expect(draft.pageSize).toBe(40);
+    expect(draft.sortBy).toBe("createdAt");
+    expect(draft.sortDir).toBe("desc");
+    expect(library_filters_active(draft)).toBe(false);
+  });
+
+  it("maps draft to query payload and clears blank strings", () => {
+    const draft = default_library_filter_draft();
+    draft.titleContains = "  hello ";
+    draft.status = "ready";
+    draft.studio = " StudioX ";
+    draft.pathPrefix = "/lib/root";
+    draft.hasMetadata = "yes";
+    draft.tagIds = [3, 5];
+    draft.sortBy = "size";
+    draft.sortDir = "asc";
+    draft.page = 2;
+    draft.pageSize = 20;
+
+    expect(draft_to_library_query(draft)).toEqual({
+      titleContains: "hello",
+      status: "ready",
+      studio: "StudioX",
+      pathPrefix: "/lib/root",
+      hasMetadata: true,
+      tagIds: [3, 5],
+      sortBy: "size",
+      sortDir: "asc",
+      page: 2,
+      pageSize: 20,
+    });
+
+    draft.hasMetadata = "no";
+    expect(draft_to_library_query(draft).hasMetadata).toBe(false);
+    draft.hasMetadata = "";
+    expect(draft_to_library_query(draft).hasMetadata).toBeNull();
+  });
+
+  it("reports empty-state messages for filter vs empty library", () => {
+    expect(library_empty_message(0, false)).toBe("尚無檔案，請先掃描目錄");
+    expect(library_empty_message(0, true)).toContain("沒有符合目前篩選條件");
+    expect(library_empty_message(3, true)).toBeNull();
+  });
+
+  it("computes total pages and toggles tag ids", () => {
+    expect(library_total_pages(0, 40)).toBe(1);
+    expect(library_total_pages(41, 40)).toBe(2);
+    expect(toggle_tag_id([1, 2], 2)).toEqual([1]);
+    expect(toggle_tag_id([1], 3)).toEqual([1, 3]);
+  });
+
+  it("marks filters active when any condition is set", () => {
+    const draft = default_library_filter_draft();
+    draft.tagIds = [9];
+    expect(library_filters_active(draft)).toBe(true);
+  });
+});

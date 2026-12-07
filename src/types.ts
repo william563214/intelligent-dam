@@ -54,6 +54,34 @@ export interface FileWithMetadata {
   pathCollision?: PathCollisionInfo | null;
 }
 
+/** #99 library sort field */
+export type LibrarySortField = "createdAt" | "title" | "path" | "size";
+
+/** #99 library sort direction */
+export type LibrarySortDir = "asc" | "desc";
+
+/** #99 filter / sort / pagination input */
+export interface LibraryQuery {
+  tagIds?: number[];
+  pathPrefix?: string | null;
+  status?: string | null;
+  studio?: string | null;
+  hasMetadata?: boolean | null;
+  titleContains?: string | null;
+  sortBy?: LibrarySortField | null;
+  sortDir?: LibrarySortDir | null;
+  page?: number | null;
+  pageSize?: number | null;
+}
+
+/** #99 paginated library result */
+export interface LibraryQueryResult {
+  items: FileWithMetadata[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
 export interface ScanResult {
   imported_count: number;
   file_ids: number[];

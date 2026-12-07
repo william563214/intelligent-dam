@@ -6,6 +6,7 @@ import {
   parse_vtt_timestamp,
   scrub_background_style,
   sprite_path_from_stored,
+  sprite_preview_should_load,
 } from "./spritePreview";
 
 describe("spritePreview", () => {
@@ -58,5 +59,12 @@ sprite_9.jpg#xywh=320,0,160,90
     );
     expect(String(style.backgroundSize)).toMatch(/1000%/);
     expect(String(style.backgroundPosition)).toMatch(/-/);
+  });
+
+  it("loads sprite preview only after first hover", () => {
+    expect(sprite_preview_should_load(false, "/tmp/sprite.vtt")).toBe(false);
+    expect(sprite_preview_should_load(true, null)).toBe(false);
+    expect(sprite_preview_should_load(true, "")).toBe(false);
+    expect(sprite_preview_should_load(true, "/tmp/sprite.vtt")).toBe(true);
   });
 });

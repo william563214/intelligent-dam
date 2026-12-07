@@ -185,6 +185,14 @@ export function cue_at_progress(preview: sprite_preview, progress: number): spri
   return preview.cues[index];
 }
 
+/** Stash-inspired: only fetch VTT/sprite after the card has been hovered once */
+export function sprite_preview_should_load(
+  has_hovered: boolean,
+  sprite_sheet_path: string | null | undefined
+): boolean {
+  return has_hovered && !!sprite_sheet_path;
+}
+
 export async function load_sprite_preview(stored_path: string): Promise<sprite_preview | null> {
   if (!stored_path) return null;
 
