@@ -5,9 +5,12 @@ import { status_badge_class } from "../utils/fileStatus";
 import { processing_label_with_scan_progress } from "../utils/scanPhashProgress";
 import {
   cue_at_progress,
+  idle_sprite_first_cell_style,
   load_sprite_preview,
   path_to_asset_url,
   scrub_background_style,
+  should_show_idle_sprite_first_cell,
+  sprite_path_from_stored,
   sprite_preview_should_load,
   type sprite_cue,
   type sprite_preview,
@@ -41,6 +44,7 @@ export default function VideoCard({
   const [is_hovering, set_is_hovering] = useState(false);
   const [has_hovered, set_has_hovered] = useState(false);
   const [cover_url, set_cover_url] = useState<string | null>(null);
+  const [idle_sprite_url, set_idle_sprite_url] = useState<string | null>(null);
   const [preview, set_preview] = useState<sprite_preview | null>(null);
   const [sprite_url, set_sprite_url] = useState<string | null>(null);
   const [active_cue, set_active_cue] = useState<sprite_cue | null>(null);
@@ -50,6 +54,11 @@ export default function VideoCard({
   const title = metadata?.title || file.path.split(/[/\\]/).pop() || "未知標題";
   const cover_image = metadata?.cover_image;
   const sprite_sheet_path = metadata?.sprite_sheet_path;
+  const cover_present = !!cover_image;
+  const show_idle_sprite = should_show_idle_sprite_first_cell(
+    cover_present,
+    sprite_sheet_path
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -68,6 +77,26 @@ export default function VideoCard({
       cancelled = true;
     };
   }, [cover_image]);
+
+  // Idle first cell only needs the sibling jpg path no VTT fetch
+  useEffect(() => {
+    let cancelled = false;
+    set_idle_sprite_url(null);
+    if (!show_idle_sprite || !sprite_sheet_path) return;
+
+    const jpg_path = sprite_path_from_stored(sprite_sheet_path);
+    path_to_asset_url(jpg_path)
+      .then((url) => {
+        if (!cancelled) set_idle_sprite_url(url);
+      })
+      .catch(() => {
+        if (!cancelled) set_idle_sprite_url(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [show_idle_sprite, sprite_sheet_path]);
 
   useEffect(() => {
     set_has_hovered(false);
@@ -146,6 +175,7 @@ export default function VideoCard({
 
   const show_sprite =
     is_hovering && !!preview && !!sprite_url && !!active_cue && !preview_failed;
+  const display_sprite_url = sprite_url || idle_sprite_url;
 
   return (
     <div
@@ -155,12 +185,15 @@ export default function VideoCard({
       onMouseLeave={handle_mouse_leave}
     >
       <div ref={media_ref} className="relative aspect-video bg-gray-200 overflow-hidden">
-        {sprite_url && (
+        {display_sprite_url && (
           <img
-            src={sprite_url}
+            src={display_sprite_url}
             alt=""
             className="hidden"
-            onError={() => set_preview_failed(true)}
+            onError={() => {
+              if (sprite_url) set_preview_failed(true);
+              set_idle_sprite_url(null);
+            }}
           />
         )}
         {show_sprite && preview && active_cue && sprite_url ? (
@@ -176,6 +209,13 @@ export default function VideoCard({
             alt={title}
             className="w-full h-full object-cover"
             onError={() => set_cover_url(null)}
+          />
+        ) : idle_sprite_url ? (
+          <div
+            className="absolute inset-0"
+            style={idle_sprite_first_cell_style(idle_sprite_url)}
+            role="img"
+            aria-label={`${title} 封面預覽`}
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center text-gray-400">

@@ -185,12 +185,34 @@ export function cue_at_progress(preview: sprite_preview, progress: number): spri
   return preview.cues[index];
 }
 
-/** Stash-inspired: only fetch VTT/sprite after the card has been hovered once */
+/** Stash-inspired: only fetch VTT/sprite scrub data after the card has been hovered once */
 export function sprite_preview_should_load(
   has_hovered: boolean,
   sprite_sheet_path: string | null | undefined
 ): boolean {
   return has_hovered && !!sprite_sheet_path;
+}
+
+/** Idle cards without a cover may show sprite cell 0 without parsing VTT */
+export function should_show_idle_sprite_first_cell(
+  cover_present: boolean,
+  sprite_sheet_path: string | null | undefined
+): boolean {
+  return !cover_present && !!sprite_sheet_path;
+}
+
+/** CSS for the top-left sprite cell using default 10x10 layout */
+export function idle_sprite_first_cell_style(
+  sprite_url: string,
+  cols = default_cols,
+  rows = default_rows
+): CSSProperties {
+  return {
+    backgroundImage: `url("${sprite_url}")`,
+    backgroundRepeat: "no-repeat",
+    backgroundSize: `${cols * 100}% ${rows * 100}%`,
+    backgroundPosition: "0% 0%",
+  };
 }
 
 export async function load_sprite_preview(stored_path: string): Promise<sprite_preview | null> {

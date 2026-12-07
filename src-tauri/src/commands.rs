@@ -326,6 +326,26 @@ async fn finish_scan_import(
             .collect()
     };
 
+    // Best-effort cover frames after scan; failures must not fail the scan
+    if !file_ids.is_empty() {
+        let db_for_cover = Arc::clone(db);
+        let ids_for_cover = file_ids.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (file_id, outcome) in scanner::ensure_scan_covers(&db_for_cover, &ids_for_cover) {
+                match outcome {
+                    scanner::ScanCoverOutcome::Written(path) => {
+                        eprintln!("scan cover written for #{file_id}: {path}");
+                    }
+                    scanner::ScanCoverOutcome::SkippedExisting => {}
+                    scanner::ScanCoverOutcome::Failed(msg) => {
+                        eprintln!("warn: scan cover skipped for #{file_id}: {msg}");
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
     Ok(ScanResult {
         imported_count: file_ids.len(),
         file_ids,

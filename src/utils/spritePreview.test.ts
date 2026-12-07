@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   build_default_preview,
   cue_at_progress,
+  idle_sprite_first_cell_style,
   parse_vtt_content,
   parse_vtt_timestamp,
   scrub_background_style,
+  should_show_idle_sprite_first_cell,
   sprite_path_from_stored,
   sprite_preview_should_load,
 } from "./spritePreview";
@@ -66,5 +68,21 @@ sprite_9.jpg#xywh=320,0,160,90
     expect(sprite_preview_should_load(true, null)).toBe(false);
     expect(sprite_preview_should_load(true, "")).toBe(false);
     expect(sprite_preview_should_load(true, "/tmp/sprite.vtt")).toBe(true);
+  });
+
+  it("shows idle first sprite cell only when cover is missing", () => {
+    expect(should_show_idle_sprite_first_cell(true, "/tmp/sprite.vtt")).toBe(
+      false
+    );
+    expect(should_show_idle_sprite_first_cell(false, null)).toBe(false);
+    expect(should_show_idle_sprite_first_cell(false, "")).toBe(false);
+    expect(should_show_idle_sprite_first_cell(false, "/tmp/sprite.vtt")).toBe(
+      true
+    );
+
+    const style = idle_sprite_first_cell_style("asset://sprite.jpg");
+    expect(String(style.backgroundSize)).toBe("1000% 1000%");
+    expect(String(style.backgroundPosition)).toBe("0% 0%");
+    expect(String(style.backgroundImage)).toContain("asset://sprite.jpg");
   });
 });

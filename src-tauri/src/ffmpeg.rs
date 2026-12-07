@@ -7,16 +7,28 @@ pub async fn generate_thumbnail(
     output_path: &Path,
     timestamp: Option<f64>,
 ) -> Result<()> {
+    generate_thumbnail_blocking(video_path, output_path, timestamp)
+}
+
+/// Sync single-frame thumbnail for scan / pipeline worker threads
+pub fn generate_thumbnail_blocking(
+    video_path: &Path,
+    output_path: &Path,
+    timestamp: Option<f64>,
+) -> Result<()> {
     let timestamp_str = timestamp
         .map(|t| format!("{:.2}", t))
         .unwrap_or_else(|| "1.0".to_string());
 
     let output = Command::new("ffmpeg")
-        .arg("-i")
-        .arg(video_path.to_str().unwrap())
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
         .arg("-ss")
         .arg(&timestamp_str)
-        .arg("-vframes")
+        .arg("-i")
+        .arg(video_path.to_str().unwrap())
+        .arg("-frames:v")
         .arg("1")
         .arg("-y") // 覆蓋已存在的檔案
         .arg(output_path.to_str().unwrap())

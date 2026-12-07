@@ -17,6 +17,7 @@ import type {
   LibraryQueryResult,
   OrganizeBatch,
   OrganizePreviewResult,
+  PipelineProgressEvent,
   ScanPhashProgressEvent,
   Tag,
 } from "../types";
@@ -45,6 +46,7 @@ import {
   library_total_pages,
   next_library_request_id,
   should_apply_library_response,
+  should_refresh_library_on_pipeline_progress,
   toggle_tag_id,
   type LibraryFilterDraft,
 } from "../utils/libraryQuery";
@@ -150,11 +152,8 @@ export default function FileBrowser() {
     void refreshUndoable();
   }, [loadFiles, loadFilterOptions]);
 
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    listen<ScanPhashProgressEvent>("scan-phash-progress", (event) => {
-      const payload = event.payload;
-      setScanPhashProgress(payload);
+  const scheduleLibraryRefresh = useCallback(
+    (label: string) => {
       if (refresh_timer.current) {
         clearTimeout(refresh_timer.current);
       }
@@ -179,9 +178,20 @@ export default function FileBrowser() {
             ) {
               setLoading(false);
             }
-            console.error("Failed to refresh files during scan:", err);
+            console.error(`Failed to refresh files during ${label}:`, err);
           });
       }, 250);
+    },
+    [applyLibraryResult]
+  );
+
+  useEffect(() => {
+    let unlisten_scan: (() => void) | undefined;
+    let unlisten_pipeline: (() => void) | undefined;
+    listen<ScanPhashProgressEvent>("scan-phash-progress", (event) => {
+      const payload = event.payload;
+      setScanPhashProgress(payload);
+      scheduleLibraryRefresh("scan");
       if (payload.phase === "finished" || payload.phase === "failed") {
         if (clear_progress_timer.current) {
           clearTimeout(clear_progress_timer.current);
@@ -193,15 +203,37 @@ export default function FileBrowser() {
       }
     })
       .then((fn) => {
-        unlisten = fn;
+        unlisten_scan = fn;
       })
       .catch((err) => {
         console.error("Failed to listen scan-phash-progress:", err);
       });
 
+    listen<PipelineProgressEvent>("watcher-pipeline-progress", (event) => {
+      const payload = event.payload;
+      if (
+        !should_refresh_library_on_pipeline_progress(
+          payload.step,
+          payload.status
+        )
+      ) {
+        return;
+      }
+      scheduleLibraryRefresh("pipeline");
+    })
+      .then((fn) => {
+        unlisten_pipeline = fn;
+      })
+      .catch((err) => {
+        console.error("Failed to listen watcher-pipeline-progress:", err);
+      });
+
     return () => {
-      if (unlisten) {
-        unlisten();
+      if (unlisten_scan) {
+        unlisten_scan();
+      }
+      if (unlisten_pipeline) {
+        unlisten_pipeline();
       }
       if (refresh_timer.current) {
         clearTimeout(refresh_timer.current);
@@ -213,7 +245,7 @@ export default function FileBrowser() {
         clearTimeout(search_timer.current);
       }
     };
-  }, []);
+  }, [scheduleLibraryRefresh]);
 
   const applyFilterPatch = (patch: Partial<LibraryFilterDraft>) => {
     const next: LibraryFilterDraft = {
