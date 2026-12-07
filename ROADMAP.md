@@ -16,7 +16,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 | **第二階段** 自動化與刮削 ✅ | **Automation core**（items #6–#11）✅ | Watcher、穩定度檢測、pipeline、Handlebars、佇列、去重 |
 | （README／SPEC 未單列） | **UX polish**（#12）✅ | 一鍵整理、批次、錯誤日誌、Settings 選擇器／連線測試 |
 | （發行） | **v0.1.0** ✅ | tag `v0.1.0` @ `6d19ef9`（[#29](https://github.com/william563214/intelligent-dam/pull/29) merge commit）；Linux + Windows 安裝包已上架（見下方） |
-| （README／SPEC 未單列） | **v0.2**（Issues #31–#40、#73–#77） | CI、DB／佇列硬化、整合測試、Watcher／Windows／phash 強化、macOS workflow、Handlebars／碰撞 UI |
+| （README／SPEC 未單列） | **v0.2**（Issues #31–#40、#73–#77） | CI、DB／佇列硬化、整合測試、Watcher／Windows／phash 強化、Handlebars／碰撞 UI（macOS 發行已取消） |
 | （peach 概念） | **Phase 4**（Issues #78–#87） | 追更／想要清單、番號規則、口味分析、播放牆、字幕、跨站關注、瀏覽器加入、MCP／CLI、遙測、人臉偵測 |
 | **第三階段** AI 整合 | **Deferred / Later**（#13） | ONNX / CLIP、語意搜尋 — **現階段不要開工**（即時轉碼已改列「明確不做」） |
 
@@ -32,9 +32,9 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 - **Tag uniqueness（#20）：已合入** — `(name, category)` 唯一約束 + 原子、可恢復遷移（`c433334`）。
 - **DB hardening（#28）：已合入** — 正式連線 `PRAGMA foreign_keys = ON`、啟動 orphan 清理、Tags 遷移硬化、DB init 錯誤對話框（`21245f7`）。
 - **v0.1.0：已發布** — tag [`v0.1.0`](https://github.com/william563214/intelligent-dam/releases/tag/v0.1.0) 指向 `6d19ef9`（PR [#29](https://github.com/william563214/intelligent-dam/pull/29) 的 merge commit）。
-  - **Linux**：`.deb`／`.rpm`／`.AppImage`（校驗：`SHA256SUMS`）
+  - **Linux**：`.deb`／`.rpm`／`.AppImage`（校驗：`SHA256SUMS`）；後續 CI 仍在 `ubuntu-latest` 建置／測試，正式產品目標為 Windows
   - **Windows**：MSI／NSIS（經 PR [#30](https://github.com/william563214/intelligent-dam/pull/30) `release-windows.yml` 上傳至既有 Release；**未簽章**，安裝時可能觸發 SmartScreen；校驗：`SHA256SUMS-windows.txt`）
-  - **macOS**：`release-macos.yml`（Issue [#39](https://github.com/william563214/intelligent-dam/issues/39)）**workflow 已就緒，待首次發佈**（universal `.dmg` + `SHA256SUMS-macos.txt`）。**未簽章／未公證**；若系統擋下 App，請至 **系統設定 → 隱私權與安全性 → 強制打開**，或執行 `xattr -dr com.apple.quarantine "/Applications/Intelligent DAM.app"`（macOS 15+ 右鍵「打開」已無效）
+  - **macOS**：已取消支援（Owner decision 2026-12-07）；`release-macos.yml` 與 macOS CI job 已移除，不再發佈 `.dmg`
 - **明確延後（第三階段 / #13）**：ONNX / CLIP、語意搜尋（即時轉碼見「明確不做」）。
 
 ---
@@ -57,7 +57,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 
 > 已由 PR [#28](https://github.com/william563214/intelligent-dam/pull/28) 修復、不再列為缺口：正式連線 `PRAGMA foreign_keys = ON`＋啟動 orphan 清理；#20 nits（碰撞斷言、`BEGIN` 失敗仍還原 FK、`Tags_mig` 備份寫入 ErrorLog）。
 >
-> Issue [#39](https://github.com/william563214/intelligent-dam/issues/39)：`release-macos.yml` **workflow 已就緒，待首次發佈**（universal `.dmg` + `SHA256SUMS-macos.txt`）。未簽章時若被擋：**系統設定 → 隱私權與安全性 → 強制打開**，或 `xattr -dr com.apple.quarantine "/Applications/Intelligent DAM.app"`。
+> Issue [#39](https://github.com/william563214/intelligent-dam/issues/39)：macOS 發行已取消（Owner decision 2026-12-07）；workflow／CI 已移除，本項不再追蹤為待發佈。
 
 ---
 
@@ -98,13 +98,13 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 - [x] **Release prep** — PR [#29](https://github.com/william563214/intelligent-dam/pull/29) merge commit `6d19ef9`；tag [`v0.1.0`](https://github.com/william563214/intelligent-dam/releases/tag/v0.1.0)
 - [x] **Linux 安裝包** — `.deb`／`.rpm`／`.AppImage`（校驗：`SHA256SUMS`）
 - [x] **Windows 安裝包** — MSI／NSIS；PR [#30](https://github.com/william563214/intelligent-dam/pull/30)（`f40cd0b`，`release-windows.yml`）；**未簽章**／可能觸發 SmartScreen（校驗：`SHA256SUMS-windows.txt`）
-- [ ] **macOS 安裝包** — `release-macos.yml`（Issue [#39](https://github.com/william563214/intelligent-dam/issues/39)）**workflow 已就緒，待首次發佈**；universal `.dmg`／`SHA256SUMS-macos.txt`；未簽章時：**系統設定 → 隱私權與安全性 → 強制打開**，或 `xattr -dr com.apple.quarantine "/Applications/Intelligent DAM.app"`
+- [x] **macOS 安裝包** — **已取消**（Owner decision 2026-12-07）；不再維護 `release-macos.yml`／macOS CI（Issue [#39](https://github.com/william563214/intelligent-dam/issues/39)）
 
 ### v0.2（Issues #31–#40）
 
-建議 PR 順序（可依風險／依賴微調；**#39 可插隊**）：
+建議 PR 順序（可依風險／依賴微調）：
 
-> [#42](https://github.com/william563214/intelligent-dam/pull/42) → [#31](https://github.com/william563214/intelligent-dam/issues/31) → [#33](https://github.com/william563214/intelligent-dam/issues/33) → [#32](https://github.com/william563214/intelligent-dam/issues/32) → [#35](https://github.com/william563214/intelligent-dam/issues/35) → [#34](https://github.com/william563214/intelligent-dam/issues/34) → [#36](https://github.com/william563214/intelligent-dam/issues/36) → [#37](https://github.com/william563214/intelligent-dam/issues/37) → [#38](https://github.com/william563214/intelligent-dam/issues/38) → [#39](https://github.com/william563214/intelligent-dam/issues/39) → [#40](https://github.com/william563214/intelligent-dam/issues/40)
+> [#42](https://github.com/william563214/intelligent-dam/pull/42) → [#31](https://github.com/william563214/intelligent-dam/issues/31) → [#33](https://github.com/william563214/intelligent-dam/issues/33) → [#32](https://github.com/william563214/intelligent-dam/issues/32) → [#35](https://github.com/william563214/intelligent-dam/issues/35) → [#34](https://github.com/william563214/intelligent-dam/issues/34) → [#36](https://github.com/william563214/intelligent-dam/issues/36) → [#37](https://github.com/william563214/intelligent-dam/issues/37) → [#38](https://github.com/william563214/intelligent-dam/issues/38) → [#40](https://github.com/william563214/intelligent-dam/issues/40)
 
 #### 必做
 
@@ -119,7 +119,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 - [ ] **36. Watcher E2E** — Issue [#36](https://github.com/william563214/intelligent-dam/issues/36)：notify→穩定度→ingest→queue（需 #35）
 - [ ] **37. Windows 寫入完成偵測** — Issue [#37](https://github.com/william563214/intelligent-dam/issues/37)（需 #36）
 - [ ] **38. Near-phash 誤判** — Issue [#38](https://github.com/william563214/intelligent-dam/issues/38)：閾值調整＋疑似重複確認
-- [ ] **39. macOS workflow** — Issue [#39](https://github.com/william563214/intelligent-dam/issues/39)：`release-macos.yml` **workflow 已就緒，待首次發佈**（未簽章；擋下時用系統設定「強制打開」或 `xattr -dr com.apple.quarantine`）
+- [x] **39. macOS workflow** — Issue [#39](https://github.com/william563214/intelligent-dam/issues/39)：**已取消**（Owner decision 2026-12-07）；移除 `release-macos.yml` 與 macOS CI，專案不再支援 macOS 發行
 
 #### 可延後
 
