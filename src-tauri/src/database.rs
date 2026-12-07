@@ -1342,11 +1342,16 @@ impl Database {
     }
 
     fn ensure_library_query_indexes(&self) -> SqliteResult<()> {
-        // Drop prior PR-draft defs (DESC created_at / unused title index) then recreate
+        // Early PR drafts had an unused title index — drop if still present
+        self.conn
+            .execute("DROP INDEX IF EXISTS idx_metadata_title", [])?;
+        // Only rebuild created_at when an old DESC draft definition remains
+        if self.library_created_at_index_is_desc()? {
+            self.conn
+                .execute("DROP INDEX IF EXISTS idx_files_created_at", [])?;
+        }
         self.conn.execute_batch(
             "
-            DROP INDEX IF EXISTS idx_files_created_at;
-            DROP INDEX IF EXISTS idx_metadata_title;
             CREATE INDEX IF NOT EXISTS idx_files_created_at ON Files(created_at);
             CREATE INDEX IF NOT EXISTS idx_files_status ON Files(status);
             CREATE INDEX IF NOT EXISTS idx_files_size ON Files(size);
@@ -1355,6 +1360,32 @@ impl Database {
             ",
         )?;
         Ok(())
+    }
+
+    fn library_created_at_index_is_desc(&self) -> SqliteResult<bool> {
+        let sql: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_files_created_at'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(sql
+            .map(|s| s.to_ascii_uppercase().contains("DESC"))
+            .unwrap_or(false))
+    }
+
+    #[cfg(test)]
+    fn library_index_sql(&self, name: &str) -> SqliteResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()
     }
 
     fn ensure_metadata_merge_schema(&self) -> SqliteResult<()> {
@@ -12586,6 +12617,11 @@ mod tests {
     #[test]
     fn created_at_index_is_used_for_default_sort() {
         let db = open_memory_db();
+        for i in 0..20 {
+            let _ = db
+                .insert_file(&format!("/lib/explain/{i}.mp4"), 100 + i as u64, None)
+                .expect("seed");
+        }
         let mut stmt = db
             .conn
             .prepare(
@@ -12601,10 +12637,75 @@ mod tests {
             .map(|r| r.expect("row"))
             .collect();
         let joined = plans.join(" | ");
+        let upper = joined.to_ascii_uppercase();
         assert!(
-            joined.to_lowercase().contains("idx_files_created_at")
-                || !joined.to_uppercase().contains("TEMP B-TREE"),
-            "expected created_at index to avoid TEMP B-TREE sort, plan={joined}"
+            upper.contains("IDX_FILES_CREATED_AT"),
+            "expected idx_files_created_at in plan={joined}"
         );
+        assert!(
+            !upper.contains("TEMP B-TREE"),
+            "expected no TEMP B-TREE sort, plan={joined}"
+        );
+    }
+
+    #[test]
+    fn ensure_library_indexes_second_open_does_not_rebuild_created_at() {
+        let path = temp_db_path("v11-ensure-no-rebuild");
+        let sql_first = {
+            let db = Database::new(path.to_str().expect("utf8")).expect("open");
+            assert!(!db.library_created_at_index_is_desc().expect("desc"));
+            let sql = db
+                .library_index_sql("idx_files_created_at")
+                .expect("sql")
+                .expect("present");
+            db.ensure_library_query_indexes().expect("ensure again");
+            let sql_again = db
+                .library_index_sql("idx_files_created_at")
+                .expect("sql2")
+                .expect("present");
+            assert_eq!(sql, sql_again, "second ensure must keep index sql");
+            assert!(!db.library_created_at_index_is_desc().expect("desc2"));
+            sql
+        };
+        let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
+        let sql_reopen = db2
+            .library_index_sql("idx_files_created_at")
+            .expect("sql3")
+            .expect("present");
+        assert_eq!(sql_first, sql_reopen, "reopen must not rewrite index");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ensure_library_indexes_repairs_desc_created_at_index() {
+        let path = temp_db_path("v11-ensure-repair-desc");
+        {
+            let db = Database::new(path.to_str().expect("utf8")).expect("open");
+            db.conn
+                .execute_batch(
+                    "
+                    DROP INDEX IF EXISTS idx_files_created_at;
+                    CREATE INDEX idx_files_created_at ON Files(created_at DESC);
+                    ",
+                )
+                .expect("plant DESC index");
+            assert!(db.library_created_at_index_is_desc().expect("desc"));
+        }
+        let db = Database::new(path.to_str().expect("utf8")).expect("repair open");
+        let sql = db
+            .library_index_sql("idx_files_created_at")
+            .expect("sql")
+            .expect("present");
+        let upper = sql.to_ascii_uppercase();
+        assert!(
+            !upper.contains("DESC"),
+            "DESC draft index must be rebuilt, sql={sql}"
+        );
+        assert!(
+            upper.contains("CREATED_AT"),
+            "rebuilt index must reference created_at, sql={sql}"
+        );
+        assert!(!db.library_created_at_index_is_desc().expect("desc cleared"));
+        let _ = std::fs::remove_file(&path);
     }
 }

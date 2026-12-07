@@ -94,6 +94,9 @@ export default function FileBrowser() {
       const valid = new Set(result.items.map((f) => f.file.id));
       return new Set([...prev].filter((id) => valid.has(id)));
     });
+    // Clear loading here so a scan refresh that superseded loadFiles
+    // does not leave the UI stuck on 載入中
+    setLoading(false);
   }, []);
 
   const loadFilterOptions = useCallback(async () => {
@@ -171,6 +174,11 @@ export default function FileBrowser() {
             applyLibraryResult(result);
           })
           .catch((err) => {
+            if (
+              should_apply_library_response(request_id, request_id_ref.current)
+            ) {
+              setLoading(false);
+            }
             console.error("Failed to refresh files during scan:", err);
           });
       }, 250);
