@@ -766,6 +766,48 @@ fn cover_file_non_empty(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Unique staging path so concurrent cover jobs never share a filename.
+/// Skip / failure only deletes this path — never a path already stored in DB.
+pub fn unique_cover_staging_path(cover_dir: &Path, file_id: i64) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    cover_dir.join(format!("cover_{file_id}_{nanos}.jpg"))
+}
+
+/// Commit a staging cover file into Metadata, or delete only that staging file on skip/fail.
+pub fn finalize_cover_staging_file(
+    db: &Database,
+    file_id: i64,
+    staging_path: &Path,
+) -> ScanCoverOutcome {
+    if !cover_file_non_empty(staging_path) {
+        remove_path_quiet(staging_path);
+        return ScanCoverOutcome::Failed("scan cover extract produced empty file".into());
+    }
+    let cover_str = match staging_path.to_str() {
+        Some(s) => s.to_string(),
+        None => {
+            remove_path_quiet(staging_path);
+            return ScanCoverOutcome::Failed("cover path is not utf-8".into());
+        }
+    };
+    match write_scan_cover_if_empty(db, file_id, &cover_str) {
+        Ok(ScanCoverOutcome::Written(p)) => ScanCoverOutcome::Written(p),
+        Ok(ScanCoverOutcome::SkippedExisting) => {
+            // Only delete this task's staging file; never touch DB-pointed path
+            remove_path_quiet(staging_path);
+            ScanCoverOutcome::SkippedExisting
+        }
+        Ok(other) => other,
+        Err(e) => {
+            remove_path_quiet(staging_path);
+            ScanCoverOutcome::Failed(format!("cover metadata write: {e:#}"))
+        }
+    }
+}
+
 /// Collect cover jobs for ids that still need a cover (short DB read)
 pub fn collect_cover_extract_jobs(
     db: &Database,
@@ -848,46 +890,20 @@ where
         return ScanCoverOutcome::Failed(msg);
     }
 
-    let cover_path = cover_dir.join(format!("cover_{}.jpg", file_id));
+    let staging_path = unique_cover_staging_path(cover_dir, file_id);
     let video_path = PathBuf::from(&file.path);
-    if let Err(e) = extract(&video_path, &cover_path) {
-        remove_path_quiet(&cover_path);
+    if let Err(e) = extract(&video_path, &staging_path) {
+        remove_path_quiet(&staging_path);
         let msg = format!("scan cover extract failed: {e:#}");
         let _ = db.insert_error_log("ffmpeg", Some(file_id), Some(&file.path), &msg, None);
         return ScanCoverOutcome::Failed(msg);
     }
 
-    if !cover_file_non_empty(&cover_path) {
-        remove_path_quiet(&cover_path);
-        let msg = "scan cover extract produced empty file".to_string();
-        let _ = db.insert_error_log("ffmpeg", Some(file_id), Some(&file.path), &msg, None);
-        return ScanCoverOutcome::Failed(msg);
+    let outcome = finalize_cover_staging_file(db, file_id, &staging_path);
+    if let ScanCoverOutcome::Failed(ref msg) = outcome {
+        let _ = db.insert_error_log("ffmpeg", Some(file_id), Some(&file.path), msg, None);
     }
-
-    let cover_str = match cover_path.to_str() {
-        Some(s) => s.to_string(),
-        None => {
-            remove_path_quiet(&cover_path);
-            let msg = "cover path is not utf-8".to_string();
-            let _ = db.insert_error_log("ffmpeg", Some(file_id), Some(&file.path), &msg, None);
-            return ScanCoverOutcome::Failed(msg);
-        }
-    };
-
-    match write_scan_cover_if_empty(db, file_id, &cover_str) {
-        Ok(ScanCoverOutcome::Written(p)) => ScanCoverOutcome::Written(p),
-        Ok(ScanCoverOutcome::SkippedExisting) => {
-            remove_path_quiet(&cover_path);
-            ScanCoverOutcome::SkippedExisting
-        }
-        Ok(other) => other,
-        Err(e) => {
-            remove_path_quiet(&cover_path);
-            let msg = format!("cover metadata write: {e:#}");
-            let _ = db.insert_error_log("ffmpeg", Some(file_id), Some(&file.path), &msg, None);
-            ScanCoverOutcome::Failed(msg)
-        }
-    }
+    outcome
 }
 
 /// Run cover extraction for many ids without holding the DB during ffmpeg.
@@ -959,63 +975,33 @@ pub fn ensure_scan_covers(
 
     for job in jobs {
         attempted.insert(job.file_id);
-        let cover_path = cover_dir.join(format!("cover_{}.jpg", job.file_id));
-        match crate::ffmpeg::generate_thumbnail_blocking(&job.video_path, &cover_path, None) {
+        let staging_path = unique_cover_staging_path(cover_dir, job.file_id);
+        match crate::ffmpeg::generate_thumbnail_blocking(&job.video_path, &staging_path, None) {
             Ok(()) => {
-                if !cover_file_non_empty(&cover_path) {
-                    remove_path_quiet(&cover_path);
-                    let msg = "scan cover extract produced empty file".to_string();
-                    if let Ok(guard) = db.lock() {
-                        let _ = guard.insert_error_log(
-                            "ffmpeg",
-                            Some(job.file_id),
-                            job.video_path.to_str(),
-                            &msg,
-                            None,
-                        );
-                    }
-                    outcomes.push((job.file_id, ScanCoverOutcome::Failed(msg)));
-                    continue;
-                }
-                let cover_str = match cover_path.to_str() {
-                    Some(s) => s.to_string(),
-                    None => {
-                        remove_path_quiet(&cover_path);
-                        let msg = "cover path is not utf-8".to_string();
-                        outcomes.push((job.file_id, ScanCoverOutcome::Failed(msg)));
-                        continue;
-                    }
-                };
                 let write_outcome = match db.lock() {
-                    Ok(guard) => match write_scan_cover_if_empty(&guard, job.file_id, &cover_str) {
-                        Ok(ScanCoverOutcome::Written(p)) => ScanCoverOutcome::Written(p),
-                        Ok(ScanCoverOutcome::SkippedExisting) => {
-                            remove_path_quiet(&cover_path);
-                            ScanCoverOutcome::SkippedExisting
-                        }
-                        Ok(other) => other,
-                        Err(e) => {
-                            remove_path_quiet(&cover_path);
-                            let msg = format!("cover metadata write: {e:#}");
+                    Ok(guard) => {
+                        let outcome =
+                            finalize_cover_staging_file(&guard, job.file_id, &staging_path);
+                        if let ScanCoverOutcome::Failed(ref msg) = outcome {
                             let _ = guard.insert_error_log(
                                 "ffmpeg",
                                 Some(job.file_id),
                                 job.video_path.to_str(),
-                                &msg,
+                                msg,
                                 None,
                             );
-                            ScanCoverOutcome::Failed(msg)
                         }
-                    },
+                        outcome
+                    }
                     Err(e) => {
-                        remove_path_quiet(&cover_path);
+                        remove_path_quiet(&staging_path);
                         ScanCoverOutcome::Failed(format!("Database lock error: {e}"))
                     }
                 };
                 outcomes.push((job.file_id, write_outcome));
             }
             Err(e) => {
-                remove_path_quiet(&cover_path);
+                remove_path_quiet(&staging_path);
                 let msg = format!("scan cover extract failed: {e:#}");
                 if let Ok(guard) = db.lock() {
                     let _ = guard.insert_error_log(
@@ -1312,9 +1298,18 @@ mod tests {
             other => panic!("expected Failed, got {other:?}"),
         }
         assert!(db.get_metadata(file_id).expect("meta").is_none());
+        let leftovers: Vec<_> = fs::read_dir(&cover_dir)
+            .expect("read cover dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("cover_{file_id}_"))
+            })
+            .collect();
         assert!(
-            !cover_dir.join(format!("cover_{}.jpg", file_id)).exists(),
-            "failed extract must not leave residual cover file"
+            leftovers.is_empty(),
+            "failed extract must not leave residual staging files: {leftovers:?}"
         );
 
         let shared = Arc::new(Mutex::new(open_memory_db()));
@@ -1355,6 +1350,45 @@ mod tests {
         let meta = db.get_metadata(file_id).expect("meta").expect("row");
         assert_eq!(meta.cover_image.as_deref(), Some(path.as_str()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skip_deletes_only_own_staging_not_db_cover_file() {
+        let db = open_memory_db();
+        let cover_dir = unique_cover_dir("skip-own");
+        let file_id = db
+            .insert_file("/tmp/cover-skip-own.mp4", 1, None)
+            .expect("insert");
+
+        // First winner: unique cover already committed in DB
+        let kept = cover_dir.join("cover_kept_by_first_task.jpg");
+        fs::write(&kept, b"first-task-cover-bytes").expect("write kept");
+        assert!(db
+            .set_cover_image_if_empty(file_id, kept.to_str().unwrap())
+            .expect("set"));
+
+        // Late task extracts to its own staging path then loses the race
+        let staging = unique_cover_staging_path(&cover_dir, file_id);
+        fs::write(&staging, b"late-task-cover-bytes").expect("write staging");
+        assert_ne!(staging, kept);
+
+        let outcome = finalize_cover_staging_file(&db, file_id, &staging);
+        assert_eq!(outcome, ScanCoverOutcome::SkippedExisting);
+        assert!(
+            kept.is_file(),
+            "DB-pointed cover must survive a later skip"
+        );
+        assert_eq!(
+            fs::read(&kept).expect("read kept"),
+            b"first-task-cover-bytes"
+        );
+        assert!(
+            !staging.exists(),
+            "late task must delete only its own staging file"
+        );
+        let meta = db.get_metadata(file_id).expect("meta").expect("row");
+        assert_eq!(meta.cover_image.as_deref(), kept.to_str());
+        let _ = fs::remove_dir_all(&cover_dir);
     }
 
     #[test]

@@ -15,8 +15,13 @@ pub const sprite_cell_width: u32 = 160;
 #[allow(non_upper_case_globals)]
 pub const sprite_cell_height: u32 = 90;
 
+/// Short timeout for single-frame cover extract / ffprobe / availability probes
 #[allow(non_upper_case_globals)]
-const ffmpeg_cover_timeout: Duration = Duration::from_secs(30);
+pub const ffmpeg_short_timeout: Duration = Duration::from_secs(30);
+
+/// Long timeout for 10x10 sprite sheet generation (must not use the cover timeout)
+#[allow(non_upper_case_globals)]
+pub const ffmpeg_sprite_timeout: Duration = Duration::from_secs(600);
 
 #[allow(non_upper_case_globals)]
 const ffmpeg_poll_interval: Duration = Duration::from_millis(100);
@@ -84,7 +89,7 @@ fn extract_single_frame(video_path: &Path, output_path: &Path, timestamp: f64) -
             OsStr::new("-y"),
             output_path.as_os_str(),
         ],
-        ffmpeg_cover_timeout,
+        ffmpeg_short_timeout,
     )
     .with_context(|| "Failed to execute ffmpeg")?;
 
@@ -137,7 +142,7 @@ pub fn generate_sprite_sheet_blocking(
             OsStr::new("-y"),
             output_path.as_os_str(),
         ],
-        ffmpeg_cover_timeout,
+        ffmpeg_sprite_timeout,
     )
     .with_context(|| "Failed to execute ffmpeg for sprite sheet")?;
 
@@ -164,7 +169,7 @@ pub fn get_video_duration(video_path: &Path) -> Result<f64> {
             OsStr::new("default=noprint_wrappers=1:nokey=1"),
             video_path.as_os_str(),
         ],
-        ffmpeg_cover_timeout,
+        ffmpeg_short_timeout,
     )
     .with_context(|| "Failed to execute ffprobe")?;
 
@@ -208,7 +213,7 @@ pub fn extract_frame_at(
             OsStr::new("-y"),
             output_path.as_os_str(),
         ],
-        ffmpeg_cover_timeout,
+        ffmpeg_short_timeout,
     )
     .with_context(|| "Failed to execute ffmpeg for frame extract")?;
 
@@ -274,11 +279,13 @@ fn generate_vtt_file(
 }
 
 pub fn check_ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    run_command_with_timeout(
+        "ffmpeg",
+        [OsStr::new("-hide_banner"), OsStr::new("-version")],
+        ffmpeg_short_timeout,
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
 }
 
 fn path_to_utf8_string(path: &Path) -> Result<String> {
@@ -355,5 +362,21 @@ mod tests {
         assert!((cover_seek_timestamp(Some(2.0)) - 0.2).abs() < 1e-9);
         assert!((cover_seek_timestamp(Some(5.0)) - 0.5).abs() < 1e-9);
         assert!((cover_seek_timestamp(Some(20.0)) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sprite_timeout_is_not_the_short_cover_timeout() {
+        assert_eq!(ffmpeg_short_timeout, Duration::from_secs(30));
+        assert_eq!(ffmpeg_sprite_timeout, Duration::from_secs(600));
+        assert!(
+            ffmpeg_sprite_timeout > ffmpeg_short_timeout,
+            "sprite must not inherit the 30s cover timeout"
+        );
+        // generate_sprite_sheet_blocking must pass ffmpeg_sprite_timeout
+        // generate_thumbnail / get_video_duration must pass ffmpeg_short_timeout
+        assert_ne!(
+            ffmpeg_sprite_timeout, ffmpeg_short_timeout,
+            "sprite and cover timeouts must stay distinct"
+        );
     }
 }

@@ -359,39 +359,78 @@ async fn finish_scan_import(
             },
         );
         tokio::task::spawn_blocking(move || {
-            let outcomes =
-                scanner::ensure_scan_covers(&db_for_cover, &ids_for_cover, &cover_dir);
-            let mut completed = 0usize;
-            for (file_id, outcome) in &outcomes {
-                completed = completed.saturating_add(1);
-                match outcome {
-                    scanner::ScanCoverOutcome::Written(path) => {
-                        eprintln!("scan cover written for #{file_id}: {path}");
-                    }
-                    scanner::ScanCoverOutcome::SkippedExisting => {}
-                    scanner::ScanCoverOutcome::Failed(msg) => {
-                        eprintln!("warn: scan cover skipped for #{file_id}: {msg}");
+            // Emit failed on panic / early unwind so FileBrowser still refreshes
+            struct CoverEmitGuard {
+                app: Option<AppHandle>,
+                total: usize,
+                armed: bool,
+            }
+            impl Drop for CoverEmitGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        emit_scan_cover_progress(
+                            self.app.as_ref(),
+                            ScanCoverProgressEvent {
+                                completed: 0,
+                                total: self.total,
+                                file_id: None,
+                                phase: "failed".into(),
+                            },
+                        );
                     }
                 }
-                emit_scan_cover_progress(
-                    app_for_cover.as_ref(),
-                    ScanCoverProgressEvent {
-                        completed,
-                        total,
-                        file_id: Some(*file_id),
-                        phase: "progress".into(),
-                    },
-                );
             }
-            emit_scan_cover_progress(
-                app_for_cover.as_ref(),
-                ScanCoverProgressEvent {
-                    completed: total,
-                    total,
-                    file_id: None,
-                    phase: "finished".into(),
-                },
-            );
+
+            let mut guard = CoverEmitGuard {
+                app: app_for_cover.clone(),
+                total,
+                armed: true,
+            };
+
+            let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scanner::ensure_scan_covers(&db_for_cover, &ids_for_cover, &cover_dir)
+            }));
+
+            match panic_result {
+                Ok(outcomes) => {
+                    let mut completed = 0usize;
+                    for (file_id, outcome) in &outcomes {
+                        completed = completed.saturating_add(1);
+                        match outcome {
+                            scanner::ScanCoverOutcome::Written(path) => {
+                                eprintln!("scan cover written for #{file_id}: {path}");
+                            }
+                            scanner::ScanCoverOutcome::SkippedExisting => {}
+                            scanner::ScanCoverOutcome::Failed(msg) => {
+                                eprintln!("warn: scan cover skipped for #{file_id}: {msg}");
+                            }
+                        }
+                        emit_scan_cover_progress(
+                            app_for_cover.as_ref(),
+                            ScanCoverProgressEvent {
+                                completed,
+                                total,
+                                file_id: Some(*file_id),
+                                phase: "progress".into(),
+                            },
+                        );
+                    }
+                    guard.armed = false;
+                    emit_scan_cover_progress(
+                        app_for_cover.as_ref(),
+                        ScanCoverProgressEvent {
+                            completed: total,
+                            total,
+                            file_id: None,
+                            phase: "finished".into(),
+                        },
+                    );
+                }
+                Err(_) => {
+                    eprintln!("warn: scan cover worker panicked; emitting failed");
+                    // Drop emits failed
+                }
+            }
         });
     }
 
