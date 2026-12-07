@@ -9862,7 +9862,7 @@ mod tests {
         // Idempotent reopen
         drop(db);
         let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
-        assert_eq!(db2.get_user_version().expect("uv"), 10);
+        assert_eq!(db2.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         let title_p2 = db2
             .get_field_provenance(1, "title")
             .expect("prov")
@@ -9882,7 +9882,7 @@ mod tests {
         }
         assert_eq!(raw_user_version(&path), 10);
         let db = Database::new(path.to_str().expect("utf8")).expect("repair");
-        assert_eq!(db.get_user_version().expect("uv"), 10);
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         let c: i64 = db
             .conn
             .query_row(
@@ -10874,7 +10874,7 @@ mod tests {
 
         // Clean retry succeeds
         let db = Database::new(path.to_str().expect("utf8")).expect("retry");
-        assert_eq!(db.get_user_version().expect("uv"), 10);
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         let _ = std::fs::remove_file(&path);
     }
 
