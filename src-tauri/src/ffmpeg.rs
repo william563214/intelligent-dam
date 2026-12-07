@@ -247,7 +247,8 @@ pub fn probe_media_info(video_path: &Path) -> Result<MediaInfo> {
 /// Same as [`probe_media_info`] with an explicit timeout (tests / callers)
 pub fn probe_media_info_with_timeout(video_path: &Path, timeout: Duration) -> Result<MediaInfo> {
     // Shared spawn+timeout helper with cover/sprite (#139); include -i (N3)
-    let show_entries = "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,bit_rate,duration,disposition:format=duration,bit_rate";
+    // SF1: stream=...,disposition does not emit disposition; use stream_disposition=
+    let show_entries = "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,bit_rate,duration:stream_disposition=attached_pic:format=duration,bit_rate";
     let output = run_command_with_timeout(
         "ffprobe",
         [
@@ -740,13 +741,16 @@ mod tests {
 
     #[test]
     fn parse_ffprobe_json_skips_attached_pic_and_falls_back_frame_rate() {
+        // Shape matches real ffprobe output with stream_disposition=attached_pic
         let json = r#"{
             "streams": [
                 {
                     "codec_type": "video",
                     "codec_name": "mjpeg",
-                    "width": 600,
-                    "height": 600,
+                    "width": 64,
+                    "height": 64,
+                    "r_frame_rate": "90000/1",
+                    "avg_frame_rate": "0/0",
                     "disposition": { "attached_pic": 1 }
                 },
                 {
@@ -765,6 +769,89 @@ mod tests {
         assert_eq!(info.video_codec.as_deref(), Some("h264"));
         assert_eq!(info.width, Some(1280));
         assert_eq!(info.framerate, Some(24.0));
+        assert_ne!(info.framerate, Some(90000.0));
+    }
+
+    /// Build a tiny mp3 with embedded cover and probe via real ffprobe (#130 SF1).
+    #[test]
+    fn probe_media_info_skips_attached_pic_from_real_ffprobe() {
+        if !check_ffmpeg_available() || !check_ffprobe_available() {
+            eprintln!("skip: ffmpeg/ffprobe unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "idam-cover-mp3-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let cover = dir.join("cover.jpg");
+        let mp3 = dir.join("covered.mp3");
+        let cover_status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=0.1",
+                "-frames:v",
+                "1",
+                "-y",
+            ])
+            .arg(&cover)
+            .status()
+            .expect("spawn cover ffmpeg");
+        assert!(cover_status.success(), "cover jpeg");
+        let mp3_status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:d=1",
+                "-i",
+            ])
+            .arg(&cover)
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "libmp3lame",
+                "-c:v",
+                "mjpeg",
+                "-disposition:v",
+                "attached_pic",
+                "-y",
+            ])
+            .arg(&mp3)
+            .status()
+            .expect("spawn covered mp3");
+        assert!(mp3_status.success(), "covered mp3");
+
+        let info = probe_media_info(&mp3).expect("probe");
+        assert_eq!(info.audio_codec.as_deref(), Some("mp3"));
+        assert!(
+            info.video_codec.is_none(),
+            "attached_pic must not become video_codec, got {:?}",
+            info.video_codec
+        );
+        assert_eq!(info.width, None, "cover width must not leak");
+        assert_eq!(info.height, None, "cover height must not leak");
+        assert!(
+            info.framerate.is_none() || info.framerate != Some(90000.0),
+            "cover r_frame_rate must not set framerate, got {:?}",
+            info.framerate
+        );
+        assert!(info.duration.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

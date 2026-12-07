@@ -642,9 +642,19 @@ pub struct MediaProbeResult {
     /// True when probe produced at least one media field
     pub filled: bool,
     pub error: Option<String>,
+    /// False when the probe tool itself is unavailable (SF2: do not stamp)
+    pub should_stamp: bool,
 }
 
-/// Probe ffprobe for pending jobs (no DB). Failures become empty MediaInfo + stamp.
+/// True when the error means ffprobe binary / spawn failed (not a bad file).
+fn probe_error_is_tool_unavailable(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("ffprobe unavailable")
+        || lower.contains("failed to execute ffprobe")
+        || lower.contains("no such file or directory") && lower.contains("ffprobe")
+}
+
+/// Probe ffprobe for pending jobs (no DB). Bad-file / per-file timeout stamp; tool missing does not.
 pub fn compute_media_info_jobs(jobs: &[MediaInfoJob]) -> Vec<MediaProbeResult> {
     compute_media_info_jobs_with_progress(jobs, |_| {})
 }
@@ -652,16 +662,27 @@ pub fn compute_media_info_jobs(jobs: &[MediaInfoJob]) -> Vec<MediaProbeResult> {
 /// Same as [`compute_media_info_jobs`] with a progress callback (#130 S1).
 pub fn compute_media_info_jobs_with_progress<F>(
     jobs: &[MediaInfoJob],
+    on_progress: F,
+) -> Vec<MediaProbeResult>
+where
+    F: FnMut(ScanMediaInfoProgressEvent),
+{
+    compute_media_info_jobs_with_probe_gate(jobs, on_progress, ffmpeg::check_ffprobe_available())
+}
+
+/// Testable entry: `probe_ok` overrides the ffprobe availability check (#130 SF2).
+pub fn compute_media_info_jobs_with_probe_gate<F>(
+    jobs: &[MediaInfoJob],
     mut on_progress: F,
+    probe_ok: bool,
 ) -> Vec<MediaProbeResult>
 where
     F: FnMut(ScanMediaInfoProgressEvent),
 {
     let total = jobs.len();
     let mut results = Vec::with_capacity(total);
-    let probe_ok = ffmpeg::check_ffprobe_available();
     if !probe_ok {
-        eprintln!("media info: ffprobe unavailable; stamping probed without media fields");
+        eprintln!("media info: ffprobe unavailable; skipping probe without stamping");
     }
     on_progress(ScanMediaInfoProgressEvent {
         completed: 0,
@@ -674,21 +695,30 @@ where
     });
     for (idx, job) in jobs.iter().enumerate() {
         let mtime = ffmpeg::file_mtime_unix(&job.path);
-        let (info, error) = if !probe_ok {
+        let (info, error, should_stamp) = if !probe_ok {
             (
                 MediaInfo::default(),
                 Some("ffprobe unavailable".to_string()),
+                false,
             )
         } else {
             match ffmpeg::probe_media_info(&job.path) {
-                Ok(info) => (info, None),
+                Ok(info) => (info, None, true),
                 Err(e) => {
                     let msg = format!("{e:#}");
-                    eprintln!(
-                        "media info skipped for {:?}: {} (import continues; probe stamped)",
-                        job.path, msg
-                    );
-                    (MediaInfo::default(), Some(msg))
+                    let unavailable = probe_error_is_tool_unavailable(&msg);
+                    if unavailable {
+                        eprintln!(
+                            "media info tool error for {:?}: {} (no stamp)",
+                            job.path, msg
+                        );
+                    } else {
+                        eprintln!(
+                            "media info skipped for {:?}: {} (import continues; probe stamped)",
+                            job.path, msg
+                        );
+                    }
+                    (MediaInfo::default(), Some(msg), !unavailable)
                 }
             }
         };
@@ -700,6 +730,7 @@ where
             mtime,
             filled,
             error,
+            should_stamp,
         });
         on_progress(ScanMediaInfoProgressEvent {
             completed: idx + 1,
@@ -725,10 +756,35 @@ pub fn write_media_info(db: &Database, results: &[MediaProbeResult]) -> Result<u
     if results.is_empty() {
         return Ok(0);
     }
+
+    // SF2: tool missing → one ErrorLog for the batch, no permanent stamps
+    let tool_unavailable = results
+        .iter()
+        .any(|r| !r.should_stamp && r.error.as_ref().is_some_and(|e| probe_error_is_tool_unavailable(e)));
+    if tool_unavailable {
+        let n = results.iter().filter(|r| !r.should_stamp).count();
+        if let Err(log_err) = db.insert_error_log(
+            "ffprobe",
+            None,
+            None,
+            "ffprobe unavailable; media probe skipped for batch",
+            Some(&format!("files={n}")),
+        ) {
+            eprintln!("warn: ErrorLog after ffprobe unavailable: {log_err}");
+        }
+    }
+
     let updates: Vec<(i64, FileMediaInfoUpdate, bool)> = results
         .iter()
-        .map(|r| {
-            let probed_mtime = r.mtime.unwrap_or(0);
+        .filter(|r| r.should_stamp)
+        .filter_map(|r| {
+            // Prefer FS mtime; fall back to existing DB mtime so stamp matches column
+            // Never invent 0 — without a real mtime leave unstamped (rare FS edge)
+            let probed_mtime = r.mtime.or_else(|| {
+                db.get_file_by_id(r.file_id)
+                    .ok()
+                    .and_then(|row| row.mtime)
+            })?;
             let update = FileMediaInfoUpdate {
                 duration: r.info.duration,
                 width: r.info.width,
@@ -737,14 +793,18 @@ pub fn write_media_info(db: &Database, results: &[MediaProbeResult]) -> Result<u
                 audio_codec: r.info.audio_codec.clone(),
                 bitrate: r.info.bitrate,
                 framerate: r.info.framerate,
-                mtime: r.mtime,
+                mtime: r.mtime.or(Some(probed_mtime)),
                 media_probed_mtime: Some(probed_mtime),
             };
-            (r.file_id, update, r.filled)
+            Some((r.file_id, update, r.filled))
         })
         .collect();
-    // N6: durable ErrorLog for failed probes
+
+    // N6 / SF2: per-file ErrorLog only for stamped failures (bad file / timeout)
     for r in results {
+        if !r.should_stamp {
+            continue;
+        }
         if let Some(ref err) = r.error {
             if let Err(log_err) = db.insert_error_log(
                 "ffprobe",
@@ -756,6 +816,10 @@ pub fn write_media_info(db: &Database, results: &[MediaProbeResult]) -> Result<u
                 eprintln!("warn: ErrorLog after ffprobe failure: {log_err}");
             }
         }
+    }
+
+    if updates.is_empty() {
+        return Ok(0);
     }
     Ok(db.write_file_media_info_batch(&updates)?)
 }
@@ -3526,10 +3590,95 @@ mod tests {
                 media_info_jobs_for_imported(&guard, &imported).is_empty(),
                 "second pass must not re-queue"
             );
+            let logs = guard.list_error_logs(10).expect("logs");
+            assert!(
+                logs.iter().any(|e| e.category == "ffprobe"),
+                "bad file should write ErrorLog"
+            );
         }
         let filled_again = fill_media_info_for_imported(&db, &imported).expect("refill");
         assert_eq!(filled_again, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_ffprobe_does_not_stamp_and_logs_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-media-unavail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let a = dir.join("a.mp4");
+        let b = dir.join("b.mp4");
+        fs::write(&a, b"x").expect("a");
+        fs::write(&b, b"y").expect("b");
+        let db = open_memory_db();
+        let id_a = db
+            .upsert_file_with_mtime(a.to_str().unwrap(), 1, None, Some(11))
+            .expect("a")
+            .0;
+        let id_b = db
+            .upsert_file_with_mtime(b.to_str().unwrap(), 1, None, Some(22))
+            .expect("b")
+            .0;
+        let jobs = vec![
+            MediaInfoJob {
+                file_id: id_a,
+                path: a.clone(),
+            },
+            MediaInfoJob {
+                file_id: id_b,
+                path: b.clone(),
+            },
+        ];
+        let results = compute_media_info_jobs_with_probe_gate(&jobs, |_| {}, false);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| !r.should_stamp));
+        let filled = write_media_info(&db, &results).expect("write");
+        assert_eq!(filled, 0);
+        let row_a = db.get_file_by_id(id_a).expect("a");
+        let row_b = db.get_file_by_id(id_b).expect("b");
+        assert!(row_a.media_probed_mtime.is_none());
+        assert!(row_b.media_probed_mtime.is_none());
+        assert!(Database::record_needs_media_info(&row_a));
+        assert!(Database::record_needs_media_info(&row_b));
+        let logs = db.list_error_logs(20).expect("logs");
+        let ffprobe_logs: Vec<_> = logs.iter().filter(|e| e.category == "ffprobe").collect();
+        assert_eq!(
+            ffprobe_logs.len(),
+            1,
+            "tool missing must write exactly one ErrorLog, got {ffprobe_logs:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_file_timeout_error_is_stamped() {
+        let db = open_memory_db();
+        let id = db
+            .upsert_file_with_mtime("/tmp/slow.mp4", 1, None, Some(99))
+            .expect("id")
+            .0;
+        let results = vec![MediaProbeResult {
+            file_id: id,
+            path: PathBuf::from("/tmp/slow.mp4"),
+            info: MediaInfo::default(),
+            mtime: Some(99),
+            filled: false,
+            error: Some("ffprobe timed out after 30s".into()),
+            should_stamp: true,
+        }];
+        let filled = write_media_info(&db, &results).expect("write");
+        assert_eq!(filled, 0);
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.media_probed_mtime, Some(99));
+        assert!(!Database::record_needs_media_info(&row));
+        let logs = db.list_error_logs(5).expect("logs");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].category, "ffprobe");
     }
 
     #[test]

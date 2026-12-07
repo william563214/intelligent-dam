@@ -2759,22 +2759,30 @@ impl Database {
         }
     }
 
-    /// Paths still needing a probe attempt for background / command backfill (#130).
+    /// SQL used by [`Self::list_files_needing_media_info`] (UNION so unprobed index applies).
+    #[allow(non_upper_case_globals)]
+    pub const list_files_needing_media_info_sql: &str = "
+        SELECT id, path FROM (
+          SELECT id, path FROM Files
+          WHERE status != ?1 AND media_probed_mtime IS NULL
+          UNION ALL
+          SELECT id, path FROM Files
+          WHERE status != ?1
+            AND mtime IS NOT NULL
+            AND media_probed_mtime IS NOT NULL
+            AND media_probed_mtime != mtime
+        )
+        ORDER BY id ASC
+        LIMIT ?2
+    ";
+
+    /// Paths still needing a probe attempt for background / command backfill (#130 SF3).
     pub fn list_files_needing_media_info(
         &self,
         limit: usize,
     ) -> SqliteResult<Vec<(i64, String)>> {
         let limit = limit.max(1) as i64;
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path FROM Files
-             WHERE status != ?1
-               AND (
-                 media_probed_mtime IS NULL
-                 OR (mtime IS NOT NULL AND media_probed_mtime != mtime)
-               )
-             ORDER BY id ASC
-             LIMIT ?2",
-        )?;
+        let mut stmt = self.conn.prepare(Self::list_files_needing_media_info_sql)?;
         let rows = stmt.query_map(params![file_status::missing, limit], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -13430,29 +13438,48 @@ mod tests {
     }
 
     #[test]
-    fn media_unprobed_index_used_by_null_probe_query_plan() {
+    fn media_unprobed_index_used_by_list_files_needing_query_plan() {
         let db = open_memory_db();
         for i in 0..40 {
             db.insert_file(&format!("/lib/u{i}.mp4"), i as u64, None)
                 .expect("seed");
         }
+        // Mix stamped + mtime-changed rows so both UNION arms exist
+        db.update_file_media_info(
+            1,
+            &FileMediaInfoUpdate {
+                mtime: Some(10),
+                media_probed_mtime: Some(10),
+                ..FileMediaInfoUpdate::default()
+            },
+        )
+        .expect("stamp");
+        db.update_file_media_info(
+            2,
+            &FileMediaInfoUpdate {
+                mtime: Some(20),
+                media_probed_mtime: Some(10),
+                ..FileMediaInfoUpdate::default()
+            },
+        )
+        .expect("stale");
         assert_eq!(library_index_count(&db, "idx_files_media_unprobed"), 1);
-        let mut stmt = db
-            .conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT id FROM Files WHERE media_probed_mtime IS NULL",
-            )
-            .expect("prepare");
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            Database::list_files_needing_media_info_sql
+        );
+        let mut stmt = db.conn.prepare(&sql).expect("prepare");
         let plan: Vec<String> = stmt
-            .query_map([], |row| Ok(row.get::<_, String>(3)?))
+            .query_map(params![file_status::missing, 50i64], |row| {
+                Ok(row.get::<_, String>(3)?)
+            })
             .expect("map")
             .map(|r| r.expect("row"))
             .collect();
         let joined = plan.join(" | ").to_ascii_lowercase();
         assert!(
             joined.contains("idx_files_media_unprobed") || joined.contains("media_unprobed"),
-            "expected unprobed index in plan, got {joined}"
+            "expected unprobed index in list_files_needing plan, got {joined}"
         );
     }
 }
