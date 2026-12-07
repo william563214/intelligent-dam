@@ -284,6 +284,8 @@ pub fn run() {
             commands::scan_multiple_directories_command,
             commands::get_all_files_command,
             commands::query_library_command,
+            commands::backfill_media_info_command,
+            commands::query_codec_distribution_command,
             commands::list_tags_command,
             commands::list_studios_command,
             commands::scrape_file_command,

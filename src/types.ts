@@ -6,6 +6,29 @@ export interface FileRecord {
   phash: string | null;
   /** processing | ready | scrape_failed | missing */
   status: string;
+  /** Seconds from ffprobe (#130); card UI in #131 */
+  duration?: number | null;
+  width?: number | null;
+  height?: number | null;
+  video_codec?: string | null;
+  audio_codec?: string | null;
+  /** Bits per second */
+  bitrate?: number | null;
+  framerate?: number | null;
+  /** Filesystem mtime as unix seconds */
+  mtime?: number | null;
+}
+
+/** Aggregated codec / container counts (#130) */
+export interface CodecCount {
+  name: string;
+  count: number;
+}
+
+export interface CodecDistribution {
+  videoCodecs: CodecCount[];
+  audioCodecs: CodecCount[];
+  containers: CodecCount[];
 }
 
 export interface Metadata {

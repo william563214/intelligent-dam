@@ -1,4 +1,5 @@
-use crate::database::Database;
+use crate::database::{Database, FileMediaInfoUpdate};
+use crate::ffmpeg::{self, MediaInfo};
 use crate::file_status;
 use crate::path_suppression::PathSuppression;
 use crate::phash;
@@ -81,11 +82,20 @@ pub struct ScannedFile {
     pub path: PathBuf,
     pub size: u64,
     pub phash: Option<String>,
+    /// Filesystem mtime as unix seconds when known (#130)
+    pub mtime: Option<i64>,
 }
 
 /// File row that still needs ffmpeg phash (computed outside DB lock).
 #[derive(Debug, Clone)]
 pub struct PhashJob {
+    pub file_id: i64,
+    pub path: PathBuf,
+}
+
+/// File row that still needs ffprobe media info (computed outside DB lock).
+#[derive(Debug, Clone)]
+pub struct MediaInfoJob {
     pub file_id: i64,
     pub path: PathBuf,
 }
@@ -173,10 +183,17 @@ pub fn scan_directory<P: AsRef<Path>>(path: P) -> Result<Vec<ScannedFile>> {
             let metadata = std::fs::metadata(path)
                 .with_context(|| format!("Failed to read metadata for {:?}", path))?;
 
+            let mtime = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok());
+
             files.push(ScannedFile {
                 path: path.to_path_buf(),
                 size: metadata.len(),
                 phash: None,
+                mtime,
             });
         }
     }
@@ -475,13 +492,14 @@ pub fn import_files_pending_phash(
             .clone()
             .filter(|h| !h.trim().is_empty());
 
-        let (file_id, is_new) = match db.upsert_file(path_str, file.size, insert_phash) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("Failed to import file {:?}: {}", file.path, e);
-                continue;
-            }
-        };
+        let (file_id, is_new) =
+            match db.upsert_file_with_mtime(path_str, file.size, insert_phash, file.mtime) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to import file {:?}: {}", file.path, e);
+                    continue;
+                }
+            };
 
         let record = match db.get_file_by_id(file_id) {
             Ok(r) => r,
@@ -575,6 +593,131 @@ pub fn import_files_pending_phash(
     }
 
     Ok((imported, jobs))
+}
+
+/// Collect media-info jobs for imported rows that still lack probe fields (#130).
+pub fn media_info_jobs_for_imported(
+    db: &Database,
+    imported: &[ImportedFile],
+) -> Vec<MediaInfoJob> {
+    let mut jobs = Vec::new();
+    for entry in imported {
+        let record = match db.get_file_by_id(entry.file_id) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !Database::record_needs_media_info(&record) {
+            continue;
+        }
+        jobs.push(MediaInfoJob {
+            file_id: record.id,
+            path: PathBuf::from(&record.path),
+        });
+    }
+    jobs
+}
+
+/// Probe ffprobe for pending jobs (no DB). Failures become empty MediaInfo.
+pub fn compute_media_info_jobs(jobs: &[MediaInfoJob]) -> Vec<(i64, MediaInfo, Option<i64>)> {
+    let mut results = Vec::with_capacity(jobs.len());
+    let probe_ok = ffmpeg::check_ffprobe_available();
+    if !probe_ok {
+        eprintln!("media info: ffprobe unavailable; leaving media fields empty");
+    }
+    for job in jobs {
+        let mtime = ffmpeg::file_mtime_unix(&job.path);
+        let info = if !probe_ok {
+            MediaInfo::default()
+        } else {
+            match ffmpeg::probe_media_info(&job.path) {
+                Ok(info) => info,
+                Err(e) => {
+                    eprintln!(
+                        "media info skipped for {:?}: {:#} (import continues without media fields)",
+                        job.path, e
+                    );
+                    MediaInfo::default()
+                }
+            }
+        };
+        results.push((job.file_id, info, mtime));
+    }
+    results
+}
+
+/// Write probed media fields under a short DB lock.
+pub fn write_media_info(
+    db: &Database,
+    results: &[(i64, MediaInfo, Option<i64>)],
+) -> Result<usize> {
+    let mut written = 0usize;
+    for (file_id, info, mtime) in results {
+        if !info.has_any() && mtime.is_none() {
+            continue;
+        }
+        let update = FileMediaInfoUpdate {
+            duration: info.duration,
+            width: info.width,
+            height: info.height,
+            video_codec: info.video_codec.clone(),
+            audio_codec: info.audio_codec.clone(),
+            bitrate: info.bitrate,
+            framerate: info.framerate,
+            mtime: *mtime,
+        };
+        db.update_file_media_info(*file_id, &update)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// Probe + write media info for imported rows. Never fails the scan on ffprobe errors.
+pub fn fill_media_info_for_imported(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    imported: &[ImportedFile],
+) -> Result<usize> {
+    let jobs = {
+        let guard = db
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
+        media_info_jobs_for_imported(&guard, imported)
+    };
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    let results = compute_media_info_jobs(&jobs);
+    let guard = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
+    write_media_info(&guard, &results)
+}
+
+/// Backfill up to `limit` rows still missing media info (#130).
+pub fn backfill_media_info(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    limit: usize,
+) -> Result<usize> {
+    let jobs = {
+        let guard = db
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
+        guard
+            .list_files_needing_media_info(limit)?
+            .into_iter()
+            .map(|(file_id, path)| MediaInfoJob {
+                file_id,
+                path: PathBuf::from(path),
+            })
+            .collect::<Vec<_>>()
+    };
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    let results = compute_media_info_jobs(&jobs);
+    let guard = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
+    write_media_info(&guard, &results)
 }
 
 /// Clear `processing` on rows that already have a phash (interrupted write_phashes).
@@ -1478,11 +1621,13 @@ mod tests {
                 path: PathBuf::from("/tmp/path-once.mp4"),
                 size: 10,
                 phash: None,
+                mtime: None,
             },
             ScannedFile {
                 path: PathBuf::from("/tmp/path-once.mp4"),
                 size: 20,
                 phash: None,
+                mtime: None,
             },
         ];
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
@@ -1510,6 +1655,7 @@ mod tests {
             path: PathBuf::from("/tmp/phash-dup.mp4"),
             size: 2,
             phash: Some("0000000000000000".into()),
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(
             &db,
@@ -1544,6 +1690,7 @@ mod tests {
             path: PathBuf::from("/tmp/phash-near.mp4"),
             size: 2,
             phash: Some("000000000000000f".into()),
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(
             &db,
@@ -1582,6 +1729,7 @@ mod tests {
             path: orphan.clone(),
             size: 2,
             phash: Some("0000000000000000".into()),
+            mtime: None,
         }];
 
         let (imported, jobs) = import_files_pending_phash(
@@ -1659,6 +1807,7 @@ mod tests {
             path: PathBuf::from("/tmp/write-dup.mp4"),
             size: 3,
             phash: Some("ffffffffffffffff".into()),
+            mtime: None,
         }];
         let (imp, _) = import_files_pending_phash(
             &db,
@@ -1839,6 +1988,7 @@ mod tests {
             path: video.clone(),
             size,
             phash: None,
+            mtime: None,
         }];
 
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
@@ -1865,6 +2015,7 @@ mod tests {
             path: missing,
             size: 1,
             phash: None,
+            mtime: None,
         }];
 
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
@@ -1896,6 +2047,7 @@ mod tests {
             path: PathBuf::from(path),
             size: 11,
             phash: None,
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
         assert_eq!(imported.len(), 1);
@@ -1929,6 +2081,7 @@ mod tests {
             path: PathBuf::from("/tmp/prehashed.mp4"),
             size: 42,
             phash: Some("abcdef0123456789".to_string()),
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
         assert!(jobs.is_empty());
@@ -1946,6 +2099,7 @@ mod tests {
             path: PathBuf::from("/tmp/already.mp4"),
             size: 11,
             phash: None,
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
         assert_eq!(imported.len(), 1);
@@ -2020,6 +2174,7 @@ mod tests {
             path: path.clone(),
             size: 1,
             phash: None,
+            mtime: None,
         }];
         let (_, jobs) = {
             let guard = db.lock().expect("lock");
@@ -2081,11 +2236,13 @@ mod tests {
                 path: a.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
             ScannedFile {
                 path: b.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
         ];
         let (imported, jobs) = {
@@ -2168,11 +2325,13 @@ mod tests {
                 path: a.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
             ScannedFile {
                 path: b.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
         ];
         let (_, jobs) = {
@@ -2314,11 +2473,13 @@ mod tests {
                 path: keeper.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
             ScannedFile {
                 path: near.clone(),
                 size: 1,
                 phash: None,
+                mtime: None,
             },
         ];
         let (_, jobs) = {
@@ -2376,6 +2537,7 @@ mod tests {
             path: video,
             size,
             phash: None,
+            mtime: None,
         }];
 
         let (imported, jobs) = {
@@ -3096,6 +3258,7 @@ mod tests {
             path: PathBuf::from(path),
             size: 1,
             phash: Some("000000000000000f".into()),
+            mtime: None,
         }];
         let (imported, _) =
             import_files_pending_phash(&db, &scanned, Some(&supp), test_near_phash_max_distance)
@@ -3117,6 +3280,7 @@ mod tests {
             path: PathBuf::from("/tmp/ignore-near.mp4"),
             size: 2,
             phash: Some("000000000000000f".into()),
+            mtime: None,
         }];
         let (imported, _) = import_files_pending_phash(
             &db,
@@ -3197,6 +3361,7 @@ mod tests {
             path: PathBuf::from("/tmp/rev-keeper.mp4"),
             size: 1,
             phash: Some("0000000000000000".into()),
+            mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(
             &db,

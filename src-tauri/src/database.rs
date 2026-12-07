@@ -19,6 +19,77 @@ pub struct FileRecord {
     pub created_at: String,
     pub phash: Option<String>,
     pub status: String,
+    /// Seconds from ffprobe format/stream duration (#130)
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub width: Option<i32>,
+    #[serde(default)]
+    pub height: Option<i32>,
+    #[serde(default)]
+    pub video_codec: Option<String>,
+    #[serde(default)]
+    pub audio_codec: Option<String>,
+    /// Container / format bitrate in bits per second
+    #[serde(default)]
+    pub bitrate: Option<i64>,
+    #[serde(default)]
+    pub framerate: Option<f64>,
+    /// Filesystem mtime as unix seconds
+    #[serde(default)]
+    pub mtime: Option<i64>,
+}
+
+/// Columns selected for [`FileRecord`] mapping (order matches [`map_file_record`])
+#[allow(non_upper_case_globals)]
+const file_select_columns: &str = "id, path, size, created_at, phash, status, duration, width, height, video_codec, audio_codec, bitrate, framerate, mtime";
+
+fn map_file_record(row: &rusqlite::Row<'_>) -> SqliteResult<FileRecord> {
+    Ok(FileRecord {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        size: row.get::<_, i64>(2)? as u64,
+        created_at: row.get(3)?,
+        phash: row.get(4)?,
+        status: row.get(5)?,
+        duration: row.get(6)?,
+        width: row.get(7)?,
+        height: row.get(8)?,
+        video_codec: row.get(9)?,
+        audio_codec: row.get(10)?,
+        bitrate: row.get(11)?,
+        framerate: row.get(12)?,
+        mtime: row.get(13)?,
+    })
+}
+
+/// Media probe fields written by scan / backfill (#130)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileMediaInfoUpdate {
+    pub duration: Option<f64>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub bitrate: Option<i64>,
+    pub framerate: Option<f64>,
+    pub mtime: Option<i64>,
+}
+
+/// Aggregated codec / container counts for playback strategy (#130)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodecDistribution {
+    pub video_codecs: Vec<CodecCount>,
+    pub audio_codecs: Vec<CodecCount>,
+    pub containers: Vec<CodecCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodecCount {
+    pub name: String,
+    pub count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -471,7 +542,7 @@ pub struct Database {
 /// 9 = #108 ScrapeSourceIds
 /// 10 = #77 field_provenance / metadata_merge_pending / MetadataChangeBatches
 /// 11 = #99 library query indexes (status / size / created_at / studio / title / FileTags.tag_id)
-const SCHEMA_USER_VERSION: i32 = 11;
+const SCHEMA_USER_VERSION: i32 = 12;
 
 /// 對外查詢目前程式支援的 schema user_version（整合測試用）
 #[cfg(any(test, feature = "test-support"))]
@@ -542,6 +613,10 @@ impl Database {
         // Mid-flight v11 may stamp without library query indexes — repair.
         if version_after >= 11 {
             self.ensure_library_query_indexes()?;
+        }
+        // Mid-flight v12 may stamp without media info columns — repair.
+        if version_after >= 12 {
+            self.ensure_v12_columns()?;
         }
         // #61 / #63: idempotent repair of legacy path strings (no schema bump).
         // Trailing seps + Windows prefixes/separators; NFC rewrite only on macOS.
@@ -1067,6 +1142,7 @@ impl Database {
             9 => self.migration_9_scrape_source_ids(),
             10 => self.migration_10_metadata_merge_policy(),
             11 => self.migration_11_library_query_indexes(),
+            12 => self.migration_12_media_info_columns(),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -1335,6 +1411,111 @@ impl Database {
                     eprintln!(
                         "warn: ROLLBACK failed after library_query indexes migration error: {rb}"
                     );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// #130 Files media info columns from ffprobe (duration / resolution / codecs)
+    ///
+    /// Idempotent via ADD COLUMN when missing. Existing rows stay NULL until scan
+    /// or backfill fills them.
+    fn migration_12_media_info_columns(&self) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.ensure_media_info_columns()?;
+            #[cfg(any(test, feature = "test-support"))]
+            if migration_12_tx_fault::should_fail_after_columns() {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some("injected migration_12 fault after columns".into()),
+                ));
+            }
+            self.set_user_version(12)?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!(
+                        "warn: ROLLBACK failed after media_info columns migration error: {rb}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Idempotent ADD for #130 media columns (shared by migration_12 and repair).
+    fn ensure_media_info_columns(&self) -> SqliteResult<()> {
+        let columns = [
+            ("duration", "REAL"),
+            ("width", "INTEGER"),
+            ("height", "INTEGER"),
+            ("video_codec", "TEXT"),
+            ("audio_codec", "TEXT"),
+            ("bitrate", "INTEGER"),
+            ("framerate", "REAL"),
+            ("mtime", "INTEGER"),
+        ];
+        for (name, sql_type) in columns {
+            if !self.files_column_exists(name)? {
+                self.conn
+                    .execute(&format!("ALTER TABLE Files ADD COLUMN {name} {sql_type}"), [])?;
+            }
+        }
+        self.conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_files_video_codec
+                ON Files(video_codec)
+                WHERE video_codec IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_files_audio_codec
+                ON Files(audio_codec)
+                WHERE audio_codec IS NOT NULL;
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Repair mid-flight v12 that stamped without all media columns / indexes.
+    fn ensure_v12_columns(&self) -> SqliteResult<()> {
+        let need_repair = !self.files_column_exists("duration")?
+            || !self.files_column_exists("width")?
+            || !self.files_column_exists("height")?
+            || !self.files_column_exists("video_codec")?
+            || !self.files_column_exists("audio_codec")?
+            || !self.files_column_exists("bitrate")?
+            || !self.files_column_exists("framerate")?
+            || !self.files_column_exists("mtime")?;
+        if !need_repair {
+            // Still ensure indexes (cheap IF NOT EXISTS)
+            self.conn.execute_batch(
+                "
+                CREATE INDEX IF NOT EXISTS idx_files_video_codec
+                    ON Files(video_codec)
+                    WHERE video_codec IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_files_audio_codec
+                    ON Files(audio_codec)
+                    WHERE audio_codec IS NOT NULL;
+                ",
+            )?;
+            return Ok(());
+        }
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.ensure_media_info_columns()?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after ensure_v12_columns error: {rb}");
                 }
                 Err(e)
             }
@@ -2434,22 +2615,36 @@ impl Database {
 
     /// Upsert by path. Returns `(id, is_new)`.
     /// Same path never creates a second Files row (UNIQUE + ON CONFLICT).
+    /// Test / integration helper; production scan uses [`Self::upsert_file_with_mtime`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_file(
         &self,
         path: &str,
         size: u64,
         phash: Option<String>,
     ) -> SqliteResult<(i64, bool)> {
+        self.upsert_file_with_mtime(path, size, phash, None)
+    }
+
+    /// Upsert by path with optional filesystem mtime (#130).
+    pub fn upsert_file_with_mtime(
+        &self,
+        path: &str,
+        size: u64,
+        phash: Option<String>,
+        mtime: Option<i64>,
+    ) -> SqliteResult<(i64, bool)> {
         let path = normalize_db_path(path);
         let existed = self.get_file_by_path(&path)?.is_some();
         // 掃描再次找到檔案時 若先前為 missing 則恢復 ready
         self.conn.execute(
-            "INSERT INTO Files (path, size, phash, status) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO Files (path, size, phash, status, mtime) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(path) DO UPDATE SET
                size = excluded.size,
                phash = COALESCE(excluded.phash, Files.phash),
+               mtime = COALESCE(excluded.mtime, Files.mtime),
                status = CASE
-                 WHEN Files.status = ?5 THEN ?4
+                 WHEN Files.status = ?6 THEN ?4
                  ELSE Files.status
                END",
             params![
@@ -2457,6 +2652,7 @@ impl Database {
                 size as i64,
                 phash,
                 file_status::ready,
+                mtime,
                 file_status::missing
             ],
         )?;
@@ -2465,6 +2661,140 @@ impl Database {
             None => self.conn.last_insert_rowid(),
         };
         Ok((id, !existed))
+    }
+
+    /// Persist ffprobe media fields for a Files row (#130).
+    /// Does not clear existing non-null fields when the update value is None
+    /// (partial probe / mtime-only writes stay additive).
+    pub fn update_file_media_info(
+        &self,
+        file_id: i64,
+        info: &FileMediaInfoUpdate,
+    ) -> SqliteResult<()> {
+        self.conn.execute(
+            "UPDATE Files SET
+               duration = COALESCE(?1, duration),
+               width = COALESCE(?2, width),
+               height = COALESCE(?3, height),
+               video_codec = COALESCE(?4, video_codec),
+               audio_codec = COALESCE(?5, audio_codec),
+               bitrate = COALESCE(?6, bitrate),
+               framerate = COALESCE(?7, framerate),
+               mtime = COALESCE(?8, mtime)
+             WHERE id = ?9",
+            params![
+                info.duration,
+                info.width,
+                info.height,
+                info.video_codec,
+                info.audio_codec,
+                info.bitrate,
+                info.framerate,
+                info.mtime,
+                file_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// True when the row still lacks core media probe fields (eligible for backfill).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn file_needs_media_info(&self, file_id: i64) -> SqliteResult<bool> {
+        let row = self.get_file_by_id(file_id)?;
+        Ok(Self::record_needs_media_info(&row))
+    }
+
+    /// Core media fields missing → allow scan / backfill to probe again.
+    pub fn record_needs_media_info(row: &FileRecord) -> bool {
+        row.duration.is_none()
+            && row.width.is_none()
+            && row.height.is_none()
+            && row.video_codec.is_none()
+            && row.audio_codec.is_none()
+    }
+
+    /// Paths still missing media info for background / command backfill (#130).
+    pub fn list_files_needing_media_info(
+        &self,
+        limit: usize,
+    ) -> SqliteResult<Vec<(i64, String)>> {
+        let limit = limit.max(1) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path FROM Files
+             WHERE duration IS NULL
+               AND width IS NULL
+               AND height IS NULL
+               AND video_codec IS NULL
+               AND audio_codec IS NULL
+               AND status != ?1
+             ORDER BY id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![file_status::missing, limit], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect()
+    }
+
+    /// Aggregate video / audio codec and container (extension) counts (#130).
+    pub fn query_codec_distribution(&self) -> SqliteResult<CodecDistribution> {
+        let video_codecs = self.codec_counts_query(
+            "SELECT IFNULL(video_codec, '(unknown)') AS name, COUNT(*) AS c
+             FROM Files
+             WHERE status != ?1
+             GROUP BY IFNULL(video_codec, '(unknown)')
+             ORDER BY c DESC, name COLLATE NOCASE ASC",
+        )?;
+        let audio_codecs = self.codec_counts_query(
+            "SELECT IFNULL(audio_codec, '(unknown)') AS name, COUNT(*) AS c
+             FROM Files
+             WHERE status != ?1
+             GROUP BY IFNULL(audio_codec, '(unknown)')
+             ORDER BY c DESC, name COLLATE NOCASE ASC",
+        )?;
+        // Container from path extension in Rust (portable across SQLite builds)
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM Files WHERE status != ?1 ORDER BY id ASC",
+        )?;
+        let paths = stmt
+            .query_map(params![file_status::missing], |row| row.get::<_, String>(0))?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        let mut container_map: HashMap<String, u64> = HashMap::new();
+        for path in paths {
+            let name = Path::new(&path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(|| "(none)".to_string());
+            *container_map.entry(name).or_insert(0) += 1;
+        }
+        let mut containers: Vec<CodecCount> = container_map
+            .into_iter()
+            .map(|(name, count)| CodecCount { name, count })
+            .collect();
+        containers.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        Ok(CodecDistribution {
+            video_codecs,
+            audio_codecs,
+            containers,
+        })
+    }
+
+    fn codec_counts_query(&self, sql: &str) -> SqliteResult<Vec<CodecCount>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![file_status::missing], |row| {
+            Ok(CodecCount {
+                name: row.get(0)?,
+                count: row.get::<_, i64>(1)? as u64,
+            })
+        })?;
+        rows.collect()
     }
 
     /// Insert or update by path; returns the stable row id (path-unique).
@@ -2496,21 +2826,12 @@ impl Database {
             None => return Ok(None),
         };
 
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, size, created_at, phash, status FROM Files
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {file_select_columns} FROM Files
              WHERE id != ?1 AND phash IS NOT NULL AND TRIM(phash) != ''
-             ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map(params![exclude_file_id], |row| {
-            Ok(FileRecord {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                size: row.get::<_, i64>(2)? as u64,
-                created_at: row.get(3)?,
-                phash: row.get(4)?,
-                status: row.get(5)?,
-            })
-        })?;
+             ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map(params![exclude_file_id], map_file_record)?;
 
         let mut best: Option<(FileRecord, u32)> = None;
         for row in rows {
@@ -3043,23 +3364,20 @@ impl Database {
     ) -> SqliteResult<Option<FileRecord>> {
         let path = normalize_db_path(path);
         #[cfg(any(windows, target_os = "macos"))]
-        let sql = "SELECT id, path, size, created_at, phash, status FROM Files
-                   WHERE path = ?1 COLLATE NOCASE AND id != ?2 LIMIT 1";
+        let sql = format!(
+            "SELECT {file_select_columns} FROM Files
+             WHERE path = ?1 COLLATE NOCASE AND id != ?2 LIMIT 1"
+        );
         #[cfg(not(any(windows, target_os = "macos")))]
-        let sql = "SELECT id, path, size, created_at, phash, status FROM Files
-                   WHERE path = ?1 AND id != ?2 LIMIT 1";
+        let sql = format!(
+            "SELECT {file_select_columns} FROM Files
+             WHERE path = ?1 AND id != ?2 LIMIT 1"
+        );
 
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![path, exclude_id])?;
         match rows.next()? {
-            Some(row) => Ok(Some(FileRecord {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                size: row.get::<_, i64>(2)? as u64,
-                created_at: row.get(3)?,
-                phash: row.get(4)?,
-                status: row.get(5)?,
-            })),
+            Some(row) => Ok(Some(map_file_record(row)?)),
             None => Ok(None),
         }
     }
@@ -3668,18 +3986,9 @@ impl Database {
 
     pub fn get_file_by_id(&self, id: i64) -> SqliteResult<FileRecord> {
         self.conn.query_row(
-            "SELECT id, path, size, created_at, phash, status FROM Files WHERE id = ?1",
+            &format!("SELECT {file_select_columns} FROM Files WHERE id = ?1"),
             params![id],
-            |row| {
-                Ok(FileRecord {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    size: row.get::<_, i64>(2)? as u64,
-                    created_at: row.get(3)?,
-                    phash: row.get(4)?,
-                    status: row.get(5)?,
-                })
-            },
+            map_file_record,
         )
     }
 
@@ -3734,18 +4043,9 @@ impl Database {
     pub fn get_file_by_path(&self, path: &str) -> SqliteResult<Option<FileRecord>> {
         let path = normalize_db_path(path);
         match self.conn.query_row(
-            "SELECT id, path, size, created_at, phash, status FROM Files WHERE path = ?1",
+            &format!("SELECT {file_select_columns} FROM Files WHERE path = ?1"),
             params![path],
-            |row| {
-                Ok(FileRecord {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    size: row.get::<_, i64>(2)? as u64,
-                    created_at: row.get(3)?,
-                    phash: row.get(4)?,
-                    status: row.get(5)?,
-                })
-            },
+            map_file_record,
         ) {
             Ok(file) => Ok(Some(file)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -3949,20 +4249,11 @@ impl Database {
         let suspected_map = self.load_pending_suspected_map()?;
         let collision_map = self.load_pending_path_collision_map()?;
 
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, size, created_at, phash, status FROM Files ORDER BY created_at DESC",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {file_select_columns} FROM Files ORDER BY created_at DESC"
+        ))?;
 
-        let files = stmt.query_map([], |row| {
-            Ok(FileRecord {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                size: row.get::<_, i64>(2)? as u64,
-                created_at: row.get(3)?,
-                phash: row.get(4)?,
-                status: row.get(5)?,
-            })
-        })?;
+        let files = stmt.query_map([], map_file_record)?;
 
         let mut result = Vec::new();
         for file in files {
@@ -4117,7 +4408,9 @@ impl Database {
         };
 
         let list_sql = format!(
-            "SELECT f.id, f.path, f.size, f.created_at, f.phash, f.status
+            "SELECT f.id, f.path, f.size, f.created_at, f.phash, f.status,
+                    f.duration, f.width, f.height, f.video_codec, f.audio_codec,
+                    f.bitrate, f.framerate, f.mtime
              FROM Files f
              LEFT JOIN Metadata m ON m.file_id = f.id
              {where_sql}
@@ -4130,16 +4423,7 @@ impl Database {
 
         let mut stmt = self.conn.prepare(&list_sql)?;
         let files = stmt
-            .query_map(rusqlite::params_from_iter(list_binds.iter()), |row| {
-                Ok(FileRecord {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    size: row.get::<_, i64>(2)? as u64,
-                    created_at: row.get(3)?,
-                    phash: row.get(4)?,
-                    status: row.get(5)?,
-                })
-            })?
+            .query_map(rusqlite::params_from_iter(list_binds.iter()), map_file_record)?
             .collect::<SqliteResult<Vec<_>>>()?;
 
         let suspected_map = self.load_pending_suspected_map()?;
@@ -6279,6 +6563,38 @@ pub mod migration_11_tx_fault {
     }
 }
 
+/// Test-only fault injection mid v11→v12 migration (after columns before user_version)
+#[cfg(any(test, feature = "test-support"))]
+pub mod migration_12_tx_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static fail_after_columns: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[allow(dead_code)]
+    pub fn arm_fail_after_columns() {
+        fail_after_columns.with(|f| f.set(true));
+    }
+
+    #[allow(dead_code)]
+    pub fn clear() {
+        fail_after_columns.with(|f| f.set(false));
+    }
+
+    pub fn should_fail_after_columns() -> bool {
+        fail_after_columns.with(|f| {
+            if f.get() {
+                f.set(false);
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
 /// Test-only fault injection after overwrite FS success / before COMMIT
 #[cfg(any(test, feature = "test-support"))]
 pub mod path_collision_tx_fault {
@@ -8098,6 +8414,14 @@ mod tests {
                 created_at: "2026-01-01T00:00:00Z".to_string(),
                 phash: None,
                 status: "ready".to_string(),
+                duration: None,
+                width: None,
+                height: None,
+                video_codec: None,
+                audio_codec: None,
+                bitrate: None,
+                framerate: None,
+                mtime: None,
             },
             metadata: None,
             tags: Vec::new(),
@@ -8839,7 +9163,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 11);
+        assert_eq!(SCHEMA_USER_VERSION, 12);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -9220,10 +9544,10 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_lands_at_schema_v11() {
+    fn fresh_db_lands_at_schema_v12() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 11);
+        assert_eq!(SCHEMA_USER_VERSION, 12);
         let scrape_ids: i64 = db
             .conn
             .query_row(
@@ -9799,7 +10123,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 11);
+        assert_eq!(SCHEMA_USER_VERSION, 12);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -9939,7 +10263,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 11);
+        assert_eq!(SCHEMA_USER_VERSION, 12);
 
         for table in [
             "field_provenance",
@@ -12446,7 +12770,7 @@ mod tests {
     #[test]
     fn fresh_db_has_library_query_indexes() {
         let db = open_memory_db();
-        assert_eq!(db.get_user_version().expect("uv"), 11);
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         for name in [
             "idx_files_created_at",
             "idx_files_status",
@@ -12544,7 +12868,7 @@ mod tests {
         }
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
-        assert_eq!(db.get_user_version().expect("uv"), 11);
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         assert_eq!(library_index_count(&db, "idx_files_created_at"), 1);
         assert_eq!(library_index_count(&db, "idx_file_tags_tag_id"), 1);
         assert_eq!(library_index_count(&db, "idx_metadata_title"), 0);
@@ -12554,7 +12878,7 @@ mod tests {
         drop(db);
 
         let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
-        assert_eq!(db2.get_user_version().expect("uv"), 11);
+        assert_eq!(db2.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         assert_eq!(library_index_count(&db2, "idx_files_created_at"), 1);
         let meta2 = db2.get_metadata(1).expect("meta").expect("row");
         assert_eq!(meta2.title.as_deref(), Some("V10 Seed"));
@@ -12754,5 +13078,250 @@ mod tests {
         );
         assert!(!db.library_created_at_index_is_desc().expect("desc cleared"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn stamp_v11_without_media_columns(path: &Path) {
+        {
+            let db = Database::new(path.to_str().expect("utf8")).expect("fresh");
+            let _ = db
+                .insert_file("/lib/keep/v11-seed.mp4", 42, None)
+                .expect("seed file");
+            db.conn
+                .execute_batch(
+                    "
+                    DROP INDEX IF EXISTS idx_files_video_codec;
+                    DROP INDEX IF EXISTS idx_files_audio_codec;
+                    ALTER TABLE Files DROP COLUMN duration;
+                    ALTER TABLE Files DROP COLUMN width;
+                    ALTER TABLE Files DROP COLUMN height;
+                    ALTER TABLE Files DROP COLUMN video_codec;
+                    ALTER TABLE Files DROP COLUMN audio_codec;
+                    ALTER TABLE Files DROP COLUMN bitrate;
+                    ALTER TABLE Files DROP COLUMN framerate;
+                    ALTER TABLE Files DROP COLUMN mtime;
+                    ",
+                )
+                .expect("drop media columns");
+            db.set_user_version(11).expect("stamp v11");
+        }
+        assert_eq!(raw_user_version(path), 11);
+    }
+
+    #[test]
+    fn migration_12_upgrades_from_v11_preserves_data_and_is_idempotent() {
+        let path = temp_db_path("v11-to-v12-upgrade");
+        stamp_v11_without_media_columns(&path);
+        {
+            let conn = Connection::open(&path).expect("raw");
+            let cols: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(Files)").unwrap();
+                stmt.query_map([], |row| row.get::<_, String>(1))
+                    .unwrap()
+                    .map(|c| c.unwrap())
+                    .collect()
+            };
+            for name in [
+                "duration",
+                "width",
+                "height",
+                "video_codec",
+                "audio_codec",
+                "bitrate",
+                "framerate",
+                "mtime",
+            ] {
+                assert!(
+                    !cols.iter().any(|c| c == name),
+                    "precondition: {name} must be absent"
+                );
+            }
+            let path_val: String = conn
+                .query_row("SELECT path FROM Files WHERE id = 1", [], |row| row.get(0))
+                .expect("seed path");
+            assert_eq!(path_val, normalize_db_path("/lib/keep/v11-seed.mp4"));
+        }
+
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), 12);
+        for name in [
+            "duration",
+            "width",
+            "height",
+            "video_codec",
+            "audio_codec",
+            "bitrate",
+            "framerate",
+            "mtime",
+        ] {
+            assert!(files_has_column(&db, name), "missing column {name}");
+        }
+        assert_eq!(library_index_count(&db, "idx_files_video_codec"), 1);
+        assert_eq!(library_index_count(&db, "idx_files_audio_codec"), 1);
+        let row = db.get_file_by_id(1).expect("row");
+        assert_eq!(row.path, normalize_db_path("/lib/keep/v11-seed.mp4"));
+        assert!(Database::record_needs_media_info(&row));
+        drop(db);
+
+        let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
+        assert_eq!(db2.get_user_version().expect("uv"), 12);
+        assert!(files_has_column(&db2, "duration"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_12_rolls_back_on_mid_failure() {
+        let path = temp_db_path("v11-mig12-rollback");
+        stamp_v11_without_media_columns(&path);
+        assert_eq!(raw_user_version(&path), 11);
+
+        migration_12_tx_fault::arm_fail_after_columns();
+        let err = match Database::new(path.to_str().expect("utf8")) {
+            Ok(_) => {
+                migration_12_tx_fault::clear();
+                panic!("faulted open must fail");
+            }
+            Err(e) => e,
+        };
+        migration_12_tx_fault::clear();
+        assert!(
+            err.to_string().contains("injected migration_12 fault"),
+            "unexpected: {err}"
+        );
+        assert_eq!(raw_user_version(&path), 11, "user_version must stay 11");
+        {
+            let conn = Connection::open(&path).expect("raw");
+            let cols: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(Files)").unwrap();
+                stmt.query_map([], |row| row.get::<_, String>(1))
+                    .unwrap()
+                    .map(|c| c.unwrap())
+                    .collect()
+            };
+            assert!(
+                !cols.iter().any(|c| c == "duration"),
+                "DDL must roll back with migration fault"
+            );
+        }
+
+        let db = Database::new(path.to_str().expect("utf8")).expect("retry");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(files_has_column(&db, "duration"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_12_is_idempotent_when_columns_already_present() {
+        let path = temp_db_path("v11-mig12-idempotent");
+        stamp_v11_without_media_columns(&path);
+        {
+            let conn = Connection::open(&path).expect("raw");
+            conn.execute_batch(
+                "
+                ALTER TABLE Files ADD COLUMN duration REAL;
+                ALTER TABLE Files ADD COLUMN width INTEGER;
+                ALTER TABLE Files ADD COLUMN height INTEGER;
+                ALTER TABLE Files ADD COLUMN video_codec TEXT;
+                ALTER TABLE Files ADD COLUMN audio_codec TEXT;
+                ALTER TABLE Files ADD COLUMN bitrate INTEGER;
+                ALTER TABLE Files ADD COLUMN framerate REAL;
+                ALTER TABLE Files ADD COLUMN mtime INTEGER;
+                ",
+            )
+            .expect("pre-add columns");
+            assert_eq!(raw_user_version(&path), 11);
+        }
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(files_has_column(&db, "video_codec"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn update_file_media_info_and_codec_distribution() {
+        let db = open_memory_db();
+        let a = db
+            .insert_file("/lib/a.mp4", 1, None)
+            .expect("insert a");
+        let b = db
+            .insert_file("/lib/b.mkv", 2, None)
+            .expect("insert b");
+        assert!(db.file_needs_media_info(a).expect("needs"));
+        db.update_file_media_info(
+            a,
+            &FileMediaInfoUpdate {
+                duration: Some(12.5),
+                width: Some(1920),
+                height: Some(1080),
+                video_codec: Some("h264".into()),
+                audio_codec: Some("aac".into()),
+                bitrate: Some(5_000_000),
+                framerate: Some(23.976),
+                mtime: Some(1_700_000_000),
+            },
+        )
+        .expect("update a");
+        db.update_file_media_info(
+            b,
+            &FileMediaInfoUpdate {
+                duration: Some(3.0),
+                width: Some(1280),
+                height: Some(720),
+                video_codec: Some("h264".into()),
+                audio_codec: None,
+                bitrate: None,
+                framerate: Some(30.0),
+                mtime: Some(1_700_000_001),
+            },
+        )
+        .expect("update b");
+
+        let row = db.get_file_by_id(a).expect("a");
+        assert_eq!(row.duration, Some(12.5));
+        assert_eq!(row.video_codec.as_deref(), Some("h264"));
+        assert_eq!(row.mtime, Some(1_700_000_000));
+        assert!(!Database::record_needs_media_info(&row));
+
+        let needing = db.list_files_needing_media_info(10).expect("need");
+        assert!(needing.is_empty());
+
+        let dist = db.query_codec_distribution().expect("dist");
+        assert_eq!(
+            dist.video_codecs,
+            vec![CodecCount {
+                name: "h264".into(),
+                count: 2
+            }]
+        );
+        assert!(dist
+            .audio_codecs
+            .iter()
+            .any(|c| c.name == "aac" && c.count == 1));
+        assert!(dist
+            .audio_codecs
+            .iter()
+            .any(|c| c.name == "(unknown)" && c.count == 1));
+        assert!(dist
+            .containers
+            .iter()
+            .any(|c| c.name == "mp4" && c.count == 1));
+        assert!(dist
+            .containers
+            .iter()
+            .any(|c| c.name == "mkv" && c.count == 1));
+
+        let page = db
+            .query_library(&LibraryQuery {
+                page: Some(1),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("query");
+        let item = page
+            .items
+            .iter()
+            .find(|i| i.file.id == a)
+            .expect("item a");
+        assert_eq!(item.file.width, Some(1920));
+        assert_eq!(item.file.audio_codec.as_deref(), Some("aac"));
     }
 }

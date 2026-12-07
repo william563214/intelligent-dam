@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -25,6 +26,68 @@ pub const ffmpeg_sprite_timeout: Duration = Duration::from_secs(600);
 
 #[allow(non_upper_case_globals)]
 const ffmpeg_poll_interval: Duration = Duration::from_millis(100);
+
+/// Media metadata collected via ffprobe (#130)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MediaInfo {
+    pub duration: Option<f64>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub bitrate: Option<i64>,
+    pub framerate: Option<f64>,
+}
+
+impl MediaInfo {
+    /// True when at least one probe field landed (failed probes stay empty)
+    pub fn has_any(&self) -> bool {
+        self.duration.is_some()
+            || self.width.is_some()
+            || self.height.is_some()
+            || self.video_codec.is_some()
+            || self.audio_codec.is_some()
+            || self.bitrate.is_some()
+            || self.framerate.is_some()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    #[serde(default)]
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStream {
+    #[serde(default)]
+    codec_type: Option<String>,
+    #[serde(default)]
+    codec_name: Option<String>,
+    #[serde(default)]
+    width: Option<i32>,
+    #[serde(default)]
+    height: Option<i32>,
+    #[serde(default)]
+    r_frame_rate: Option<String>,
+    #[serde(default)]
+    avg_frame_rate: Option<String>,
+    #[serde(default)]
+    bit_rate: Option<serde_json::Value>,
+    #[serde(default)]
+    duration: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFormat {
+    #[serde(default)]
+    duration: Option<serde_json::Value>,
+    #[serde(default)]
+    bit_rate: Option<serde_json::Value>,
+}
+
 
 pub async fn generate_thumbnail(
     video_path: &Path,
@@ -158,15 +221,24 @@ pub fn generate_sprite_sheet_blocking(
 }
 
 pub fn get_video_duration(video_path: &Path) -> Result<f64> {
+    if let Some(duration) = probe_media_info(video_path)?.duration {
+        return Ok(duration);
+    }
+    anyhow::bail!("ffprobe returned no duration");
+}
+
+/// Probe duration / resolution / codecs via one ffprobe JSON call (#130)
+pub fn probe_media_info(video_path: &Path) -> Result<MediaInfo> {
+    let show_entries = "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,bit_rate,duration:format=duration,bit_rate";
     let output = run_command_with_timeout(
         "ffprobe",
         [
             OsStr::new("-v"),
             OsStr::new("error"),
             OsStr::new("-show_entries"),
-            OsStr::new("format=duration"),
+            OsStr::new(show_entries),
             OsStr::new("-of"),
-            OsStr::new("default=noprint_wrappers=1:nokey=1"),
+            OsStr::new("json"),
             video_path.as_os_str(),
         ],
         ffmpeg_short_timeout,
@@ -174,17 +246,127 @@ pub fn get_video_duration(video_path: &Path) -> Result<f64> {
     .with_context(|| "Failed to execute ffprobe")?;
 
     if !output.status.success() {
-        anyhow::bail!("ffprobe failed to get video duration");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("ffprobe failed: {}", stderr.trim());
     }
 
-    let duration_str = String::from_utf8_lossy(&output.stdout);
-    let duration = duration_str
-        .trim()
-        .parse::<f64>()
-        .with_context(|| format!("Failed to parse duration: {}", duration_str))?;
-
-    Ok(duration)
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ffprobe_json(&stdout)
 }
+
+/// Parse ffprobe `-of json` output into [`MediaInfo`] (unit-tested)
+pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo> {
+    let parsed: FfprobeOutput =
+        serde_json::from_str(json).with_context(|| "Failed to parse ffprobe JSON")?;
+
+    let mut info = MediaInfo::default();
+
+    if let Some(format) = parsed.format.as_ref() {
+        info.duration = json_value_as_f64(format.duration.as_ref());
+        info.bitrate = json_value_as_i64(format.bit_rate.as_ref());
+    }
+
+    let mut saw_video = false;
+    let mut saw_audio = false;
+    for stream in &parsed.streams {
+        let codec_type = stream
+            .codec_type
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match codec_type.as_str() {
+            "video" if !saw_video => {
+                saw_video = true;
+                info.video_codec = nonempty_codec(stream.codec_name.as_deref());
+                info.width = stream.width.filter(|w| *w > 0);
+                info.height = stream.height.filter(|h| *h > 0);
+                info.framerate = parse_frame_rate(
+                    stream
+                        .avg_frame_rate
+                        .as_deref()
+                        .or(stream.r_frame_rate.as_deref()),
+                );
+                if info.duration.is_none() {
+                    info.duration = json_value_as_f64(stream.duration.as_ref());
+                }
+                if info.bitrate.is_none() {
+                    info.bitrate = json_value_as_i64(stream.bit_rate.as_ref());
+                }
+            }
+            "audio" if !saw_audio => {
+                saw_audio = true;
+                info.audio_codec = nonempty_codec(stream.codec_name.as_deref());
+            }
+            _ => {}
+        }
+    }
+
+    Ok(info)
+}
+
+fn nonempty_codec(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn json_value_as_f64(value: Option<&serde_json::Value>) -> Option<f64> {
+    match value? {
+        serde_json::Value::Number(n) => n.as_f64().filter(|v| v.is_finite() && *v >= 0.0),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+                return None;
+            }
+            trimmed.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+        }
+        _ => None,
+    }
+}
+
+fn json_value_as_i64(value: Option<&serde_json::Value>) -> Option<i64> {
+    match value? {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .filter(|v| *v >= 0),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+                return None;
+            }
+            trimmed
+                .parse::<i64>()
+                .ok()
+                .or_else(|| trimmed.parse::<f64>().ok().map(|f| f as i64))
+                .filter(|v| *v >= 0)
+        }
+        _ => None,
+    }
+}
+
+/// Parse ffprobe frame-rate fractions such as `24000/1001` or `30/1`
+pub fn parse_frame_rate(raw: Option<&str>) -> Option<f64> {
+    let raw = raw?.trim();
+    if raw.is_empty() || raw == "0/0" {
+        return None;
+    }
+    if let Some((num, den)) = raw.split_once('/') {
+        let num: f64 = num.trim().parse().ok()?;
+        let den: f64 = den.trim().parse().ok()?;
+        if den == 0.0 || !num.is_finite() || !den.is_finite() {
+            return None;
+        }
+        let fps = num / den;
+        return (fps.is_finite() && fps > 0.0).then_some(fps);
+    }
+    raw.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+
 
 /// Extract a single scaled frame at `timestamp` seconds (accurate seek).
 pub fn extract_frame_at(
@@ -288,6 +470,26 @@ pub fn check_ffmpeg_available() -> bool {
     .unwrap_or(false)
 }
 
+pub fn check_ffprobe_available() -> bool {
+    run_command_with_timeout(
+        "ffprobe",
+        [OsStr::new("-version")],
+        ffmpeg_short_timeout,
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
+}
+
+/// Best-effort filesystem mtime as unix seconds (None when unavailable)
+pub fn file_mtime_unix(path: &Path) -> Option<i64> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let duration = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    i64::try_from(duration.as_secs()).ok()
+}
+
 fn path_to_utf8_string(path: &Path) -> Result<String> {
     path.to_str()
         .map(|s| s.to_string())
@@ -379,4 +581,136 @@ mod tests {
             "sprite and cover timeouts must stay distinct"
         );
     }
+#[test]
+    fn parse_ffprobe_json_reads_video_audio_and_format() {
+        let json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "r_frame_rate": "30000/1001",
+                    "avg_frame_rate": "24000/1001",
+                    "bit_rate": "5000000"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "bit_rate": "192000"
+                }
+            ],
+            "format": {
+                "duration": "125.5",
+                "bit_rate": "5200000"
+            }
+        }"#;
+        let info = parse_ffprobe_json(json).expect("parse");
+        assert_eq!(info.duration, Some(125.5));
+        assert_eq!(info.width, Some(1920));
+        assert_eq!(info.height, Some(1080));
+        assert_eq!(info.video_codec.as_deref(), Some("h264"));
+        assert_eq!(info.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(info.bitrate, Some(5_200_000));
+        let fps = info.framerate.expect("fps");
+        assert!((fps - (24000.0 / 1001.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_ffprobe_json_uses_first_av_streams_only() {
+        let json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 1280,
+                    "height": 720,
+                    "r_frame_rate": "25/1"
+                },
+                {
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "width": 320,
+                    "height": 180,
+                    "r_frame_rate": "0/0"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "opus"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "ac3"
+                }
+            ],
+            "format": { "duration": 10 }
+        }"#;
+        let info = parse_ffprobe_json(json).expect("parse");
+        assert_eq!(info.video_codec.as_deref(), Some("hevc"));
+        assert_eq!(info.audio_codec.as_deref(), Some("opus"));
+        assert_eq!(info.width, Some(1280));
+        assert_eq!(info.height, Some(720));
+        assert_eq!(info.duration, Some(10.0));
+        assert_eq!(info.framerate, Some(25.0));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_tolerates_na_and_missing_fields() {
+        let json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "vp9",
+                    "width": 0,
+                    "height": null,
+                    "r_frame_rate": "0/0",
+                    "bit_rate": "N/A",
+                    "duration": "N/A"
+                }
+            ],
+            "format": {
+                "duration": "N/A",
+                "bit_rate": ""
+            }
+        }"#;
+        let info = parse_ffprobe_json(json).expect("parse");
+        assert_eq!(info.video_codec.as_deref(), Some("vp9"));
+        assert_eq!(info.width, None);
+        assert_eq!(info.height, None);
+        assert_eq!(info.duration, None);
+        assert_eq!(info.bitrate, None);
+        assert_eq!(info.framerate, None);
+        assert_eq!(info.audio_codec, None);
+    }
+
+    #[test]
+    fn parse_ffprobe_json_rejects_invalid_json() {
+        let err = parse_ffprobe_json("{not-json").expect_err("must fail");
+        assert!(
+            err.to_string().contains("Failed to parse ffprobe JSON")
+                || err.to_string().to_lowercase().contains("json"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_frame_rate_handles_fraction_and_plain() {
+        assert_eq!(parse_frame_rate(Some("30/1")), Some(30.0));
+        assert_eq!(parse_frame_rate(Some("0/0")), None);
+        assert_eq!(parse_frame_rate(Some("")), None);
+        assert_eq!(parse_frame_rate(None), None);
+        let fps = parse_frame_rate(Some("29.97")).expect("plain");
+        assert!((fps - 29.97).abs() < 1e-9);
+    }
+
+    #[test]
+    fn media_info_has_any_detects_empty() {
+        assert!(!MediaInfo::default().has_any());
+        assert!(MediaInfo {
+            duration: Some(1.0),
+            ..MediaInfo::default()
+        }
+        .has_any());
+    }
 }
+
