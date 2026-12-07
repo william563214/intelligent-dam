@@ -1476,9 +1476,16 @@ mod tests {
         Database::new(":memory:").expect("open memory db")
     }
 
+    fn ffmpeg_command() -> Command {
+        let mut cmd = Command::new("ffmpeg");
+        // Match ffmpeg.rs: pin cwd so Windows Chocolatey shim survives parallel chdir tests
+        let _ = cmd.current_dir(std::env::temp_dir());
+        cmd
+    }
+
     fn make_test_clip(dir: &Path) -> PathBuf {
         let video = dir.join("sample.mp4");
-        let status = Command::new("ffmpeg")
+        let status = ffmpeg_command()
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -1739,7 +1746,7 @@ mod tests {
         let dir = unique_cover_dir("short");
         // Very short clip (~0.5s) so seek is duration*0.1 < 1.0
         let video = dir.join("short.mp4");
-        let status = Command::new("ffmpeg")
+        let status = ffmpeg_command()
             .args([
                 "-hide_banner",
                 "-loglevel",

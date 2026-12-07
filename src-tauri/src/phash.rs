@@ -332,6 +332,13 @@ mod tests {
     use image::{Rgb, RgbImage};
     use std::process::Command;
 
+    fn ffmpeg_command() -> Command {
+        let mut cmd = Command::new("ffmpeg");
+        // Match ffmpeg.rs: pin cwd so Windows Chocolatey shim survives parallel chdir tests
+        let _ = cmd.current_dir(std::env::temp_dir());
+        cmd
+    }
+
     fn solid_image(color: [u8; 3], w: u32, h: u32) -> DynamicImage {
         let img = RgbImage::from_fn(w, h, |_, _| Rgb(color));
         DynamicImage::ImageRgb8(img)
@@ -381,7 +388,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("mkdir");
         let video = dir.join("clip.mp4");
 
-        let status = Command::new("ffmpeg")
+        let status = ffmpeg_command()
             .args([
                 "-f",
                 "lavfi",
