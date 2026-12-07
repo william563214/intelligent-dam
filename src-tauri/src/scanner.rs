@@ -644,14 +644,8 @@ pub struct MediaProbeResult {
     pub error: Option<String>,
     /// False when the probe tool itself is unavailable (SF2: do not stamp)
     pub should_stamp: bool,
-}
-
-/// True when the error means ffprobe binary / spawn failed (not a bad file).
-fn probe_error_is_tool_unavailable(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("ffprobe unavailable")
-        || lower.contains("failed to execute ffprobe")
-        || lower.contains("no such file or directory") && lower.contains("ffprobe")
+    /// True when classification is spawn / tool-missing (batch ErrorLog once)
+    pub tool_unavailable: bool,
 }
 
 /// Probe ffprobe for pending jobs (no DB). Bad-file / per-file timeout stamp; tool missing does not.
@@ -695,18 +689,19 @@ where
     });
     for (idx, job) in jobs.iter().enumerate() {
         let mtime = ffmpeg::file_mtime_unix(&job.path);
-        let (info, error, should_stamp) = if !probe_ok {
+        let (info, error, should_stamp, tool_unavailable) = if !probe_ok {
             (
                 MediaInfo::default(),
                 Some("ffprobe unavailable".to_string()),
                 false,
+                true,
             )
         } else {
             match ffmpeg::probe_media_info(&job.path) {
-                Ok(info) => (info, None, true),
+                Ok(info) => (info, None, true, false),
                 Err(e) => {
-                    let msg = format!("{e:#}");
-                    let unavailable = probe_error_is_tool_unavailable(&msg);
+                    let unavailable = e.is_tool_unavailable();
+                    let msg = e.to_string();
                     if unavailable {
                         eprintln!(
                             "media info tool error for {:?}: {} (no stamp)",
@@ -718,7 +713,7 @@ where
                             job.path, msg
                         );
                     }
-                    (MediaInfo::default(), Some(msg), !unavailable)
+                    (MediaInfo::default(), Some(msg), !unavailable, unavailable)
                 }
             }
         };
@@ -731,6 +726,7 @@ where
             filled,
             error,
             should_stamp,
+            tool_unavailable,
         });
         on_progress(ScanMediaInfoProgressEvent {
             completed: idx + 1,
@@ -758,11 +754,9 @@ pub fn write_media_info(db: &Database, results: &[MediaProbeResult]) -> Result<u
     }
 
     // SF2: tool missing → one ErrorLog for the batch, no permanent stamps
-    let tool_unavailable = results
-        .iter()
-        .any(|r| !r.should_stamp && r.error.as_ref().is_some_and(|e| probe_error_is_tool_unavailable(e)));
+    let tool_unavailable = results.iter().any(|r| r.tool_unavailable);
     if tool_unavailable {
-        let n = results.iter().filter(|r| !r.should_stamp).count();
+        let n = results.iter().filter(|r| r.tool_unavailable).count();
         if let Err(log_err) = db.insert_error_log(
             "ffprobe",
             None,
@@ -3656,29 +3650,113 @@ mod tests {
     }
 
     #[test]
-    fn per_file_timeout_error_is_stamped() {
+    fn short_timeout_probe_is_not_unavailable_and_stamps() {
+        if !crate::ffmpeg::check_ffmpeg_available() || !crate::ffmpeg::check_ffprobe_available() {
+            eprintln!("skip: ffmpeg/ffprobe unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "idam-media-timeout-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let clip = make_test_clip(&dir);
+        if !clip.is_file() {
+            eprintln!("skip: could not build test clip");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let mtime = crate::ffmpeg::file_mtime_unix(&clip).expect("mtime");
+        let err = crate::ffmpeg::probe_media_info_with_timeout(
+            &clip,
+            std::time::Duration::from_secs(0),
+        )
+        .expect_err("zero timeout must fail");
+        assert!(
+            err.is_timed_out(),
+            "expected TimedOut, got {err:?}"
+        );
+        assert!(
+            !err.is_tool_unavailable(),
+            "timeout must not be classified as tool unavailable: {err}"
+        );
+
         let db = open_memory_db();
         let id = db
-            .upsert_file_with_mtime("/tmp/slow.mp4", 1, None, Some(99))
-            .expect("id")
+            .upsert_file_with_mtime(clip.to_str().unwrap(), 100, None, Some(mtime))
+            .expect("upsert")
             .0;
         let results = vec![MediaProbeResult {
             file_id: id,
-            path: PathBuf::from("/tmp/slow.mp4"),
+            path: clip.clone(),
             info: MediaInfo::default(),
-            mtime: Some(99),
+            mtime: Some(mtime),
             filled: false,
-            error: Some("ffprobe timed out after 30s".into()),
-            should_stamp: true,
+            error: Some(err.to_string()),
+            should_stamp: !err.is_tool_unavailable(),
+            tool_unavailable: err.is_tool_unavailable(),
         }];
+        assert!(results[0].should_stamp);
+        assert!(!results[0].tool_unavailable);
         let filled = write_media_info(&db, &results).expect("write");
         assert_eq!(filled, 0);
         let row = db.get_file_by_id(id).expect("row");
-        assert_eq!(row.media_probed_mtime, Some(99));
+        assert_eq!(row.media_probed_mtime, Some(mtime));
         assert!(!Database::record_needs_media_info(&row));
         let logs = db.list_error_logs(5).expect("logs");
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].category, "ffprobe");
+        assert!(
+            !logs[0].message.contains("unavailable"),
+            "timeout must not log batch-unavailable: {:?}",
+            logs[0].message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_ffprobe_binary_is_unavailable_and_does_not_stamp() {
+        let err = crate::ffmpeg::run_command_with_timeout_for_test(
+            "idam-ffprobe-bin-that-does-not-exist",
+            &[],
+            std::time::Duration::from_secs(1),
+        )
+        .expect_err("missing binary");
+        let probe_err = crate::ffmpeg::ProbeError::from(err);
+        assert!(
+            probe_err.is_tool_unavailable(),
+            "spawn NotFound must be tool unavailable: {probe_err}"
+        );
+        assert!(!probe_err.is_timed_out());
+
+        let db = open_memory_db();
+        let id = db
+            .upsert_file_with_mtime("/tmp/missing-bin.mp4", 1, None, Some(42))
+            .expect("id")
+            .0;
+        let results = vec![MediaProbeResult {
+            file_id: id,
+            path: PathBuf::from("/tmp/missing-bin.mp4"),
+            info: MediaInfo::default(),
+            mtime: Some(42),
+            filled: false,
+            error: Some(probe_err.to_string()),
+            should_stamp: !probe_err.is_tool_unavailable(),
+            tool_unavailable: probe_err.is_tool_unavailable(),
+        }];
+        assert!(!results[0].should_stamp);
+        assert!(results[0].tool_unavailable);
+        let filled = write_media_info(&db, &results).expect("write");
+        assert_eq!(filled, 0);
+        let row = db.get_file_by_id(id).expect("row");
+        assert!(row.media_probed_mtime.is_none());
+        assert!(Database::record_needs_media_info(&row));
+        let logs = db.list_error_logs(5).expect("logs");
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].message.contains("unavailable"));
     }
 
     #[test]

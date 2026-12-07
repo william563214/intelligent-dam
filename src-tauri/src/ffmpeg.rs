@@ -1,10 +1,63 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::ffi::OsStr;
+use std::io;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Typed failure from [`run_command_with_timeout`] (shared by cover / sprite / probe)
+#[derive(Debug, thiserror::Error)]
+pub enum ExternalCommandError {
+    #[error("Failed to spawn {program}: {source}")]
+    Spawn {
+        program: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{program} timed out after {secs}s")]
+    TimedOut { program: String, secs: u64 },
+    #[error("{program} wait failed: {source}")]
+    Wait {
+        program: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Failed to read {program} {stream}: {source}")]
+    PipeIo {
+        program: String,
+        stream: &'static str,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Typed ffprobe probe failure (#130) — classify without string matching
+#[derive(Debug, thiserror::Error)]
+pub enum ProbeError {
+    #[error(transparent)]
+    Command(#[from] ExternalCommandError),
+    #[error("ffprobe failed: {0}")]
+    NonZeroExit(String),
+    #[error("Failed to parse ffprobe JSON")]
+    Parse(#[from] serde_json::Error),
+}
+
+impl ProbeError {
+    /// Only spawn failures mean the tool itself is missing / unusable
+    pub fn is_tool_unavailable(&self) -> bool {
+        matches!(self, ProbeError::Command(ExternalCommandError::Spawn { .. }))
+    }
+
+    #[allow(dead_code)]
+    pub fn is_timed_out(&self) -> bool {
+        matches!(
+            self,
+            ProbeError::Command(ExternalCommandError::TimedOut { .. })
+        )
+    }
+}
 
 /// Default sprite sheet grid (shared concept with frontend idle first-cell)
 #[allow(non_upper_case_globals)]
@@ -240,12 +293,15 @@ pub fn get_video_duration(video_path: &Path) -> Result<f64> {
 }
 
 /// Probe duration / resolution / codecs via one ffprobe JSON call (#130)
-pub fn probe_media_info(video_path: &Path) -> Result<MediaInfo> {
+pub fn probe_media_info(video_path: &Path) -> std::result::Result<MediaInfo, ProbeError> {
     probe_media_info_with_timeout(video_path, ffprobe_timeout)
 }
 
 /// Same as [`probe_media_info`] with an explicit timeout (tests / callers)
-pub fn probe_media_info_with_timeout(video_path: &Path, timeout: Duration) -> Result<MediaInfo> {
+pub fn probe_media_info_with_timeout(
+    video_path: &Path,
+    timeout: Duration,
+) -> std::result::Result<MediaInfo, ProbeError> {
     // Shared spawn+timeout helper with cover/sprite (#139); include -i (N3)
     // SF1: stream=...,disposition does not emit disposition; use stream_disposition=
     let show_entries = "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,bit_rate,duration:stream_disposition=attached_pic:format=duration,bit_rate";
@@ -262,12 +318,11 @@ pub fn probe_media_info_with_timeout(video_path: &Path, timeout: Duration) -> Re
             video_path.as_os_str(),
         ],
         timeout,
-    )
-    .with_context(|| "Failed to execute ffprobe")?;
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("ffprobe failed: {}", stderr.trim());
+        return Err(ProbeError::NonZeroExit(stderr.trim().to_string()));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -275,9 +330,8 @@ pub fn probe_media_info_with_timeout(video_path: &Path, timeout: Duration) -> Re
 }
 
 /// Parse ffprobe `-of json` output into [`MediaInfo`] (unit-tested)
-pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo> {
-    let parsed: FfprobeOutput =
-        serde_json::from_str(json).with_context(|| "Failed to parse ffprobe JSON")?;
+pub fn parse_ffprobe_json(json: &str) -> std::result::Result<MediaInfo, ProbeError> {
+    let parsed: FfprobeOutput = serde_json::from_str(json)?;
 
     let mut info = MediaInfo::default();
 
@@ -522,8 +576,23 @@ fn path_to_utf8_string(path: &Path) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("path is not valid utf-8: {:?}", path))
 }
 
+/// Test helper for typed command errors (missing binary / forced timeout)
+#[cfg(test)]
+pub fn run_command_with_timeout_for_test(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> std::result::Result<Output, ExternalCommandError> {
+    let os_args: Vec<&OsStr> = args.iter().map(|s| OsStr::new(*s)).collect();
+    run_command_with_timeout(program, os_args, timeout)
+}
+
 /// Run an external command and kill it if it exceeds `timeout`.
-fn run_command_with_timeout<I, S>(program: &str, args: I, timeout: Duration) -> Result<Output>
+fn run_command_with_timeout<I, S>(
+    program: &str,
+    args: I,
+    timeout: Duration,
+) -> std::result::Result<Output, ExternalCommandError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -536,7 +605,10 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("Failed to spawn {program}"))?;
+        .map_err(|source| ExternalCommandError::Spawn {
+            program: program.to_string(),
+            source,
+        })?;
 
     let started = Instant::now();
     loop {
@@ -546,13 +618,19 @@ where
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    anyhow::bail!("{program} timed out after {}s", timeout.as_secs());
+                    return Err(ExternalCommandError::TimedOut {
+                        program: program.to_string(),
+                        secs: timeout.as_secs().max(1),
+                    });
                 }
                 thread::sleep(ffmpeg_poll_interval);
             }
             Err(e) => {
                 let _ = child.kill();
-                anyhow::bail!("{program} wait failed: {e}");
+                return Err(ExternalCommandError::Wait {
+                    program: program.to_string(),
+                    source: e,
+                });
             }
         }
     }
@@ -561,15 +639,24 @@ where
     let mut stderr = Vec::new();
     if let Some(mut out) = child.stdout.take() {
         out.read_to_end(&mut stdout)
-            .with_context(|| format!("Failed to read {program} stdout"))?;
+            .map_err(|source| ExternalCommandError::PipeIo {
+                program: program.to_string(),
+                stream: "stdout",
+                source,
+            })?;
     }
     if let Some(mut err) = child.stderr.take() {
         err.read_to_end(&mut stderr)
-            .with_context(|| format!("Failed to read {program} stderr"))?;
+            .map_err(|source| ExternalCommandError::PipeIo {
+                program: program.to_string(),
+                stream: "stderr",
+                source,
+            })?;
     }
-    let status = child
-        .wait()
-        .with_context(|| format!("Failed to reap {program}"))?;
+    let status = child.wait().map_err(|source| ExternalCommandError::Wait {
+        program: program.to_string(),
+        source,
+    })?;
     Ok(Output {
         status,
         stdout,
@@ -713,10 +800,54 @@ mod tests {
     fn parse_ffprobe_json_rejects_invalid_json() {
         let err = parse_ffprobe_json("{not-json").expect_err("must fail");
         assert!(
-            err.to_string().contains("Failed to parse ffprobe JSON")
+            matches!(err, ProbeError::Parse(_))
+                || err.to_string().contains("Failed to parse ffprobe JSON")
                 || err.to_string().to_lowercase().contains("json"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn short_timeout_is_timed_out_not_tool_unavailable() {
+        #[cfg(windows)]
+        let err = run_command_with_timeout_for_test(
+            "ping",
+            &["-n", "20", "127.0.0.1"],
+            Duration::from_secs(0),
+        );
+        #[cfg(not(windows))]
+        let err = run_command_with_timeout_for_test("sleep", &["30"], Duration::from_secs(0));
+        let err = err.expect_err("zero timeout must fail");
+        assert!(
+            matches!(err, ExternalCommandError::TimedOut { .. }),
+            "expected TimedOut, got {err:?}"
+        );
+        let probe_err = ProbeError::from(err);
+        assert!(probe_err.is_timed_out());
+        assert!(!probe_err.is_tool_unavailable());
+    }
+
+    #[test]
+    fn missing_binary_spawn_is_tool_unavailable() {
+        let err = run_command_with_timeout_for_test(
+            "idam-ffprobe-bin-that-does-not-exist",
+            &[],
+            Duration::from_secs(1),
+        )
+        .expect_err("missing binary");
+        assert!(
+            matches!(
+                err,
+                ExternalCommandError::Spawn {
+                    source: ref s,
+                    ..
+                } if s.kind() == io::ErrorKind::NotFound
+            ),
+            "expected Spawn(NotFound), got {err:?}"
+        );
+        let probe_err = ProbeError::from(err);
+        assert!(probe_err.is_tool_unavailable());
+        assert!(!probe_err.is_timed_out());
     }
 
     #[test]
