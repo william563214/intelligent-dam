@@ -4,6 +4,7 @@ use crate::metadata_merge::{
 };
 use crate::path_template::{normalize_db_path, FsFileId};
 use crate::phash;
+use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqliteResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -68,6 +69,21 @@ pub struct ScrapeSourceId {
     pub url: Option<String>,
 }
 
+/// Escape `%` `_` `\` for SQLite LIKE ... ESCAPE '\\'
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Public URL for a stored source id (UI links; not copied from Stash).
 pub fn scrape_source_public_url(source: &str, remote_id: &str) -> Option<String> {
     let id = remote_id.trim();
@@ -108,6 +124,70 @@ pub struct FileWithMetadata {
         rename = "pathCollision"
     )]
     pub path_collision: Option<PathCollisionInfo>,
+}
+
+/// Sort field for paginated library queries (#99)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum LibrarySortField {
+    #[default]
+    CreatedAt,
+    Title,
+    Path,
+    Size,
+}
+
+/// Sort direction for paginated library queries (#99)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum LibrarySortDir {
+    Asc,
+    #[default]
+    Desc,
+}
+
+/// Filter / sort / pagination input for library browser (#99)
+/// Also the foundation for folder tree (#100) and category pages (#101)
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryQuery {
+    /// Multi-select tag ids AND semantics (file must have every id)
+    #[serde(default)]
+    pub tag_ids: Vec<i64>,
+    /// Path prefix / scan-root filter (normalized) for folder browsing (#100)
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    /// Exact Files.status match
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Exact Metadata.studio match (foundation for #101)
+    #[serde(default)]
+    pub studio: Option<String>,
+    /// true = has Metadata row false = no Metadata row
+    #[serde(default)]
+    pub has_metadata: Option<bool>,
+    /// Simple title / path contains (not FTS5 #76)
+    #[serde(default)]
+    pub title_contains: Option<String>,
+    #[serde(default)]
+    pub sort_by: Option<LibrarySortField>,
+    #[serde(default)]
+    pub sort_dir: Option<LibrarySortDir>,
+    /// 1-based page index
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub page_size: Option<u32>,
+}
+
+/// Paginated library query result (#99)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryQueryResult {
+    pub items: Vec<FileWithMetadata>,
+    pub total: u64,
+    pub page: u32,
+    pub page_size: u32,
 }
 
 /// Pending near-phash suspicion row (SuspectedDuplicates table).
@@ -379,7 +459,8 @@ pub struct Database {
 /// 8 = #73 OrganizeBatches / OrganizeBatchItems（整批整理 log 與一鍵還原）
 /// 9 = #108 ScrapeSourceIds
 /// 10 = #77 field_provenance / metadata_merge_pending / MetadataChangeBatches
-const SCHEMA_USER_VERSION: i32 = 10;
+/// 11 = #99 library query indexes (status / size / created_at / studio / title / FileTags.tag_id)
+const SCHEMA_USER_VERSION: i32 = 11;
 
 /// 對外查詢目前程式支援的 schema user_version（整合測試用）
 #[cfg(any(test, feature = "test-support"))]
@@ -391,6 +472,14 @@ pub fn current_schema_user_version() -> i32 {
 const SCHEMA_BASELINE_VERSION: i32 = 1;
 
 const TAGS_NULLSAFE_UNIQUE_INDEX: &str = "idx_tags_name_ifnull_category";
+
+/// Default / max page size for library queries (#99)
+#[allow(non_upper_case_globals)]
+const library_default_page_size: u32 = 40;
+#[allow(non_upper_case_globals)]
+const library_max_page_size: u32 = 200;
+#[allow(non_upper_case_globals)]
+const library_temp_tag_table: &str = "_lib_query_tags";
 
 impl Database {
     pub fn new(db_path: &str) -> SqliteResult<Self> {
@@ -438,6 +527,10 @@ impl Database {
         // Mid-flight v10 may stamp without provenance / pending / change log — repair.
         if version_after >= 10 {
             self.ensure_v10_tables()?;
+        }
+        // Mid-flight v11 may stamp without library query indexes — repair.
+        if version_after >= 11 {
+            self.ensure_library_query_indexes()?;
         }
         // #61 / #63: idempotent repair of legacy path strings (no schema bump).
         // Trailing seps + Windows prefixes/separators; NFC rewrite only on macOS.
@@ -962,6 +1055,7 @@ impl Database {
             8 => self.migration_8_organize_batches(),
             9 => self.migration_9_scrape_source_ids(),
             10 => self.migration_10_metadata_merge_policy(),
+            11 => self.migration_11_library_query_indexes(),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -1204,6 +1298,43 @@ impl Database {
                 Err(e)
             }
         }
+    }
+
+    /// #99 indexes for filtered / sorted / paginated library queries
+    fn migration_11_library_query_indexes(&self) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.ensure_library_query_indexes()?;
+            self.set_user_version(11)?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!(
+                        "warn: ROLLBACK failed after library_query indexes migration error: {rb}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn ensure_library_query_indexes(&self) -> SqliteResult<()> {
+        self.conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_files_created_at ON Files(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_files_status ON Files(status);
+            CREATE INDEX IF NOT EXISTS idx_files_size ON Files(size);
+            CREATE INDEX IF NOT EXISTS idx_metadata_studio ON Metadata(studio);
+            CREATE INDEX IF NOT EXISTS idx_metadata_title ON Metadata(title);
+            CREATE INDEX IF NOT EXISTS idx_file_tags_tag_id ON FileTags(tag_id);
+            ",
+        )?;
+        Ok(())
     }
 
     fn ensure_metadata_merge_schema(&self) -> SqliteResult<()> {
@@ -3753,6 +3884,255 @@ impl Database {
             });
         }
         Ok(result)
+    }
+
+    /// Filtered / sorted / paginated library listing (#99)
+    /// Tag ids use a TEMP table so large multi-selects never hit SQLite variable limits
+    pub fn query_library(&self, query: &LibraryQuery) -> SqliteResult<LibraryQueryResult> {
+        self.reconcile_missing_files()?;
+
+        let page_size = query
+            .page_size
+            .unwrap_or(library_default_page_size)
+            .clamp(1, library_max_page_size);
+        let page = query.page.unwrap_or(1).max(1);
+        let offset = u64::from(page.saturating_sub(1)).saturating_mul(u64::from(page_size));
+
+        let sort_by = query.sort_by.unwrap_or_default();
+        let sort_dir = query.sort_dir.unwrap_or_default();
+        let dir_sql = match sort_dir {
+            LibrarySortDir::Asc => "ASC",
+            LibrarySortDir::Desc => "DESC",
+        };
+        let order_sql = match sort_by {
+            LibrarySortField::CreatedAt => format!("f.created_at {dir_sql}, f.id {dir_sql}"),
+            LibrarySortField::Path => format!("f.path COLLATE NOCASE {dir_sql}, f.id {dir_sql}"),
+            LibrarySortField::Size => format!("f.size {dir_sql}, f.id {dir_sql}"),
+            LibrarySortField::Title => format!(
+                "(m.title IS NULL OR TRIM(m.title) = '') ASC, m.title COLLATE NOCASE {dir_sql}, f.id {dir_sql}"
+            ),
+        };
+
+        let tag_ids: Vec<i64> = query
+            .tag_ids
+            .iter()
+            .copied()
+            .filter(|id| *id > 0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.prepare_library_query_tag_table(&tag_ids)?;
+
+        let mut where_parts: Vec<String> = Vec::new();
+        let mut bind_values: Vec<Value> = Vec::new();
+
+        if let Some(status) = query
+            .status
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            if !file_status::is_known(&status) {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "unknown file status: {status}"
+                )));
+            }
+            where_parts.push("f.status = ?".into());
+            bind_values.push(Value::Text(status));
+        }
+
+        if let Some(raw_prefix) = query
+            .path_prefix
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let prefix = normalize_db_path(&raw_prefix);
+            let sep = if cfg!(windows) { '\\' } else { '/' };
+            let like_pat = format!(
+                "{}{}%",
+                escape_like_pattern(&prefix),
+                escape_like_pattern(&sep.to_string())
+            );
+            where_parts.push("(f.path = ? OR f.path LIKE ? ESCAPE '\\')".into());
+            bind_values.push(Value::Text(prefix));
+            bind_values.push(Value::Text(like_pat));
+        }
+
+        if let Some(studio) = query
+            .studio
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            where_parts.push("m.studio = ?".into());
+            bind_values.push(Value::Text(studio));
+        }
+
+        if let Some(has_metadata) = query.has_metadata {
+            if has_metadata {
+                where_parts.push("m.file_id IS NOT NULL".into());
+            } else {
+                where_parts.push("m.file_id IS NULL".into());
+            }
+        }
+
+        if let Some(needle) = query
+            .title_contains
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let like_pat = format!("%{}%", escape_like_pattern(&needle));
+            where_parts.push(
+                "(IFNULL(m.title, '') LIKE ? ESCAPE '\\' OR f.path LIKE ? ESCAPE '\\')".into(),
+            );
+            bind_values.push(Value::Text(like_pat.clone()));
+            bind_values.push(Value::Text(like_pat));
+        }
+
+        if !tag_ids.is_empty() {
+            where_parts.push(format!(
+                "f.id IN (
+                    SELECT ft.file_id
+                    FROM FileTags ft
+                    INNER JOIN {library_temp_tag_table} q ON q.tag_id = ft.tag_id
+                    GROUP BY ft.file_id
+                    HAVING COUNT(DISTINCT ft.tag_id) = (SELECT COUNT(*) FROM {library_temp_tag_table})
+                )"
+            ));
+        }
+
+        let where_sql = if where_parts.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_parts.join(" AND "))
+        };
+
+        let count_sql = format!(
+            "SELECT COUNT(*)
+             FROM Files f
+             LEFT JOIN Metadata m ON m.file_id = f.id
+             {where_sql}"
+        );
+        let total: u64 = {
+            let mut stmt = self.conn.prepare(&count_sql)?;
+            stmt.query_row(rusqlite::params_from_iter(bind_values.iter()), |row| {
+                row.get::<_, i64>(0)
+            })? as u64
+        };
+
+        let list_sql = format!(
+            "SELECT f.id, f.path, f.size, f.created_at, f.phash, f.status
+             FROM Files f
+             LEFT JOIN Metadata m ON m.file_id = f.id
+             {where_sql}
+             ORDER BY {order_sql}
+             LIMIT ? OFFSET ?"
+        );
+        let mut list_binds = bind_values;
+        list_binds.push(Value::Integer(i64::from(page_size)));
+        list_binds.push(Value::Integer(offset as i64));
+
+        let mut stmt = self.conn.prepare(&list_sql)?;
+        let files = stmt
+            .query_map(rusqlite::params_from_iter(list_binds.iter()), |row| {
+                Ok(FileRecord {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    size: row.get::<_, i64>(2)? as u64,
+                    created_at: row.get(3)?,
+                    phash: row.get(4)?,
+                    status: row.get(5)?,
+                })
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+
+        let suspected_map = self.load_pending_suspected_map()?;
+        let collision_map = self.load_pending_path_collision_map()?;
+        let mut items = Vec::with_capacity(files.len());
+        for file in files {
+            let metadata = self.get_metadata(file.id)?;
+            let tags = self.get_file_tags(file.id)?;
+            let source_ids = self.get_scrape_source_ids(file.id)?;
+            let suspected_duplicate = suspected_map.get(&file.id).cloned();
+            let path_collision = collision_map.get(&file.id).cloned();
+            items.push(FileWithMetadata {
+                file,
+                metadata,
+                tags,
+                source_ids,
+                suspected_duplicate,
+                path_collision,
+            });
+        }
+
+        Ok(LibraryQueryResult {
+            items,
+            total,
+            page,
+            page_size,
+        })
+    }
+
+    fn prepare_library_query_tag_table(&self, tag_ids: &[i64]) -> SqliteResult<()> {
+        self.conn.execute_batch(&format!(
+            "CREATE TEMP TABLE IF NOT EXISTS {library_temp_tag_table} (
+                tag_id INTEGER PRIMARY KEY
+            );
+            DELETE FROM {library_temp_tag_table};"
+        ))?;
+        for tag_id in tag_ids {
+            self.conn.execute(
+                &format!("INSERT OR IGNORE INTO {library_temp_tag_table} (tag_id) VALUES (?1)"),
+                params![tag_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// All tags ordered by name (filter toolbar / #101 foundation)
+    pub fn list_tags(&self, category: Option<&str>) -> SqliteResult<Vec<Tag>> {
+        let category = category.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(category) = category {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, name, category FROM Tags
+                 WHERE IFNULL(category, '') = ?1
+                 ORDER BY name COLLATE NOCASE ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![category], |row| {
+                Ok(Tag {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    category: row.get(2)?,
+                })
+            })?;
+            rows.collect()
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, name, category FROM Tags
+                 ORDER BY name COLLATE NOCASE ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(Tag {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    category: row.get(2)?,
+                })
+            })?;
+            rows.collect()
+        }
+    }
+
+    /// Distinct studios for filter toolbar (#99 / #101 foundation)
+    pub fn list_studios(&self) -> SqliteResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT studio FROM Metadata
+             WHERE studio IS NOT NULL AND TRIM(studio) != ''
+             ORDER BY studio COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect()
     }
 
     pub fn get_scrape_source_ids(&self, file_id: i64) -> SqliteResult<Vec<ScrapeSourceId>> {
@@ -8333,7 +8713,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 10);
+        assert_eq!(SCHEMA_USER_VERSION, 11);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -8714,10 +9094,10 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_lands_at_schema_v10() {
+    fn fresh_db_lands_at_schema_v11() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 10);
+        assert_eq!(SCHEMA_USER_VERSION, 11);
         let scrape_ids: i64 = db
             .conn
             .query_row(
@@ -9293,7 +9673,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 10);
+        assert_eq!(SCHEMA_USER_VERSION, 11);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -9433,7 +9813,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 10);
+        assert_eq!(SCHEMA_USER_VERSION, 11);
 
         for table in [
             "field_provenance",
@@ -11671,5 +12051,293 @@ mod tests {
             !db.needs_path_separator_repair().unwrap(),
             "Linux path ending in '\\' must not request repair"
         );
+    }
+
+    fn seed_library_file(
+        db: &Database,
+        path: &Path,
+        size: u64,
+        created_at: &str,
+        status: &str,
+    ) -> i64 {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(path, vec![0u8; size as usize]).expect("touch");
+        let path_str = path.to_str().expect("utf8");
+        let id = db.insert_file(path_str, size, None).expect("insert");
+        db.conn
+            .execute(
+                "UPDATE Files SET created_at = ?1, status = ?2 WHERE id = ?3",
+                params![created_at, status, id],
+            )
+            .expect("stamp");
+        id
+    }
+
+    #[test]
+    fn query_library_filters_sorts_and_paginates() {
+        let db = open_memory_db();
+        let root = ensure_temp_tests_dir().join(format!(
+            "lib-query-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let root_dir = root.join("root");
+        let other_dir = root.join("other");
+        let a = seed_library_file(
+            &db,
+            &root_dir.join("a.mp4"),
+            100,
+            "2024-01-01 00:00:00",
+            "ready",
+        );
+        let b = seed_library_file(
+            &db,
+            &root_dir.join("b.mp4"),
+            300,
+            "2024-01-02 00:00:00",
+            "ready",
+        );
+        let c = seed_library_file(
+            &db,
+            &other_dir.join("c.mp4"),
+            200,
+            "2024-01-03 00:00:00",
+            "scrape_failed",
+        );
+        let d = seed_library_file(
+            &db,
+            &root_dir.join("d.mp4"),
+            50,
+            "2024-01-04 00:00:00",
+            "ready",
+        );
+        let root_prefix = root_dir.to_str().expect("utf8").to_string();
+
+        db.update_metadata(&Metadata {
+            file_id: a,
+            title: Some("Alpha Title".into()),
+            studio: Some("StudioX".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta a");
+        db.update_metadata(&Metadata {
+            file_id: b,
+            title: Some("Beta Title".into()),
+            studio: Some("StudioY".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta b");
+        db.update_metadata(&Metadata {
+            file_id: d,
+            title: Some("Delta".into()),
+            studio: Some("StudioX".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta d");
+
+        let tag_cool = db
+            .get_or_create_tag("Cool", Some("Tag".into()))
+            .expect("tag");
+        let tag_hot = db.get_or_create_tag("Hot", Some("Tag".into())).expect("tag");
+        db.add_file_tag(a, tag_cool, 1.0).expect("link");
+        db.add_file_tag(a, tag_hot, 1.0).expect("link");
+        db.add_file_tag(b, tag_cool, 1.0).expect("link");
+        db.add_file_tag(d, tag_hot, 1.0).expect("link");
+
+        // empty result
+        let empty = db
+            .query_library(&LibraryQuery {
+                title_contains: Some("no-such-title".into()),
+                page: Some(1),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("empty query");
+        assert_eq!(empty.total, 0);
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.page, 1);
+        assert_eq!(empty.page_size, 10);
+
+        // status + studio + path prefix
+        let filtered = db
+            .query_library(&LibraryQuery {
+                status: Some("ready".into()),
+                studio: Some("StudioX".into()),
+                path_prefix: Some(root_prefix.clone()),
+                page: Some(1),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("filtered");
+        assert_eq!(filtered.total, 2);
+        let ids: Vec<i64> = filtered.items.iter().map(|i| i.file.id).collect();
+        assert!(ids.contains(&a) && ids.contains(&d));
+        assert!(!ids.contains(&b) && !ids.contains(&c));
+
+        // has_metadata false
+        let no_meta = db
+            .query_library(&LibraryQuery {
+                has_metadata: Some(false),
+                ..LibraryQuery::default()
+            })
+            .expect("no meta");
+        assert_eq!(no_meta.total, 1);
+        assert_eq!(no_meta.items[0].file.id, c);
+
+        // multi-tag AND
+        let both_tags = db
+            .query_library(&LibraryQuery {
+                tag_ids: vec![tag_cool, tag_hot],
+                ..LibraryQuery::default()
+            })
+            .expect("tags");
+        assert_eq!(both_tags.total, 1);
+        assert_eq!(both_tags.items[0].file.id, a);
+
+        // title / path contains
+        let contains = db
+            .query_library(&LibraryQuery {
+                title_contains: Some("beta".into()),
+                ..LibraryQuery::default()
+            })
+            .expect("contains");
+        assert_eq!(contains.total, 1);
+        assert_eq!(contains.items[0].file.id, b);
+
+        // sort by size asc
+        let by_size = db
+            .query_library(&LibraryQuery {
+                path_prefix: Some(root_prefix.clone()),
+                sort_by: Some(LibrarySortField::Size),
+                sort_dir: Some(LibrarySortDir::Asc),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("sort size");
+        assert_eq!(
+            by_size
+                .items
+                .iter()
+                .map(|i| i.file.id)
+                .collect::<Vec<_>>(),
+            vec![d, a, b]
+        );
+
+        // sort by title desc
+        let by_title = db
+            .query_library(&LibraryQuery {
+                has_metadata: Some(true),
+                sort_by: Some(LibrarySortField::Title),
+                sort_dir: Some(LibrarySortDir::Desc),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("sort title");
+        let titles: Vec<Option<&str>> = by_title
+            .items
+            .iter()
+            .map(|i| i.metadata.as_ref().and_then(|m| m.title.as_deref()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![Some("Delta"), Some("Beta Title"), Some("Alpha Title")]
+        );
+
+        // pagination boundaries
+        let page1 = db
+            .query_library(&LibraryQuery {
+                sort_by: Some(LibrarySortField::CreatedAt),
+                sort_dir: Some(LibrarySortDir::Asc),
+                page: Some(1),
+                page_size: Some(2),
+                ..LibraryQuery::default()
+            })
+            .expect("page1");
+        assert_eq!(page1.total, 4);
+        assert_eq!(page1.items.len(), 2);
+        assert_eq!(page1.items[0].file.id, a);
+        assert_eq!(page1.items[1].file.id, b);
+
+        let page2 = db
+            .query_library(&LibraryQuery {
+                sort_by: Some(LibrarySortField::CreatedAt),
+                sort_dir: Some(LibrarySortDir::Asc),
+                page: Some(2),
+                page_size: Some(2),
+                ..LibraryQuery::default()
+            })
+            .expect("page2");
+        assert_eq!(page2.items.len(), 2);
+        assert_eq!(page2.items[0].file.id, c);
+        assert_eq!(page2.items[1].file.id, d);
+
+        let page3 = db
+            .query_library(&LibraryQuery {
+                sort_by: Some(LibrarySortField::CreatedAt),
+                sort_dir: Some(LibrarySortDir::Asc),
+                page: Some(3),
+                page_size: Some(2),
+                ..LibraryQuery::default()
+            })
+            .expect("page3 empty");
+        assert_eq!(page3.total, 4);
+        assert!(page3.items.is_empty());
+
+        // page_size clamp
+        let clamped = db
+            .query_library(&LibraryQuery {
+                page_size: Some(0),
+                ..LibraryQuery::default()
+            })
+            .expect("clamp");
+        assert_eq!(clamped.page_size, 1);
+
+        // list helpers
+        let tags = db.list_tags(Some("Tag")).expect("list tags");
+        assert_eq!(tags.len(), 2);
+        let studios = db.list_studios().expect("studios");
+        assert_eq!(studios, vec!["StudioX".to_string(), "StudioY".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_db_has_library_query_indexes() {
+        let db = open_memory_db();
+        assert_eq!(db.get_user_version().expect("uv"), 11);
+        for name in [
+            "idx_files_created_at",
+            "idx_files_status",
+            "idx_files_size",
+            "idx_metadata_studio",
+            "idx_metadata_title",
+            "idx_file_tags_tag_id",
+        ] {
+            let n: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .expect("index");
+            assert_eq!(n, 1, "missing index {name}");
+        }
     }
 }
