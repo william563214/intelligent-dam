@@ -186,6 +186,7 @@ export default function VideoCard({
       onClick={() => onOpen?.()}
       onKeyDown={(event) => {
         if (!onOpen) return;
+        if (event.target !== event.currentTarget) return;
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           onOpen();

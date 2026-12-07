@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getFileDetail } from "../api";
 import type { FileDetail, FileWithMetadata, Tag } from "../types";
 import {
   file_detail_missing_message,
   format_app_route,
   navigate_app_route,
+  safe_external_href,
   type FileDetailTab,
 } from "../utils/appRoute";
 import { status_badge_class, status_label } from "../utils/fileStatus";
@@ -43,13 +44,19 @@ export default function FileDetailPage({
   const [missing, setMissing] = useState(false);
   const [coverUrl, setCoverUrl] = useState<string | null>(null);
   const [copyMessage, setCopyMessage] = useState<string | null>(null);
+  const detail_request_id = useRef(0);
 
   const loadDetail = useCallback(async () => {
+    const request_id = detail_request_id.current + 1;
+    detail_request_id.current = request_id;
     try {
       setLoading(true);
       setError(null);
       setMissing(false);
       const row = await getFileDetail(fileId);
+      if (request_id !== detail_request_id.current) {
+        return null;
+      }
       if (!row) {
         setDetail(null);
         setMissing(true);
@@ -58,17 +65,27 @@ export default function FileDetailPage({
       setDetail(row);
       return row;
     } catch (err) {
+      if (request_id !== detail_request_id.current) {
+        return null;
+      }
       setDetail(null);
       setError(err instanceof Error ? err.message : String(err));
       return null;
     } finally {
-      setLoading(false);
+      if (request_id === detail_request_id.current) {
+        setLoading(false);
+      }
     }
   }, [fileId]);
 
   useEffect(() => {
     void loadDetail();
   }, [loadDetail]);
+
+  const editor_file = useMemo(
+    () => (detail ? file_detail_as_with_metadata(detail) : null),
+    [detail]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -351,7 +368,7 @@ export default function FileDetailPage({
               {detail.sourceIds && detail.sourceIds.length > 0 ? (
                 <ul className="space-y-1 text-sm">
                   {detail.sourceIds.map((row) => {
-                    const href = row.url || null;
+                    const href = safe_external_href(row.url);
                     return (
                       <li key={`${row.source}-${row.remoteId}`}>
                         <span className="text-gray-600">{row.source}: </span>
@@ -442,9 +459,9 @@ export default function FileDetailPage({
         </div>
       )}
 
-      {detailTab === "metadata" && (
+      {detailTab === "metadata" && editor_file && (
         <MetadataEditorPanel
-          file={file_detail_as_with_metadata(detail)}
+          file={editor_file}
           reloadFile={reloadFile}
           onReloaded={(item) => {
             setDetail((prev) =>

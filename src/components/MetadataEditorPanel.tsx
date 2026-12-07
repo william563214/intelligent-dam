@@ -31,6 +31,7 @@ import {
   provenance_for_field,
   undo_batch_rejected_message,
 } from "../utils/metadataMergeReview";
+import { safe_external_href } from "../utils/appRoute";
 import { scrape_result_needs_choice } from "../utils/scrapeCandidatePicker";
 import ScrapeCandidatePicker from "./ScrapeCandidatePicker";
 
@@ -87,10 +88,19 @@ export default function MetadataEditorPanel({
     [onReloaded, refreshPending, refreshProvenance, reloadFile]
   );
 
+  // Only reset picker / edit mode when the file id changes
+  // Same-id reloads (after scrape) must keep candidates visible (#103 / B1)
+  const file_id = file.file.id;
   useEffect(() => {
     setSelectedFile(file);
     setCandidates(null);
     setEditing(false);
+    // file is read when id changes; avoid clearing candidates on object identity churn
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file_id]);
+
+  useEffect(() => {
+    setSelectedFile(file);
   }, [file]);
 
   useEffect(() => {
@@ -260,6 +270,8 @@ export default function MetadataEditorPanel({
       }
       await refreshProvenance(selectedFile.file.id);
       await refreshPending(selectedFile.file.id);
+      // Notify parent so ManualOrganize left-list pending badges refresh (N3)
+      onReloaded?.(selectedFile);
     } catch (err) {
       alert(`鎖定操作失敗: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -523,7 +535,7 @@ export default function MetadataEditorPanel({
             {selectedFile.sourceIds && selectedFile.sourceIds.length > 0 ? (
               <ul className="space-y-1 text-sm">
                 {selectedFile.sourceIds.map((row) => {
-                  const href = row.url || null;
+                  const href = safe_external_href(row.url);
                   return (
                     <li key={`${row.source}-${row.remoteId}`}>
                       <span className="text-gray-600">{row.source}: </span>

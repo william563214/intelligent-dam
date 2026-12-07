@@ -126,7 +126,10 @@ export default function ManualOrganize() {
             <MetadataEditorPanel
               file={selectedFile}
               reloadFile={reloadFile}
-              onReloaded={setSelectedFile}
+              onReloaded={(file) => {
+                setSelectedFile(file);
+                void refreshPending();
+              }}
             />
           ) : (
             <div className="bg-white rounded-lg shadow p-4 text-center text-gray-500">

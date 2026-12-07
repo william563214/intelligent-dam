@@ -24,6 +24,20 @@ const detail_tabs: FileDetailTab[] = ["overview", "file", "metadata"];
 const sort_fields: LibrarySortField[] = ["createdAt", "title", "path", "size"];
 const sort_dirs: LibrarySortDir[] = ["asc", "desc"];
 
+/** Query keys that count as library filter state in the hash */
+export const library_filter_query_keys = [
+  "q",
+  "status",
+  "studio",
+  "path",
+  "meta",
+  "tags",
+  "sortBy",
+  "sortDir",
+  "page",
+  "pageSize",
+] as const;
+
 function is_app_tab(value: string): value is AppTab {
   return (app_tabs as string[]).includes(value);
 }
@@ -45,7 +59,7 @@ function parse_number_list(raw: string | null): number[] {
   return raw
     .split(",")
     .map((part) => Number(part.trim()))
-    .filter((n) => Number.isFinite(n) && n > 0)
+    .filter((n) => Number.isSafeInteger(n) && n > 0)
     .map((n) => Math.trunc(n));
 }
 
@@ -54,12 +68,17 @@ function parse_has_metadata(raw: string | null): "" | "yes" | "no" {
   return "";
 }
 
-/** Parse library filter draft from URLSearchParams */
+/** True when the hash query carries any library filter key */
+export function search_has_library_filters(params: URLSearchParams): boolean {
+  return library_filter_query_keys.some((key) => params.has(key));
+}
+
+/** Parse library filter draft from URLSearchParams onto a base draft */
 export function library_draft_from_search(
   params: URLSearchParams,
   fallback = default_library_filter_draft()
 ): LibraryFilterDraft {
-  const draft = { ...fallback };
+  const draft = { ...fallback, tagIds: [...fallback.tagIds] };
   const title = params.get("q");
   if (title != null) draft.titleContains = title;
   const status = params.get("status");
@@ -68,19 +87,39 @@ export function library_draft_from_search(
   if (studio != null) draft.studio = studio;
   const pathPrefix = params.get("path");
   if (pathPrefix != null) draft.pathPrefix = pathPrefix;
-  draft.hasMetadata = parse_has_metadata(params.get("meta"));
-  draft.tagIds = parse_number_list(params.get("tags"));
+  const meta = params.get("meta");
+  if (meta != null) draft.hasMetadata = parse_has_metadata(meta);
+  const tags = params.get("tags");
+  if (tags != null) draft.tagIds = parse_number_list(tags);
   const sortBy = params.get("sortBy");
   if (sortBy && is_sort_field(sortBy)) draft.sortBy = sortBy;
   const sortDir = params.get("sortDir");
   if (sortDir && is_sort_dir(sortDir)) draft.sortDir = sortDir;
   const page = Number(params.get("page") || "");
-  if (Number.isFinite(page) && page >= 1) draft.page = Math.trunc(page);
+  if (Number.isSafeInteger(page) && page >= 1) draft.page = Math.trunc(page);
   const pageSize = Number(params.get("pageSize") || "");
-  if (Number.isFinite(pageSize) && pageSize >= 1) {
+  if (Number.isSafeInteger(pageSize) && pageSize >= 1) {
     draft.pageSize = Math.trunc(pageSize);
   }
   return draft;
+}
+
+/**
+ * Resolve library draft from hash params vs remembered session state
+ * Any library filter key in the hash means the whole draft comes from hash
+ * otherwise the remembered draft is used as-is
+ */
+export function resolve_library_draft_from_hash(
+  params: URLSearchParams,
+  remembered: LibraryFilterDraft
+): LibraryFilterDraft {
+  if (!search_has_library_filters(params)) {
+    return {
+      ...remembered,
+      tagIds: [...remembered.tagIds],
+    };
+  }
+  return library_draft_from_search(params, default_library_filter_draft());
 }
 
 /** Serialize library filter draft into URLSearchParams (omit defaults) */
@@ -138,19 +177,35 @@ function strip_hash_prefix(hash: string): string {
   return raw.startsWith("/") ? raw : `/${raw}`;
 }
 
+function browser_route(library: LibraryFilterDraft): AppRoute {
+  return { kind: "tab", tab: "browser", library };
+}
+
 /** Parse location.hash into an AppRoute */
 export function parse_app_route(
   hash: string,
   remembered = default_library_filter_draft()
 ): AppRoute {
   const stripped = strip_hash_prefix(hash || "#/");
-  const url = new URL(stripped, "https://idam.local");
+  let url: URL;
+  try {
+    url = new URL(stripped, "https://idam.local");
+  } catch {
+    return browser_route({
+      ...remembered,
+      tagIds: [...remembered.tagIds],
+    });
+  }
+
   const path = url.pathname.replace(/\/+$/, "") || "/";
-  const library = library_draft_from_search(url.searchParams, remembered);
+  const library = resolve_library_draft_from_hash(url.searchParams, remembered);
 
   const file_match = path.match(/^\/files\/(\d+)$/);
   if (file_match) {
     const fileId = Number(file_match[1]);
+    if (!Number.isSafeInteger(fileId) || fileId <= 0) {
+      return browser_route(library);
+    }
     const tab_raw = url.searchParams.get("tab") || "overview";
     const detailTab = is_detail_tab(tab_raw) ? tab_raw : "overview";
     return { kind: "file", fileId, detailTab, library };
@@ -171,7 +226,7 @@ export function parse_app_route(
   if (is_app_tab(path.slice(1))) {
     return { kind: "tab", tab: path.slice(1) as AppTab, library };
   }
-  return { kind: "tab", tab: "browser", library };
+  return browser_route(library);
 }
 
 /** Build a hash string (including #) for an AppRoute */
@@ -214,4 +269,20 @@ export function file_detail_missing_message(fileId: number): string {
 export function parse_detail_tab(raw: string | null | undefined): FileDetailTab {
   if (raw && is_detail_tab(raw)) return raw;
   return "overview";
+}
+
+/** Only allow http(s) links for scrape source hrefs */
+export function safe_external_href(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }

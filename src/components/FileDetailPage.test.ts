@@ -1,6 +1,4 @@
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, beforeEach } from "vitest";
 import {
   file_detail_missing_message,
   format_app_route,
@@ -12,12 +10,19 @@ import {
   file_detail_tab_options,
 } from "../utils/fileDetail";
 import { file_detail_hash } from "./FileDetailPage";
+import { flush, h, mount } from "../test/domRender";
+
+const getFileDetail = vi.fn();
 
 vi.mock("../api", () => ({
-  getFileDetail: vi.fn(async () => null),
+  getFileDetail: (...args: unknown[]) => getFileDetail(...args),
 }));
 
 describe("FileDetailPage routing surface", () => {
+  beforeEach(() => {
+    getFileDetail.mockReset();
+  });
+
   it("builds deep-link hashes for a file id", () => {
     expect(file_detail_hash(12)).toBe("#/files/12");
     expect(file_detail_hash(12, "metadata")).toBe("#/files/12?tab=metadata");
@@ -51,19 +56,21 @@ describe("FileDetailPage routing surface", () => {
     expect(back).toContain("page=2");
   });
 
-  it("renders a missing-file explanation without a blank page", async () => {
+  it("shows missing-file explanation after load (S7)", async () => {
+    getFileDetail.mockResolvedValue(null);
     const { default: FileDetailPage } = await import("./FileDetailPage");
-    const html = renderToStaticMarkup(
-      createElement(FileDetailPage, {
+    const { el, unmount } = await mount(
+      h(FileDetailPage, {
         fileId: 99,
         detailTab: "overview",
         library: default_library_filter_draft(),
       })
     );
-    // First paint is loading; missing message is covered by helper contract
-    expect(html).toContain("載入中");
-    expect(file_detail_missing_message(99)).toContain("#99");
+    await flush();
+    await flush();
+    expect(el.textContent).toContain(file_detail_missing_message(99));
     expect(file_detail_tab_options).toHaveLength(3);
     expect(builtin_player_placeholder).toContain("內建播放器");
+    await unmount();
   });
 });

@@ -103,15 +103,13 @@ export default function FileBrowser({
     (result: LibraryQueryResult) => {
       setFiles(result.items);
       setTotal(result.total);
-      setFilter((prev) => {
-        const next = {
-          ...prev,
-          page: result.page,
-          pageSize: result.pageSize,
-        };
-        onLibraryChange?.(next);
-        return next;
-      });
+      const next: LibraryFilterDraft = {
+        ...filter_ref.current,
+        page: result.page,
+        pageSize: result.pageSize,
+      };
+      setFilter(next);
+      onLibraryChange?.(next);
       setSelected((prev) => {
         const valid = new Set(result.items.map((f) => f.file.id));
         return new Set([...prev].filter((id) => valid.has(id)));

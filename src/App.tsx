@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import FileBrowser from "./components/FileBrowser";
 import FileDetailPage from "./components/FileDetailPage";
 import ManualOrganize from "./components/ManualOrganize";
@@ -21,6 +21,8 @@ function read_route(): AppRoute {
 
 function App() {
   const [route, setRoute] = useState<AppRoute>(() => read_route());
+  const route_ref = useRef(route);
+  route_ref.current = route;
 
   useEffect(() => {
     const onHash = () => setRoute(read_route());
@@ -49,13 +51,14 @@ function App() {
     navigate_app_route({
       kind: "tab",
       tab,
-      library: route.library,
+      library: route_ref.current.library,
     });
   };
 
-  const onLibraryChange = (library: LibraryFilterDraft) => {
+  const onLibraryChange = useCallback((library: LibraryFilterDraft) => {
     remember_library_draft(library);
-    if (route.kind === "tab" && route.tab === "browser") {
+    const current = route_ref.current;
+    if (current.kind === "tab" && current.tab === "browser") {
       navigate_app_route(
         {
           kind: "tab",
@@ -64,19 +67,24 @@ function App() {
         },
         true
       );
+      setRoute((prev) =>
+        prev.kind === "tab" && prev.tab === "browser"
+          ? { ...prev, library }
+          : prev
+      );
     } else {
       setRoute((prev) => ({ ...prev, library }));
     }
-  };
+  }, []);
 
-  const openFileDetail = (fileId: number) => {
+  const openFileDetail = useCallback((fileId: number) => {
     navigate_app_route({
       kind: "file",
       fileId,
       detailTab: "overview",
-      library: route.library,
+      library: route_ref.current.library,
     });
-  };
+  }, []);
 
   const tab_class = (tab: AppTab) =>
     `py-4 px-1 border-b-2 font-medium text-sm ${

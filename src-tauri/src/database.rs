@@ -4584,7 +4584,8 @@ impl Database {
     /// Load one library row with metadata tags and organize info (#132)
     /// Returns None when the file id does not exist
     pub fn get_file_detail(&self, file_id: i64) -> SqliteResult<Option<FileDetail>> {
-        self.reconcile_missing_files()?;
+        // Only touch this id — avoid full-library exists() under the DB lock (S4)
+        self.reconcile_file_missing_status(file_id)?;
         if !self.file_row_exists(file_id)? {
             return Ok(None);
         }
@@ -5443,16 +5444,44 @@ impl Database {
         let mut changed = 0usize;
         for row in rows {
             let (id, path, status) = row?;
-            let exists = Path::new(&path).exists();
-            if !exists && status != file_status::missing {
-                self.update_file_status(id, file_status::missing)?;
-                changed += 1;
-            } else if exists && status == file_status::missing {
-                self.update_file_status(id, file_status::ready)?;
+            if self.apply_missing_status(id, &path, &status)? {
                 changed += 1;
             }
         }
         Ok(changed)
+    }
+
+    /// Reconcile missing/ready for a single file id (detail page; S4)
+    /// Returns true when the status column changed
+    pub fn reconcile_file_missing_status(&self, file_id: i64) -> SqliteResult<bool> {
+        let row = match self.conn.query_row(
+            "SELECT path, status FROM Files WHERE id = ?1",
+            params![file_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ) {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        self.apply_missing_status(file_id, &row.0, &row.1)
+    }
+
+    fn apply_missing_status(
+        &self,
+        id: i64,
+        path: &str,
+        status: &str,
+    ) -> SqliteResult<bool> {
+        let exists = Path::new(path).exists();
+        if !exists && status != file_status::missing {
+            self.update_file_status(id, file_status::missing)?;
+            return Ok(true);
+        }
+        if exists && status == file_status::missing {
+            self.update_file_status(id, file_status::ready)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn update_file_phash(&self, file_id: i64, phash: &str) -> SqliteResult<()> {

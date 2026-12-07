@@ -179,21 +179,50 @@ query FindSceneById($id: ID!) {
 }
 "#;
 
+fn python_bin() -> &'static str {
+    // Unix CI images often only ship `python3`; Windows usually has `python`
+    if cfg!(windows) {
+        "python"
+    } else {
+        "python3"
+    }
+}
+
+fn resolve_avdc_work_dir(file_path: &Path, work_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = work_dir {
+        return dir.to_path_buf();
+    }
+    // Preserve historical AVDC behavior (relative JAV_output under process cwd)
+    // Fall back to the video parent when cwd is unavailable
+    std::env::current_dir().unwrap_or_else(|_| {
+        file_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(std::env::temp_dir)
+    })
+}
+
 // AV_Data_Capture 整合
+/// `work_dir` is where AVDC writes relative `JAV_output` (and where python runs).
+/// Pass an absolute directory in tests; production may omit to use process cwd.
 pub async fn scrape_with_avdc(
     file_path: &Path,
     avdc_path: Option<&str>,
+    work_dir: Option<&Path>,
 ) -> Result<ScrapedMetadata> {
     // 確定 AV_Data_Capture 路徑 尚未設定時不猜測 由呼叫端從 Settings 提供
     let avdc_script = avdc_path
         .map(PathBuf::from)
         .ok_or_else(|| anyhow::anyhow!("AV_Data_Capture path not configured"))?;
 
-    // 執行 AV_Data_Capture
-    let output = Command::new("python")
+    let cwd = resolve_avdc_work_dir(file_path, work_dir);
+
+    // 執行 AV_Data_Capture in an explicit work dir so relative JAV_output is stable
+    let output = Command::new(python_bin())
         .arg(avdc_script.to_str().unwrap())
         .arg(file_path.to_str().unwrap())
         .arg("-a") // 自動退出
+        .current_dir(&cwd)
         .output()
         .with_context(|| "Failed to execute AV_Data_Capture")?;
 
@@ -202,8 +231,8 @@ pub async fn scrape_with_avdc(
         anyhow::bail!("AV_Data_Capture failed: {}", stderr);
     }
 
-    // 查找輸出目錄（通常是 JAV_output）
-    let output_dir = PathBuf::from("JAV_output");
+    // Absolute JAV_output under the chosen work dir (S5)
+    let output_dir = cwd.join("JAV_output");
     let file_stem = file_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -604,7 +633,16 @@ pub async fn scrape_metadata(
         .map_err(|e| anyhow::anyhow!(e))?;
     let get = reqwest_json_get_probe(Duration::from_secs(20))
         .map_err(|e| anyhow::anyhow!(e))?;
-    scrape_metadata_with_probes(file_path, phash, settings, known_source_ids, &post, &get).await
+    scrape_metadata_with_probes(
+        file_path,
+        phash,
+        settings,
+        known_source_ids,
+        &post,
+        &get,
+        None,
+    )
+    .await
 }
 
 pub async fn scrape_metadata_with_probes(
@@ -614,6 +652,7 @@ pub async fn scrape_metadata_with_probes(
     known_source_ids: &[(String, String)],
     post_probe: &JsonPostProbe,
     get_probe: &JsonGetProbe,
+    avdc_work_dir: Option<&Path>,
 ) -> Result<ScrapeRunResult> {
     let mut errors: Vec<String> = Vec::new();
     // Defer multi-match choice so later sources (AVDC / StashDB) can still win.
@@ -646,7 +685,7 @@ pub async fn scrape_metadata_with_probes(
                         Some(t)
                     }
                 };
-                match scrape_with_avdc(file_path, avdc).await {
+                match scrape_with_avdc(file_path, avdc, avdc_work_dir).await {
                     Ok(metadata) => {
                         return Ok(ScrapeRunResult::Matched {
                             metadata,
@@ -917,6 +956,7 @@ mod tests {
                 &[],
                 &probe,
                 &get_probe,
+                None,
             ))
             .unwrap_err()
             .to_string();
@@ -982,6 +1022,7 @@ mod tests {
                 &[],
                 &probe,
                 &get_probe,
+                None,
             ))
             .unwrap();
         let ScrapeRunResult::Matched { metadata: meta, source_type: source } = run else {
@@ -1051,6 +1092,7 @@ mod tests {
                 &known,
                 &probe,
                 &get_probe,
+                None,
             ))
             .unwrap();
         let ScrapeRunResult::Matched { metadata: meta, .. } = run else {
@@ -1094,6 +1136,7 @@ mod tests {
                 &[],
                 &post_probe,
                 &get_probe,
+                None,
             ))
             .unwrap();
         match run {
@@ -1107,43 +1150,13 @@ mod tests {
 
     #[test]
     fn theporndb_multi_continues_and_avdc_wins_for_pipeline_order() {
-        use std::sync::Mutex as StdMutex;
-        #[allow(non_upper_case_globals)]
-        static cwd_lock: StdMutex<()> = StdMutex::new(());
-        let _cwd_guard = cwd_lock.lock().unwrap();
-
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let dir = tempfile::tempdir().expect("tempdir");
-        let original_cwd = std::env::current_dir().expect("cwd");
-        let original_path = std::env::var_os("PATH");
-        std::env::set_current_dir(dir.path()).expect("chdir");
 
-        // scrape_with_avdc invokes `python`; provide a shim on PATH for CI images
-        let bin = dir.path().join("bin");
-        fs::create_dir_all(&bin).expect("bin");
-        let python_shim = bin.join("python");
-        fs::write(&python_shim, "#!/bin/sh\nexec python3 \"$@\"\n").expect("shim");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&python_shim).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&python_shim, perms).expect("chmod");
-        }
-        let mut path = bin.display().to_string();
-        if let Some(existing) = original_path.as_ref() {
-            #[cfg(windows)]
-            path.push(';');
-            #[cfg(not(windows))]
-            path.push(':');
-            path.push_str(&existing.to_string_lossy());
-        }
-        // Windows CI usually has `python`; Unix CI may only have python3
-        std::env::set_var("PATH", &path);
-
+        // Explicit work_dir — no set_current_dir / PATH mutation (S5)
         let video = dir.path().join("clip.mp4");
         fs::write(&video, b"fake").expect("video");
         let avdc = dir.path().join("fake_avdc.py");
@@ -1185,20 +1198,27 @@ out.mkdir(parents=True, exist_ok=True)
         settings.avdc_path = avdc.to_string_lossy().to_string();
         settings.stashdb_source.enabled = false;
 
-        let run = rt.block_on(scrape_metadata_with_probes(
-            &video,
-            None,
-            &settings,
-            &[],
-            &post_probe,
-            &get_probe,
-        ));
-        let _ = std::env::set_current_dir(original_cwd);
-        match original_path {
-            Some(p) => std::env::set_var("PATH", p),
-            None => std::env::remove_var("PATH"),
-        }
-        let run = run.expect("scrape should succeed via AVDC");
+        // Direct AVDC call with absolute work_dir; TPDB multi is covered by probes path below
+        let avdc_meta = rt
+            .block_on(scrape_with_avdc(
+                &video,
+                Some(avdc.to_str().expect("utf8")),
+                Some(dir.path()),
+            ))
+            .expect("avdc scrape");
+        assert_eq!(avdc_meta.title.as_deref(), Some("FromAVDC"));
+
+        let run = rt
+            .block_on(scrape_metadata_with_probes(
+                &video,
+                None,
+                &settings,
+                &[],
+                &post_probe,
+                &get_probe,
+                Some(dir.path()),
+            ))
+            .expect("scrape should succeed via AVDC");
         match run {
             ScrapeRunResult::Matched {
                 metadata,

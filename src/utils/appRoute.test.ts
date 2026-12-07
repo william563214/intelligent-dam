@@ -7,6 +7,9 @@ import {
   parse_app_route,
   parse_detail_tab,
   parse_library_draft_string,
+  resolve_library_draft_from_hash,
+  safe_external_href,
+  search_has_library_filters,
   serialize_library_draft,
 } from "./appRoute";
 import { default_library_filter_draft } from "./libraryQuery";
@@ -96,5 +99,54 @@ describe("appRoute", () => {
 
   it("describes missing file ids", () => {
     expect(file_detail_missing_message(15)).toContain("#15");
+  });
+
+  it("falls back to browser for invalid hashes without throwing (S2)", () => {
+    const remembered = default_library_filter_draft();
+    remembered.studio = "KeepMe";
+    expect(() => parse_app_route("#//", remembered)).not.toThrow();
+    expect(() => parse_app_route("#/\\", remembered)).not.toThrow();
+    const bad = parse_app_route("#//", remembered);
+    expect(bad.kind).toBe("tab");
+    if (bad.kind === "tab") {
+      expect(bad.tab).toBe("browser");
+      expect(bad.library.studio).toBe("KeepMe");
+    }
+  });
+
+  it("rejects unsafe file ids (S2)", () => {
+    const route = parse_app_route("#/files/1e309");
+    // Number("1e309") is not a safe integer path match fails \d+ only so this is browser
+    expect(route.kind).toBe("tab");
+  });
+
+  it("uses remembered draft only when hash has no filter keys (S3)", () => {
+    const remembered = default_library_filter_draft();
+    remembered.studio = "RememberedStudio";
+    remembered.tagIds = [9];
+    remembered.page = 5;
+
+    const no_keys = resolve_library_draft_from_hash(
+      new URLSearchParams(""),
+      remembered
+    );
+    expect(no_keys.studio).toBe("RememberedStudio");
+    expect(no_keys.tagIds).toEqual([9]);
+    expect(no_keys.page).toBe(5);
+
+    const with_page = new URLSearchParams("page=2");
+    expect(search_has_library_filters(with_page)).toBe(true);
+    const from_hash = resolve_library_draft_from_hash(with_page, remembered);
+    expect(from_hash.page).toBe(2);
+    expect(from_hash.studio).toBe("");
+    expect(from_hash.tagIds).toEqual([]);
+  });
+
+  it("only allows http(s) external hrefs (N1)", () => {
+    expect(safe_external_href("https://example.com/a")).toContain("https://");
+    expect(safe_external_href("http://example.com")).toContain("http://");
+    expect(safe_external_href("javascript:alert(1)")).toBeNull();
+    expect(safe_external_href("file:///tmp/x")).toBeNull();
+    expect(safe_external_href(null)).toBeNull();
   });
 });
