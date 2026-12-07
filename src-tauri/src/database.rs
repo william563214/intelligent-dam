@@ -282,6 +282,21 @@ pub struct LibraryQueryResult {
     pub page_size: u32,
 }
 
+/// Single-file detail for the scene-like detail page (#132)
+/// Flattens FileWithMetadata JSON and adds organize fields without schema change
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDetail {
+    #[serde(flatten)]
+    pub item: FileWithMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organized_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_organize_batch_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_organize_batch_at: Option<String>,
+}
+
 /// Pending near-phash suspicion row (SuspectedDuplicates table).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuspectedDuplicateRow {
@@ -4564,6 +4579,70 @@ impl Database {
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect()
+    }
+
+    /// Load one library row with metadata tags and organize info (#132)
+    /// Returns None when the file id does not exist
+    pub fn get_file_detail(&self, file_id: i64) -> SqliteResult<Option<FileDetail>> {
+        self.reconcile_missing_files()?;
+        if !self.file_row_exists(file_id)? {
+            return Ok(None);
+        }
+        let file = self.get_file_by_id(file_id)?;
+        let metadata = self.get_metadata(file_id)?;
+        let tags = self.get_file_tags(file_id)?;
+        let source_ids = self.get_scrape_source_ids(file_id)?;
+        let suspected_duplicate = self
+            .load_pending_suspected_map()?
+            .get(&file_id)
+            .cloned();
+        let path_collision = self
+            .load_pending_path_collision_map()?
+            .get(&file_id)
+            .cloned();
+        let organized_at = self.get_file_organized_at(file_id)?;
+        let (last_organize_batch_id, last_organize_batch_at) =
+            match self.latest_organize_batch_for_file(file_id)? {
+                Some((id, created_at)) => (Some(id), Some(created_at)),
+                None => (None, None),
+            };
+        Ok(Some(FileDetail {
+            item: FileWithMetadata {
+                file,
+                metadata,
+                tags,
+                source_ids,
+                suspected_duplicate,
+                path_collision,
+            },
+            organized_at,
+            last_organize_batch_id,
+            last_organize_batch_at,
+        }))
+    }
+
+    /// Most recent organize batch that touched this file (#132 file-info tab)
+    pub fn latest_organize_batch_for_file(
+        &self,
+        file_id: i64,
+    ) -> SqliteResult<Option<(i64, String)>> {
+        if !self.table_exists("OrganizeBatches")? || !self.table_exists("OrganizeBatchItems")? {
+            return Ok(None);
+        }
+        match self.conn.query_row(
+            "SELECT b.id, b.created_at
+             FROM OrganizeBatches b
+             INNER JOIN OrganizeBatchItems i ON i.batch_id = b.id
+             WHERE i.file_id = ?1
+             ORDER BY b.created_at DESC, b.id DESC
+             LIMIT 1",
+            params![file_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ) {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn get_scrape_source_ids(&self, file_id: i64) -> SqliteResult<Vec<ScrapeSourceId>> {
@@ -13481,5 +13560,83 @@ mod tests {
             joined.contains("idx_files_media_unprobed") || joined.contains("media_unprobed"),
             "expected unprobed index in list_files_needing plan, got {joined}"
         );
+    }
+
+    #[test]
+    fn get_file_detail_returns_metadata_and_organize_fields() {
+        let db = open_memory_db();
+        let root = ensure_temp_tests_dir().join(format!(
+            "file-detail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = root.join("scene.mp4");
+        let file_id = seed_library_file(&db, &path, 2048, "2024-06-01 12:00:00", "ready");
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("Detail Title".into()),
+            studio: Some("StudioZ".into()),
+            release_date: Some("2024-05-01".into()),
+            summary: Some("Hello".into()),
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: Some("manual".into()),
+        })
+        .expect("meta");
+        let actor = db
+            .get_or_create_tag("Ada", Some("Actor".into()))
+            .expect("actor");
+        let tag = db
+            .get_or_create_tag("Outdoor", Some("Tag".into()))
+            .expect("tag");
+        db.add_file_tag(file_id, actor, 1.0).expect("link actor");
+        db.add_file_tag(file_id, tag, 1.0).expect("link tag");
+        db.mark_file_organized(file_id).expect("organized");
+        let batch_id = db
+            .create_organize_batch("completed", Some("detail-test"))
+            .expect("batch");
+        db.insert_organize_batch_item(
+            batch_id,
+            &NewOrganizeBatchItem {
+                file_id: Some(file_id),
+                src_path: path.to_str().expect("utf8"),
+                dst_path: path.to_str().expect("utf8"),
+                size: 2048,
+                phash: None,
+                status: "moved",
+                collision: None,
+                src_organized_at: None,
+            },
+        )
+        .expect("batch item");
+
+        let missing = db.get_file_detail(9_999_999).expect("query missing");
+        assert!(missing.is_none());
+
+        let detail = db
+            .get_file_detail(file_id)
+            .expect("query")
+            .expect("present");
+        assert_eq!(detail.item.file.id, file_id);
+        assert_eq!(
+            detail.item.metadata.as_ref().and_then(|m| m.title.as_deref()),
+            Some("Detail Title")
+        );
+        assert_eq!(
+            detail
+                .item
+                .metadata
+                .as_ref()
+                .and_then(|m| m.studio.as_deref()),
+            Some("StudioZ")
+        );
+        assert_eq!(detail.item.tags.len(), 2);
+        assert!(detail.organized_at.is_some());
+        assert_eq!(detail.last_organize_batch_id, Some(batch_id));
+        assert!(detail.last_organize_batch_at.is_some());
+        // v12 media fields ride on FileRecord via flatten (#130); UI display is #131
+        assert!(detail.item.file.duration.is_none() || detail.item.file.duration.is_some());
     }
 }

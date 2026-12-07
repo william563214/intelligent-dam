@@ -1,63 +1,125 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import FileBrowser from "./components/FileBrowser";
+import FileDetailPage from "./components/FileDetailPage";
 import ManualOrganize from "./components/ManualOrganize";
 import Settings from "./components/Settings";
 import ErrorLogPanel from "./components/ErrorLogPanel";
+import {
+  format_app_route,
+  load_remembered_library_draft,
+  navigate_app_route,
+  parse_app_route,
+  remember_library_draft,
+  type AppRoute,
+  type AppTab,
+} from "./utils/appRoute";
+import type { LibraryFilterDraft } from "./utils/libraryQuery";
 
-type Tab = "browser" | "organize" | "errors" | "settings";
+function read_route(): AppRoute {
+  return parse_app_route(window.location.hash, load_remembered_library_draft());
+}
 
 function App() {
-  const [activeTab, setActiveTab] = useState<Tab>("browser");
+  const [route, setRoute] = useState<AppRoute>(() => read_route());
+
+  useEffect(() => {
+    const onHash = () => setRoute(read_route());
+    window.addEventListener("hashchange", onHash);
+    if (!window.location.hash) {
+      navigate_app_route(
+        {
+          kind: "tab",
+          tab: "browser",
+          library: load_remembered_library_draft(),
+        },
+        true
+      );
+    }
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  useEffect(() => {
+    remember_library_draft(route.library);
+  }, [route.library]);
+
+  const activeTab: AppTab =
+    route.kind === "tab" ? route.tab : "browser";
+
+  const goTab = (tab: AppTab) => {
+    navigate_app_route({
+      kind: "tab",
+      tab,
+      library: route.library,
+    });
+  };
+
+  const onLibraryChange = (library: LibraryFilterDraft) => {
+    remember_library_draft(library);
+    if (route.kind === "tab" && route.tab === "browser") {
+      navigate_app_route(
+        {
+          kind: "tab",
+          tab: "browser",
+          library,
+        },
+        true
+      );
+    } else {
+      setRoute((prev) => ({ ...prev, library }));
+    }
+  };
+
+  const openFileDetail = (fileId: number) => {
+    navigate_app_route({
+      kind: "file",
+      fileId,
+      detailTab: "overview",
+      library: route.library,
+    });
+  };
+
+  const tab_class = (tab: AppTab) =>
+    `py-4 px-1 border-b-2 font-medium text-sm ${
+      activeTab === tab && route.kind === "tab"
+        ? "border-blue-500 text-blue-600"
+        : "border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300"
+    }`;
 
   return (
     <div className="min-h-screen bg-gray-100">
       <header className="bg-white shadow">
         <div className="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8">
-          <h1 className="text-3xl font-bold text-gray-900">
-            Intelligent DAM
-          </h1>
+          <h1 className="text-3xl font-bold text-gray-900">Intelligent DAM</h1>
         </div>
       </header>
       <nav className="bg-white border-b">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="flex space-x-8">
             <button
-              onClick={() => setActiveTab("browser")}
-              className={`py-4 px-1 border-b-2 font-medium text-sm ${
-                activeTab === "browser"
-                  ? "border-blue-500 text-blue-600"
-                  : "border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300"
-              }`}
+              type="button"
+              onClick={() => goTab("browser")}
+              className={tab_class("browser")}
             >
               檔案瀏覽器
             </button>
             <button
-              onClick={() => setActiveTab("organize")}
-              className={`py-4 px-1 border-b-2 font-medium text-sm ${
-                activeTab === "organize"
-                  ? "border-blue-500 text-blue-600"
-                  : "border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300"
-              }`}
+              type="button"
+              onClick={() => goTab("organize")}
+              className={tab_class("organize")}
             >
               手動整理
             </button>
             <button
-              onClick={() => setActiveTab("errors")}
-              className={`py-4 px-1 border-b-2 font-medium text-sm ${
-                activeTab === "errors"
-                  ? "border-blue-500 text-blue-600"
-                  : "border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300"
-              }`}
+              type="button"
+              onClick={() => goTab("errors")}
+              className={tab_class("errors")}
             >
               錯誤日誌
             </button>
             <button
-              onClick={() => setActiveTab("settings")}
-              className={`py-4 px-1 border-b-2 font-medium text-sm ${
-                activeTab === "settings"
-                  ? "border-blue-500 text-blue-600"
-                  : "border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300"
-              }`}
+              type="button"
+              onClick={() => goTab("settings")}
+              className={tab_class("settings")}
             >
               設定
             </button>
@@ -65,11 +127,28 @@ function App() {
         </div>
       </nav>
       <main className="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
-        {activeTab === "browser" && <FileBrowser />}
-        {activeTab === "organize" && <ManualOrganize />}
-        {activeTab === "errors" && <ErrorLogPanel />}
-        {activeTab === "settings" && <Settings />}
+        {route.kind === "file" && (
+          <FileDetailPage
+            fileId={route.fileId}
+            detailTab={route.detailTab}
+            library={route.library}
+          />
+        )}
+        {route.kind === "tab" && route.tab === "browser" && (
+          <FileBrowser
+            library={route.library}
+            onLibraryChange={onLibraryChange}
+            onOpenFile={openFileDetail}
+          />
+        )}
+        {route.kind === "tab" && route.tab === "organize" && (
+          <ManualOrganize />
+        )}
+        {route.kind === "tab" && route.tab === "errors" && <ErrorLogPanel />}
+        {route.kind === "tab" && route.tab === "settings" && <Settings />}
       </main>
+      {/* Keep route serializable for debugging / tests without cluttering UI */}
+      <span className="hidden" data-route={format_app_route(route)} />
     </div>
   );
 }

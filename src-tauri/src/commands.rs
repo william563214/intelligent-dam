@@ -1,7 +1,7 @@
 use crate::connectivity::{self, ConnectivityReport};
 use crate::database::{
-    CodecDistribution, Database, ErrorLogEntry, FileWithMetadata, LibraryQuery, LibraryQueryResult,
-    Metadata, Tag,
+    CodecDistribution, Database, ErrorLogEntry, FileDetail, FileWithMetadata, LibraryQuery,
+    LibraryQueryResult, Metadata, Tag,
 };
 use crate::ffmpeg;
 use crate::file_status;
@@ -492,6 +492,18 @@ pub fn query_library(
         .map_err(|e| format!("Database lock error: {}", e))?;
     db.query_library(&query)
         .map_err(|e| format!("Failed to query library: {}", e))
+}
+
+/// Single-file detail for the detail page (#132)
+pub fn get_file_detail(
+    db: &Arc<Mutex<Database>>,
+    file_id: i64,
+) -> Result<Option<FileDetail>, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.get_file_detail(file_id)
+        .map_err(|e| format!("Failed to get file detail: {}", e))
 }
 
 /// List tags for library filter toolbar (#99 / #101 foundation)
@@ -1409,6 +1421,14 @@ pub async fn query_codec_distribution_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<CodecDistribution, String> {
     query_codec_distribution(&db)
+}
+
+#[tauri::command]
+pub async fn get_file_detail_command(
+    file_id: i64,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Option<FileDetail>, String> {
+    get_file_detail(&db, file_id)
 }
 
 #[tauri::command]
