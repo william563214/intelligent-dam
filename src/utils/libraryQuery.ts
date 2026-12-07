@@ -171,3 +171,21 @@ export function finish_library_request_failure(
   }
   return { ...gate, loading: false };
 }
+
+/**
+ * Refresh the library when a pipeline run finishes so new covers / sprites appear.
+ * Intermediate step events are ignored; `done` is emitted after DB writes.
+ */
+export function should_refresh_library_on_pipeline_progress(
+  step: string,
+  _status?: string
+): boolean {
+  return step === "done";
+}
+
+/** Refresh when background scan cover extraction finishes */
+export function should_refresh_library_on_scan_cover_progress(
+  phase: string
+): boolean {
+  return phase === "finished" || phase === "failed";
+}

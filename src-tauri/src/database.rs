@@ -3779,6 +3779,53 @@ impl Database {
         Ok(())
     }
 
+    /// Set cover_image only when empty. Never touches other Metadata columns.
+    /// Returns `true` when the cover was written, `false` when skipped (already set).
+    pub fn set_cover_image_if_empty(
+        &self,
+        file_id: i64,
+        cover_path: &str,
+    ) -> SqliteResult<bool> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let outcome = (|| -> SqliteResult<bool> {
+            let updated = self.conn.execute(
+                "UPDATE Metadata SET cover_image = ?1
+                 WHERE file_id = ?2
+                   AND (cover_image IS NULL OR trim(cover_image) = '')",
+                params![cover_path, file_id],
+            )?;
+            if updated > 0 {
+                return Ok(true);
+            }
+
+            let exists: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM Metadata WHERE file_id = ?1",
+                params![file_id],
+                |row| row.get(0),
+            )?;
+            if exists > 0 {
+                return Ok(false);
+            }
+
+            self.conn.execute(
+                "INSERT INTO Metadata (file_id, cover_image) VALUES (?1, ?2)",
+                params![file_id, cover_path],
+            )?;
+            Ok(true)
+        })();
+
+        match outcome {
+            Ok(v) => {
+                self.conn.execute("COMMIT", [])?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute("ROLLBACK", []);
+                Err(e)
+            }
+        }
+    }
+
     pub fn get_metadata(&self, file_id: i64) -> SqliteResult<Option<Metadata>> {
         match self.conn.query_row(
             "SELECT file_id, title, studio, release_date, summary, cover_image, sprite_sheet_path, source_type

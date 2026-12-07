@@ -10,6 +10,8 @@ import {
   library_total_pages,
   next_library_request_id,
   should_apply_library_response,
+  should_refresh_library_on_pipeline_progress,
+  should_refresh_library_on_scan_cover_progress,
   toggle_tag_id,
   type LibraryRequestGate,
 } from "./libraryQuery";
@@ -109,5 +111,56 @@ describe("libraryQuery helpers", () => {
     const after_fail = finish_library_request_failure(failed_scan_gate, 3);
     expect(after_fail).not.toBeNull();
     expect(after_fail!.loading).toBe(false);
+  });
+
+  it("refreshes library only when pipeline reports done", () => {
+    expect(should_refresh_library_on_pipeline_progress("done", "ok")).toBe(true);
+    expect(
+      should_refresh_library_on_pipeline_progress("done", "completed_with_errors")
+    ).toBe(true);
+    expect(should_refresh_library_on_pipeline_progress("preview", "ok")).toBe(
+      false
+    );
+    expect(should_refresh_library_on_pipeline_progress("scrape", "ok")).toBe(
+      false
+    );
+    expect(should_refresh_library_on_pipeline_progress("move", "started")).toBe(
+      false
+    );
+  });
+
+  it("refreshes library when scan cover batch finishes", () => {
+    expect(should_refresh_library_on_scan_cover_progress("finished")).toBe(
+      true
+    );
+    expect(should_refresh_library_on_scan_cover_progress("failed")).toBe(true);
+    expect(should_refresh_library_on_scan_cover_progress("started")).toBe(
+      false
+    );
+    expect(should_refresh_library_on_scan_cover_progress("progress")).toBe(
+      false
+    );
+  });
+
+  it("pipeline refresh uses request id gate like scan refresh", () => {
+    let gate: LibraryRequestGate = { latest_id: 0, loading: false };
+    const load = begin_library_request(gate, true);
+    gate = load.gate;
+
+    const pipeline = begin_library_request(gate, false);
+    gate = pipeline.gate;
+    expect(
+      should_refresh_library_on_pipeline_progress("done", "ok")
+    ).toBe(true);
+
+    const after_pipeline = finish_library_request_success(
+      gate,
+      pipeline.request_id
+    );
+    expect(after_pipeline).not.toBeNull();
+    expect(after_pipeline!.loading).toBe(false);
+    expect(
+      finish_library_request_success(after_pipeline!, load.request_id)
+    ).toBeNull();
   });
 });

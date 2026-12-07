@@ -253,6 +253,15 @@ export interface ScanPhashProgressEvent {
   phase: string;
 }
 
+/** Progress while background scan cover extraction runs */
+export interface ScanCoverProgressEvent {
+  completed: number;
+  total: number;
+  fileId: number | null;
+  /** started | progress | finished | failed */
+  phase: string;
+}
+
 export interface TaskQueueJobView {
   jobId: number;
   fileId: number;

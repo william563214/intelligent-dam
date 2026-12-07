@@ -6,7 +6,7 @@ use crate::ffmpeg;
 use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
-use crate::scanner::{self, ScanPhashProgressEvent};
+use crate::scanner::{self, ScanCoverProgressEvent, ScanPhashProgressEvent};
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
 use crate::settings::{AppSettings, SettingsStore};
@@ -16,7 +16,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ScanResult {
@@ -188,6 +188,22 @@ fn emit_scan_phash_progress(app: Option<&AppHandle>, payload: ScanPhashProgressE
     }
 }
 
+fn emit_scan_cover_progress(app: Option<&AppHandle>, payload: ScanCoverProgressEvent) {
+    if let Some(app) = app {
+        let _ = app.emit(scanner::scan_cover_progress_event, payload);
+    }
+}
+
+fn resolve_cover_output_dir(app: Option<&AppHandle>) -> PathBuf {
+    if let Some(app) = app {
+        if let Ok(dir) = app.path().app_data_dir() {
+            return scanner::cover_output_dir(&dir);
+        }
+    }
+    // Tests / no AppHandle: keep under a dedicated covers folder (not system temp root)
+    scanner::cover_output_dir(&std::env::temp_dir().join("intelligent_dam_appdata"))
+}
+
 async fn finish_scan_import(
     db: &Arc<Mutex<Database>>,
     queue: &TaskQueue,
@@ -325,6 +341,98 @@ async fn finish_scan_import(
             .filter(|id| seen.insert(*id) && db.get_file_by_id(*id).is_ok())
             .collect()
     };
+
+    // Best-effort cover frames in the background; scan returns immediately
+    if !file_ids.is_empty() {
+        let db_for_cover = Arc::clone(db);
+        let ids_for_cover = file_ids.clone();
+        let app_for_cover = app.cloned();
+        let cover_dir = resolve_cover_output_dir(app);
+        let total = ids_for_cover.len();
+        emit_scan_cover_progress(
+            app,
+            ScanCoverProgressEvent {
+                completed: 0,
+                total,
+                file_id: ids_for_cover.first().copied(),
+                phase: "started".into(),
+            },
+        );
+        tokio::task::spawn_blocking(move || {
+            // Emit failed on panic / early unwind so FileBrowser still refreshes
+            struct CoverEmitGuard {
+                app: Option<AppHandle>,
+                total: usize,
+                armed: bool,
+            }
+            impl Drop for CoverEmitGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        emit_scan_cover_progress(
+                            self.app.as_ref(),
+                            ScanCoverProgressEvent {
+                                completed: 0,
+                                total: self.total,
+                                file_id: None,
+                                phase: "failed".into(),
+                            },
+                        );
+                    }
+                }
+            }
+
+            let mut guard = CoverEmitGuard {
+                app: app_for_cover.clone(),
+                total,
+                armed: true,
+            };
+
+            let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scanner::ensure_scan_covers(&db_for_cover, &ids_for_cover, &cover_dir)
+            }));
+
+            match panic_result {
+                Ok(outcomes) => {
+                    let mut completed = 0usize;
+                    for (file_id, outcome) in &outcomes {
+                        completed = completed.saturating_add(1);
+                        match outcome {
+                            scanner::ScanCoverOutcome::Written(path) => {
+                                eprintln!("scan cover written for #{file_id}: {path}");
+                            }
+                            scanner::ScanCoverOutcome::SkippedExisting => {}
+                            scanner::ScanCoverOutcome::Failed(msg) => {
+                                eprintln!("warn: scan cover skipped for #{file_id}: {msg}");
+                            }
+                        }
+                        emit_scan_cover_progress(
+                            app_for_cover.as_ref(),
+                            ScanCoverProgressEvent {
+                                completed,
+                                total,
+                                file_id: Some(*file_id),
+                                phase: "progress".into(),
+                            },
+                        );
+                    }
+                    guard.armed = false;
+                    emit_scan_cover_progress(
+                        app_for_cover.as_ref(),
+                        ScanCoverProgressEvent {
+                            completed: total,
+                            total,
+                            file_id: None,
+                            phase: "finished".into(),
+                        },
+                    );
+                }
+                Err(_) => {
+                    eprintln!("warn: scan cover worker panicked; emitting failed");
+                    // Drop emits failed
+                }
+            }
+        });
+    }
 
     Ok(ScanResult {
         imported_count: file_ids.len(),
@@ -1804,7 +1912,12 @@ pub async fn generate_preview_command(
     let sprite_path = output_dir.join(format!("sprite_{}.jpg", file_id));
     
     // 生成 Sprite Sheet（不需要持有鎖）
-    let vtt_path_str = match ffmpeg::generate_sprite_sheet(&file_path, &sprite_path, (10, 10)).await
+    let vtt_path_str = match ffmpeg::generate_sprite_sheet(
+        &file_path,
+        &sprite_path,
+        (ffmpeg::sprite_grid_cols, ffmpeg::sprite_grid_rows),
+    )
+    .await
     {
         Ok(path) => path,
         Err(e) => {

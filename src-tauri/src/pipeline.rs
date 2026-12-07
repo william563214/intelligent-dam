@@ -1608,8 +1608,11 @@ fn step_preview(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<String> {
     fs_create_dir_all(&output_dir)?;
     let sprite_path = output_dir.join(format!("sprite_{}.jpg", file_id));
 
-    let vtt_path_str = match ffmpeg::generate_sprite_sheet_blocking(&file_path, &sprite_path, (10, 10))
-    {
+    let vtt_path_str = match ffmpeg::generate_sprite_sheet_blocking(
+        &file_path,
+        &sprite_path,
+        (ffmpeg::sprite_grid_cols, ffmpeg::sprite_grid_rows),
+    ) {
         Ok(path) => path,
         Err(e) => {
             let guard = db

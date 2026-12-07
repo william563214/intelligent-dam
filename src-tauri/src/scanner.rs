@@ -702,6 +702,330 @@ fn read_test_phash_sidecar(path: &Path) -> Option<String> {
     }
 }
 
+/// True when Metadata.cover_image already has a non-empty value
+pub fn cover_image_already_present(existing: Option<&str>) -> bool {
+    existing.map(|s| !s.trim().is_empty()).unwrap_or(false)
+}
+
+/// Decision for scan-time cover extraction (pure helper for tests)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverEnsureDecision {
+    SkipExisting,
+    AttemptExtract,
+}
+
+pub fn decide_cover_ensure(existing: Option<&str>) -> CoverEnsureDecision {
+    if cover_image_already_present(existing) {
+        CoverEnsureDecision::SkipExisting
+    } else {
+        CoverEnsureDecision::AttemptExtract
+    }
+}
+
+/// Outcome of best-effort scan cover extraction
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanCoverOutcome {
+    SkippedExisting,
+    Written(String),
+    Failed(String),
+}
+
+/// UI / observer payload while background scan cover extraction runs
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanCoverProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub file_id: Option<i64>,
+    /// started | progress | finished | failed
+    pub phase: String,
+}
+
+#[allow(non_upper_case_globals)]
+pub const scan_cover_progress_event: &str = "scan-cover-progress";
+
+/// Snapshot used so ffmpeg work can run without holding the DB lock
+#[derive(Debug, Clone)]
+pub struct CoverExtractJob {
+    pub file_id: i64,
+    pub video_path: PathBuf,
+}
+
+/// Cover files live under `{app_data}/covers/` (asset protocol `$APPDATA/**`)
+pub fn cover_output_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("covers")
+}
+
+fn remove_path_quiet(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn cover_file_non_empty(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+/// Unique staging path so concurrent cover jobs never share a filename.
+/// Skip / failure only deletes this path — never a path already stored in DB.
+pub fn unique_cover_staging_path(cover_dir: &Path, file_id: i64) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    cover_dir.join(format!("cover_{file_id}_{nanos}.jpg"))
+}
+
+/// Commit a staging cover file into Metadata, or delete only that staging file on skip/fail.
+pub fn finalize_cover_staging_file(
+    db: &Database,
+    file_id: i64,
+    staging_path: &Path,
+) -> ScanCoverOutcome {
+    if !cover_file_non_empty(staging_path) {
+        remove_path_quiet(staging_path);
+        return ScanCoverOutcome::Failed("scan cover extract produced empty file".into());
+    }
+    let cover_str = match staging_path.to_str() {
+        Some(s) => s.to_string(),
+        None => {
+            remove_path_quiet(staging_path);
+            return ScanCoverOutcome::Failed("cover path is not utf-8".into());
+        }
+    };
+    match write_scan_cover_if_empty(db, file_id, &cover_str) {
+        Ok(ScanCoverOutcome::Written(p)) => ScanCoverOutcome::Written(p),
+        Ok(ScanCoverOutcome::SkippedExisting) => {
+            // Only delete this task's staging file; never touch DB-pointed path
+            remove_path_quiet(staging_path);
+            ScanCoverOutcome::SkippedExisting
+        }
+        Ok(other) => other,
+        Err(e) => {
+            remove_path_quiet(staging_path);
+            ScanCoverOutcome::Failed(format!("cover metadata write: {e:#}"))
+        }
+    }
+}
+
+/// Collect cover jobs for ids that still need a cover (short DB read)
+pub fn collect_cover_extract_jobs(
+    db: &Database,
+    file_ids: &[i64],
+) -> Result<Vec<CoverExtractJob>> {
+    let mut jobs = Vec::new();
+    for &file_id in file_ids {
+        let file = match db.get_file_by_id(file_id) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let existing_cover = match db.get_metadata(file_id)? {
+            Some(meta) => meta.cover_image,
+            None => None,
+        };
+        if decide_cover_ensure(existing_cover.as_deref()) == CoverEnsureDecision::SkipExisting {
+            continue;
+        }
+        jobs.push(CoverExtractJob {
+            file_id,
+            video_path: PathBuf::from(file.path),
+        });
+    }
+    Ok(jobs)
+}
+
+/// Persist a cover path if still empty via conditional SQL only (no full-row UPSERT)
+pub fn write_scan_cover_if_empty(
+    db: &Database,
+    file_id: i64,
+    cover_path: &str,
+) -> Result<ScanCoverOutcome> {
+    match db.set_cover_image_if_empty(file_id, cover_path)? {
+        true => Ok(ScanCoverOutcome::Written(cover_path.to_string())),
+        false => Ok(ScanCoverOutcome::SkippedExisting),
+    }
+}
+
+/// Best-effort: extract one frame into cover_image when missing.
+#[cfg(test)]
+fn try_ensure_scan_cover(
+    db: &Database,
+    file_id: i64,
+    cover_dir: &Path,
+) -> ScanCoverOutcome {
+    try_ensure_scan_cover_with(db, file_id, cover_dir, |video, output| {
+        crate::ffmpeg::generate_thumbnail_blocking(video, output, None)
+    })
+}
+
+/// Injectable extract hook so unit tests can force failure without ffmpeg
+#[cfg(test)]
+fn try_ensure_scan_cover_with<F>(
+    db: &Database,
+    file_id: i64,
+    cover_dir: &Path,
+    extract: F,
+) -> ScanCoverOutcome
+where
+    F: FnOnce(&Path, &Path) -> anyhow::Result<()>,
+{
+    let file = match db.get_file_by_id(file_id) {
+        Ok(f) => f,
+        Err(e) => return ScanCoverOutcome::Failed(format!("file lookup: {e}")),
+    };
+
+    let existing_cover = match db.get_metadata(file_id) {
+        Ok(Some(meta)) => meta.cover_image.clone(),
+        Ok(None) => None,
+        Err(e) => return ScanCoverOutcome::Failed(format!("metadata lookup: {e}")),
+    };
+
+    if decide_cover_ensure(existing_cover.as_deref()) == CoverEnsureDecision::SkipExisting {
+        return ScanCoverOutcome::SkippedExisting;
+    }
+
+    if let Err(e) = std::fs::create_dir_all(cover_dir) {
+        let msg = format!("cover output dir: {e}");
+        let _ = db.insert_error_log("ffmpeg", Some(file_id), Some(&file.path), &msg, None);
+        return ScanCoverOutcome::Failed(msg);
+    }
+
+    let staging_path = unique_cover_staging_path(cover_dir, file_id);
+    let video_path = PathBuf::from(&file.path);
+    if let Err(e) = extract(&video_path, &staging_path) {
+        remove_path_quiet(&staging_path);
+        let msg = format!("scan cover extract failed: {e:#}");
+        let _ = db.insert_error_log("ffmpeg", Some(file_id), Some(&file.path), &msg, None);
+        return ScanCoverOutcome::Failed(msg);
+    }
+
+    let outcome = finalize_cover_staging_file(db, file_id, &staging_path);
+    if let ScanCoverOutcome::Failed(ref msg) = outcome {
+        let _ = db.insert_error_log("ffmpeg", Some(file_id), Some(&file.path), msg, None);
+    }
+    outcome
+}
+
+/// Run cover extraction for many ids without holding the DB during ffmpeg.
+/// `cover_dir` should be under app data (`covers/`). Never fails the scan.
+pub fn ensure_scan_covers(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    file_ids: &[i64],
+    cover_dir: &Path,
+) -> Vec<(i64, ScanCoverOutcome)> {
+    if file_ids.is_empty() {
+        return Vec::new();
+    }
+
+    if !crate::ffmpeg::check_ffmpeg_available() {
+        let msg = "ffmpeg not available; scan cover batch skipped".to_string();
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
+        }
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanCoverOutcome::Failed(msg.clone())))
+            .collect();
+    }
+
+    let jobs = {
+        let guard = match db.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                return file_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            ScanCoverOutcome::Failed(format!("Database lock error: {e}")),
+                        )
+                    })
+                    .collect();
+            }
+        };
+        match collect_cover_extract_jobs(&guard, file_ids) {
+            Ok(j) => j,
+            Err(e) => {
+                return file_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            ScanCoverOutcome::Failed(format!("collect cover jobs: {e:#}")),
+                        )
+                    })
+                    .collect();
+            }
+        }
+    };
+
+    let mut outcomes = Vec::with_capacity(file_ids.len());
+    let mut attempted = std::collections::HashSet::new();
+
+    if let Err(e) = std::fs::create_dir_all(cover_dir) {
+        let msg = format!("cover output dir: {e}");
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
+        }
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanCoverOutcome::Failed(msg.clone())))
+            .collect();
+    }
+
+    for job in jobs {
+        attempted.insert(job.file_id);
+        let staging_path = unique_cover_staging_path(cover_dir, job.file_id);
+        match crate::ffmpeg::generate_thumbnail_blocking(&job.video_path, &staging_path, None) {
+            Ok(()) => {
+                let write_outcome = match db.lock() {
+                    Ok(guard) => {
+                        let outcome =
+                            finalize_cover_staging_file(&guard, job.file_id, &staging_path);
+                        if let ScanCoverOutcome::Failed(ref msg) = outcome {
+                            let _ = guard.insert_error_log(
+                                "ffmpeg",
+                                Some(job.file_id),
+                                job.video_path.to_str(),
+                                msg,
+                                None,
+                            );
+                        }
+                        outcome
+                    }
+                    Err(e) => {
+                        remove_path_quiet(&staging_path);
+                        ScanCoverOutcome::Failed(format!("Database lock error: {e}"))
+                    }
+                };
+                outcomes.push((job.file_id, write_outcome));
+            }
+            Err(e) => {
+                remove_path_quiet(&staging_path);
+                let msg = format!("scan cover extract failed: {e:#}");
+                if let Ok(guard) = db.lock() {
+                    let _ = guard.insert_error_log(
+                        "ffmpeg",
+                        Some(job.file_id),
+                        job.video_path.to_str(),
+                        &msg,
+                        None,
+                    );
+                }
+                outcomes.push((job.file_id, ScanCoverOutcome::Failed(msg)));
+            }
+        }
+    }
+
+    for &file_id in file_ids {
+        if !attempted.contains(&file_id) && !outcomes.iter().any(|(id, _)| *id == file_id) {
+            outcomes.push((file_id, ScanCoverOutcome::SkippedExisting));
+        }
+    }
+
+    outcomes
+}
+
 /// Short-lock friendly write-back of computed phashes.
 /// Exact → remove provisional + PathSuppress; near → suspected_duplicate (keep).
 /// Only clears processing→ready on surviving non-suspected rows.
@@ -882,6 +1206,268 @@ mod tests {
         assert!(is_video_path(Path::new("/tmp/a.MKV")));
         assert!(!is_video_path(Path::new("/tmp/a.txt")));
         assert!(!is_video_path(Path::new("/tmp/noext")));
+    }
+
+    #[test]
+    fn cover_ensure_skips_existing_and_attempts_when_empty() {
+        assert_eq!(
+            decide_cover_ensure(Some("https://img/x.jpg")),
+            CoverEnsureDecision::SkipExisting
+        );
+        assert_eq!(
+            decide_cover_ensure(Some("  /tmp/cover.jpg  ")),
+            CoverEnsureDecision::SkipExisting
+        );
+        assert_eq!(
+            decide_cover_ensure(Some("")),
+            CoverEnsureDecision::AttemptExtract
+        );
+        assert_eq!(
+            decide_cover_ensure(Some("   ")),
+            CoverEnsureDecision::AttemptExtract
+        );
+        assert_eq!(
+            decide_cover_ensure(None),
+            CoverEnsureDecision::AttemptExtract
+        );
+        assert!(cover_image_already_present(Some("/a.jpg")));
+        assert!(!cover_image_already_present(None));
+        assert!(!cover_image_already_present(Some("")));
+    }
+
+    fn unique_cover_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-cover-{}-{}",
+            label,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("cover dir");
+        dir
+    }
+
+    #[test]
+    fn try_ensure_scan_cover_does_not_overwrite_existing() {
+        let db = open_memory_db();
+        let cover_dir = unique_cover_dir("keep");
+        let file_id = db
+            .insert_file("/tmp/cover-keep.mp4", 1, None)
+            .expect("insert");
+        db.update_metadata(&crate::database::Metadata {
+            file_id,
+            title: Some("Has Cover".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: Some("https://cdn/existing.jpg".into()),
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("seed cover");
+
+        let outcome = try_ensure_scan_cover_with(&db, file_id, &cover_dir, |_v, _o| {
+            panic!("extract must not run when cover exists");
+        });
+        assert_eq!(outcome, ScanCoverOutcome::SkippedExisting);
+        let meta = db.get_metadata(file_id).expect("meta").expect("row");
+        assert_eq!(
+            meta.cover_image.as_deref(),
+            Some("https://cdn/existing.jpg")
+        );
+        assert_eq!(meta.title.as_deref(), Some("Has Cover"));
+        let _ = fs::remove_dir_all(&cover_dir);
+    }
+
+    #[test]
+    fn try_ensure_scan_cover_failure_does_not_abort_and_leaves_empty() {
+        let db = open_memory_db();
+        let cover_dir = unique_cover_dir("fail");
+        let file_id = db
+            .insert_file("/tmp/cover-fail.mp4", 1, None)
+            .expect("insert");
+
+        let outcome = try_ensure_scan_cover_with(&db, file_id, &cover_dir, |_v, _o| {
+            anyhow::bail!("simulated ffmpeg failure")
+        });
+        match outcome {
+            ScanCoverOutcome::Failed(msg) => {
+                assert!(msg.contains("simulated ffmpeg failure"), "msg={msg}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(db.get_metadata(file_id).expect("meta").is_none());
+        let leftovers: Vec<_> = fs::read_dir(&cover_dir)
+            .expect("read cover dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("cover_{file_id}_"))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed extract must not leave residual staging files: {leftovers:?}"
+        );
+
+        let shared = Arc::new(Mutex::new(open_memory_db()));
+        let batch_id = {
+            let guard = shared.lock().unwrap();
+            guard
+                .insert_file("/tmp/cover-batch-fail.mp4", 1, None)
+                .expect("insert")
+        };
+        let batch_dir = unique_cover_dir("batch-fail");
+        let batch = ensure_scan_covers(&shared, &[batch_id], &batch_dir);
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(batch[0].1, ScanCoverOutcome::Failed(_)));
+        let _ = fs::remove_dir_all(&cover_dir);
+        let _ = fs::remove_dir_all(&batch_dir);
+    }
+
+    #[test]
+    fn try_ensure_scan_cover_writes_when_missing() {
+        let db = open_memory_db();
+        let dir = unique_cover_dir("write");
+        let video = make_test_clip(&dir);
+        let file_id = db
+            .insert_file(video.to_str().unwrap(), 1, None)
+            .expect("insert");
+        let cover_dir = dir.join("covers");
+
+        let outcome = try_ensure_scan_cover(&db, file_id, &cover_dir);
+        let path = match outcome {
+            ScanCoverOutcome::Written(p) => p,
+            other => panic!("expected Written, got {other:?}"),
+        };
+        assert!(Path::new(&path).is_file(), "cover file missing: {path}");
+        assert!(
+            std::fs::metadata(&path).unwrap().len() > 0,
+            "cover must be non-empty"
+        );
+        let meta = db.get_metadata(file_id).expect("meta").expect("row");
+        assert_eq!(meta.cover_image.as_deref(), Some(path.as_str()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skip_deletes_only_own_staging_not_db_cover_file() {
+        let db = open_memory_db();
+        let cover_dir = unique_cover_dir("skip-own");
+        let file_id = db
+            .insert_file("/tmp/cover-skip-own.mp4", 1, None)
+            .expect("insert");
+
+        // First winner: unique cover already committed in DB
+        let kept = cover_dir.join("cover_kept_by_first_task.jpg");
+        fs::write(&kept, b"first-task-cover-bytes").expect("write kept");
+        assert!(db
+            .set_cover_image_if_empty(file_id, kept.to_str().unwrap())
+            .expect("set"));
+
+        // Late task extracts to its own staging path then loses the race
+        let staging = unique_cover_staging_path(&cover_dir, file_id);
+        fs::write(&staging, b"late-task-cover-bytes").expect("write staging");
+        assert_ne!(staging, kept);
+
+        let outcome = finalize_cover_staging_file(&db, file_id, &staging);
+        assert_eq!(outcome, ScanCoverOutcome::SkippedExisting);
+        assert!(
+            kept.is_file(),
+            "DB-pointed cover must survive a later skip"
+        );
+        assert_eq!(
+            fs::read(&kept).expect("read kept"),
+            b"first-task-cover-bytes"
+        );
+        assert!(
+            !staging.exists(),
+            "late task must delete only its own staging file"
+        );
+        let meta = db.get_metadata(file_id).expect("meta").expect("row");
+        assert_eq!(meta.cover_image.as_deref(), kept.to_str());
+        let _ = fs::remove_dir_all(&cover_dir);
+    }
+
+    #[test]
+    fn write_scan_cover_preserves_sprite_and_skips_race_cover() {
+        let db = open_memory_db();
+        let file_id = db
+            .insert_file("/tmp/cover-race.mp4", 1, None)
+            .expect("insert");
+        db.update_metadata(&crate::database::Metadata {
+            file_id,
+            title: Some("T".into()),
+            studio: Some("S".into()),
+            release_date: None,
+            summary: Some("sum".into()),
+            cover_image: None,
+            sprite_sheet_path: Some("/data/sprite_1.vtt".into()),
+            source_type: Some("scraped".into()),
+        })
+        .expect("seed sprite");
+
+        let written = write_scan_cover_if_empty(&db, file_id, "/app/covers/cover_1.jpg")
+            .expect("write");
+        assert!(matches!(written, ScanCoverOutcome::Written(_)));
+        let meta = db.get_metadata(file_id).expect("meta").expect("row");
+        assert_eq!(meta.cover_image.as_deref(), Some("/app/covers/cover_1.jpg"));
+        assert_eq!(meta.sprite_sheet_path.as_deref(), Some("/data/sprite_1.vtt"));
+        assert_eq!(meta.title.as_deref(), Some("T"));
+        assert_eq!(meta.studio.as_deref(), Some("S"));
+        assert_eq!(meta.summary.as_deref(), Some("sum"));
+        assert_eq!(meta.source_type.as_deref(), Some("scraped"));
+
+        // Race: cover filled before our write lands
+        let skipped = write_scan_cover_if_empty(&db, file_id, "/app/covers/other.jpg")
+            .expect("skip");
+        assert_eq!(skipped, ScanCoverOutcome::SkippedExisting);
+        let meta = db.get_metadata(file_id).expect("meta").expect("row");
+        assert_eq!(meta.cover_image.as_deref(), Some("/app/covers/cover_1.jpg"));
+        assert_eq!(meta.sprite_sheet_path.as_deref(), Some("/data/sprite_1.vtt"));
+    }
+
+    #[test]
+    fn short_clip_cover_seek_uses_clamped_timestamp() {
+        // 2s clip → seek 0.2s; make_test_clip is 2 seconds
+        assert!((crate::ffmpeg::cover_seek_timestamp(Some(2.0)) - 0.2).abs() < 1e-9);
+        let db = open_memory_db();
+        let dir = unique_cover_dir("short");
+        // Very short clip (~0.5s) so seek is duration*0.1 < 1.0
+        let video = dir.join("short.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=10",
+                "-t",
+                "0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&video)
+            .status()
+            .expect("spawn ffmpeg");
+        assert!(status.success());
+        let file_id = db
+            .insert_file(video.to_str().unwrap(), 1, None)
+            .expect("insert");
+        let cover_dir = dir.join("covers");
+        let outcome = try_ensure_scan_cover(&db, file_id, &cover_dir);
+        assert!(
+            matches!(outcome, ScanCoverOutcome::Written(_)),
+            "short clip cover failed: {outcome:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -17,9 +17,12 @@ import type {
   LibraryQueryResult,
   OrganizeBatch,
   OrganizePreviewResult,
+  PipelineProgressEvent,
+  ScanCoverProgressEvent,
   ScanPhashProgressEvent,
   Tag,
 } from "../types";
+import { settle_listen_promise } from "../utils/eventListen";
 import {
   handle_resolve_suspected,
   resolve_success_message,
@@ -45,6 +48,8 @@ import {
   library_total_pages,
   next_library_request_id,
   should_apply_library_response,
+  should_refresh_library_on_pipeline_progress,
+  should_refresh_library_on_scan_cover_progress,
   toggle_tag_id,
   type LibraryFilterDraft,
 } from "../utils/libraryQuery";
@@ -150,11 +155,8 @@ export default function FileBrowser() {
     void refreshUndoable();
   }, [loadFiles, loadFilterOptions]);
 
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    listen<ScanPhashProgressEvent>("scan-phash-progress", (event) => {
-      const payload = event.payload;
-      setScanPhashProgress(payload);
+  const scheduleLibraryRefresh = useCallback(
+    (label: string) => {
       if (refresh_timer.current) {
         clearTimeout(refresh_timer.current);
       }
@@ -179,9 +181,23 @@ export default function FileBrowser() {
             ) {
               setLoading(false);
             }
-            console.error("Failed to refresh files during scan:", err);
+            console.error(`Failed to refresh files during ${label}:`, err);
           });
       }, 250);
+    },
+    [applyLibraryResult]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten_scan: (() => void) | undefined;
+    let unlisten_pipeline: (() => void) | undefined;
+    let unlisten_cover: (() => void) | undefined;
+
+    listen<ScanPhashProgressEvent>("scan-phash-progress", (event) => {
+      const payload = event.payload;
+      setScanPhashProgress(payload);
+      scheduleLibraryRefresh("scan");
       if (payload.phase === "finished" || payload.phase === "failed") {
         if (clear_progress_timer.current) {
           clearTimeout(clear_progress_timer.current);
@@ -193,15 +209,60 @@ export default function FileBrowser() {
       }
     })
       .then((fn) => {
-        unlisten = fn;
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlisten_scan = u;
+        });
       })
       .catch((err) => {
         console.error("Failed to listen scan-phash-progress:", err);
       });
 
+    listen<PipelineProgressEvent>("watcher-pipeline-progress", (event) => {
+      const payload = event.payload;
+      if (
+        !should_refresh_library_on_pipeline_progress(
+          payload.step,
+          payload.status
+        )
+      ) {
+        return;
+      }
+      scheduleLibraryRefresh("pipeline");
+    })
+      .then((fn) => {
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlisten_pipeline = u;
+        });
+      })
+      .catch((err) => {
+        console.error("Failed to listen watcher-pipeline-progress:", err);
+      });
+
+    listen<ScanCoverProgressEvent>("scan-cover-progress", (event) => {
+      if (!should_refresh_library_on_scan_cover_progress(event.payload.phase)) {
+        return;
+      }
+      scheduleLibraryRefresh("scan-cover");
+    })
+      .then((fn) => {
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlisten_cover = u;
+        });
+      })
+      .catch((err) => {
+        console.error("Failed to listen scan-cover-progress:", err);
+      });
+
     return () => {
-      if (unlisten) {
-        unlisten();
+      cancelled = true;
+      if (unlisten_scan) {
+        unlisten_scan();
+      }
+      if (unlisten_pipeline) {
+        unlisten_pipeline();
+      }
+      if (unlisten_cover) {
+        unlisten_cover();
       }
       if (refresh_timer.current) {
         clearTimeout(refresh_timer.current);
@@ -213,7 +274,7 @@ export default function FileBrowser() {
         clearTimeout(search_timer.current);
       }
     };
-  }, []);
+  }, [scheduleLibraryRefresh]);
 
   const applyFilterPatch = (patch: Partial<LibraryFilterDraft>) => {
     const next: LibraryFilterDraft = {
