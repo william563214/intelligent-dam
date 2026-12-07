@@ -1,6 +1,25 @@
 use anyhow::{Context, Result};
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Default sprite sheet grid (shared concept with frontend idle first-cell)
+#[allow(non_upper_case_globals)]
+pub const sprite_grid_cols: u32 = 10;
+#[allow(non_upper_case_globals)]
+pub const sprite_grid_rows: u32 = 10;
+#[allow(non_upper_case_globals)]
+pub const sprite_cell_width: u32 = 160;
+#[allow(non_upper_case_globals)]
+pub const sprite_cell_height: u32 = 90;
+
+#[allow(non_upper_case_globals)]
+const ffmpeg_cover_timeout: Duration = Duration::from_secs(30);
+
+#[allow(non_upper_case_globals)]
+const ffmpeg_poll_interval: Duration = Duration::from_millis(100);
 
 pub async fn generate_thumbnail(
     video_path: &Path,
@@ -10,30 +29,64 @@ pub async fn generate_thumbnail(
     generate_thumbnail_blocking(video_path, output_path, timestamp)
 }
 
-/// Sync single-frame thumbnail for scan / pipeline worker threads
+/// Preferred seek for a scan cover frame: `min(1.0, duration * 0.1)`.
+/// Unknown / non-positive duration falls back to `0.0`.
+pub fn cover_seek_timestamp(duration: Option<f64>) -> f64 {
+    match duration {
+        Some(d) if d.is_finite() && d > 0.0 => 1.0_f64.min(d * 0.1).max(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Sync single-frame thumbnail for scan / pipeline worker threads.
+/// When `timestamp` is `None`, duration is probed and seek is clamped; extract
+/// failure at that seek retries at `0.0`.
 pub fn generate_thumbnail_blocking(
     video_path: &Path,
     output_path: &Path,
     timestamp: Option<f64>,
 ) -> Result<()> {
-    let timestamp_str = timestamp
-        .map(|t| format!("{:.2}", t))
-        .unwrap_or_else(|| "1.0".to_string());
+    let primary = match timestamp {
+        Some(t) => t.max(0.0),
+        None => {
+            let duration = get_video_duration(video_path).ok();
+            cover_seek_timestamp(duration)
+        }
+    };
 
-    let output = Command::new("ffmpeg")
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-ss")
-        .arg(&timestamp_str)
-        .arg("-i")
-        .arg(video_path.to_str().unwrap())
-        .arg("-frames:v")
-        .arg("1")
-        .arg("-y") // 覆蓋已存在的檔案
-        .arg(output_path.to_str().unwrap())
-        .output()
-        .with_context(|| "Failed to execute ffmpeg")?;
+    match extract_single_frame(video_path, output_path, primary) {
+        Ok(()) => Ok(()),
+        Err(first_err) if primary > 0.0 => {
+            extract_single_frame(video_path, output_path, 0.0).map_err(|retry_err| {
+                anyhow::anyhow!(
+                    "cover extract failed at {primary:.3}s ({first_err:#}); retry at 0s: {retry_err:#}"
+                )
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn extract_single_frame(video_path: &Path, output_path: &Path, timestamp: f64) -> Result<()> {
+    let timestamp_str = format!("{:.2}", timestamp.max(0.0));
+    let output = run_command_with_timeout(
+        "ffmpeg",
+        [
+            OsStr::new("-hide_banner"),
+            OsStr::new("-loglevel"),
+            OsStr::new("error"),
+            OsStr::new("-ss"),
+            OsStr::new(timestamp_str.as_str()),
+            OsStr::new("-i"),
+            video_path.as_os_str(),
+            OsStr::new("-frames:v"),
+            OsStr::new("1"),
+            OsStr::new("-y"),
+            output_path.as_os_str(),
+        ],
+        ffmpeg_cover_timeout,
+    )
+    .with_context(|| "Failed to execute ffmpeg")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -60,51 +113,60 @@ pub fn generate_sprite_sheet_blocking(
     let (cols, rows) = grid_size;
     let total_frames = cols * rows;
 
-    // 先獲取影片時長
     let duration = get_video_duration(video_path)?;
     let fps = total_frames as f64 / duration;
 
-    // 生成 Sprite Sheet
     let filter = format!(
-        "fps={},scale=160:90,tile={}x{}",
-        fps, cols, rows
+        "fps={},scale={}:{},tile={}x{}",
+        fps, sprite_cell_width, sprite_cell_height, cols, rows
     );
+    let frames_arg = total_frames.to_string();
 
-    let output = Command::new("ffmpeg")
-        .arg("-i")
-        .arg(video_path.to_str().unwrap())
-        .arg("-vf")
-        .arg(&filter)
-        .arg("-frames:v")
-        .arg(total_frames.to_string())
-        .arg("-y")
-        .arg(output_path.to_str().unwrap())
-        .output()
-        .with_context(|| "Failed to execute ffmpeg for sprite sheet")?;
+    let output = run_command_with_timeout(
+        "ffmpeg",
+        [
+            OsStr::new("-hide_banner"),
+            OsStr::new("-loglevel"),
+            OsStr::new("error"),
+            OsStr::new("-i"),
+            video_path.as_os_str(),
+            OsStr::new("-vf"),
+            OsStr::new(filter.as_str()),
+            OsStr::new("-frames:v"),
+            OsStr::new(frames_arg.as_str()),
+            OsStr::new("-y"),
+            output_path.as_os_str(),
+        ],
+        ffmpeg_cover_timeout,
+    )
+    .with_context(|| "Failed to execute ffmpeg for sprite sheet")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("FFmpeg sprite sheet generation failed: {}", stderr);
     }
 
-    // 生成 VTT 檔案
     let vtt_path = output_path.with_extension("vtt");
     generate_vtt_file(&vtt_path, output_path, grid_size, duration)?;
 
-    Ok(vtt_path.to_str().unwrap().to_string())
+    path_to_utf8_string(&vtt_path)
 }
 
 pub fn get_video_duration(video_path: &Path) -> Result<f64> {
-    let output = Command::new("ffprobe")
-        .arg("-v")
-        .arg("error")
-        .arg("-show_entries")
-        .arg("format=duration")
-        .arg("-of")
-        .arg("default=noprint_wrappers=1:nokey=1")
-        .arg(video_path.to_str().unwrap())
-        .output()
-        .with_context(|| "Failed to execute ffprobe")?;
+    let output = run_command_with_timeout(
+        "ffprobe",
+        [
+            OsStr::new("-v"),
+            OsStr::new("error"),
+            OsStr::new("-show_entries"),
+            OsStr::new("format=duration"),
+            OsStr::new("-of"),
+            OsStr::new("default=noprint_wrappers=1:nokey=1"),
+            video_path.as_os_str(),
+        ],
+        ffmpeg_cover_timeout,
+    )
+    .with_context(|| "Failed to execute ffprobe")?;
 
     if !output.status.success() {
         anyhow::bail!("ffprobe failed to get video duration");
@@ -129,22 +191,26 @@ pub fn extract_frame_at(
     let timestamp_str = format!("{:.3}", timestamp.max(0.0));
     let scale = format!("scale={}:-1", width);
 
-    let output = Command::new("ffmpeg")
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-ss")
-        .arg(&timestamp_str)
-        .arg("-i")
-        .arg(video_path.to_str().unwrap())
-        .arg("-frames:v")
-        .arg("1")
-        .arg("-vf")
-        .arg(&scale)
-        .arg("-y")
-        .arg(output_path.to_str().unwrap())
-        .output()
-        .with_context(|| "Failed to execute ffmpeg for frame extract")?;
+    let output = run_command_with_timeout(
+        "ffmpeg",
+        [
+            OsStr::new("-hide_banner"),
+            OsStr::new("-loglevel"),
+            OsStr::new("error"),
+            OsStr::new("-ss"),
+            OsStr::new(timestamp_str.as_str()),
+            OsStr::new("-i"),
+            video_path.as_os_str(),
+            OsStr::new("-frames:v"),
+            OsStr::new("1"),
+            OsStr::new("-vf"),
+            OsStr::new(scale.as_str()),
+            OsStr::new("-y"),
+            output_path.as_os_str(),
+        ],
+        ffmpeg_cover_timeout,
+    )
+    .with_context(|| "Failed to execute ffmpeg for frame extract")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -163,8 +229,8 @@ fn generate_vtt_file(
     let (cols, rows) = grid_size;
     let total_frames = cols * rows;
     let frame_duration = duration / total_frames as f64;
-    let sprite_width = 160;
-    let sprite_height = 90;
+    let sprite_width = sprite_cell_width;
+    let sprite_height = sprite_cell_height;
 
     let sprite_filename = sprite_path
         .file_name()
@@ -176,10 +242,10 @@ fn generate_vtt_file(
     for i in 0..total_frames {
         let start_time = i as f64 * frame_duration;
         let end_time = (i + 1) as f64 * frame_duration;
-        
+
         let col = i % cols;
         let row = i / cols;
-        
+
         let x = col * sprite_width;
         let y = row * sprite_height;
 
@@ -194,7 +260,7 @@ fn generate_vtt_file(
             (end_time as u32) % 60,
             ((end_time * 1000.0) as u32) % 1000,
         ));
-        
+
         vtt_content.push_str(&format!(
             "{}#xywh={},{},{},{}\n\n",
             sprite_filename, x, y, sprite_width, sprite_height
@@ -215,3 +281,79 @@ pub fn check_ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
+fn path_to_utf8_string(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow::anyhow!("path is not valid utf-8: {:?}", path))
+}
+
+/// Run an external command and kill it if it exceeds `timeout`.
+fn run_command_with_timeout<I, S>(program: &str, args: I, timeout: Duration) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    use std::io::Read;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed to spawn {program}"))?;
+
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("{program} timed out after {}s", timeout.as_secs());
+                }
+                thread::sleep(ffmpeg_poll_interval);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                anyhow::bail!("{program} wait failed: {e}");
+            }
+        }
+    }
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_end(&mut stdout)
+            .with_context(|| format!("Failed to read {program} stdout"))?;
+    }
+    if let Some(mut err) = child.stderr.take() {
+        err.read_to_end(&mut stderr)
+            .with_context(|| format!("Failed to read {program} stderr"))?;
+    }
+    let status = child
+        .wait()
+        .with_context(|| format!("Failed to reap {program}"))?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_seek_clamps_to_ten_percent_or_one_second() {
+        assert_eq!(cover_seek_timestamp(None), 0.0);
+        assert_eq!(cover_seek_timestamp(Some(0.0)), 0.0);
+        assert_eq!(cover_seek_timestamp(Some(-1.0)), 0.0);
+        assert_eq!(cover_seek_timestamp(Some(f64::NAN)), 0.0);
+        assert!((cover_seek_timestamp(Some(2.0)) - 0.2).abs() < 1e-9);
+        assert!((cover_seek_timestamp(Some(5.0)) - 0.5).abs() < 1e-9);
+        assert!((cover_seek_timestamp(Some(20.0)) - 1.0).abs() < 1e-9);
+    }
+}

@@ -21,10 +21,26 @@ export interface sprite_preview {
   cues: sprite_cue[];
 }
 
-const default_cols = 10;
-const default_rows = 10;
-const default_cell_width = 160;
-const default_cell_height = 90;
+/** Match Rust `ffmpeg::sprite_grid_*` / `sprite_cell_*` */
+export const sprite_grid_cols = 10;
+export const sprite_grid_rows = 10;
+export const sprite_cell_width = 160;
+export const sprite_cell_height = 90;
+
+const default_cols = sprite_grid_cols;
+const default_rows = sprite_grid_rows;
+const default_cell_width = sprite_cell_width;
+const default_cell_height = sprite_cell_height;
+
+/** Escape a value for CSS `url("...")` (quotes, backslashes, parentheses) */
+export function css_url(value: string): string {
+  const escaped = value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\)/g, "\\)")
+    .replace(/\(/g, "\\(");
+  return `url("${escaped}")`;
+}
 
 export function dirname_path(file_path: string): string {
   const idx = Math.max(file_path.lastIndexOf("/"), file_path.lastIndexOf("\\"));
@@ -201,14 +217,14 @@ export function should_show_idle_sprite_first_cell(
   return !cover_present && !!sprite_sheet_path;
 }
 
-/** CSS for the top-left sprite cell using default 10x10 layout */
+/** CSS for the top-left sprite cell using shared grid constants */
 export function idle_sprite_first_cell_style(
   sprite_url: string,
-  cols = default_cols,
-  rows = default_rows
+  cols = sprite_grid_cols,
+  rows = sprite_grid_rows
 ): CSSProperties {
   return {
-    backgroundImage: `url("${sprite_url}")`,
+    backgroundImage: css_url(sprite_url),
     backgroundRepeat: "no-repeat",
     backgroundSize: `${cols * 100}% ${rows * 100}%`,
     backgroundPosition: "0% 0%",
@@ -263,7 +279,7 @@ export function scrub_background_style(
   const col = preview.cell_width > 0 ? Math.round(cue.x / preview.cell_width) : 0;
   const row = preview.cell_height > 0 ? Math.round(cue.y / preview.cell_height) : 0;
   return {
-    backgroundImage: `url("${sprite_url}")`,
+    backgroundImage: css_url(sprite_url),
     backgroundRepeat: "no-repeat",
     backgroundSize: `${preview.cols * 100}% ${preview.rows * 100}%`,
     backgroundPosition: `-${col * 100}% -${row * 100}%`,

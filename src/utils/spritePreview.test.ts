@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   build_default_preview,
+  css_url,
   cue_at_progress,
   idle_sprite_first_cell_style,
   parse_vtt_content,
   parse_vtt_timestamp,
   scrub_background_style,
   should_show_idle_sprite_first_cell,
+  sprite_grid_cols,
+  sprite_grid_rows,
   sprite_path_from_stored,
   sprite_preview_should_load,
 } from "./spritePreview";
@@ -80,9 +83,17 @@ sprite_9.jpg#xywh=320,0,160,90
       true
     );
 
+    expect(sprite_grid_cols).toBe(10);
+    expect(sprite_grid_rows).toBe(10);
     const style = idle_sprite_first_cell_style("asset://sprite.jpg");
-    expect(String(style.backgroundSize)).toBe("1000% 1000%");
+    expect(String(style.backgroundSize)).toBe(
+      `${sprite_grid_cols * 100}% ${sprite_grid_rows * 100}%`
+    );
     expect(String(style.backgroundPosition)).toBe("0% 0%");
     expect(String(style.backgroundImage)).toContain("asset://sprite.jpg");
+  });
+
+  it("escapes quotes and parentheses in css url()", () => {
+    expect(css_url('a"b(c)d')).toBe('url("a\\"b\\(c\\)d")');
   });
 });

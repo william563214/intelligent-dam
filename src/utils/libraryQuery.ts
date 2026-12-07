@@ -182,3 +182,10 @@ export function should_refresh_library_on_pipeline_progress(
 ): boolean {
   return step === "done";
 }
+
+/** Refresh when background scan cover extraction finishes */
+export function should_refresh_library_on_scan_cover_progress(
+  phase: string
+): boolean {
+  return phase === "finished" || phase === "failed";
+}

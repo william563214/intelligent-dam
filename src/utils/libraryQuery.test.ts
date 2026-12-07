@@ -11,6 +11,7 @@ import {
   next_library_request_id,
   should_apply_library_response,
   should_refresh_library_on_pipeline_progress,
+  should_refresh_library_on_scan_cover_progress,
   toggle_tag_id,
   type LibraryRequestGate,
 } from "./libraryQuery";
@@ -124,6 +125,19 @@ describe("libraryQuery helpers", () => {
       false
     );
     expect(should_refresh_library_on_pipeline_progress("move", "started")).toBe(
+      false
+    );
+  });
+
+  it("refreshes library when scan cover batch finishes", () => {
+    expect(should_refresh_library_on_scan_cover_progress("finished")).toBe(
+      true
+    );
+    expect(should_refresh_library_on_scan_cover_progress("failed")).toBe(true);
+    expect(should_refresh_library_on_scan_cover_progress("started")).toBe(
+      false
+    );
+    expect(should_refresh_library_on_scan_cover_progress("progress")).toBe(
       false
     );
   });

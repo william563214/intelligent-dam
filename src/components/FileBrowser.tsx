@@ -18,9 +18,11 @@ import type {
   OrganizeBatch,
   OrganizePreviewResult,
   PipelineProgressEvent,
+  ScanCoverProgressEvent,
   ScanPhashProgressEvent,
   Tag,
 } from "../types";
+import { settle_listen_promise } from "../utils/eventListen";
 import {
   handle_resolve_suspected,
   resolve_success_message,
@@ -47,6 +49,7 @@ import {
   next_library_request_id,
   should_apply_library_response,
   should_refresh_library_on_pipeline_progress,
+  should_refresh_library_on_scan_cover_progress,
   toggle_tag_id,
   type LibraryFilterDraft,
 } from "../utils/libraryQuery";
@@ -186,8 +189,11 @@ export default function FileBrowser() {
   );
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten_scan: (() => void) | undefined;
     let unlisten_pipeline: (() => void) | undefined;
+    let unlisten_cover: (() => void) | undefined;
+
     listen<ScanPhashProgressEvent>("scan-phash-progress", (event) => {
       const payload = event.payload;
       setScanPhashProgress(payload);
@@ -203,7 +209,9 @@ export default function FileBrowser() {
       }
     })
       .then((fn) => {
-        unlisten_scan = fn;
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlisten_scan = u;
+        });
       })
       .catch((err) => {
         console.error("Failed to listen scan-phash-progress:", err);
@@ -222,18 +230,39 @@ export default function FileBrowser() {
       scheduleLibraryRefresh("pipeline");
     })
       .then((fn) => {
-        unlisten_pipeline = fn;
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlisten_pipeline = u;
+        });
       })
       .catch((err) => {
         console.error("Failed to listen watcher-pipeline-progress:", err);
       });
 
+    listen<ScanCoverProgressEvent>("scan-cover-progress", (event) => {
+      if (!should_refresh_library_on_scan_cover_progress(event.payload.phase)) {
+        return;
+      }
+      scheduleLibraryRefresh("scan-cover");
+    })
+      .then((fn) => {
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlisten_cover = u;
+        });
+      })
+      .catch((err) => {
+        console.error("Failed to listen scan-cover-progress:", err);
+      });
+
     return () => {
+      cancelled = true;
       if (unlisten_scan) {
         unlisten_scan();
       }
       if (unlisten_pipeline) {
         unlisten_pipeline();
+      }
+      if (unlisten_cover) {
+        unlisten_cover();
       }
       if (refresh_timer.current) {
         clearTimeout(refresh_timer.current);
