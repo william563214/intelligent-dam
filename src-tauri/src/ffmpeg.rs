@@ -576,6 +576,38 @@ fn path_to_utf8_string(path: &Path) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("path is not valid utf-8: {:?}", path))
 }
 
+/// Build an `ffmpeg` command with a stable working directory.
+///
+/// On Windows, Chocolatey's `ffmpeg` shim fails with "The directory name is
+/// invalid" when the process cwd was deleted by a parallel test that
+/// temporarily `chdir`s into a TempDir. Pin cwd to the system temp dir.
+///
+/// Callers must pass absolute paths for inputs and outputs — relative paths
+/// would resolve against this pinned temp dir rather than the process cwd.
+fn ffmpeg_cmd() -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    let _ = cmd.current_dir(std::env::temp_dir());
+    cmd
+}
+
+/// Build an `ffprobe` command with a stable working directory (same reason as
+/// [`ffmpeg_cmd`]). Paths passed to ffprobe must be absolute.
+fn ffprobe_cmd() -> Command {
+    let mut cmd = Command::new("ffprobe");
+    let _ = cmd.current_dir(std::env::temp_dir());
+    cmd
+}
+
+/// Pick a spawn builder so ffmpeg/ffprobe always use the pinned cwd helpers
+/// while other programs (e.g. test `sleep`) keep plain `Command::new`.
+fn command_for_program(program: &str) -> Command {
+    match program {
+        "ffmpeg" => ffmpeg_cmd(),
+        "ffprobe" => ffprobe_cmd(),
+        _ => Command::new(program),
+    }
+}
+
 /// Test helper for typed command errors (missing binary / forced timeout)
 #[cfg(test)]
 pub fn run_command_with_timeout_for_test(
@@ -588,6 +620,9 @@ pub fn run_command_with_timeout_for_test(
 }
 
 /// Run an external command and kill it if it exceeds `timeout`.
+///
+/// Spawn failures stay typed as [`ExternalCommandError::Spawn`] so
+/// [`ProbeError::is_tool_unavailable`] keeps working when the binary is missing.
 fn run_command_with_timeout<I, S>(
     program: &str,
     args: I,
@@ -599,7 +634,7 @@ where
 {
     use std::io::Read;
 
-    let mut child = Command::new(program)
+    let mut child = command_for_program(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

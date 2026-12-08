@@ -8,15 +8,14 @@
 
 use intelligent_dam_lib::test_support::{
     add_file_tag, clear_error_logs, clear_file_tags, current_schema_user_version,
-    discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files, get_error_logs, get_file_tags,
-    get_or_create_tag, get_settings, heal_identity_override, insert_error_log,
+    discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files, get_error_logs, get_file_detail,
+    get_file_tags, get_or_create_tag, get_settings, heal_identity_override, insert_error_log,
     is_same_file_identity, list_duplicate_tombstones, move_file_overwrite_via_copy, overwrite_fault,
-    path_collision_tx_fault, preview_output_template, read_fs_file_id,
-    recover_pending_moves, remove_duplicate_tombstone, resolve_path_collision,
-    resolve_suspected_duplicate, resolve_suspected_duplicate_with_enqueue, save_settings,
-    scan_directory, scan_multiple_directories, AppSettings, Database, Metadata,
-    PipelineOptions, ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore,
-    TaskQueue,
+    path_collision_tx_fault, preview_output_template, read_fs_file_id, recover_pending_moves,
+    remove_duplicate_tombstone, resolve_path_collision, resolve_suspected_duplicate,
+    resolve_suspected_duplicate_with_enqueue, save_settings, scan_directory,
+    scan_multiple_directories, AppSettings, Database, Metadata, PipelineOptions,
+    ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore, TaskQueue,
 };
 use std::fs;
 use std::path::Path;
@@ -116,6 +115,53 @@ async fn scan_ingest_lists_files_and_rejects_empty_multi_scan() {
         "path={}",
         files[0].file.path
     );
+}
+
+#[test]
+fn get_file_detail_command_returns_row_or_none() {
+    let fx = Fixture::new();
+    let media = fx.temp().join("detail.mp4");
+    fs::write(&media, b"stub-detail").expect("write");
+    let file_id = {
+        let db = fx.db.lock().expect("lock");
+        let (id, _) = db
+            .upsert_file(media.to_str().expect("utf8"), 11, None)
+            .expect("upsert");
+        db.update_metadata(&Metadata {
+            file_id: id,
+            title: Some("Detail Clip".into()),
+            studio: Some("StudioD".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta");
+        db.mark_file_organized(id).expect("organized");
+        id
+    };
+
+    let missing = get_file_detail(&fx.db, 9_999_999).expect("query missing");
+    assert!(missing.is_none());
+
+    let detail = get_file_detail(&fx.db, file_id)
+        .expect("query")
+        .expect("present");
+    assert_eq!(detail.item.file.id, file_id);
+    assert_eq!(
+        detail.item.metadata.as_ref().and_then(|m| m.title.as_deref()),
+        Some("Detail Clip")
+    );
+    assert_eq!(
+        detail
+            .item
+            .metadata
+            .as_ref()
+            .and_then(|m| m.studio.as_deref()),
+        Some("StudioD")
+    );
+    assert!(detail.organized_at.is_some());
 }
 
 #[test]

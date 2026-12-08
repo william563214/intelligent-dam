@@ -117,6 +117,13 @@ export interface LibraryQueryResult {
   pageSize: number;
 }
 
+/** #132 single-file detail (FileWithMetadata + organize fields; no DB schema change) */
+export interface FileDetail extends FileWithMetadata {
+  organizedAt?: string | null;
+  lastOrganizeBatchId?: number | null;
+  lastOrganizeBatchAt?: string | null;
+}
+
 export interface ScanResult {
   imported_count: number;
   file_ids: number[];

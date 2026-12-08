@@ -18,6 +18,8 @@ import {
 
 interface VideoCardProps {
   fileWithMetadata: FileWithMetadata;
+  /** Open detail page (#132 route; card chrome polish is #131) */
+  onOpen?: () => void;
   onResolveSuspected?: (
     fileId: number,
     action: "confirm" | "ignore"
@@ -33,6 +35,7 @@ interface VideoCardProps {
 
 export default function VideoCard({
   fileWithMetadata,
+  onOpen,
   onResolveSuspected,
   onResolvePathCollision,
   resolveBusy = false,
@@ -180,6 +183,17 @@ export default function VideoCard({
   return (
     <div
       className="bg-white rounded-lg shadow-md overflow-hidden hover:shadow-lg transition-shadow cursor-pointer"
+      onClick={() => onOpen?.()}
+      onKeyDown={(event) => {
+        if (!onOpen) return;
+        if (event.target !== event.currentTarget) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onOpen();
+        }
+      }}
+      role={onOpen ? "button" : undefined}
+      tabIndex={onOpen ? 0 : undefined}
       onMouseEnter={handle_mouse_enter}
       onMouseMove={handle_mouse_move}
       onMouseLeave={handle_mouse_leave}

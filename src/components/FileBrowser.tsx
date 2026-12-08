@@ -55,13 +55,25 @@ import {
 } from "../utils/libraryQuery";
 import VideoCard from "./VideoCard";
 
-export default function FileBrowser() {
+interface FileBrowserProps {
+  library?: LibraryFilterDraft;
+  onLibraryChange?: (draft: LibraryFilterDraft) => void;
+  onOpenFile?: (fileId: number) => void;
+}
+
+export default function FileBrowser({
+  library,
+  onLibraryChange,
+  onOpenFile,
+}: FileBrowserProps = {}) {
   const [files, setFiles] = useState<FileWithMetadata[]>([]);
   const [total, setTotal] = useState(0);
   const [filter, setFilter] = useState<LibraryFilterDraft>(() =>
-    default_library_filter_draft()
+    library ? { ...library } : default_library_filter_draft()
   );
-  const [titleInput, setTitleInput] = useState("");
+  const [titleInput, setTitleInput] = useState(
+    () => library?.titleContains ?? ""
+  );
   const [availableTags, setAvailableTags] = useState<Tag[]>([]);
   const [availableStudios, setAvailableStudios] = useState<string[]>([]);
   const [scanRoots, setScanRoots] = useState<string[]>([]);
@@ -87,22 +99,27 @@ export default function FileBrowser() {
   filter_ref.current = filter;
   const request_id_ref = useRef(0);
 
-  const applyLibraryResult = useCallback((result: LibraryQueryResult) => {
-    setFiles(result.items);
-    setTotal(result.total);
-    setFilter((prev) => ({
-      ...prev,
-      page: result.page,
-      pageSize: result.pageSize,
-    }));
-    setSelected((prev) => {
-      const valid = new Set(result.items.map((f) => f.file.id));
-      return new Set([...prev].filter((id) => valid.has(id)));
-    });
-    // Clear loading here so a scan refresh that superseded loadFiles
-    // does not leave the UI stuck on 載入中
-    setLoading(false);
-  }, []);
+  const applyLibraryResult = useCallback(
+    (result: LibraryQueryResult) => {
+      setFiles(result.items);
+      setTotal(result.total);
+      const next: LibraryFilterDraft = {
+        ...filter_ref.current,
+        page: result.page,
+        pageSize: result.pageSize,
+      };
+      setFilter(next);
+      onLibraryChange?.(next);
+      setSelected((prev) => {
+        const valid = new Set(result.items.map((f) => f.file.id));
+        return new Set([...prev].filter((id) => valid.has(id)));
+      });
+      // Clear loading here so a scan refresh that superseded loadFiles
+      // does not leave the UI stuck on 載入中
+      setLoading(false);
+    },
+    [onLibraryChange]
+  );
 
   const loadFilterOptions = useCallback(async () => {
     try {
@@ -286,6 +303,7 @@ export default function FileBrowser() {
       next.page = patch.page;
     }
     setFilter(next);
+    onLibraryChange?.(next);
     void loadFiles(next);
   };
 
@@ -303,6 +321,7 @@ export default function FileBrowser() {
     const next = default_library_filter_draft(filter.pageSize);
     setTitleInput("");
     setFilter(next);
+    onLibraryChange?.(next);
     void loadFiles(next);
   };
 
@@ -876,6 +895,11 @@ export default function FileBrowser() {
                 </label>
                 <VideoCard
                   fileWithMetadata={item}
+                  onOpen={
+                    onOpenFile
+                      ? () => onOpenFile(item.file.id)
+                      : undefined
+                  }
                   onResolveSuspected={handleResolveSuspected}
                   onResolvePathCollision={handleResolvePathCollision}
                   resolveBusy={resolveBusyId === item.file.id}

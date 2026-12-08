@@ -7,6 +7,7 @@ import type {
   EnqueueResult,
   ErrorLogEntry,
   FieldProvenance,
+  FileDetail,
   FileWithMetadata,
   LibraryQuery,
   LibraryQueryResult,
@@ -60,6 +61,13 @@ export async function backfillMediaInfo(limit?: number | null): Promise<number> 
 /** #130 aggregate video / audio codec and container counts */
 export async function queryCodecDistribution(): Promise<CodecDistribution> {
   return await invoke("query_codec_distribution_command");
+}
+
+/** #132 single-file detail page */
+export async function getFileDetail(
+  fileId: number
+): Promise<FileDetail | null> {
+  return await invoke("get_file_detail_command", { fileId });
 }
 
 /** #99 / #101 foundation: list tags for filter toolbar */

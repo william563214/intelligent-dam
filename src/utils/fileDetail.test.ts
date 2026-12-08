@@ -1,0 +1,82 @@
+import { describe, expect, it } from "vitest";
+import type { FileDetail, Tag } from "../types";
+import {
+  display_title,
+  file_detail_as_with_metadata,
+  file_detail_tab_options,
+  format_file_size,
+  organize_batch_label,
+  split_actor_and_tags,
+} from "./fileDetail";
+
+const sample_tags: Tag[] = [
+  { id: 1, name: "Ada", category: "Actor" },
+  { id: 2, name: "Outdoor", category: "Tag" },
+  { id: 3, name: "Bea", category: "actor" },
+];
+
+const sample_detail: FileDetail = {
+  file: {
+    id: 5,
+    path: "C:/videos/clip.mp4",
+    size: 2048,
+    created_at: "2024-01-01",
+    phash: "abc",
+    status: "ready",
+  },
+  metadata: {
+    file_id: 5,
+    title: "Clip Title",
+    studio: "StudioZ",
+    release_date: "2024-02-01",
+    summary: "Hi",
+    cover_image: null,
+    sprite_sheet_path: null,
+    source_type: null,
+  },
+  tags: sample_tags,
+  sourceIds: [],
+  organizedAt: "2024-03-01",
+  lastOrganizeBatchId: 3,
+  lastOrganizeBatchAt: "2024-03-01 10:00:00",
+};
+
+describe("fileDetail helpers", () => {
+  it("splits actors from other tags", () => {
+    expect(split_actor_and_tags(sample_tags)).toEqual({
+      actors: [
+        { id: 1, name: "Ada", category: "Actor" },
+        { id: 3, name: "Bea", category: "actor" },
+      ],
+      otherTags: [{ id: 2, name: "Outdoor", category: "Tag" }],
+    });
+  });
+
+  it("formats sizes and titles", () => {
+    expect(format_file_size(512)).toBe("512 B");
+    expect(format_file_size(2048)).toContain("KB");
+    expect(display_title(sample_detail)).toBe("Clip Title");
+    expect(
+      display_title({
+        ...sample_detail,
+        metadata: null,
+      })
+    ).toBe("clip.mp4");
+  });
+
+  it("maps detail to FileWithMetadata and organize labels", () => {
+    const item = file_detail_as_with_metadata(sample_detail);
+    expect(item.file.id).toBe(5);
+    expect(item.metadata?.title).toBe("Clip Title");
+    expect(organize_batch_label(3, "2024-03-01")).toContain("#3");
+    expect(organize_batch_label(null, null)).toBeNull();
+  });
+
+  it("exposes three detail tabs", () => {
+    expect(file_detail_tab_options.map((t) => t.value)).toEqual([
+      "overview",
+      "file",
+      "metadata",
+    ]);
+  });
+});

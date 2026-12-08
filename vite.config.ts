@@ -14,7 +14,7 @@ export default defineConfig(async () => ({
     },
   },
   test: {
-    environment: "node",
+    environment: "happy-dom",
     include: ["src/**/*.test.ts"],
   },
 }));
