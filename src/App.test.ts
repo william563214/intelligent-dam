@@ -11,6 +11,9 @@ const queryLibrary = vi.fn();
 const queryLibraryPendingCounts = vi.fn();
 const listTags = vi.fn(async () => []);
 const listStudios = vi.fn(async () => []);
+const listTagCategories = vi.fn();
+const listActorCategories = vi.fn();
+const listStudioCategories = vi.fn();
 const getSettings = vi.fn(async () => ({ scanDirectories: [] }));
 const getLastUndoableOrganizeBatch = vi.fn(async () => null);
 
@@ -23,6 +26,9 @@ vi.mock("./api", () => ({
   queryLibraryPendingCounts: (arg: unknown) => queryLibraryPendingCounts(arg),
   listTags: () => listTags(),
   listStudios: () => listStudios(),
+  listTagCategories: (arg: unknown) => listTagCategories(arg),
+  listActorCategories: (arg: unknown) => listActorCategories(arg),
+  listStudioCategories: (arg: unknown) => listStudioCategories(arg),
   getSettings: () => getSettings(),
   getLastUndoableOrganizeBatch: () => getLastUndoableOrganizeBatch(),
   enqueuePipelineJobs: vi.fn(),
@@ -52,12 +58,15 @@ describe("App hash routing", () => {
     sessionStorage.clear();
     queryLibrary.mockReset();
     queryLibraryPendingCounts.mockReset();
-    queryLibrary.mockResolvedValue({
+    listTagCategories.mockReset();
+    listActorCategories.mockReset();
+    listStudioCategories.mockReset();
+    queryLibrary.mockImplementation(async (query: { page?: number | null; pageSize?: number | null }) => ({
       items: [],
       total: 0,
-      page: 1,
-      pageSize: 40,
-    });
+      page: query?.page ?? 1,
+      pageSize: query?.pageSize ?? 40,
+    }));
     queryLibraryPendingCounts.mockResolvedValue({
       all: 0,
       review: 0,
@@ -69,6 +78,9 @@ describe("App hash routing", () => {
     });
     listTags.mockResolvedValue([]);
     listStudios.mockResolvedValue([]);
+    listTagCategories.mockResolvedValue([]);
+    listActorCategories.mockResolvedValue([]);
+    listStudioCategories.mockResolvedValue([]);
     getSettings.mockResolvedValue({ scanDirectories: [] });
     getLastUndoableOrganizeBatch.mockResolvedValue(null);
   });
@@ -87,6 +99,29 @@ describe("App hash routing", () => {
         library: default_library_filter_draft(),
       })
     ).toBe("#/organize");
+    expect(
+      format_app_route({
+        kind: "tab",
+        tab: "tags",
+        library: default_library_filter_draft(),
+      })
+    ).toBe("#/tags");
+    expect(parse_app_route("#/studios").kind).toBe("tab");
+    expect(parse_app_route("#/actors").kind).toBe("tab");
+  });
+
+  it("renders taxonomy tabs from hash routes (#101)", async () => {
+    listTagCategories.mockResolvedValue([
+      { id: 8, name: "Cool", fileCount: 2 },
+    ]);
+    window.location.hash = "#/tags";
+    const { default: App } = await import("./App");
+    const { el, unmount } = await mount(h(App));
+    await flush();
+    expect(el.textContent).toContain("標籤");
+    expect(el.textContent).toContain("Cool");
+    expect(listTagCategories).toHaveBeenCalled();
+    await unmount();
   });
 
   it("renders detail route content from the hash", async () => {

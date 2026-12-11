@@ -40,6 +40,7 @@ import {
   plans_from_preview_items,
 } from "../utils/batchOrganizeConfirm";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
+import { serialize_library_draft } from "../utils/appRoute";
 import {
   default_library_filter_draft,
   draft_to_library_query,
@@ -63,6 +64,18 @@ import {
 } from "../utils/libraryQuery";
 import VideoCard from "./VideoCard";
 
+function normalize_library_draft(
+  library?: LibraryFilterDraft
+): LibraryFilterDraft {
+  if (!library) return default_library_filter_draft();
+  return {
+    ...default_library_filter_draft(),
+    ...library,
+    tagIds: [...(library.tagIds || [])],
+    pendingKind: library.pendingKind ?? null,
+  };
+}
+
 interface FileBrowserProps {
   library?: LibraryFilterDraft;
   onLibraryChange?: (draft: LibraryFilterDraft) => void;
@@ -77,17 +90,10 @@ export default function FileBrowser({
   const [files, setFiles] = useState<FileWithMetadata[]>([]);
   const [total, setTotal] = useState(0);
   const [filter, setFilter] = useState<LibraryFilterDraft>(() =>
-    library
-      ? {
-          ...default_library_filter_draft(),
-          ...library,
-          tagIds: [...(library.tagIds || [])],
-          pendingKind: library.pendingKind ?? null,
-        }
-      : default_library_filter_draft()
+    normalize_library_draft(library)
   );
   const [titleInput, setTitleInput] = useState(
-    () => library?.titleContains ?? ""
+    () => normalize_library_draft(library).titleContains
   );
   const [availableTags, setAvailableTags] = useState<Tag[]>([]);
   const [availableStudios, setAvailableStudios] = useState<string[]>([]);
@@ -116,6 +122,10 @@ export default function FileBrowser({
   const filter_ref = useRef(filter);
   filter_ref.current = filter;
   const request_id_ref = useRef(0);
+  // Ignore library prop echoes that originated from this browser
+  const last_external_library_ref = useRef(
+    serialize_library_draft(normalize_library_draft(library))
+  );
 
   const applyLibraryResult = useCallback(
     (result: LibraryQueryResult) => {
@@ -127,6 +137,7 @@ export default function FileBrowser({
         pageSize: result.pageSize,
       };
       setFilter(next);
+      last_external_library_ref.current = serialize_library_draft(next);
       onLibraryChange?.(next);
       setSelected((prev) => {
         const valid = new Set(result.items.map((f) => f.file.id));
@@ -211,6 +222,20 @@ export default function FileBrowser({
     void loadFilterOptions();
     void refreshUndoable();
   }, [loadFiles, loadFilterOptions]);
+
+  // Sync when hash / parent library draft changes (category page → library)
+  useEffect(() => {
+    if (!library) return;
+    const incoming = normalize_library_draft(library);
+    const serialized = serialize_library_draft(incoming);
+    if (serialized === last_external_library_ref.current) {
+      return;
+    }
+    last_external_library_ref.current = serialized;
+    setFilter(incoming);
+    setTitleInput(incoming.titleContains);
+    void loadFiles(incoming);
+  }, [library, loadFiles]);
 
   const scheduleLibraryRefresh = useCallback(
     (label: string) => {
@@ -347,6 +372,7 @@ export default function FileBrowser({
       next.page = patch.page;
     }
     setFilter(next);
+    last_external_library_ref.current = serialize_library_draft(next);
     onLibraryChange?.(next);
     void loadFiles(next);
   };
@@ -365,6 +391,7 @@ export default function FileBrowser({
     const next = default_library_filter_draft(filter.pageSize);
     setTitleInput("");
     setFilter(next);
+    last_external_library_ref.current = serialize_library_draft(next);
     onLibraryChange?.(next);
     void loadFiles(next);
   };

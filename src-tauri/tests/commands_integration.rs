@@ -10,13 +10,14 @@ use intelligent_dam_lib::test_support::{
     add_file_tag, clear_error_logs, clear_file_tags, current_schema_user_version,
     discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files, get_error_logs,
     get_file_detail, get_file_tags, get_or_create_tag, get_settings, heal_identity_override,
-    insert_error_log, is_same_file_identity, list_duplicate_tombstones,
-    move_file_overwrite_via_copy, overwrite_fault, path_collision_tx_fault,
-    preview_output_template, read_fs_file_id, recover_pending_moves, remove_duplicate_tombstone,
-    resolve_path_collision, resolve_suspected_duplicate, resolve_suspected_duplicate_with_enqueue,
-    save_settings, scan_directory, scan_multiple_directories, AppSettings, Database, Metadata,
-    PipelineOptions, ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore,
-    TaskQueue,
+    insert_error_log, is_same_file_identity, list_actor_categories, list_duplicate_tombstones,
+    list_studio_categories, list_tag_categories, move_file_overwrite_via_copy, overwrite_fault,
+    path_collision_tx_fault, preview_output_template, query_library, read_fs_file_id,
+    recover_pending_moves, remove_duplicate_tombstone, resolve_path_collision,
+    resolve_suspected_duplicate, resolve_suspected_duplicate_with_enqueue, save_settings,
+    scan_directory, scan_multiple_directories, AppSettings, CategoryListQuery, CategorySortBy,
+    CategorySortDir, Database, LibraryQuery, Metadata, PipelineOptions,
+    ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore, TaskQueue,
 };
 use std::fs;
 use std::path::Path;
@@ -201,6 +202,101 @@ fn tag_crud_via_command_wrappers() {
     // Error path: attach to missing file should fail under FK
     let missing = add_file_tag(&fx.db, 9_999_999, tag_id, 1.0);
     assert!(missing.is_err(), "expected FK failure, got {missing:?}");
+}
+
+#[test]
+fn category_list_commands_match_library_filters() {
+    let fx = Fixture::new();
+    let media_a = fx.temp().join("a.mp4");
+    let media_b = fx.temp().join("b.mp4");
+    fs::write(&media_a, b"a").expect("write a");
+    fs::write(&media_b, b"b").expect("write b");
+
+    let (file_a, file_b, tag_id, actor_id) = {
+        let db = fx.db.lock().expect("lock");
+        let (a, _) = db
+            .upsert_file(media_a.to_str().expect("utf8"), 4, None)
+            .expect("upsert a");
+        let (b, _) = db
+            .upsert_file(media_b.to_str().expect("utf8"), 5, None)
+            .expect("upsert b");
+        db.update_metadata(&Metadata {
+            file_id: a,
+            title: Some("A".into()),
+            studio: Some("StudioX".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta a");
+        db.update_metadata(&Metadata {
+            file_id: b,
+            title: Some("B".into()),
+            studio: Some("StudioX".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta b");
+        let tag_id = db
+            .get_or_create_tag("Cool", Some("Tag".into()))
+            .expect("tag");
+        let actor_id = db
+            .get_or_create_tag("Ann", Some("Actor".into()))
+            .expect("actor");
+        db.add_file_tag(a, tag_id, 1.0).expect("tag a");
+        db.add_file_tag(a, actor_id, 1.0).expect("actor a");
+        db.add_file_tag(b, actor_id, 1.0).expect("actor b");
+        (a, b, tag_id, actor_id)
+    };
+    let _ = (file_a, file_b);
+
+    let tags = list_tag_categories(&fx.db, CategoryListQuery::default()).expect("tags");
+    let cool = tags.iter().find(|t| t.name == "Cool").expect("Cool");
+    assert_eq!(cool.id, Some(tag_id));
+    assert_eq!(cool.file_count, 1);
+
+    let actors = list_actor_categories(
+        &fx.db,
+        CategoryListQuery {
+            sort_by: Some(CategorySortBy::Name),
+            sort_dir: Some(CategorySortDir::Asc),
+            ..CategoryListQuery::default()
+        },
+    )
+    .expect("actors");
+    let ann = actors.iter().find(|t| t.name == "Ann").expect("Ann");
+    assert_eq!(ann.id, Some(actor_id));
+    assert_eq!(ann.file_count, 2);
+
+    let studios = list_studio_categories(&fx.db, CategoryListQuery::default()).expect("studios");
+    assert_eq!(studios.len(), 1);
+    assert_eq!(studios[0].name, "StudioX");
+    assert_eq!(studios[0].file_count, 2);
+
+    let by_studio = query_library(
+        &fx.db,
+        LibraryQuery {
+            studio: Some("StudioX".into()),
+            ..LibraryQuery::default()
+        },
+    )
+    .expect("query studio");
+    assert_eq!(by_studio.total, studios[0].file_count);
+
+    let by_tag = query_library(
+        &fx.db,
+        LibraryQuery {
+            tag_ids: vec![tag_id],
+            ..LibraryQuery::default()
+        },
+    )
+    .expect("query tag");
+    assert_eq!(by_tag.total, cool.file_count);
 }
 
 #[test]

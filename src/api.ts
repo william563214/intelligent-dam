@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
+  CategoryListItem,
+  CategoryListQuery,
   CodecDistribution,
   ConnectivityReport,
   DuplicateTombstone,
@@ -106,6 +108,33 @@ export async function listTags(category?: string | null): Promise<Tag[]> {
 /** #99 / #101 foundation: distinct studios */
 export async function listStudios(): Promise<string[]> {
   return await invoke("list_studios_command");
+}
+
+/** #101 tag category list with file counts */
+export async function listTagCategories(
+  query?: CategoryListQuery | null
+): Promise<CategoryListItem[]> {
+  return await invoke("list_tag_categories_command", {
+    query: query ?? null,
+  });
+}
+
+/** #101 actor category list with file counts */
+export async function listActorCategories(
+  query?: CategoryListQuery | null
+): Promise<CategoryListItem[]> {
+  return await invoke("list_actor_categories_command", {
+    query: query ?? null,
+  });
+}
+
+/** #101 studio category list with file counts */
+export async function listStudioCategories(
+  query?: CategoryListQuery | null
+): Promise<CategoryListItem[]> {
+  return await invoke("list_studio_categories_command", {
+    query: query ?? null,
+  });
 }
 
 /** Confirm or ignore a near-phash suspected duplicate. */

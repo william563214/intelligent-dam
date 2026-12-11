@@ -8,7 +8,14 @@ import type {
   LibrarySortField,
 } from "../types";
 
-export type AppTab = "browser" | "organize" | "errors" | "settings";
+export type AppTab =
+  | "browser"
+  | "organize"
+  | "errors"
+  | "settings"
+  | "tags"
+  | "studios"
+  | "actors";
 
 export type FileDetailTab = "overview" | "file" | "metadata";
 
@@ -23,7 +30,15 @@ export type AppRoute =
 
 export const library_filter_storage_key = "idam.libraryFilter";
 
-const app_tabs: AppTab[] = ["browser", "organize", "errors", "settings"];
+const app_tabs: AppTab[] = [
+  "browser",
+  "organize",
+  "errors",
+  "settings",
+  "tags",
+  "studios",
+  "actors",
+];
 const detail_tabs: FileDetailTab[] = ["overview", "file", "metadata"];
 const sort_fields: LibrarySortField[] = ["createdAt", "title", "path", "size"];
 const sort_dirs: LibrarySortDir[] = ["asc", "desc"];
@@ -246,6 +261,15 @@ export function parse_app_route(
   }
   if (path === "/settings") {
     return { kind: "tab", tab: "settings", library };
+  }
+  if (path === "/tags") {
+    return { kind: "tab", tab: "tags", library };
+  }
+  if (path === "/studios") {
+    return { kind: "tab", tab: "studios", library };
+  }
+  if (path === "/actors") {
+    return { kind: "tab", tab: "actors", library };
   }
   if (path === "/" || path === "/library" || path === "/browser") {
     return { kind: "tab", tab: "browser", library };

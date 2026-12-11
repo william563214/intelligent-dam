@@ -1,7 +1,8 @@
 use crate::connectivity::{self, ConnectivityReport};
 use crate::database::{
-    CodecDistribution, Database, ErrorLogEntry, FileDetail, FileWithMetadata, LibraryPendingCounts,
-    LibraryQuery, LibraryQueryResult, Metadata, ScrapeChoicePending, Tag,
+    CategoryListItem, CategoryListQuery, CodecDistribution, Database, ErrorLogEntry, FileDetail,
+    FileWithMetadata, LibraryPendingCounts, LibraryQuery, LibraryQueryResult, Metadata,
+    ScrapeChoicePending, Tag,
 };
 use crate::ffmpeg;
 use crate::file_open::{
@@ -548,6 +549,42 @@ pub fn list_studios(db: &Arc<Mutex<Database>>) -> Result<Vec<String>, String> {
         .map_err(|e| format!("Database lock error: {}", e))?;
     db.list_studios()
         .map_err(|e| format!("Failed to list studios: {}", e))
+}
+
+/// Tag category rows with file counts (#101)
+pub fn list_tag_categories(
+    db: &Arc<Mutex<Database>>,
+    query: CategoryListQuery,
+) -> Result<Vec<CategoryListItem>, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.list_tag_categories(&query)
+        .map_err(|e| format!("Failed to list tag categories: {}", e))
+}
+
+/// Actor category rows with file counts (#101)
+pub fn list_actor_categories(
+    db: &Arc<Mutex<Database>>,
+    query: CategoryListQuery,
+) -> Result<Vec<CategoryListItem>, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.list_actor_categories(&query)
+        .map_err(|e| format!("Failed to list actor categories: {}", e))
+}
+
+/// Studio category rows with file counts (#101)
+pub fn list_studio_categories(
+    db: &Arc<Mutex<Database>>,
+    query: CategoryListQuery,
+) -> Result<Vec<CategoryListItem>, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.list_studio_categories(&query)
+        .map_err(|e| format!("Failed to list studio categories: {}", e))
 }
 
 /// Default / max batch size for media-info backfill (#130)
@@ -1488,6 +1525,30 @@ pub async fn list_studios_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<String>, String> {
     list_studios(&db)
+}
+
+#[tauri::command]
+pub async fn list_tag_categories_command(
+    query: Option<CategoryListQuery>,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Vec<CategoryListItem>, String> {
+    list_tag_categories(&db, query.unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn list_actor_categories_command(
+    query: Option<CategoryListQuery>,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Vec<CategoryListItem>, String> {
+    list_actor_categories(&db, query.unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn list_studio_categories_command(
+    query: Option<CategoryListQuery>,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Vec<CategoryListItem>, String> {
+    list_studio_categories(&db, query.unwrap_or_default())
 }
 
 #[tauri::command]

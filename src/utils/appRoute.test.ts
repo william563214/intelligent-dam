@@ -51,6 +51,16 @@ describe("appRoute", () => {
     const settings = parse_app_route("#/settings");
     expect(settings.kind).toBe("tab");
     if (settings.kind === "tab") expect(settings.tab).toBe("settings");
+
+    const tags = parse_app_route("#/tags");
+    expect(tags.kind).toBe("tab");
+    if (tags.kind === "tab") expect(tags.tab).toBe("tags");
+    const studios = parse_app_route("#/studios");
+    expect(studios.kind).toBe("tab");
+    if (studios.kind === "tab") expect(studios.tab).toBe("studios");
+    const actors = parse_app_route("#/actors");
+    expect(actors.kind).toBe("tab");
+    if (actors.kind === "tab") expect(actors.tab).toBe("actors");
   });
 
   it("round-trips library draft via search params", () => {

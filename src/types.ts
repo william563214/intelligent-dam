@@ -146,6 +146,29 @@ export interface LibraryPendingCounts {
   missing: number;
 }
 
+/** #101 category page row (tags / actors / studios) */
+export interface CategoryListItem {
+  id?: number | null;
+  name: string;
+  fileCount: number;
+}
+
+/** #101 category list sort field */
+export type CategorySortBy = "fileCount" | "name";
+
+/** #101 category list sort direction */
+export type CategorySortDir = "asc" | "desc";
+
+/** #101 category list query */
+export interface CategoryListQuery {
+  nameContains?: string | null;
+  sortBy?: CategorySortBy | null;
+  sortDir?: CategorySortDir | null;
+}
+
+/** #101 taxonomy browse kinds */
+export type CategoryKind = "tags" | "studios" | "actors";
+
 /** #132 single-file detail (FileWithMetadata + organize batch fields; no DB schema change) */
 export interface FileDetail extends FileWithMetadata {
   lastOrganizeBatchId?: number | null;
