@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { MouseEvent } from "react";
 import type { FileWithMetadata, ScanPhashProgressEvent } from "../types";
+import { split_actor_and_tags } from "../utils/fileDetail";
 import { status_badge_class } from "../utils/fileStatus";
 import { processing_label_with_scan_progress } from "../utils/scanPhashProgress";
 import {
@@ -15,6 +16,13 @@ import {
   type sprite_cue,
   type sprite_preview,
 } from "../utils/spritePreview";
+import {
+  format_duration_seconds,
+  is_organized,
+  resolution_label,
+  should_show_pending_marker,
+  should_show_status_badge,
+} from "../utils/videoCardMedia";
 
 interface VideoCardProps {
   fileWithMetadata: FileWithMetadata;
@@ -53,6 +61,7 @@ export default function VideoCard({
   const [active_cue, set_active_cue] = useState<sprite_cue | null>(null);
   const [scrub_progress, set_scrub_progress] = useState(0);
   const [preview_failed, set_preview_failed] = useState(false);
+  const [tags_open, set_tags_open] = useState(false);
 
   const title = metadata?.title || file.path.split(/[/\\]/).pop() || "未知標題";
   const cover_image = metadata?.cover_image;
@@ -62,6 +71,17 @@ export default function VideoCard({
     cover_present,
     sprite_sheet_path
   );
+  const duration_label = format_duration_seconds(file.duration);
+  const resolution = resolution_label(file.width, file.height);
+  const show_status = should_show_status_badge(file.status);
+  const organized = is_organized(fileWithMetadata.organizedAt);
+  const pending_marker = should_show_pending_marker(
+    file.status,
+    !!fileWithMetadata.metadataMergePending
+  );
+  const { actors, otherTags } = split_actor_and_tags(tags);
+  const visible_actors = actors.slice(0, 2);
+  const extra_actor_count = Math.max(0, actors.length - 2);
 
   useEffect(() => {
     let cancelled = false;
@@ -179,10 +199,14 @@ export default function VideoCard({
   const show_sprite =
     is_hovering && !!preview && !!sprite_url && !!active_cue && !preview_failed;
   const display_sprite_url = sprite_url || idle_sprite_url;
+  const stop_card_nav = (event: MouseEvent) => {
+    event.stopPropagation();
+  };
 
   return (
     <div
       className="bg-white rounded-lg shadow-md overflow-hidden hover:shadow-lg transition-shadow cursor-pointer"
+      data-testid="video-card"
       onClick={() => onOpen?.()}
       onKeyDown={(event) => {
         if (!onOpen) return;
@@ -248,6 +272,31 @@ export default function VideoCard({
             </svg>
           </div>
         )}
+        {show_status && (
+          <span
+            className={`absolute left-2 top-2 z-[1] px-2 py-0.5 text-xs rounded shadow ${status_badge_class(file.status)}`}
+            data-testid="video-card-status"
+            title={file.status}
+          >
+            {processing_label_with_scan_progress(file.status, scanPhashProgress)}
+          </span>
+        )}
+        {resolution && (
+          <span
+            className="absolute right-2 top-2 z-[1] px-1.5 py-0.5 text-[11px] font-medium rounded bg-black/70 text-white"
+            data-testid="video-card-resolution"
+          >
+            {resolution}
+          </span>
+        )}
+        {duration_label && (
+          <span
+            className="absolute right-2 bottom-2 z-[1] px-1.5 py-0.5 text-[11px] font-medium rounded bg-black/70 text-white tabular-nums"
+            data-testid="video-card-duration"
+          >
+            {duration_label}
+          </span>
+        )}
         {show_sprite && (
           <div className="absolute left-0 right-0 bottom-0 h-1 bg-black/30">
             <div
@@ -260,12 +309,40 @@ export default function VideoCard({
       <div className="p-4">
         <div className="flex items-start justify-between gap-2 mb-1">
           <h3 className="font-semibold text-gray-900 truncate">{title}</h3>
-          <span
-            className={`shrink-0 px-2 py-0.5 text-xs rounded ${status_badge_class(file.status)}`}
-            title={file.status}
+          <div
+            className="flex items-center gap-1.5 shrink-0"
+            data-testid="video-card-markers"
           >
-            {processing_label_with_scan_progress(file.status, scanPhashProgress)}
-          </span>
+            {organized && (
+              <span
+                className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-100 text-emerald-700"
+                title="已整理"
+                aria-label="已整理"
+                data-testid="video-card-organized"
+              >
+                <svg
+                  className="h-3.5 w-3.5"
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  aria-hidden="true"
+                >
+                  <path
+                    fillRule="evenodd"
+                    d="M16.704 5.29a1 1 0 010 1.42l-7.25 7.25a1 1 0 01-1.42 0l-3.25-3.25a1 1 0 111.42-1.42l2.54 2.54 6.54-6.54a1 1 0 011.42 0z"
+                    clipRule="evenodd"
+                  />
+                </svg>
+              </span>
+            )}
+            {pending_marker && (
+              <span
+                className="inline-flex h-2.5 w-2.5 rounded-full bg-amber-500"
+                title="待處理／待複核"
+                aria-label="待處理／待複核"
+                data-testid="video-card-pending"
+              />
+            )}
+          </div>
         </div>
         {metadata?.studio && (
           <p className="text-sm text-gray-600 truncate mb-1">
@@ -277,20 +354,57 @@ export default function VideoCard({
             {metadata.release_date}
           </p>
         )}
-        {tags.length > 0 && (
-          <div className="flex flex-wrap gap-1 mb-2">
-            {tags.slice(0, 3).map((tag) => (
+        {(visible_actors.length > 0 ||
+          extra_actor_count > 0 ||
+          otherTags.length > 0) && (
+          <div className="flex flex-wrap items-center gap-1 mb-2">
+            {visible_actors.map((tag) => (
               <span
                 key={tag.id}
-                className="px-2 py-1 bg-blue-100 text-blue-800 text-xs rounded"
+                className="px-2 py-1 bg-violet-100 text-violet-900 text-xs rounded"
+                data-testid="video-card-actor"
               >
                 {tag.name}
               </span>
             ))}
-            {tags.length > 3 && (
-              <span className="px-2 py-1 bg-gray-100 text-gray-600 text-xs rounded">
-                +{tags.length - 3}
+            {extra_actor_count > 0 && (
+              <span className="px-2 py-1 bg-violet-50 text-violet-700 text-xs rounded">
+                +{extra_actor_count}
               </span>
+            )}
+            {otherTags.length > 0 && (
+              <div className="relative">
+                <button
+                  type="button"
+                  className="px-2 py-1 bg-gray-100 text-gray-700 text-xs rounded hover:bg-gray-200"
+                  data-testid="video-card-tags-toggle"
+                  aria-expanded={tags_open}
+                  onClick={(event) => {
+                    stop_card_nav(event);
+                    set_tags_open((open) => !open);
+                  }}
+                >
+                  標籤 +{otherTags.length}
+                </button>
+                {tags_open && (
+                  <div
+                    className="absolute left-0 z-20 mt-1 min-w-[10rem] max-w-[16rem] rounded border border-gray-200 bg-white p-2 shadow-lg"
+                    data-testid="video-card-tags-popover"
+                    onClick={stop_card_nav}
+                  >
+                    <ul className="flex flex-col gap-1">
+                      {otherTags.map((tag) => (
+                        <li
+                          key={tag.id}
+                          className="px-2 py-1 bg-blue-50 text-blue-800 text-xs rounded"
+                        >
+                          {tag.name}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -307,6 +421,7 @@ export default function VideoCard({
                     rel="noreferrer"
                     className="px-2 py-0.5 bg-slate-100 text-slate-700 text-xs rounded hover:bg-slate-200"
                     title={row.remoteId}
+                    onClick={stop_card_nav}
                   >
                     {row.source}
                   </a>
@@ -340,7 +455,7 @@ export default function VideoCard({
                   type="button"
                   disabled={resolveBusy}
                   onClick={(e) => {
-                    e.stopPropagation();
+                    stop_card_nav(e);
                     void onResolveSuspected(file.id, "confirm");
                   }}
                   className="px-2 py-1 text-xs bg-orange-600 text-white rounded hover:bg-orange-700 disabled:opacity-50"
@@ -351,7 +466,7 @@ export default function VideoCard({
                   type="button"
                   disabled={resolveBusy}
                   onClick={(e) => {
-                    e.stopPropagation();
+                    stop_card_nav(e);
                     void onResolveSuspected(file.id, "ignore");
                   }}
                   className="px-2 py-1 text-xs bg-gray-100 text-gray-800 rounded hover:bg-gray-200 disabled:opacity-50"
@@ -388,7 +503,7 @@ export default function VideoCard({
                   type="button"
                   disabled={resolveBusy}
                   onClick={(e) => {
-                    e.stopPropagation();
+                    stop_card_nav(e);
                     void onResolvePathCollision(
                       file.id,
                       "suffix",
@@ -403,7 +518,7 @@ export default function VideoCard({
                   type="button"
                   disabled={resolveBusy}
                   onClick={(e) => {
-                    e.stopPropagation();
+                    stop_card_nav(e);
                     void onResolvePathCollision(
                       file.id,
                       "skip",
@@ -418,7 +533,7 @@ export default function VideoCard({
                   type="button"
                   disabled={resolveBusy}
                   onClick={(e) => {
-                    e.stopPropagation();
+                    stop_card_nav(e);
                     void onResolvePathCollision(
                       file.id,
                       "overwrite",

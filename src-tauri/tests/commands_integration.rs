@@ -166,7 +166,8 @@ fn get_file_detail_command_returns_row_or_none() {
             .and_then(|m| m.studio.as_deref()),
         Some("StudioD")
     );
-    assert!(detail.organized_at.is_some());
+    assert!(detail.item.organized_at.is_some());
+    assert!(!detail.item.metadata_merge_pending);
 }
 
 #[test]
