@@ -7,6 +7,7 @@ mod connectivity;
 mod file_open;
 mod file_stability;
 mod file_status;
+mod folder_tree;
 mod metadata_merge;
 mod scanner;
 mod ffmpeg;
@@ -298,6 +299,7 @@ pub fn run() {
             commands::list_tag_categories_command,
             commands::list_actor_categories_command,
             commands::list_studio_categories_command,
+            commands::get_folder_tree_command,
             commands::scrape_file_command,
             commands::apply_scrape_candidate_command,
             commands::update_file_metadata_command,

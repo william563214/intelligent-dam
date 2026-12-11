@@ -1,6 +1,7 @@
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileWithMetadata } from "../types";
+import { default_library_filter_draft } from "../utils/libraryQuery";
 import {
   library_view_mode_storage_key,
 } from "../utils/libraryViewMode";
@@ -344,6 +345,34 @@ describe("FileBrowser view modes", () => {
     expect(listFilteredFileIds).toHaveBeenCalled();
     expect(el.textContent).toContain("已選 3／篩選 2");
     expect(el.textContent).toContain("已全選目前篩選 3 部");
+    await unmount();
+  });
+
+  it("shows folder path filter chip and clears it (#100)", async () => {
+    const library = default_library_filter_draft();
+    library.pathPrefix = "/videos/movies";
+    const onLibraryChange = vi.fn();
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(
+      h(FileBrowser, { library, onLibraryChange })
+    );
+    await settle_browser();
+    expect(el.querySelector("[data-testid=library-folder-filter-chip]")).toBeTruthy();
+    expect(el.textContent).toContain("/videos/movies");
+
+    await act(async () => {
+      (
+        el.querySelector(
+          "[data-testid=library-folder-filter-clear]"
+        ) as HTMLButtonElement
+      ).click();
+    });
+    await settle_browser();
+    expect(
+      onLibraryChange.mock.calls.some(
+        (call) => (call[0] as { pathPrefix?: string }).pathPrefix === ""
+      )
+    ).toBe(true);
     await unmount();
   });
 });

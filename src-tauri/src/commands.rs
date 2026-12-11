@@ -4,6 +4,7 @@ use crate::database::{
     CategoryListQuery, CodecDistribution, Database, ErrorLogEntry, FileDetail, FileWithMetadata,
     LibraryPendingCounts, LibraryQuery, LibraryQueryResult, Metadata, ScrapeChoicePending, Tag,
 };
+use crate::folder_tree::FolderTreeNode;
 use crate::ffmpeg;
 use crate::file_open::{resolve_existing_library_path, PathOpener, SystemPathOpener};
 use crate::file_status;
@@ -607,6 +608,19 @@ pub fn list_studio_categories(
         .map_err(|e| format!("Database lock error: {}", e))?;
     db.list_studio_categories(&query)
         .map_err(|e| format!("Failed to list studio categories: {}", e))
+}
+
+/// Folder tree from indexed paths grouped by scan roots (#100)
+pub fn get_folder_tree(
+    db: &Arc<Mutex<Database>>,
+    settings_store: &Mutex<SettingsStore>,
+) -> Result<Vec<FolderTreeNode>, String> {
+    let settings = get_settings(settings_store).unwrap_or_default();
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.get_folder_tree(&settings.scan_directories)
+        .map_err(|e| format!("Failed to build folder tree: {}", e))
 }
 
 /// Default / max batch size for media-info backfill (#130)
@@ -1623,6 +1637,14 @@ pub async fn list_studio_categories_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<CategoryListItem>, String> {
     list_studio_categories(&db, query.unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn get_folder_tree_command(
+    db: State<'_, Arc<Mutex<Database>>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<Vec<FolderTreeNode>, String> {
+    get_folder_tree(&db, &settings_store)
 }
 
 #[tauri::command]

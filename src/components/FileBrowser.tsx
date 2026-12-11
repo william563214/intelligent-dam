@@ -775,6 +775,26 @@ export default function FileBrowser({
             </button>
           )}
         </div>
+        {filter.pathPrefix.trim() ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm text-gray-600">資料夾</span>
+            <span
+              data-testid="library-folder-filter-chip"
+              className="inline-flex max-w-full items-center gap-2 rounded border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs text-blue-800"
+              title={filter.pathPrefix}
+            >
+              <span className="truncate">{filter.pathPrefix}</span>
+              <button
+                type="button"
+                data-testid="library-folder-filter-clear"
+                onClick={() => applyFilterPatch({ pathPrefix: "", page: 1 })}
+                className="shrink-0 rounded px-1 text-blue-700 hover:bg-blue-100"
+              >
+                清除
+              </button>
+            </span>
+          </div>
+        ) : null}
         <div className="flex flex-wrap items-center gap-2">
           <input
             type="search"
@@ -823,6 +843,10 @@ export default function FileBrowser({
                 {root}
               </option>
             ))}
+            {filter.pathPrefix &&
+            !scanRoots.includes(filter.pathPrefix) ? (
+              <option value={filter.pathPrefix}>{filter.pathPrefix}</option>
+            ) : null}
           </select>
           <select
             value={filter.hasMetadata}

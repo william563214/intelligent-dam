@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import CategoryBrowser from "./components/CategoryBrowser";
 import FileBrowser from "./components/FileBrowser";
 import FileDetailPage from "./components/FileDetailPage";
+import FolderBrowser from "./components/FolderBrowser";
 import ManualOrganize from "./components/ManualOrganize";
 import Settings from "./components/Settings";
 import ErrorLogPanel from "./components/ErrorLogPanel";
@@ -134,6 +135,13 @@ function App() {
             </button>
             <button
               type="button"
+              onClick={() => goTab("folders")}
+              className={tab_class("folders")}
+            >
+              資料夾
+            </button>
+            <button
+              type="button"
               onClick={() => goTab("organize")}
               className={tab_class("organize")}
             >
@@ -179,6 +187,9 @@ function App() {
         )}
         {route.kind === "tab" && route.tab === "actors" && (
           <CategoryBrowser kind="actors" library={route.library} />
+        )}
+        {route.kind === "tab" && route.tab === "folders" && (
+          <FolderBrowser library={route.library} />
         )}
         {route.kind === "tab" && route.tab === "organize" && (
           <ManualOrganize />

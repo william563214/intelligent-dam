@@ -11,14 +11,14 @@
 use intelligent_dam_lib::test_support::{
     add_file_tag, clear_error_logs, clear_file_tags, current_schema_user_version,
     discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files, get_error_logs,
-    get_file_detail, get_file_tags, get_or_create_tag, get_settings, heal_identity_override,
-    insert_error_log, is_same_file_identity, list_actor_categories, list_duplicate_tombstones,
-    list_studio_categories, list_tag_categories, move_file_overwrite_via_copy, overwrite_fault,
-    path_collision_tx_fault, preview_output_template, query_library, read_fs_file_id,
-    recover_pending_moves, remove_duplicate_tombstone, resolve_path_collision,
-    resolve_suspected_duplicate, resolve_suspected_duplicate_with_enqueue, save_settings,
-    scan_directory, scan_multiple_directories, AppSettings, CategoryListQuery, CategorySortBy,
-    CategorySortDir, Database, LibraryQuery, Metadata, PipelineOptions,
+    get_file_detail, get_file_tags, get_folder_tree, get_or_create_tag, get_settings,
+    heal_identity_override, insert_error_log, is_same_file_identity, list_actor_categories,
+    list_duplicate_tombstones, list_studio_categories, list_tag_categories,
+    move_file_overwrite_via_copy, overwrite_fault, path_collision_tx_fault, preview_output_template,
+    query_library, read_fs_file_id, recover_pending_moves, remove_duplicate_tombstone,
+    resolve_path_collision, resolve_suspected_duplicate, resolve_suspected_duplicate_with_enqueue,
+    save_settings, scan_directory, scan_multiple_directories, AppSettings, CategoryListQuery,
+    CategorySortBy, CategorySortDir, Database, LibraryQuery, Metadata, PipelineOptions,
     ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore, TaskQueue,
 };
 use std::fs;
@@ -299,6 +299,79 @@ fn category_list_commands_match_library_filters() {
     )
     .expect("query tag");
     assert_eq!(by_tag.total, cool.file_count);
+}
+
+#[test]
+fn folder_tree_command_matches_library_path_prefix() {
+    let fx = Fixture::new();
+    let videos = fx.temp().join("videos");
+    let movies = videos.join("movies");
+    fs::create_dir_all(&movies).expect("mkdir");
+    let root_clip = videos.join("root.mp4");
+    let nested_clip = movies.join("nested.mp4");
+    let orphan_dir = fx.temp().join("orphan");
+    fs::create_dir_all(&orphan_dir).expect("mkdir orphan");
+    let orphan_clip = orphan_dir.join("solo.mp4");
+    fs::write(&root_clip, b"r").expect("write root");
+    fs::write(&nested_clip, b"n").expect("write nested");
+    fs::write(&orphan_clip, b"o").expect("write orphan");
+
+    {
+        let db = fx.db.lock().expect("lock");
+        let _ = db
+            .upsert_file(root_clip.to_str().expect("utf8"), 1, None)
+            .expect("upsert root");
+        let _ = db
+            .upsert_file(nested_clip.to_str().expect("utf8"), 1, None)
+            .expect("upsert nested");
+        let _ = db
+            .upsert_file(orphan_clip.to_str().expect("utf8"), 1, None)
+            .expect("upsert orphan");
+    }
+
+    let settings = AppSettings {
+        scan_directories: vec![videos.to_str().expect("utf8").to_string()],
+        ..AppSettings::default()
+    };
+    save_settings(&fx.settings, settings).expect("save settings");
+
+    let tree = get_folder_tree(&fx.db, &fx.settings).expect("folder tree");
+    let videos_prefix = videos.to_str().expect("utf8");
+    let videos_node = tree
+        .iter()
+        .find(|n| n.path == videos_prefix)
+        .expect("videos root");
+    assert_eq!(videos_node.direct_count, 1);
+    assert_eq!(videos_node.total_count, 2);
+    let movies_node = videos_node
+        .children
+        .iter()
+        .find(|n| n.name == "movies")
+        .expect("movies");
+    assert_eq!(movies_node.total_count, 1);
+
+    let by_videos = query_library(
+        &fx.db,
+        LibraryQuery {
+            path_prefix: Some(videos_prefix.to_string()),
+            ..LibraryQuery::default()
+        },
+    )
+    .expect("query videos");
+    assert_eq!(by_videos.total, videos_node.total_count);
+
+    let by_movies = query_library(
+        &fx.db,
+        LibraryQuery {
+            path_prefix: Some(movies_node.path.clone()),
+            ..LibraryQuery::default()
+        },
+    )
+    .expect("query movies");
+    assert_eq!(by_movies.total, movies_node.total_count);
+
+    let other = tree.iter().find(|n| n.synthetic).expect("其他");
+    assert_eq!(other.total_count, 1);
 }
 
 #[test]

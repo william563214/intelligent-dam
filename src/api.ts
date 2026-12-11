@@ -6,6 +6,7 @@ import type {
   CategoryListItem,
   CategoryListQuery,
   CodecDistribution,
+  FolderTreeNode,
   ConnectivityReport,
   DuplicateTombstone,
   EnqueueResult,
@@ -159,6 +160,11 @@ export async function listStudioCategories(
   return await invoke("list_studio_categories_command", {
     query: query ?? null,
   });
+}
+
+/** #100 folder tree from indexed paths + scan roots */
+export async function getFolderTree(): Promise<FolderTreeNode[]> {
+  return await invoke("get_folder_tree_command");
 }
 
 /** Confirm or ignore a near-phash suspected duplicate. */
