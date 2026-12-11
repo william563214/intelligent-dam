@@ -18,6 +18,7 @@ import {
   listDatabaseBackups,
   createDatabaseBackup,
   restoreDatabaseBackup,
+  regenerateAssets,
 } from "../api";
 import type {
   AppSettings,
@@ -46,6 +47,14 @@ import {
   sort_backups_newest_first,
 } from "../utils/dbBackupSettings";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
+import {
+  clamp_queue_concurrency,
+  clamp_queue_max_attempts,
+  default_queue_concurrency,
+  default_queue_max_attempts,
+  format_exclude_patterns_text,
+  parse_exclude_patterns_text,
+} from "../utils/scanQueueSettings";
 import {
   move_scrape_source,
   ordered_scrape_source_keys,
@@ -82,6 +91,13 @@ const default_settings: AppSettings = {
   backupRetentionCount: default_backup_retention_count,
   backupSchedule: "off",
   lastAutoBackupAtMs: null,
+  scanComputePhash: true,
+  scanGenerateCover: true,
+  scanGenerateSprite: true,
+  queueConcurrency: default_queue_concurrency,
+  queueMaxAttempts: default_queue_max_attempts,
+  scanExcludePatterns: [],
+  scanForceRescan: false,
 };
 
 const legacy_settings_key = "intelligent_dam_settings";
@@ -115,6 +131,21 @@ function settings_from_response(loaded: AppSettings): AppSettings {
     backupSchedule: (loaded.backupSchedule ??
       default_settings.backupSchedule) as BackupSchedule,
     lastAutoBackupAtMs: loaded.lastAutoBackupAtMs ?? null,
+    scanComputePhash:
+      loaded.scanComputePhash ?? default_settings.scanComputePhash,
+    scanGenerateCover:
+      loaded.scanGenerateCover ?? default_settings.scanGenerateCover,
+    scanGenerateSprite:
+      loaded.scanGenerateSprite ?? default_settings.scanGenerateSprite,
+    queueConcurrency: clamp_queue_concurrency(
+      loaded.queueConcurrency ?? default_settings.queueConcurrency
+    ),
+    queueMaxAttempts: clamp_queue_max_attempts(
+      loaded.queueMaxAttempts ?? default_settings.queueMaxAttempts
+    ),
+    scanExcludePatterns: loaded.scanExcludePatterns ?? [],
+    scanForceRescan:
+      loaded.scanForceRescan ?? default_settings.scanForceRescan,
   };
 }
 
@@ -129,6 +160,23 @@ export default function Settings() {
   const [effectiveNearPhash, setEffectiveNearPhash] = useState(
     default_settings.nearPhashMaxDistance
   );
+  const [queueConcurrencyEnvOverride, setQueueConcurrencyEnvOverride] =
+    useState<number | null>(null);
+  const [effectiveQueueConcurrency, setEffectiveQueueConcurrency] = useState(
+    default_settings.queueConcurrency
+  );
+  const [queueMaxAttemptsEnvOverride, setQueueMaxAttemptsEnvOverride] =
+    useState<number | null>(null);
+  const [effectiveQueueMaxAttempts, setEffectiveQueueMaxAttempts] = useState(
+    default_settings.queueMaxAttempts
+  );
+  const [excludePatternsText, setExcludePatternsText] = useState("");
+  const [regenPhash, setRegenPhash] = useState(true);
+  const [regenCover, setRegenCover] = useState(true);
+  const [regenSprite, setRegenSprite] = useState(true);
+  const [regenForce, setRegenForce] = useState(false);
+  const [regenBusy, setRegenBusy] = useState(false);
+  const [regenMessage, setRegenMessage] = useState<string | null>(null);
   const [newDirectory, setNewDirectory] = useState("");
   const [newExcludePath, setNewExcludePath] = useState("");
   const [scanning, setScanning] = useState(false);
@@ -443,6 +491,22 @@ export default function Settings() {
       );
       setHasStashdbApiKey(Boolean(loaded.hasStashdbApiKey));
       setHasTheporndbApiToken(Boolean(loaded.hasTheporndbApiToken));
+      setQueueConcurrencyEnvOverride(
+        loaded.queueConcurrencyEnvOverride === undefined
+          ? null
+          : loaded.queueConcurrencyEnvOverride
+      );
+      setEffectiveQueueConcurrency(
+        loaded.effectiveQueueConcurrency ?? loaded.queueConcurrency
+      );
+      setQueueMaxAttemptsEnvOverride(
+        loaded.queueMaxAttemptsEnvOverride === undefined
+          ? null
+          : loaded.queueMaxAttemptsEnvOverride
+      );
+      setEffectiveQueueMaxAttempts(
+        loaded.effectiveQueueMaxAttempts ?? loaded.queueMaxAttempts
+      );
       const base = settings_from_response(loaded);
       const resolved = await migrateLegacySettings(base);
       const next = {
@@ -454,6 +518,9 @@ export default function Settings() {
       };
       setSettings(next);
       setNearPhashDraft(String(next.nearPhashMaxDistance));
+      setExcludePatternsText(
+        format_exclude_patterns_text(next.scanExcludePatterns)
+      );
     } catch (e) {
       console.error("Failed to load settings:", e);
       const message =
@@ -477,6 +544,13 @@ export default function Settings() {
     return true;
   };
 
+  const settings_with_normalized_excludes = (): AppSettings => ({
+    ...settings,
+    scanExcludePatterns: parse_exclude_patterns_text(excludePatternsText),
+    queueConcurrency: clamp_queue_concurrency(settings.queueConcurrency),
+    queueMaxAttempts: clamp_queue_max_attempts(settings.queueMaxAttempts),
+  });
+
   const handleSaveSettings = async () => {
     if (loadError) {
       return;
@@ -487,9 +561,15 @@ export default function Settings() {
     try {
       setSaving(true);
       // Empty password fields mean keep existing secrets on the backend (#97)
-      await saveSettings(settings);
+      const next = settings_with_normalized_excludes();
+      setSettings(next);
+      setExcludePatternsText(
+        format_exclude_patterns_text(next.scanExcludePatterns)
+      );
+      await saveSettings(next);
       localStorage.removeItem(legacy_settings_key);
       await refreshWatcherStatus();
+      await refreshQueueStatus();
       const reloaded = await getSettings();
       setHasStashdbApiKey(Boolean(reloaded.hasStashdbApiKey));
       setHasTheporndbApiToken(Boolean(reloaded.hasTheporndbApiToken));
@@ -515,8 +595,9 @@ export default function Settings() {
     }
     try {
       setSaving(true);
+      const next = settings_with_normalized_excludes();
       await saveSettings(
-        { ...settings, stashdbApiKey: "" },
+        { ...next, stashdbApiKey: "" },
         { clearStashdbApiKey: true }
       );
       setHasStashdbApiKey(false);
@@ -537,8 +618,9 @@ export default function Settings() {
     }
     try {
       setSaving(true);
+      const next = settings_with_normalized_excludes();
       await saveSettings(
-        { ...settings, theporndbApiToken: "" },
+        { ...next, theporndbApiToken: "" },
         { clearTheporndbApiToken: true }
       );
       setHasTheporndbApiToken(false);
@@ -555,6 +637,35 @@ export default function Settings() {
     direction: "up" | "down"
   ) => {
     setSettings((prev) => move_scrape_source(prev, key, direction));
+  };
+
+  const handleRegenerateAssets = async () => {
+    if (loadError) {
+      return;
+    }
+    if (!regenPhash && !regenCover && !regenSprite) {
+      alert("請至少選擇一項要重跑的產生項目");
+      return;
+    }
+    try {
+      setRegenBusy(true);
+      setRegenMessage(null);
+      const result = await regenerateAssets({
+        computePhash: regenPhash,
+        generateCover: regenCover,
+        generateSprite: regenSprite,
+        force: regenForce,
+      });
+      setRegenMessage(
+        `完成：phash ${result.phashWritten}/${result.phashAttempted}、封面 ${result.coverWritten}/${result.coverAttempted}、sprite ${result.spriteWritten}/${result.spriteAttempted}`
+      );
+    } catch (e) {
+      setRegenMessage(
+        `重跑失敗: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setRegenBusy(false);
+    }
   };
 
   const checkFFmpeg = async () => {
@@ -897,8 +1008,10 @@ export default function Settings() {
       setScanning(true);
       setScanResult(null);
       setScanPhashProgress(null);
-      await saveSettings(settings);
-      const result = await scanMultipleDirectories(settings.scanDirectories);
+      const next = settings_with_normalized_excludes();
+      setSettings(next);
+      await saveSettings(next);
+      const result = await scanMultipleDirectories(next.scanDirectories);
       setScanResult(
         `掃描完成！成功匯入 ${result.imported_count} 個檔案。`
       );
@@ -1028,6 +1141,143 @@ export default function Settings() {
             可以添加多個目錄，系統會遞迴掃描每個目錄及其所有子資料夾。phash
             會分批寫入（預設每批 1 支，可用 IDAM_PHASH_BATCH_SIZE 調整），中斷後重掃只補未寫入的檔。
           </p>
+
+          <div className="mt-4 space-y-3 border border-gray-200 rounded-md p-4">
+            <h3 className="text-sm font-semibold text-gray-900">
+              掃描／產生選項
+            </h3>
+            <div className="flex flex-wrap gap-4 text-sm text-gray-800">
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={settings.scanComputePhash}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      scanComputePhash: e.target.checked,
+                    })
+                  }
+                />
+                掃描時計算 phash
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={settings.scanGenerateCover}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      scanGenerateCover: e.target.checked,
+                    })
+                  }
+                />
+                掃描時產生封面
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={settings.scanGenerateSprite}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      scanGenerateSprite: e.target.checked,
+                    })
+                  }
+                />
+                掃描／流水線產生 sprite
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-4 text-sm">
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="scan-mode"
+                  checked={!settings.scanForceRescan}
+                  onChange={() =>
+                    setSettings({ ...settings, scanForceRescan: false })
+                  }
+                />
+                只掃新檔（預設）
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="scan-mode"
+                  checked={settings.scanForceRescan}
+                  onChange={() =>
+                    setSettings({ ...settings, scanForceRescan: true })
+                  }
+                />
+                強制重掃
+              </label>
+            </div>
+            <div>
+              <label className="block text-xs text-gray-600 mb-1">
+                排除規則（每行一個；副檔名如 .part 或 glob 如 **/samples/**）
+              </label>
+              <textarea
+                value={excludePatternsText}
+                onChange={(e) => setExcludePatternsText(e.target.value)}
+                rows={3}
+                placeholder={".part\n.tmp\n**/samples/**\n*.sample.*"}
+                className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="mt-4 space-y-3 border border-gray-200 rounded-md p-4">
+            <h3 className="text-sm font-semibold text-gray-900">
+              事後重跑產生
+            </h3>
+            <p className="text-xs text-gray-500">
+              只補算 phash／封面／sprite，不重跑刮削。可選只補缺失或強制重產。
+            </p>
+            <div className="flex flex-wrap gap-4 text-sm">
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={regenPhash}
+                  onChange={(e) => setRegenPhash(e.target.checked)}
+                />
+                phash
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={regenCover}
+                  onChange={(e) => setRegenCover(e.target.checked)}
+                />
+                封面
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={regenSprite}
+                  onChange={(e) => setRegenSprite(e.target.checked)}
+                />
+                sprite
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={regenForce}
+                  onChange={(e) => setRegenForce(e.target.checked)}
+                />
+                強制重產（已有也重跑）
+              </label>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleRegenerateAssets()}
+              disabled={regenBusy || !!loadError}
+              className="px-4 py-2 bg-violet-600 text-white rounded hover:bg-violet-700 disabled:bg-gray-400"
+            >
+              {regenBusy ? "重跑中..." : "對媒體庫執行重跑"}
+            </button>
+            {regenMessage && (
+              <p className="text-sm text-gray-700">{regenMessage}</p>
+            )}
+          </div>
         </div>
 
         <div>
@@ -1115,11 +1365,75 @@ export default function Settings() {
               )}
             </div>
           )}
+          <div className="mt-3 space-y-3 border border-gray-100 rounded-md p-3">
+            <h3 className="text-sm font-semibold text-gray-900">
+              佇列並行度與重試
+            </h3>
+            <div className="flex flex-wrap items-end gap-4">
+              <div>
+                <label className="block text-xs text-gray-600 mb-1">
+                  並行度（1–16）
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={settings.queueConcurrency}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      queueConcurrency: clamp_queue_concurrency(
+                        Number(e.target.value)
+                      ),
+                    })
+                  }
+                  className="w-24 px-3 py-2 border border-gray-300 rounded-md text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-gray-600 mb-1">
+                  最大重試次數（1–10）
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={settings.queueMaxAttempts}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      queueMaxAttempts: clamp_queue_max_attempts(
+                        Number(e.target.value)
+                      ),
+                    })
+                  }
+                  className="w-24 px-3 py-2 border border-gray-300 rounded-md text-sm"
+                />
+              </div>
+            </div>
+            {queueConcurrencyEnvOverride !== null && (
+              <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                並行度正由環境變數覆寫：有效值 = {effectiveQueueConcurrency}
+                （env={queueConcurrencyEnvOverride}；Settings 儲存值仍為{" "}
+                {settings.queueConcurrency}）
+              </p>
+            )}
+            {queueMaxAttemptsEnvOverride !== null && (
+              <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                重試上限正由環境變數覆寫：有效值 = {effectiveQueueMaxAttempts}
+                （env={queueMaxAttemptsEnvOverride}；Settings 儲存值仍為{" "}
+                {settings.queueMaxAttempts}）
+              </p>
+            )}
+            <p className="text-xs text-gray-500">
+              儲存後會套用到任務佇列。環境變數 IDAM_QUEUE_CONCURRENCY／
+              IDAM_QUEUE_MAX_ATTEMPTS 優先覆寫設定值。
+            </p>
+          </div>
           <p className="mt-1 text-xs text-gray-500">
             偵測 Created / Moved 影片後會入庫，並將 phash／刮削→模板搬運→預覽
             送入背景任務佇列（事件：watcher-file-detected /
-            watcher-pipeline-progress / task-queue-progress）。預設並發 2、同檔
-            序列；可用 IDAM_QUEUE_CONCURRENCY 調整。測試可用
+            watcher-pipeline-progress / task-queue-progress）。同檔序列。測試可用
             IDAM_PIPELINE_DISABLE、IDAM_PIPELINE_SKIP_SCRAPE、
             IDAM_PIPELINE_SKIP_MOVE、IDAM_PIPELINE_SKIP_PREVIEW 跳過步驟。
           </p>

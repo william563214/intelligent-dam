@@ -498,6 +498,32 @@ fn ingest_worker(
             None => continue,
         };
 
+        let settings = app.as_ref().map(pipeline::load_settings);
+
+        // Scan exclude patterns also apply to watcher ingest (#96)
+        if let Some(ref settings) = settings {
+            let root = settings
+                .scan_directories
+                .iter()
+                .map(std::path::PathBuf::from)
+                .find(|r| scanned.path.starts_with(r));
+            let excluded = match root.as_ref() {
+                Some(r) => crate::settings::path_matches_scan_exclude_under_root(
+                    &scanned.path,
+                    r,
+                    &settings.scan_exclude_patterns,
+                ),
+                None => crate::settings::path_matches_scan_exclude(
+                    &scanned.path,
+                    &settings.scan_exclude_patterns,
+                ),
+            };
+            if excluded {
+                eprintln!("watcher: skip excluded path {}", scanned.path.display());
+                continue;
+            }
+        }
+
         // Short lock: register only
         let (imported, jobs) = {
             let db_guard = match db.lock() {
@@ -507,15 +533,20 @@ fn ingest_worker(
                     continue;
                 }
             };
-            let max_distance = match app.as_ref() {
-                Some(handle) => pipeline::load_settings(handle).effective_near_phash_max_distance(),
+            let max_distance = match settings.as_ref() {
+                Some(s) => s.effective_near_phash_max_distance(),
                 None => crate::phash::resolve_near_phash_max_distance(None),
             };
+            let compute_phash = settings
+                .as_ref()
+                .map(|s| s.scan_compute_phash)
+                .unwrap_or(true);
             match scanner::import_files_pending_phash(
                 &db_guard,
                 &[scanned],
                 Some(&suppressions),
                 max_distance,
+                compute_phash,
             ) {
                 Ok((entries, jobs)) => (entries.into_iter().next(), jobs),
                 Err(e) => {
@@ -646,7 +677,7 @@ fn ingest_worker(
             }
             continue;
         };
-        let settings = pipeline::load_settings(app_handle);
+        let settings = settings.unwrap_or_else(|| pipeline::load_settings(app_handle));
         let pipeline_opts = {
             let db_guard = match db.lock() {
                 Ok(g) => g,

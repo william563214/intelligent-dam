@@ -25,6 +25,13 @@ const base_settings: AppSettings = {
   backupRetentionCount: 10,
   backupSchedule: "off",
   lastAutoBackupAtMs: null,
+  scanComputePhash: true,
+  scanGenerateCover: true,
+  scanGenerateSprite: true,
+  queueConcurrency: 2,
+  queueMaxAttempts: 3,
+  scanExcludePatterns: [],
+  scanForceRescan: false,
 };
 
 describe("scraperSettings", () => {

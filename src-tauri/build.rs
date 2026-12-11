@@ -3,21 +3,20 @@ fn main() {
     // Do not call WindowsAttributes::app_manifest / new_without_app_manifest here —
     // that would replace or risk duplicating the app RT_MANIFEST.
     tauri_build::build();
-    embed_windows_common_controls_for_integration_tests();
+    embed_windows_common_controls_for_tests();
 }
 
-/// Scope Common-Controls v6 to Cargo *integration* test binaries only
-/// (`cargo:rustc-link-arg-tests`), leaving the release/app link line unchanged.
+/// Windows cargo test harnesses are not app bins so they miss tauri-build's
+/// Common-Controls v6 manifest. Without it the loader binds comctl32 5.82 and
+/// dies on TaskDialogIndirect (STATUS_ENTRYPOINT_NOT_FOUND) before any test runs.
 ///
-/// Root cause: `tauri-plugin-dialog` / `rfd` import `TaskDialogIndirect`, a
-/// comctl32 **v6-only** export. Tauri embeds the v6 SxS dependency in the app
-/// exe via winres; `tests/*.rs` harnesses are not bins so they bind System32
-/// comctl32 5.82 and die at load with STATUS_ENTRYPOINT_NOT_FOUND (0xc0000139).
-/// See tauri-apps/tauri#13419.
+/// - `rustc-link-arg` reaches `cargo test --lib` harnesses (and the app link
+///   line; duplicate SxS dependency merges harmlessly with Tauri's app manifest)
+/// - `rustc-link-arg-tests` covers `tests/*.rs` integration binaries
 ///
-/// Note: `rustc-link-arg-tests` does not apply to `cargo test --lib` harnesses.
-/// Those already pass on Windows for this crate; only `tests/` needed the fix.
-fn embed_windows_common_controls_for_integration_tests() {
+/// This PR links dialog symbols into `--lib` tests; both link args are required.
+/// See tauri-apps/tauri#13419 and commit 0c70b74.
+fn embed_windows_common_controls_for_tests() {
     // Prefer Cargo cfg env vars over `cfg!(windows)` so cross-compile host
     // does not decide; only MSVC Windows targets need the SxS link arg.
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -25,7 +24,7 @@ fn embed_windows_common_controls_for_integration_tests() {
     if os != "windows" || env != "msvc" {
         return;
     }
-    println!(
-        "cargo:rustc-link-arg-tests=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
-    );
+    let dep = "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'";
+    println!("cargo:rustc-link-arg={dep}");
+    println!("cargo:rustc-link-arg-tests={dep}");
 }

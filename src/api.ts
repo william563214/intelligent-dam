@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
+  RegenerateAssetsRequest,
+  RegenerateAssetsResult,
   BackupFileInfo,
   BackupResult,
   BatchEditFilesMetadataRequest,
@@ -329,6 +331,13 @@ export async function saveSettings(
       clearTheporndbApiToken: options?.clearTheporndbApiToken ?? false,
     },
   });
+}
+
+/** #96 regenerate phash / cover / sprite without full scrape */
+export async function regenerateAssets(
+  request: RegenerateAssetsRequest
+): Promise<RegenerateAssetsResult> {
+  return await invoke("regenerate_assets_command", { request });
 }
 
 export async function startWatcher(): Promise<WatcherStatus> {

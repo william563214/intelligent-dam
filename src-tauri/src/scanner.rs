@@ -183,16 +183,37 @@ pub fn is_video_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Options for directory walk (#96)
+#[derive(Debug, Clone, Default)]
+pub struct ScanWalkOptions {
+    pub exclude_patterns: Vec<String>,
+}
+
 /// Walk a directory and collect video files. No DB and no ffmpeg.
+#[allow(dead_code)]
 pub fn scan_directory<P: AsRef<Path>>(path: P) -> Result<Vec<ScannedFile>> {
+    scan_directory_with_options(path, &ScanWalkOptions::default())
+}
+
+/// Walk a directory applying exclude patterns relative to the scan root (#96)
+pub fn scan_directory_with_options<P: AsRef<Path>>(
+    path: P,
+    options: &ScanWalkOptions,
+) -> Result<Vec<ScannedFile>> {
+    let root = path.as_ref();
+    let compiled = crate::settings::compile_scan_exclude_patterns(&options.exclude_patterns);
     let mut files = Vec::new();
 
-    for entry in WalkDir::new(path)
+    for entry in WalkDir::new(root)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
     {
         let path = entry.path();
+
+        if crate::settings::path_matches_compiled_scan_exclude(path, Some(root), &compiled) {
+            continue;
+        }
 
         if is_video_path(path) {
             let metadata = std::fs::metadata(path)
@@ -217,10 +238,19 @@ pub fn scan_directory<P: AsRef<Path>>(path: P) -> Result<Vec<ScannedFile>> {
 }
 
 /// Walk multiple directories. Continues on per-directory errors.
+#[allow(dead_code)]
 pub fn scan_directories(paths: &[String]) -> Vec<ScannedFile> {
+    scan_directories_with_options(paths, &ScanWalkOptions::default())
+}
+
+/// Walk multiple directories with exclude patterns (#96)
+pub fn scan_directories_with_options(
+    paths: &[String],
+    options: &ScanWalkOptions,
+) -> Vec<ScannedFile> {
     let mut all = Vec::new();
     for path in paths {
-        match scan_directory(path) {
+        match scan_directory_with_options(path, options) {
             Ok(files) => all.extend(files),
             Err(e) => {
                 eprintln!("Failed to scan directory {}: {}", path, e);
@@ -228,6 +258,64 @@ pub fn scan_directories(paths: &[String]) -> Vec<ScannedFile> {
         }
     }
     all
+}
+
+/// True when an existing library row is unchanged vs the scanned file (#96)
+pub fn scanned_file_unchanged_in_library(existing: &crate::database::FileRecord, scanned: &ScannedFile) -> bool {
+    if existing.size != scanned.size {
+        return false;
+    }
+    match (existing.mtime, scanned.mtime) {
+        (Some(db_mtime), Some(scan_mtime)) => db_mtime == scan_mtime,
+        // Size match is enough when either side lacks mtime
+        _ => true,
+    }
+}
+
+/// True when an unchanged library row still needs scan attention (#96 B3)
+///
+/// Keep `missing` / `processing` / non-ready / missing-phash rows so upsert can
+/// restore `missing`→`ready` and unfinished work is not permanently skipped.
+pub fn unchanged_row_needs_scan_attention(existing: &crate::database::FileRecord) -> bool {
+    if existing.status != file_status::ready {
+        return true;
+    }
+    existing
+        .phash
+        .as_ref()
+        .map(|h| h.trim().is_empty())
+        .unwrap_or(true)
+}
+
+/// Drop scanned files that already exist unchanged unless force_rescan (#96)
+///
+/// Unchanged `ready` rows with a stored phash are skipped. Rows that need
+/// status repair (`missing`→`ready`) or still lack phash are kept.
+pub fn filter_scanned_for_rescan_mode(
+    db: &Database,
+    files: &[ScannedFile],
+    force_rescan: bool,
+) -> Result<Vec<ScannedFile>> {
+    if force_rescan {
+        return Ok(files.to_vec());
+    }
+    let mut kept = Vec::with_capacity(files.len());
+    for file in files {
+        let path_str = match file.path.to_str() {
+            Some(s) => s,
+            None => continue,
+        };
+        match db.get_file_by_path(path_str)? {
+            Some(existing)
+                if scanned_file_unchanged_in_library(&existing, file)
+                    && !unchanged_row_needs_scan_attention(&existing) =>
+            {
+                // Skip already-imported unchanged ready row
+            }
+            _ => kept.push(file.clone()),
+        }
+    }
+    Ok(kept)
 }
 
 /// Compute perceptual hash for a video file (ffmpeg). Safe outside DB lock.
@@ -450,11 +538,15 @@ fn apply_near_suspect(
 /// Watcher must not enqueue pipeline (path-dedup skip).
 /// Phash policy: exact → delete provisional + PathSuppress; near → suspected_duplicate.
 /// Paths already in PathSuppression (TTL) are skipped before upsert (orphan quarantine).
+///
+/// When `compute_phash` is false, no phash jobs are queued and rows are never
+/// marked `processing` for hashing (#96 B2).
 pub fn import_files_pending_phash(
     db: &Database,
     files: &[ScannedFile],
     suppressions: Option<&PathSuppression>,
     max_distance: u32,
+    compute_phash: bool,
 ) -> Result<(Vec<ImportedFile>, Vec<PhashJob>)> {
     let mut imported = Vec::new();
     let mut jobs: Vec<PhashJob> = Vec::new();
@@ -581,7 +673,7 @@ pub fn import_files_pending_phash(
             .as_ref()
             .map(|h| h.trim().is_empty())
             .unwrap_or(true);
-        if needs_phash && !jobs.iter().any(|j| j.file_id == record.id) {
+        if compute_phash && needs_phash && !jobs.iter().any(|j| j.file_id == record.id) {
             // scrape_failed / suspected_duplicate 不可因算 phash 被洗成 processing
             if file_status::allows_transient_processing(&record.status) {
                 if let Err(e) = db.update_file_status(record.id, file_status::processing) {
@@ -601,6 +693,18 @@ pub fn import_files_pending_phash(
             if let Err(e) = db.update_file_status(record.id, next) {
                 eprintln!(
                     "Failed to recover processing→ready for hashed {}: {}",
+                    path_str, e
+                );
+            }
+        } else if !compute_phash
+            && needs_phash
+            && record.status == file_status::processing
+        {
+            // Phash disabled: never leave rows stuck in processing (#96 B2)
+            let next = file_status::after_transient_work(file_status::processing);
+            if let Err(e) = db.update_file_status(record.id, next) {
+                eprintln!(
+                    "Failed to clear processing with phash disabled for {}: {}",
                     path_str, e
                 );
             }
@@ -1328,6 +1432,346 @@ pub fn ensure_scan_covers(
     outcomes
 }
 
+/// Outcome of best-effort scan sprite generation (#96)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanSpriteOutcome {
+    SkippedExisting,
+    Written(String),
+    Failed(String),
+}
+
+/// UI payload while background scan sprite generation runs
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSpriteProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub file_id: Option<i64>,
+    /// started | progress | finished | failed
+    pub phase: String,
+}
+
+#[allow(non_upper_case_globals)]
+pub const scan_sprite_progress_event: &str = "scan-sprite-progress";
+
+/// Sprite files live under `{app_data}/sprites/`
+pub fn sprite_output_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("sprites")
+}
+
+/// True when Metadata.sprite_sheet_path already has a non-empty value
+pub fn sprite_already_present(existing: Option<&str>) -> bool {
+    existing.map(|s| !s.trim().is_empty()).unwrap_or(false)
+}
+
+fn unique_sprite_staging_path(sprite_dir: &Path, file_id: i64) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    sprite_dir.join(format!("sprite_{file_id}_{nanos}.jpg"))
+}
+
+/// Collect sprite jobs for ids that still need a sprite (or all when force)
+pub fn collect_sprite_jobs(
+    db: &Database,
+    file_ids: &[i64],
+    force: bool,
+) -> Result<Vec<CoverExtractJob>> {
+    let mut jobs = Vec::new();
+    for &file_id in file_ids {
+        let file = match db.get_file_by_id(file_id) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        if !force {
+            let existing = match db.get_metadata(file_id)? {
+                Some(meta) => meta.sprite_sheet_path,
+                None => None,
+            };
+            if sprite_already_present(existing.as_deref()) {
+                continue;
+            }
+        }
+        jobs.push(CoverExtractJob {
+            file_id,
+            video_path: PathBuf::from(file.path),
+        });
+    }
+    Ok(jobs)
+}
+
+/// Run sprite generation for many ids without holding the DB during ffmpeg.
+pub fn ensure_scan_sprites(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    file_ids: &[i64],
+    sprite_dir: &Path,
+    force: bool,
+) -> Vec<(i64, ScanSpriteOutcome)> {
+    if file_ids.is_empty() {
+        return Vec::new();
+    }
+
+    if !crate::ffmpeg::check_ffmpeg_available() {
+        let msg = "ffmpeg not available; scan sprite batch skipped".to_string();
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
+        }
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanSpriteOutcome::Failed(msg.clone())))
+            .collect();
+    }
+
+    let jobs = {
+        let guard = match db.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                return file_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            ScanSpriteOutcome::Failed(format!("Database lock error: {e}")),
+                        )
+                    })
+                    .collect();
+            }
+        };
+        match collect_sprite_jobs(&guard, file_ids, force) {
+            Ok(j) => j,
+            Err(e) => {
+                return file_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            ScanSpriteOutcome::Failed(format!("collect sprite jobs: {e:#}")),
+                        )
+                    })
+                    .collect();
+            }
+        }
+    };
+
+    let mut outcomes = Vec::with_capacity(file_ids.len());
+    let mut attempted = std::collections::HashSet::new();
+
+    if let Err(e) = std::fs::create_dir_all(sprite_dir) {
+        let msg = format!("sprite output dir: {e}");
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
+        }
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanSpriteOutcome::Failed(msg.clone())))
+            .collect();
+    }
+
+    for job in jobs {
+        attempted.insert(job.file_id);
+        let staging_path = unique_sprite_staging_path(sprite_dir, job.file_id);
+        match crate::ffmpeg::generate_sprite_sheet_blocking(
+            &job.video_path,
+            &staging_path,
+            (crate::ffmpeg::sprite_grid_cols, crate::ffmpeg::sprite_grid_rows),
+        ) {
+            Ok(vtt_path) => {
+                let write_outcome = match db.lock() {
+                    Ok(guard) => {
+                        let result = if force {
+                            guard
+                                .set_sprite_sheet_path(job.file_id, &vtt_path)
+                                .map(|_| ScanSpriteOutcome::Written(vtt_path.clone()))
+                        } else {
+                            guard
+                                .set_sprite_sheet_path_if_empty(job.file_id, &vtt_path)
+                                .map(|wrote| {
+                                    if wrote {
+                                        ScanSpriteOutcome::Written(vtt_path.clone())
+                                    } else {
+                                        remove_path_quiet(Path::new(&vtt_path));
+                                        remove_path_quiet(&staging_path);
+                                        ScanSpriteOutcome::SkippedExisting
+                                    }
+                                })
+                        };
+                        match result {
+                            Ok(outcome) => outcome,
+                            Err(e) => {
+                                remove_path_quiet(Path::new(&vtt_path));
+                                remove_path_quiet(&staging_path);
+                                let msg = format!("sprite metadata write: {e}");
+                                let _ = guard.insert_error_log(
+                                    "ffmpeg",
+                                    Some(job.file_id),
+                                    job.video_path.to_str(),
+                                    &msg,
+                                    None,
+                                );
+                                ScanSpriteOutcome::Failed(msg)
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        remove_path_quiet(Path::new(&vtt_path));
+                        remove_path_quiet(&staging_path);
+                        ScanSpriteOutcome::Failed(format!("Database lock error: {e}"))
+                    }
+                };
+                outcomes.push((job.file_id, write_outcome));
+            }
+            Err(e) => {
+                remove_path_quiet(&staging_path);
+                let msg = format!("scan sprite generate failed: {e:#}");
+                if let Ok(guard) = db.lock() {
+                    let _ = guard.insert_error_log(
+                        "ffmpeg",
+                        Some(job.file_id),
+                        job.video_path.to_str(),
+                        &msg,
+                        None,
+                    );
+                }
+                outcomes.push((job.file_id, ScanSpriteOutcome::Failed(msg)));
+            }
+        }
+    }
+
+    for &file_id in file_ids {
+        if !attempted.contains(&file_id) && !outcomes.iter().any(|(id, _)| *id == file_id) {
+            outcomes.push((file_id, ScanSpriteOutcome::SkippedExisting));
+        }
+    }
+
+    outcomes
+}
+
+/// Collect cover jobs optionally forcing re-extract (#96 regenerate)
+pub fn collect_cover_extract_jobs_with_force(
+    db: &Database,
+    file_ids: &[i64],
+    force: bool,
+) -> Result<Vec<CoverExtractJob>> {
+    if !force {
+        return collect_cover_extract_jobs(db, file_ids);
+    }
+    let mut jobs = Vec::new();
+    for &file_id in file_ids {
+        let file = match db.get_file_by_id(file_id) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        jobs.push(CoverExtractJob {
+            file_id,
+            video_path: PathBuf::from(file.path),
+        });
+    }
+    Ok(jobs)
+}
+
+/// Cover ensure with optional force overwrite (#96 regenerate)
+pub fn ensure_scan_covers_with_force(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    file_ids: &[i64],
+    cover_dir: &Path,
+    force: bool,
+) -> Vec<(i64, ScanCoverOutcome)> {
+    if !force {
+        return ensure_scan_covers(db, file_ids, cover_dir);
+    }
+    if file_ids.is_empty() {
+        return Vec::new();
+    }
+    if !crate::ffmpeg::check_ffmpeg_available() {
+        let msg = "ffmpeg not available; cover regenerate skipped".to_string();
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanCoverOutcome::Failed(msg.clone())))
+            .collect();
+    }
+    let jobs = {
+        let guard = match db.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                return file_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            ScanCoverOutcome::Failed(format!("Database lock error: {e}")),
+                        )
+                    })
+                    .collect();
+            }
+        };
+        match collect_cover_extract_jobs_with_force(&guard, file_ids, true) {
+            Ok(j) => j,
+            Err(e) => {
+                return file_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            ScanCoverOutcome::Failed(format!("collect cover jobs: {e:#}")),
+                        )
+                    })
+                    .collect();
+            }
+        }
+    };
+    let _ = std::fs::create_dir_all(cover_dir);
+    let mut outcomes = Vec::new();
+    for job in jobs {
+        let staging_path = unique_cover_staging_path(cover_dir, job.file_id);
+        match crate::ffmpeg::generate_thumbnail_blocking(&job.video_path, &staging_path, None) {
+            Ok(()) => {
+                if !cover_file_non_empty(&staging_path) {
+                    remove_path_quiet(&staging_path);
+                    outcomes.push((
+                        job.file_id,
+                        ScanCoverOutcome::Failed("cover extract produced empty file".into()),
+                    ));
+                    continue;
+                }
+                let cover_str = match staging_path.to_str() {
+                    Some(s) => s.to_string(),
+                    None => {
+                        remove_path_quiet(&staging_path);
+                        outcomes.push((
+                            job.file_id,
+                            ScanCoverOutcome::Failed("cover path is not utf-8".into()),
+                        ));
+                        continue;
+                    }
+                };
+                let write_outcome = match db.lock() {
+                    Ok(guard) => match guard.set_cover_image(job.file_id, &cover_str) {
+                        Ok(()) => ScanCoverOutcome::Written(cover_str),
+                        Err(e) => {
+                            remove_path_quiet(&staging_path);
+                            ScanCoverOutcome::Failed(format!("cover metadata write: {e}"))
+                        }
+                    },
+                    Err(e) => {
+                        remove_path_quiet(&staging_path);
+                        ScanCoverOutcome::Failed(format!("Database lock error: {e}"))
+                    }
+                };
+                outcomes.push((job.file_id, write_outcome));
+            }
+            Err(e) => {
+                remove_path_quiet(&staging_path);
+                outcomes.push((
+                    job.file_id,
+                    ScanCoverOutcome::Failed(format!("cover extract failed: {e:#}")),
+                ));
+            }
+        }
+    }
+    outcomes
+}
+
 /// Short-lock friendly write-back of computed phashes.
 /// Exact → remove provisional + PathSuppress; near → suspected_duplicate (keep).
 /// Only clears processing→ready on surviving non-suspected rows.
@@ -1515,6 +1959,178 @@ mod tests {
         assert!(is_video_path(Path::new("/tmp/a.MKV")));
         assert!(!is_video_path(Path::new("/tmp/a.txt")));
         assert!(!is_video_path(Path::new("/tmp/noext")));
+    }
+
+    #[test]
+    fn scan_directory_respects_exclude_patterns() {
+        let dir = unique_cover_dir("exclude_walk");
+        let keep = dir.join("keep.mp4");
+        let nested = dir.join("samples");
+        fs::create_dir_all(&nested).unwrap();
+        let sample = nested.join("x.mp4");
+        fs::write(&keep, b"a").unwrap();
+        fs::write(&sample, b"c").unwrap();
+        let tmp_video = dir.join("wip.tmp.mp4");
+        fs::write(&tmp_video, b"d").unwrap();
+
+        let options = ScanWalkOptions {
+            exclude_patterns: vec![
+                "**/samples/**".to_string(),
+                "*.tmp.mp4".to_string(),
+            ],
+        };
+        let files = scan_directory_with_options(&dir, &options).unwrap();
+        let names: Vec<_> = files
+            .iter()
+            .filter_map(|f| f.path.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert!(names.contains(&"keep.mp4"));
+        assert!(!names.iter().any(|n| *n == "x.mp4"));
+        assert!(!names.iter().any(|n| *n == "wip.tmp.mp4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_scanned_skips_unchanged_unless_force() {
+        let dir = unique_cover_dir("filter_rescan");
+        let db_path = dir.join("t.db");
+        let db = Database::new(db_path.to_str().unwrap()).unwrap();
+        let path = dir.join("a.mp4");
+        fs::write(&path, b"hello").unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        let mtime = fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok());
+        // Ready + stored phash: only-new may skip this unchanged row
+        db.upsert_file_with_mtime(
+            path.to_str().unwrap(),
+            size,
+            Some("0123456789abcdef".into()),
+            mtime,
+        )
+        .unwrap();
+
+        let scanned = vec![ScannedFile {
+            path: path.clone(),
+            size,
+            phash: None,
+            mtime,
+        }];
+        let only_new = filter_scanned_for_rescan_mode(&db, &scanned, false).unwrap();
+        assert!(only_new.is_empty());
+        let forced = filter_scanned_for_rescan_mode(&db, &scanned, true).unwrap();
+        assert_eq!(forced.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_scanned_keeps_missing_for_ready_restore() {
+        // External drive unplug/replug: size/mtime unchanged but status missing (#96 B3)
+        let dir = unique_cover_dir("filter_missing");
+        let db_path = dir.join("t.db");
+        let db = Database::new(db_path.to_str().unwrap()).unwrap();
+        let path = dir.join("drive.mp4");
+        fs::write(&path, b"hello").unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        let mtime = fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok());
+        let (file_id, _) = db
+            .upsert_file_with_mtime(
+                path.to_str().unwrap(),
+                size,
+                Some("fedcba9876543210".into()),
+                mtime,
+            )
+            .unwrap();
+        db.update_file_status(file_id, file_status::missing)
+            .unwrap();
+
+        let scanned = vec![ScannedFile {
+            path: path.clone(),
+            size,
+            phash: None,
+            mtime,
+        }];
+        let kept = filter_scanned_for_rescan_mode(&db, &scanned, false).unwrap();
+        assert_eq!(kept.len(), 1, "missing rows must not be filtered as only-new");
+
+        let (imported, jobs) = import_files_pending_phash(
+            &db,
+            &kept,
+            None,
+            test_near_phash_max_distance,
+            false,
+        )
+        .expect("import");
+        assert_eq!(imported.len(), 1);
+        assert!(jobs.is_empty());
+        let row = db.get_file_by_id(file_id).unwrap();
+        assert_eq!(
+            row.status,
+            file_status::ready,
+            "upsert must restore missing→ready"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_compute_phash_false_leaves_ready_not_processing() {
+        // Disabled phash must never leave new rows stuck in processing (#96 B2)
+        let db = open_memory_db();
+        let scanned = vec![ScannedFile {
+            path: PathBuf::from("/tmp/no-phash-scan.mp4"),
+            size: 42,
+            phash: None,
+            mtime: Some(1),
+        }];
+        let (imported, jobs) = import_files_pending_phash(
+            &db,
+            &scanned,
+            None,
+            test_near_phash_max_distance,
+            false,
+        )
+        .expect("import");
+        assert_eq!(imported.len(), 1);
+        assert!(jobs.is_empty(), "no phash jobs when compute_phash=false");
+        let row = db.get_file_by_id(imported[0].file_id).unwrap();
+        assert_eq!(row.status, file_status::ready);
+        assert!(row.phash.as_ref().map(|h| h.is_empty()).unwrap_or(true));
+    }
+
+    #[test]
+    fn import_compute_phash_false_clears_stuck_processing() {
+        let db = open_memory_db();
+        let (file_id, _) = db
+            .upsert_file("/tmp/stuck-processing.mp4", 9, None)
+            .unwrap();
+        db.update_file_status(file_id, file_status::processing)
+            .unwrap();
+        let scanned = vec![ScannedFile {
+            path: PathBuf::from("/tmp/stuck-processing.mp4"),
+            size: 9,
+            phash: None,
+            mtime: None,
+        }];
+        let (imported, jobs) = import_files_pending_phash(
+            &db,
+            &scanned,
+            None,
+            test_near_phash_max_distance,
+            false,
+        )
+        .expect("import");
+        assert_eq!(imported.len(), 1);
+        assert!(jobs.is_empty());
+        let row = db.get_file_by_id(file_id).unwrap();
+        assert_eq!(row.status, file_status::ready);
     }
 
     #[test]
@@ -1796,7 +2412,7 @@ mod tests {
                 mtime: None,
             },
         ];
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
         assert_eq!(imported.len(), 2, "both upserts report the same path");
         assert_eq!(imported[0].file_id, imported[1].file_id);
         assert!(imported[0].is_new);
@@ -1823,12 +2439,10 @@ mod tests {
             phash: Some("0000000000000000".into()),
             mtime: None,
         }];
-        let (imported, jobs) = import_files_pending_phash(
-            &db,
+        let (imported, jobs) = import_files_pending_phash(&db,
             &scanned,
             None,
-            test_near_phash_max_distance,
-        )
+            test_near_phash_max_distance, true)
         .expect("import");
         assert!(imported.is_empty(), "exact phash must skip provisional row");
         assert!(jobs.is_empty());
@@ -1858,12 +2472,10 @@ mod tests {
             phash: Some("000000000000000f".into()),
             mtime: None,
         }];
-        let (imported, jobs) = import_files_pending_phash(
-            &db,
+        let (imported, jobs) = import_files_pending_phash(&db,
             &scanned,
             None,
-            test_near_phash_max_distance,
-        )
+            test_near_phash_max_distance, true)
         .expect("import");
         assert_eq!(imported.len(), 1, "suspected near-phash must keep row");
         assert!(jobs.is_empty());
@@ -1898,11 +2510,11 @@ mod tests {
             mtime: None,
         }];
 
-        let (imported, jobs) = import_files_pending_phash(
-            &db,
+        let (imported, jobs) = import_files_pending_phash(&db,
             &scanned,
             Some(&supp),
             test_near_phash_max_distance,
+            true,
         )
         .expect("first");
         assert!(imported.is_empty());
@@ -1914,11 +2526,11 @@ mod tests {
         assert_eq!(db.count_files().expect("count"), 1);
         assert!(db.get_file_by_id(keeper).is_ok());
 
-        let (again, jobs2) = import_files_pending_phash(
-            &db,
+        let (again, jobs2) = import_files_pending_phash(&db,
             &scanned,
             Some(&supp),
             test_near_phash_max_distance,
+            true,
         )
         .expect("second");
         assert!(again.is_empty(), "suppressed path must not re-import");
@@ -1975,11 +2587,11 @@ mod tests {
             phash: Some("ffffffffffffffff".into()),
             mtime: None,
         }];
-        let (imp, _) = import_files_pending_phash(
-            &db,
+        let (imp, _) = import_files_pending_phash(&db,
             &scanned,
             Some(&supp),
             test_near_phash_max_distance,
+            true,
         )
         .expect("re");
         assert!(imp.is_empty());
@@ -2157,7 +2769,7 @@ mod tests {
             mtime: None,
         }];
 
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
         assert_eq!(imported.len(), 1);
         assert!(imported[0].is_new);
         assert_eq!(jobs.len(), 1);
@@ -2184,7 +2796,7 @@ mod tests {
             mtime: None,
         }];
 
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
         assert_eq!(imported.len(), 1);
         assert_eq!(jobs.len(), 1);
 
@@ -2215,7 +2827,7 @@ mod tests {
             phash: None,
             mtime: None,
         }];
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
         assert_eq!(imported.len(), 1);
         assert!(!imported[0].is_new);
         assert_eq!(jobs.len(), 1);
@@ -2249,7 +2861,7 @@ mod tests {
             phash: Some("abcdef0123456789".to_string()),
             mtime: None,
         }];
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
         assert!(jobs.is_empty());
         let record = db.get_file_by_id(imported[0].file_id).expect("get");
         assert_eq!(record.phash.as_deref(), Some("abcdef0123456789"));
@@ -2267,7 +2879,7 @@ mod tests {
             phash: None,
             mtime: None,
         }];
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
         assert_eq!(imported.len(), 1);
         assert!(!imported[0].is_new);
         assert!(jobs.is_empty());
@@ -2344,7 +2956,7 @@ mod tests {
         }];
         let (_, jobs) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true)
                 .expect("import")
         };
         assert_eq!(jobs.len(), 1);
@@ -2413,7 +3025,7 @@ mod tests {
         ];
         let (imported, jobs) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true)
                 .expect("import")
         };
         assert_eq!(imported.len(), 2);
@@ -2502,7 +3114,7 @@ mod tests {
         ];
         let (_, jobs) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true)
                 .expect("import")
         };
         assert_eq!(jobs.len(), 2);
@@ -2533,7 +3145,7 @@ mod tests {
         // Rescan: already-written row skipped; stuck processing without phash re-queued
         let (_, jobs2) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true)
                 .expect("rescan")
         };
         assert_eq!(jobs2.len(), 1);
@@ -2650,7 +3262,7 @@ mod tests {
         ];
         let (_, jobs) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance)
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true)
                 .expect("import")
         };
         assert_eq!(jobs.len(), 2);
@@ -2708,7 +3320,7 @@ mod tests {
 
         let (imported, jobs) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance).expect("import")
+            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true).expect("import")
         };
         assert_eq!(jobs.len(), 1);
 
@@ -3427,7 +4039,7 @@ mod tests {
             mtime: None,
         }];
         let (imported, _) =
-            import_files_pending_phash(&db, &scanned, Some(&supp), test_near_phash_max_distance)
+            import_files_pending_phash(&db, &scanned, Some(&supp), test_near_phash_max_distance, true)
                 .expect("import");
         assert!(imported.is_empty(), "path tombstone must block re-ingest");
     }
@@ -3448,12 +4060,10 @@ mod tests {
             phash: Some("000000000000000f".into()),
             mtime: None,
         }];
-        let (imported, _) = import_files_pending_phash(
-            &db,
+        let (imported, _) = import_files_pending_phash(&db,
             &scanned,
             None,
-            test_near_phash_max_distance,
-        )
+            test_near_phash_max_distance, true)
         .expect("import");
         let near_id = imported[0].file_id;
         assert_eq!(
@@ -3464,12 +4074,10 @@ mod tests {
             .expect("ignore");
         assert_eq!(db.get_file_by_id(near_id).unwrap().status, file_status::ready);
 
-        let (again, jobs) = import_files_pending_phash(
-            &db,
+        let (again, jobs) = import_files_pending_phash(&db,
             &scanned,
             None,
-            test_near_phash_max_distance,
-        )
+            test_near_phash_max_distance, true)
         .expect("rescan import");
         assert_eq!(again[0].file_id, near_id);
         assert!(jobs.is_empty());
@@ -3529,12 +4137,10 @@ mod tests {
             phash: Some("0000000000000000".into()),
             mtime: None,
         }];
-        let (imported, jobs) = import_files_pending_phash(
-            &db,
+        let (imported, jobs) = import_files_pending_phash(&db,
             &scanned,
             None,
-            test_near_phash_max_distance,
-        )
+            test_near_phash_max_distance, true)
         .expect("rescan keeper");
         assert_eq!(imported[0].file_id, keeper);
         assert!(jobs.is_empty());
