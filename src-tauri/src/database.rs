@@ -186,6 +186,24 @@ fn escape_like_pattern(raw: &str) -> String {
     out
 }
 
+/// ORDER BY clause for category list queries (#101)
+fn category_list_order_sql(
+    sort_by: CategorySortBy,
+    sort_dir: CategorySortDir,
+    name_expr: &str,
+) -> String {
+    let dir_sql = match sort_dir {
+        CategorySortDir::Asc => "ASC",
+        CategorySortDir::Desc => "DESC",
+    };
+    match sort_by {
+        CategorySortBy::FileCount => {
+            format!("file_count {dir_sql}, {name_expr} COLLATE NOCASE ASC")
+        }
+        CategorySortBy::Name => format!("{name_expr} COLLATE NOCASE {dir_sql}"),
+    }
+}
+
 /// LIKE pattern for path_prefix so filesystem roots (`/` / `H:\`) are not double-separated
 fn path_prefix_like_pattern(prefix: &str) -> String {
     let sep = if cfg!(windows) { '\\' } else { '/' };
@@ -344,7 +362,7 @@ pub struct LibraryQuery {
     /// Exact Files.status match
     #[serde(default)]
     pub status: Option<String>,
-    /// Exact Metadata.studio match (foundation for #101)
+    /// Exact Metadata.studio match after TRIM (foundation for #101)
     #[serde(default)]
     pub studio: Option<String>,
     /// true = has Metadata row false = no Metadata row
@@ -389,6 +407,47 @@ pub struct LibraryPendingCounts {
     pub suspected_duplicate: u64,
     pub path_collision: u64,
     pub missing: u64,
+}
+
+/// One row on tag / actor / studio category pages (#101)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryListItem {
+    /// Tag / actor id; omitted for studios
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    pub name: String,
+    pub file_count: u64,
+}
+
+/// Sort field for category list commands (#101)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum CategorySortBy {
+    #[default]
+    FileCount,
+    Name,
+}
+
+/// Sort direction for category list commands (#101)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum CategorySortDir {
+    Asc,
+    #[default]
+    Desc,
+}
+
+/// Shared filter / sort input for category list commands (#101)
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryListQuery {
+    #[serde(default)]
+    pub name_contains: Option<String>,
+    #[serde(default)]
+    pub sort_by: Option<CategorySortBy>,
+    #[serde(default)]
+    pub sort_dir: Option<CategorySortDir>,
 }
 
 /// Durable ThePornDB multi-match awaiting manual pick (#134)
@@ -4872,7 +4931,8 @@ impl Database {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            where_parts.push("m.studio = ?".into());
+            // TRIM so padded Metadata.studio rows match category-page grouping (#101)
+            where_parts.push("TRIM(m.studio) = ?".into());
             bind_values.push(Value::Text(studio));
         }
 
@@ -4994,11 +5054,120 @@ impl Database {
     /// Distinct studios for filter toolbar (#99 / #101 foundation)
     pub fn list_studios(&self) -> SqliteResult<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT studio FROM Metadata
+            "SELECT DISTINCT TRIM(studio) AS studio FROM Metadata
              WHERE studio IS NOT NULL AND TRIM(studio) != ''
              ORDER BY studio COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    /// Tags with file counts for the tag category page (#101)
+    /// Excludes Actor category; uses DISTINCT file_id like query_library tag filters
+    pub fn list_tag_categories(
+        &self,
+        query: &CategoryListQuery,
+    ) -> SqliteResult<Vec<CategoryListItem>> {
+        self.list_tag_categories_for(metadata_merge::tag_category, query)
+    }
+
+    /// Actors with file counts for the actor category page (#101)
+    pub fn list_actor_categories(
+        &self,
+        query: &CategoryListQuery,
+    ) -> SqliteResult<Vec<CategoryListItem>> {
+        self.list_tag_categories_for(metadata_merge::actor_category, query)
+    }
+
+    /// Studios with file counts for the studio category page (#101)
+    /// Groups by TRIM(studio) so counts match query_library studio filter
+    pub fn list_studio_categories(
+        &self,
+        query: &CategoryListQuery,
+    ) -> SqliteResult<Vec<CategoryListItem>> {
+        let sort_by = query.sort_by.unwrap_or_default();
+        let sort_dir = query
+            .sort_dir
+            .unwrap_or(match sort_by {
+                CategorySortBy::Name => CategorySortDir::Asc,
+                CategorySortBy::FileCount => CategorySortDir::Desc,
+            });
+        let order_sql = category_list_order_sql(sort_by, sort_dir, "name");
+
+        let name_contains = query
+            .name_contains
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut sql = String::from(
+            "SELECT TRIM(m.studio) AS name, COUNT(f.id) AS file_count
+             FROM Files f
+             INNER JOIN Metadata m ON m.file_id = f.id
+             WHERE m.studio IS NOT NULL AND TRIM(m.studio) != ''",
+        );
+        let mut binds: Vec<Value> = Vec::new();
+        if let Some(needle) = name_contains {
+            sql.push_str(" AND TRIM(m.studio) LIKE ? ESCAPE '\\'");
+            binds.push(Value::Text(format!("%{}%", escape_like_pattern(&needle))));
+        }
+        sql.push_str(" GROUP BY TRIM(m.studio)");
+        sql.push_str(&format!(" ORDER BY {order_sql}"));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
+            Ok(CategoryListItem {
+                id: None,
+                name: row.get(0)?,
+                file_count: row.get::<_, i64>(1)? as u64,
+            })
+        })?;
+        rows.collect()
+    }
+
+    fn list_tag_categories_for(
+        &self,
+        category: &str,
+        query: &CategoryListQuery,
+    ) -> SqliteResult<Vec<CategoryListItem>> {
+        let sort_by = query.sort_by.unwrap_or_default();
+        let sort_dir = query
+            .sort_dir
+            .unwrap_or(match sort_by {
+                CategorySortBy::Name => CategorySortDir::Asc,
+                CategorySortBy::FileCount => CategorySortDir::Desc,
+            });
+        let order_sql = category_list_order_sql(sort_by, sort_dir, "t.name");
+
+        let name_contains = query
+            .name_contains
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut sql = String::from(
+            "SELECT t.id, t.name, COUNT(DISTINCT f.id) AS file_count
+             FROM Tags t
+             LEFT JOIN FileTags ft ON ft.tag_id = t.id
+             LEFT JOIN Files f ON f.id = ft.file_id
+             WHERE IFNULL(t.category, '') = ?1",
+        );
+        let mut binds: Vec<Value> = vec![Value::Text(category.to_string())];
+        if let Some(needle) = name_contains {
+            sql.push_str(" AND t.name LIKE ? ESCAPE '\\'");
+            binds.push(Value::Text(format!("%{}%", escape_like_pattern(&needle))));
+        }
+        sql.push_str(" GROUP BY t.id, t.name");
+        sql.push_str(&format!(" ORDER BY {order_sql}, t.id ASC"));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
+            Ok(CategoryListItem {
+                id: Some(row.get(0)?),
+                name: row.get(1)?,
+                file_count: row.get::<_, i64>(2)? as u64,
+            })
+        })?;
         rows.collect()
     }
 
@@ -13599,6 +13768,196 @@ mod tests {
         assert_eq!(tags.len(), 2);
         let studios = db.list_studios().expect("studios");
         assert_eq!(studios, vec!["StudioX".to_string(), "StudioY".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn category_lists_counts_sort_filter_and_match_query_library() {
+        let db = open_memory_db();
+        let root = ensure_temp_tests_dir().join(format!(
+            "cat-list-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let a = seed_library_file(
+            &db,
+            &root.join("a.mp4"),
+            100,
+            "2024-01-01 00:00:00",
+            "ready",
+        );
+        let b = seed_library_file(
+            &db,
+            &root.join("b.mp4"),
+            200,
+            "2024-01-02 00:00:00",
+            "ready",
+        );
+        let c = seed_library_file(
+            &db,
+            &root.join("c.mp4"),
+            300,
+            "2024-01-03 00:00:00",
+            "ready",
+        );
+
+        db.update_metadata(&Metadata {
+            file_id: a,
+            title: Some("A".into()),
+            studio: Some("StudioX".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta a");
+        db.update_metadata(&Metadata {
+            file_id: b,
+            title: Some("B".into()),
+            studio: Some("StudioY".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta b");
+        // Raw padded studio must collapse via TRIM and still match query_library
+        db.conn
+            .execute(
+                "INSERT INTO Metadata (file_id, title, studio) VALUES (?1, 'C', '  StudioX  ')",
+                params![c],
+            )
+            .expect("insert padded studio");
+
+        let tag_cool = db
+            .get_or_create_tag("Cool", Some("Tag".into()))
+            .expect("tag");
+        let tag_hot = db
+            .get_or_create_tag("Hot", Some("Tag".into()))
+            .expect("tag");
+        let tag_unused = db
+            .get_or_create_tag("Unused", Some("Tag".into()))
+            .expect("unused tag");
+        let actor_ann = db
+            .get_or_create_tag("Ann", Some("Actor".into()))
+            .expect("actor");
+        let actor_bob = db
+            .get_or_create_tag("Bob", Some("Actor".into()))
+            .expect("actor");
+        db.add_file_tag(a, tag_cool, 1.0).expect("link");
+        db.add_file_tag(b, tag_cool, 1.0).expect("link");
+        db.add_file_tag(a, tag_hot, 1.0).expect("link");
+        db.add_file_tag(a, actor_ann, 1.0).expect("link");
+        db.add_file_tag(b, actor_ann, 1.0).expect("link");
+        db.add_file_tag(c, actor_bob, 1.0).expect("link");
+        let _ = tag_unused;
+
+        let tags_default = db
+            .list_tag_categories(&CategoryListQuery::default())
+            .expect("tag categories");
+        assert_eq!(tags_default.len(), 3);
+        assert_eq!(tags_default[0].name, "Cool");
+        assert_eq!(tags_default[0].file_count, 2);
+        assert_eq!(tags_default[0].id, Some(tag_cool));
+        assert_eq!(tags_default[1].name, "Hot");
+        assert_eq!(tags_default[1].file_count, 1);
+        assert_eq!(tags_default[2].name, "Unused");
+        assert_eq!(tags_default[2].file_count, 0);
+        assert!(
+            tags_default.iter().all(|t| t.id.is_some()),
+            "tag rows must carry ids"
+        );
+
+        let tags_by_name = db
+            .list_tag_categories(&CategoryListQuery {
+                sort_by: Some(CategorySortBy::Name),
+                sort_dir: Some(CategorySortDir::Asc),
+                ..CategoryListQuery::default()
+            })
+            .expect("tags by name");
+        assert_eq!(
+            tags_by_name
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Cool", "Hot", "Unused"]
+        );
+
+        let tags_filtered = db
+            .list_tag_categories(&CategoryListQuery {
+                name_contains: Some("oo".into()),
+                ..CategoryListQuery::default()
+            })
+            .expect("tags filtered");
+        assert_eq!(tags_filtered.len(), 1);
+        assert_eq!(tags_filtered[0].name, "Cool");
+
+        let actors = db
+            .list_actor_categories(&CategoryListQuery {
+                sort_by: Some(CategorySortBy::FileCount),
+                sort_dir: Some(CategorySortDir::Desc),
+                ..CategoryListQuery::default()
+            })
+            .expect("actors");
+        assert_eq!(actors.len(), 2);
+        assert_eq!(actors[0].name, "Ann");
+        assert_eq!(actors[0].file_count, 2);
+        assert_eq!(actors[1].name, "Bob");
+        assert_eq!(actors[1].file_count, 1);
+
+        let studios = db
+            .list_studio_categories(&CategoryListQuery::default())
+            .expect("studios");
+        assert_eq!(studios.len(), 2);
+        let studio_x = studios
+            .iter()
+            .find(|s| s.name == "StudioX")
+            .expect("StudioX");
+        assert_eq!(studio_x.file_count, 2);
+        assert!(studio_x.id.is_none());
+        let studio_y = studios
+            .iter()
+            .find(|s| s.name == "StudioY")
+            .expect("StudioY");
+        assert_eq!(studio_y.file_count, 1);
+
+        // Category count must equal query_library total for the same studio filter
+        let q_x = db
+            .query_library(&LibraryQuery {
+                studio: Some("StudioX".into()),
+                ..LibraryQuery::default()
+            })
+            .expect("query studio x");
+        assert_eq!(q_x.total, studio_x.file_count);
+
+        let q_cool = db
+            .query_library(&LibraryQuery {
+                tag_ids: vec![tag_cool],
+                ..LibraryQuery::default()
+            })
+            .expect("query cool");
+        assert_eq!(q_cool.total, 2);
+
+        let studios_filtered = db
+            .list_studio_categories(&CategoryListQuery {
+                name_contains: Some("dioy".into()),
+                sort_by: Some(CategorySortBy::Name),
+                ..CategoryListQuery::default()
+            })
+            .expect("studio filter");
+        assert_eq!(studios_filtered.len(), 1);
+        assert_eq!(studios_filtered[0].name, "StudioY");
+
+        let distinct = db.list_studios().expect("list studios trim");
+        assert_eq!(
+            distinct,
+            vec!["StudioX".to_string(), "StudioY".to_string()]
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

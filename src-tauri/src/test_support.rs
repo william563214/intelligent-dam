@@ -10,8 +10,9 @@ pub use crate::commands::{
     add_file_tag, backfill_media_info, clear_error_logs, clear_file_tags, enqueue_pipeline_jobs,
     execute_batch_organize, get_all_files, get_error_logs, get_file_detail, get_file_tags,
     get_last_undoable_organize_batch, get_or_create_tag, get_scrape_choice_pending, get_settings,
-    insert_error_log, list_duplicate_tombstones, list_studios, list_tags, preview_batch_organize,
-    preview_output_template, query_codec_distribution, query_library, query_library_pending_counts,
+    insert_error_log, list_actor_categories, list_duplicate_tombstones, list_studio_categories,
+    list_studios, list_tag_categories, list_tags, preview_batch_organize, preview_output_template,
+    query_codec_distribution, query_library, query_library_pending_counts,
     remove_duplicate_tombstone, resolve_path_collision, resolve_suspected_duplicate_with_enqueue,
     save_settings, scan_directory, scan_multiple_directories, set_file_rating,
     undo_last_organize_batch, EnqueueResult, PipelineOptionsInput, PreviewTemplateResult,
@@ -28,11 +29,12 @@ pub fn resolve_suspected_duplicate(
     resolve_suspected_duplicate_with_enqueue(db, queue, file_id, action, None, None, None)
 }
 pub use crate::database::{
-    current_schema_user_version, path_collision_tx_fault, CodecCount, CodecDistribution, Database,
-    DuplicateTombstone, ErrorLogEntry, FileDetail, FileMediaInfoUpdate, FileWithMetadata, JobRow,
-    LibraryPendingCounts, LibraryPendingKind, LibraryQuery, LibraryQueryResult, LibrarySortDir,
-    LibrarySortField, Metadata, NewJobRow, OrganizeBatch, OrganizeBatchItem, PathTombstoneAction,
-    ScrapeChoicePending, Tag,
+    current_schema_user_version, path_collision_tx_fault, CategoryListItem, CategoryListQuery,
+    CategorySortBy, CategorySortDir, CodecCount, CodecDistribution, Database, DuplicateTombstone,
+    ErrorLogEntry, FileDetail, FileMediaInfoUpdate, FileWithMetadata, JobRow, LibraryPendingCounts,
+    LibraryPendingKind, LibraryQuery, LibraryQueryResult, LibrarySortDir, LibrarySortField,
+    Metadata, NewJobRow, OrganizeBatch, OrganizeBatchItem, PathTombstoneAction, ScrapeChoicePending,
+    Tag,
 };
 pub use crate::file_stability::StabilityOptions;
 pub use crate::path_template::{

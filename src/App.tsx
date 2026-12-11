@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import CategoryBrowser from "./components/CategoryBrowser";
 import FileBrowser from "./components/FileBrowser";
 import FileDetailPage from "./components/FileDetailPage";
 import ManualOrganize from "./components/ManualOrganize";
@@ -102,13 +103,34 @@ function App() {
       </header>
       <nav className="bg-white border-b">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex space-x-8">
+          <div className="flex flex-wrap space-x-8">
             <button
               type="button"
               onClick={() => goTab("browser")}
               className={tab_class("browser")}
             >
               檔案瀏覽器
+            </button>
+            <button
+              type="button"
+              onClick={() => goTab("tags")}
+              className={tab_class("tags")}
+            >
+              標籤
+            </button>
+            <button
+              type="button"
+              onClick={() => goTab("studios")}
+              className={tab_class("studios")}
+            >
+              廠商
+            </button>
+            <button
+              type="button"
+              onClick={() => goTab("actors")}
+              className={tab_class("actors")}
+            >
+              演員
             </button>
             <button
               type="button"
@@ -148,6 +170,15 @@ function App() {
             onLibraryChange={onLibraryChange}
             onOpenFile={openFileDetail}
           />
+        )}
+        {route.kind === "tab" && route.tab === "tags" && (
+          <CategoryBrowser kind="tags" library={route.library} />
+        )}
+        {route.kind === "tab" && route.tab === "studios" && (
+          <CategoryBrowser kind="studios" library={route.library} />
+        )}
+        {route.kind === "tab" && route.tab === "actors" && (
+          <CategoryBrowser kind="actors" library={route.library} />
         )}
         {route.kind === "tab" && route.tab === "organize" && (
           <ManualOrganize />
