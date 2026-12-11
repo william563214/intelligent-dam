@@ -91,6 +91,8 @@ export interface FileWithMetadata {
   organizedAt?: string | null;
   /** True when metadata_merge_pending has rows for this file (#131) */
   metadataMergePending?: boolean;
+  /** True when scrape_choice_pending has a row for this file (#131 + #134) */
+  scrapeChoicePending?: boolean;
 }
 
 /** #99 library sort field */

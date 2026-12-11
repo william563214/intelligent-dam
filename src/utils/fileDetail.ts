@@ -54,6 +54,7 @@ export function file_detail_as_with_metadata(detail: FileDetail): FileWithMetada
     pathCollision: detail.pathCollision,
     organizedAt: detail.organizedAt,
     metadataMergePending: detail.metadataMergePending,
+    scrapeChoicePending: detail.scrapeChoicePending,
   };
 }
 

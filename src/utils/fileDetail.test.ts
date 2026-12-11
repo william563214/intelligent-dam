@@ -72,6 +72,7 @@ describe("fileDetail helpers", () => {
     expect(item.metadata?.title).toBe("Clip Title");
     expect(item.organizedAt).toBe("2024-03-01");
     expect(item.metadataMergePending).toBeUndefined();
+    expect(item.scrapeChoicePending).toBeUndefined();
     expect(organize_batch_label(3, "2024-03-01")).toContain("#3");
     expect(organize_batch_label(null, null)).toBeNull();
   });

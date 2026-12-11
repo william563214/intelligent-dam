@@ -78,7 +78,8 @@ export default function VideoCard({
   const organized = is_organized(fileWithMetadata.organizedAt);
   const pending_marker = should_show_pending_marker(
     file.status,
-    !!fileWithMetadata.metadataMergePending
+    !!fileWithMetadata.metadataMergePending,
+    !!fileWithMetadata.scrapeChoicePending
   );
   const { actors, otherTags } = split_actor_and_tags(tags);
   const visible_actors = actors.slice(0, 2);

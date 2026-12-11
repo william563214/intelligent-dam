@@ -32,9 +32,10 @@ describe("videoCardMedia", () => {
   it("hides ready status badge and shows pending markers", () => {
     expect(should_show_status_badge("ready")).toBe(false);
     expect(should_show_status_badge("scrape_failed")).toBe(true);
-    expect(should_show_pending_marker("ready", false)).toBe(false);
-    expect(should_show_pending_marker("ready", true)).toBe(true);
-    expect(should_show_pending_marker("processing", false)).toBe(true);
+    expect(should_show_pending_marker("ready", false, false)).toBe(false);
+    expect(should_show_pending_marker("ready", true, false)).toBe(true);
+    expect(should_show_pending_marker("ready", false, true)).toBe(true);
+    expect(should_show_pending_marker("processing", false, false)).toBe(true);
     expect(is_organized("2024-01-01")).toBe(true);
     expect(is_organized(null)).toBe(false);
     expect(is_organized("  ")).toBe(false);

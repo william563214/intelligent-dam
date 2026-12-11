@@ -226,6 +226,9 @@ pub struct FileWithMetadata {
     /// True when metadata_merge_pending has any row for this file (#131)
     #[serde(default, rename = "metadataMergePending")]
     pub metadata_merge_pending: bool,
+    /// True when scrape_choice_pending has a row for this file (#131 + #134)
+    #[serde(default, rename = "scrapeChoicePending")]
+    pub scrape_choice_pending: bool,
 }
 
 /// Sort field for paginated library queries (#99)
@@ -4475,6 +4478,7 @@ impl Database {
         let collision_map = self.load_pending_path_collision_map()?;
         let organized_map = self.load_organized_at_map()?;
         let merge_pending_set = self.load_metadata_merge_pending_set()?;
+        let choice_pending_set = self.load_scrape_choice_pending_set()?;
 
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {file_select_columns} FROM Files ORDER BY created_at DESC"
@@ -4491,6 +4495,7 @@ impl Database {
                 &collision_map,
                 &organized_map,
                 &merge_pending_set,
+                &choice_pending_set,
             )?);
         }
         Ok(result)
@@ -4564,6 +4569,7 @@ impl Database {
         let collision_map = self.load_pending_path_collision_map()?;
         let organized_map = self.load_organized_at_map()?;
         let merge_pending_set = self.load_metadata_merge_pending_set()?;
+        let choice_pending_set = self.load_scrape_choice_pending_set()?;
         let mut items = Vec::with_capacity(files.len());
         for file in files {
             items.push(self.assemble_file_with_metadata(
@@ -4572,6 +4578,7 @@ impl Database {
                 &collision_map,
                 &organized_map,
                 &merge_pending_set,
+                &choice_pending_set,
             )?);
         }
 
@@ -4742,6 +4749,7 @@ impl Database {
         collision_map: &HashMap<i64, PathCollisionInfo>,
         organized_map: &HashMap<i64, String>,
         merge_pending_set: &HashSet<i64>,
+        choice_pending_set: &HashSet<i64>,
     ) -> SqliteResult<FileWithMetadata> {
         let id = file.id;
         Ok(FileWithMetadata {
@@ -4753,6 +4761,7 @@ impl Database {
             path_collision: collision_map.get(&id).cloned(),
             organized_at: organized_map.get(&id).cloned(),
             metadata_merge_pending: merge_pending_set.contains(&id),
+            scrape_choice_pending: choice_pending_set.contains(&id),
         })
     }
 
@@ -4835,6 +4844,7 @@ impl Database {
             .cloned();
         let organized_at = self.get_file_organized_at(file_id)?;
         let metadata_merge_pending = self.file_has_metadata_merge_pending(file_id)?;
+        let scrape_choice_pending = self.has_scrape_choice_pending(file_id)?;
         let (last_organize_batch_id, last_organize_batch_at) =
             match self.latest_organize_batch_for_file(file_id)? {
                 Some((id, created_at)) => (Some(id), Some(created_at)),
@@ -4850,6 +4860,7 @@ impl Database {
                 path_collision,
                 organized_at,
                 metadata_merge_pending,
+                scrape_choice_pending,
             },
             last_organize_batch_id,
             last_organize_batch_at,
@@ -5119,6 +5130,19 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare("SELECT DISTINCT file_id FROM metadata_merge_pending")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        Ok(set)
+    }
+
+    /// File ids that have a scrape_choice_pending row (#131 + #134)
+    fn load_scrape_choice_pending_set(&self) -> SqliteResult<HashSet<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT file_id FROM scrape_choice_pending")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         let mut set = HashSet::new();
         for row in rows {
@@ -9012,6 +9036,7 @@ mod tests {
             path_collision: None,
             organized_at: Some("2026-02-01T00:00:00Z".into()),
             metadata_merge_pending: true,
+            scrape_choice_pending: true,
         };
         let value = serde_json::to_value(&payload).expect("serialize");
         assert!(value.get("file").is_some(), "expected nested file object");
@@ -9022,6 +9047,7 @@ mod tests {
         assert!(value.get("tags").is_some());
         assert_eq!(value["organizedAt"], "2026-02-01T00:00:00Z");
         assert_eq!(value["metadataMergePending"], true);
+        assert_eq!(value["scrapeChoicePending"], true);
     }
 
     #[test]
@@ -14570,6 +14596,7 @@ mod tests {
         assert_eq!(detail.item.tags.len(), 2);
         assert!(detail.item.organized_at.is_some());
         assert!(!detail.item.metadata_merge_pending);
+        assert!(!detail.item.scrape_choice_pending);
         assert_eq!(detail.last_organize_batch_id, Some(batch_id));
         assert!(detail.last_organize_batch_at.is_some());
         // v12 media fields ride on FileRecord via flatten (#130); UI display is #131
@@ -14643,6 +14670,7 @@ mod tests {
         assert_eq!(item.file.height, Some(1080));
         assert!(item.organized_at.is_some());
         assert!(item.metadata_merge_pending);
+        assert!(!item.scrape_choice_pending);
         let categories: Vec<Option<&str>> = item
             .tags
             .iter()
@@ -14657,8 +14685,51 @@ mod tests {
             .expect("present");
         assert!(detail.item.organized_at.is_some());
         assert!(detail.item.metadata_merge_pending);
+        assert!(!detail.item.scrape_choice_pending);
         let json = serde_json::to_value(&detail).expect("json");
         assert!(json.get("organizedAt").is_some());
         assert_eq!(json["metadataMergePending"], true);
+        assert_eq!(json["scrapeChoicePending"], false);
+
+        let choice_path = root.join("choice.mp4");
+        let choice_id =
+            seed_library_file(&db, &choice_path, 512, "2024-07-02 00:00:00", "ready");
+        use crate::theporndb::ScrapeCandidate;
+        db.upsert_scrape_choice_pending(
+            choice_id,
+            "theporndb",
+            &[ScrapeCandidate {
+                source_id: "scenes/card".into(),
+                title: Some("Pick Me".into()),
+                date: None,
+                studio: None,
+                performers: vec![],
+                thumbnail_url: None,
+                kind: "scenes".into(),
+                summary: None,
+                tags: vec![],
+            }],
+        )
+        .expect("choice pending");
+        let choice_listed = db
+            .query_library(&LibraryQuery {
+                title_contains: Some("choice.mp4".into()),
+                page: Some(1),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("choice query");
+        assert_eq!(choice_listed.total, 1);
+        assert!(choice_listed.items[0].scrape_choice_pending);
+        assert!(!choice_listed.items[0].metadata_merge_pending);
+        let choice_detail = db
+            .get_file_detail(choice_id)
+            .expect("choice detail")
+            .expect("present");
+        assert!(choice_detail.item.scrape_choice_pending);
+        assert_eq!(
+            serde_json::to_value(&choice_detail).expect("json")["scrapeChoicePending"],
+            true
+        );
     }
 }

@@ -151,11 +151,27 @@ describe("VideoCard", () => {
     ).toBeTruthy();
     await organized.unmount();
 
+    const choice = await mount(
+      h(VideoCard, {
+        fileWithMetadata: sample_item({
+          organizedAt: null,
+          metadataMergePending: false,
+          scrapeChoicePending: true,
+        }),
+      })
+    );
+    expect(choice.el.querySelector("[data-testid=video-card-status]")).toBeNull();
+    expect(
+      choice.el.querySelector("[data-testid=video-card-pending]")
+    ).toBeTruthy();
+    await choice.unmount();
+
     const clean = await mount(
       h(VideoCard, {
         fileWithMetadata: sample_item({
           organizedAt: null,
           metadataMergePending: false,
+          scrapeChoicePending: false,
         }),
       })
     );

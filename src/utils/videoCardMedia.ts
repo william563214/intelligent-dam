@@ -50,13 +50,14 @@ export function should_show_status_badge(status: string): boolean {
 }
 
 /**
- * Bottom-right pending dot for merge review or any non-ready status
+ * Bottom-right pending dot for merge review, multi-match pick, or non-ready status
  */
 export function should_show_pending_marker(
   status: string,
-  metadata_merge_pending: boolean
+  metadata_merge_pending: boolean,
+  scrape_choice_pending = false
 ): boolean {
-  if (metadata_merge_pending) return true;
+  if (metadata_merge_pending || scrape_choice_pending) return true;
   return status !== file_status.ready;
 }
 
