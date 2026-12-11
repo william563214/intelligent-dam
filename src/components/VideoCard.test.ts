@@ -53,6 +53,16 @@ function sample_item(
   };
 }
 
+async function open_tags_popover(el: HTMLElement) {
+  const toggle = el.querySelector(
+    "[data-testid=video-card-tags-toggle]"
+  ) as HTMLButtonElement;
+  await act(async () => {
+    toggle.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await flush();
+}
+
 describe("VideoCard", () => {
   beforeEach(() => {
     document.body.innerHTML = "";
@@ -89,7 +99,18 @@ describe("VideoCard", () => {
     await unmount();
   });
 
-  it("hides status badge for ready and shows it for non-ready", async () => {
+  it("hides zero duration instead of showing 0:00", async () => {
+    const { default: VideoCard } = await import("./VideoCard");
+    const { el, unmount } = await mount(
+      h(VideoCard, {
+        fileWithMetadata: sample_item({}, { duration: 0 }),
+      })
+    );
+    expect(el.querySelector("[data-testid=video-card-duration]")).toBeNull();
+    await unmount();
+  });
+
+  it("hides status badge for ready and shows it bottom-left for non-ready", async () => {
     const { default: VideoCard } = await import("./VideoCard");
     const ready = await mount(
       h(VideoCard, { fileWithMetadata: sample_item() })
@@ -102,9 +123,13 @@ describe("VideoCard", () => {
         fileWithMetadata: sample_item({}, { status: "scrape_failed" }),
       })
     );
-    expect(
-      failed.el.querySelector("[data-testid=video-card-status]")?.textContent
-    ).toContain("刮削失敗");
+    const badge = failed.el.querySelector(
+      "[data-testid=video-card-status]"
+    ) as HTMLElement;
+    expect(badge?.textContent).toContain("刮削失敗");
+    expect(badge.className).toContain("left-2");
+    expect(badge.className).toContain("bottom-2");
+    expect(badge.className).not.toContain("top-2");
     await failed.unmount();
   });
 
@@ -149,16 +174,14 @@ describe("VideoCard", () => {
       el.querySelectorAll("[data-testid=video-card-actor]")
     ).map((node) => node.textContent);
     expect(actors).toEqual(["Ada", "Bea"]);
-    expect(el.textContent).toContain("+1");
+    const extra = el.querySelector(
+      "[data-testid=video-card-extra-actors]"
+    ) as HTMLElement;
+    expect(extra?.textContent).toBe("+1");
+    expect(extra?.getAttribute("title")).toBe("Cara");
     expect(el.querySelector("[data-testid=video-card-tags-popover]")).toBeNull();
 
-    const toggle = el.querySelector(
-      "[data-testid=video-card-tags-toggle]"
-    ) as HTMLButtonElement;
-    await act(async () => {
-      toggle.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flush();
+    await open_tags_popover(el);
     expect(el.querySelector("[data-testid=video-card-tags-popover]")?.textContent).toContain(
       "Outdoor"
     );
@@ -166,6 +189,62 @@ describe("VideoCard", () => {
       "Night"
     );
     expect(onOpen).not.toHaveBeenCalled();
+    await unmount();
+  });
+
+  it("does not clip the tags popover with card overflow", async () => {
+    const { default: VideoCard } = await import("./VideoCard");
+    const many_tags = Array.from({ length: 12 }, (_, index) => ({
+      id: 100 + index,
+      name: `Tag-${index + 1}`,
+      category: "Tag",
+    }));
+    const { el, unmount } = await mount(
+      h(VideoCard, {
+        fileWithMetadata: sample_item({ tags: many_tags }),
+      })
+    );
+    const card = el.querySelector("[data-testid=video-card]") as HTMLElement;
+    const media = el.querySelector("[data-testid=video-card-media]") as HTMLElement;
+    expect(card.className).not.toContain("overflow-hidden");
+    expect(media.className).toContain("overflow-hidden");
+    expect(media.className).toContain("rounded-t-lg");
+
+    await open_tags_popover(el);
+    const popover = el.querySelector(
+      "[data-testid=video-card-tags-popover]"
+    ) as HTMLElement;
+    expect(popover).toBeTruthy();
+    expect(popover.textContent).toContain("Tag-12");
+    let ancestor: HTMLElement | null = popover;
+    while (ancestor && ancestor !== card) {
+      expect(getComputedStyle(ancestor).overflow).not.toBe("hidden");
+      ancestor = ancestor.parentElement;
+    }
+    await unmount();
+  });
+
+  it("closes tags popover on Escape and outside click", async () => {
+    const { default: VideoCard } = await import("./VideoCard");
+    const { el, unmount } = await mount(
+      h(VideoCard, { fileWithMetadata: sample_item() })
+    );
+    await open_tags_popover(el);
+    expect(el.querySelector("[data-testid=video-card-tags-popover]")).toBeTruthy();
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(el.querySelector("[data-testid=video-card-tags-popover]")).toBeNull();
+
+    await open_tags_popover(el);
+    expect(el.querySelector("[data-testid=video-card-tags-popover]")).toBeTruthy();
+    await act(async () => {
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    await flush();
+    expect(el.querySelector("[data-testid=video-card-tags-popover]")).toBeNull();
     await unmount();
   });
 

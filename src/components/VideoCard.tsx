@@ -52,6 +52,7 @@ export default function VideoCard({
   const { file, metadata, tags, suspectedDuplicate, pathCollision } =
     fileWithMetadata;
   const media_ref = useRef<HTMLDivElement>(null);
+  const tags_menu_ref = useRef<HTMLDivElement>(null);
   const [is_hovering, set_is_hovering] = useState(false);
   const [has_hovered, set_has_hovered] = useState(false);
   const [cover_url, set_cover_url] = useState<string | null>(null);
@@ -81,7 +82,9 @@ export default function VideoCard({
   );
   const { actors, otherTags } = split_actor_and_tags(tags);
   const visible_actors = actors.slice(0, 2);
-  const extra_actor_count = Math.max(0, actors.length - 2);
+  const extra_actors = actors.slice(2);
+  const extra_actor_count = extra_actors.length;
+  const extra_actor_title = extra_actors.map((tag) => tag.name).join("、");
 
   useEffect(() => {
     let cancelled = false;
@@ -158,6 +161,29 @@ export default function VideoCard({
     };
   }, [has_hovered, sprite_sheet_path]);
 
+  useEffect(() => {
+    if (!tags_open) return;
+
+    const on_pointer_down = (event: Event) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (tags_menu_ref.current?.contains(target)) return;
+      set_tags_open(false);
+    };
+    const on_key_down = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        set_tags_open(false);
+      }
+    };
+
+    document.addEventListener("mousedown", on_pointer_down);
+    document.addEventListener("keydown", on_key_down);
+    return () => {
+      document.removeEventListener("mousedown", on_pointer_down);
+      document.removeEventListener("keydown", on_key_down);
+    };
+  }, [tags_open]);
+
   const update_scrub = (client_x: number) => {
     const el = media_ref.current;
     if (!el || !preview) return;
@@ -205,7 +231,7 @@ export default function VideoCard({
 
   return (
     <div
-      className="bg-white rounded-lg shadow-md overflow-hidden hover:shadow-lg transition-shadow cursor-pointer"
+      className="bg-white rounded-lg shadow-md hover:shadow-lg transition-shadow cursor-pointer"
       data-testid="video-card"
       onClick={() => onOpen?.()}
       onKeyDown={(event) => {
@@ -222,7 +248,11 @@ export default function VideoCard({
       onMouseMove={handle_mouse_move}
       onMouseLeave={handle_mouse_leave}
     >
-      <div ref={media_ref} className="relative aspect-video bg-gray-200 overflow-hidden">
+      <div
+        ref={media_ref}
+        className="relative aspect-video bg-gray-200 overflow-hidden rounded-t-lg"
+        data-testid="video-card-media"
+      >
         {display_sprite_url && (
           <img
             src={display_sprite_url}
@@ -274,7 +304,7 @@ export default function VideoCard({
         )}
         {show_status && (
           <span
-            className={`absolute left-2 top-2 z-[1] px-2 py-0.5 text-xs rounded shadow ${status_badge_class(file.status)}`}
+            className={`absolute left-2 bottom-2 z-[1] px-2 py-0.5 text-xs rounded shadow ${status_badge_class(file.status)}`}
             data-testid="video-card-status"
             title={file.status}
           >
@@ -368,12 +398,16 @@ export default function VideoCard({
               </span>
             ))}
             {extra_actor_count > 0 && (
-              <span className="px-2 py-1 bg-violet-50 text-violet-700 text-xs rounded">
+              <span
+                className="px-2 py-1 bg-violet-50 text-violet-700 text-xs rounded"
+                data-testid="video-card-extra-actors"
+                title={extra_actor_title}
+              >
                 +{extra_actor_count}
               </span>
             )}
             {otherTags.length > 0 && (
-              <div className="relative">
+              <div className="relative" ref={tags_menu_ref}>
                 <button
                   type="button"
                   className="px-2 py-1 bg-gray-100 text-gray-700 text-xs rounded hover:bg-gray-200"

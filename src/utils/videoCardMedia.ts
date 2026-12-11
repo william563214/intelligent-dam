@@ -4,7 +4,7 @@ import { file_status } from "./fileStatus";
 export function format_duration_seconds(
   seconds: number | null | undefined
 ): string | null {
-  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) {
     return null;
   }
   const total = Math.floor(seconds);
@@ -31,16 +31,17 @@ export function resolution_label(
       ? Math.round(height)
       : null;
   if (w == null && h == null) return null;
-  // Prefer vertical resolution for progressive labels fall back to width
-  const vertical = h ?? w!;
-  if (vertical >= 2160 || (w != null && w >= 3840)) return "4K";
-  if (vertical >= 1440) return "1440p";
-  if (vertical >= 1080) return "1080p";
-  if (vertical >= 720) return "720p";
-  if (vertical >= 540) return "540p";
-  if (vertical >= 480) return "480p";
-  if (vertical >= 360) return "360p";
-  return `${vertical}p`;
+  // Short edge keeps portrait clips like 1080x1920 as 1080p
+  const short_edge =
+    w != null && h != null ? Math.min(w, h) : (h ?? w!);
+  if (short_edge >= 2160) return "4K";
+  if (short_edge >= 1440) return "1440p";
+  if (short_edge >= 1080) return "1080p";
+  if (short_edge >= 720) return "720p";
+  if (short_edge >= 540) return "540p";
+  if (short_edge >= 480) return "480p";
+  if (short_edge >= 360) return "360p";
+  return `${short_edge}p`;
 }
 
 /** Ready files hide the status badge to reduce noise (#131) */
