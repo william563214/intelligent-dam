@@ -61,12 +61,14 @@ describe("appRoute", () => {
     draft.pathPrefix = "/videos";
     draft.hasMetadata = "no";
     draft.tagIds = [7, 9];
+    draft.pendingKind = "review";
     draft.sortBy = "size";
     draft.sortDir = "asc";
     draft.page = 4;
     draft.pageSize = 20;
 
     const encoded = library_draft_to_search(draft).toString();
+    expect(encoded).toContain("pending=review");
     const decoded = library_draft_from_search(new URLSearchParams(encoded));
     expect(decoded).toEqual(draft);
 

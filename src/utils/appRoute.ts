@@ -2,7 +2,11 @@ import {
   default_library_filter_draft,
   type LibraryFilterDraft,
 } from "./libraryQuery";
-import type { LibrarySortDir, LibrarySortField } from "../types";
+import type {
+  LibraryPendingKind,
+  LibrarySortDir,
+  LibrarySortField,
+} from "../types";
 
 export type AppTab = "browser" | "organize" | "errors" | "settings";
 
@@ -32,11 +36,22 @@ export const library_filter_query_keys = [
   "path",
   "meta",
   "tags",
+  "pending",
   "sortBy",
   "sortDir",
   "page",
   "pageSize",
 ] as const;
+
+const pending_kinds: LibraryPendingKind[] = [
+  "all",
+  "review",
+  "candidates",
+  "scrapeFailed",
+  "suspectedDuplicate",
+  "pathCollision",
+  "missing",
+];
 
 function is_app_tab(value: string): value is AppTab {
   return (app_tabs as string[]).includes(value);
@@ -52,6 +67,10 @@ function is_sort_field(value: string): value is LibrarySortField {
 
 function is_sort_dir(value: string): value is LibrarySortDir {
   return (sort_dirs as string[]).includes(value);
+}
+
+function is_pending_kind(value: string): value is LibraryPendingKind {
+  return (pending_kinds as string[]).includes(value);
 }
 
 function parse_number_list(raw: string | null): number[] {
@@ -91,6 +110,10 @@ export function library_draft_from_search(
   if (meta != null) draft.hasMetadata = parse_has_metadata(meta);
   const tags = params.get("tags");
   if (tags != null) draft.tagIds = parse_number_list(tags);
+  const pending = params.get("pending");
+  if (pending != null) {
+    draft.pendingKind = is_pending_kind(pending) ? pending : null;
+  }
   const sortBy = params.get("sortBy");
   if (sortBy && is_sort_field(sortBy)) draft.sortBy = sortBy;
   const sortDir = params.get("sortDir");
@@ -100,6 +123,9 @@ export function library_draft_from_search(
   const pageSize = Number(params.get("pageSize") || "");
   if (Number.isSafeInteger(pageSize) && pageSize >= 1) {
     draft.pageSize = Math.trunc(pageSize);
+  }
+  if (draft.pendingKind === undefined) {
+    draft.pendingKind = fallback.pendingKind ?? null;
   }
   return draft;
 }
@@ -134,6 +160,7 @@ export function library_draft_to_search(
   if (draft.pathPrefix.trim()) params.set("path", draft.pathPrefix.trim());
   if (draft.hasMetadata) params.set("meta", draft.hasMetadata);
   if (draft.tagIds.length > 0) params.set("tags", draft.tagIds.join(","));
+  if (draft.pendingKind) params.set("pending", draft.pendingKind);
   if (draft.sortBy !== defaults.sortBy) params.set("sortBy", draft.sortBy);
   if (draft.sortDir !== defaults.sortDir) params.set("sortDir", draft.sortDir);
   if (draft.page !== defaults.page) params.set("page", String(draft.page));

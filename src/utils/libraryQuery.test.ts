@@ -3,10 +3,15 @@ import {
   begin_library_request,
   default_library_filter_draft,
   draft_to_library_query,
+  draft_to_pending_counts_query,
+  empty_library_pending_counts,
   finish_library_request_failure,
   finish_library_request_success,
   library_empty_message,
   library_filters_active,
+  library_pending_chip_class,
+  library_pending_chip_label,
+  library_pending_kind_options,
   library_total_pages,
   next_library_request_id,
   should_apply_library_response,
@@ -46,6 +51,7 @@ describe("libraryQuery helpers", () => {
       pathPrefix: "/lib/root",
       hasMetadata: true,
       tagIds: [3, 5],
+      pendingKind: null,
       sortBy: "size",
       sortDir: "asc",
       page: 2,
@@ -56,11 +62,18 @@ describe("libraryQuery helpers", () => {
     expect(draft_to_library_query(draft).hasMetadata).toBe(false);
     draft.hasMetadata = "";
     expect(draft_to_library_query(draft).hasMetadata).toBeNull();
+
+    draft.pendingKind = "review";
+    expect(draft_to_library_query(draft).pendingKind).toBe("review");
+    const counts_query = draft_to_pending_counts_query(draft);
+    expect(counts_query.pendingKind).toBeNull();
+    expect(counts_query.page).toBeNull();
   });
 
   it("reports empty-state messages for filter vs empty library", () => {
     expect(library_empty_message(0, false)).toBe("尚無檔案，請先掃描目錄");
     expect(library_empty_message(0, true)).toContain("沒有符合目前篩選條件");
+    expect(library_empty_message(0, true, "all")).toContain("待處理");
     expect(library_empty_message(3, true)).toBeNull();
   });
 
@@ -75,6 +88,18 @@ describe("libraryQuery helpers", () => {
     const draft = default_library_filter_draft();
     draft.tagIds = [9];
     expect(library_filters_active(draft)).toBe(true);
+    const pending = default_library_filter_draft();
+    pending.pendingKind = "all";
+    expect(library_filters_active(pending)).toBe(true);
+  });
+
+  it("formats pending chips for zero and active states", () => {
+    expect(library_pending_kind_options).toHaveLength(7);
+    expect(library_pending_chip_label("待複核", 0)).toBe("待複核（0）");
+    expect(library_pending_chip_label("待複核", 3)).toBe("待複核（3）");
+    expect(library_pending_chip_class(false, 0)).toContain("text-gray-400");
+    expect(library_pending_chip_class(true, 0)).toContain("bg-slate-800");
+    expect(empty_library_pending_counts().all).toBe(0);
   });
 
   it("stale response does not overwrite newer one", () => {

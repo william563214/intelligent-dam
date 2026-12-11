@@ -1,4 +1,10 @@
-import type { LibraryQuery, LibrarySortDir, LibrarySortField } from "../types";
+import type {
+  LibraryPendingCounts,
+  LibraryPendingKind,
+  LibraryQuery,
+  LibrarySortDir,
+  LibrarySortField,
+} from "../types";
 
 export const library_default_page_size = 40;
 
@@ -31,6 +37,35 @@ export const library_metadata_options: {
   { value: "no", label: "無 Metadata" },
 ];
 
+/** #134 pending filter chips (all + 6 kinds) */
+export const library_pending_kind_options: {
+  value: LibraryPendingKind;
+  label: string;
+  count_key: keyof LibraryPendingCounts;
+}[] = [
+  { value: "all", label: "全部待處理", count_key: "all" },
+  { value: "review", label: "待複核", count_key: "review" },
+  { value: "candidates", label: "多筆候選", count_key: "candidates" },
+  { value: "scrapeFailed", label: "刮削失敗", count_key: "scrapeFailed" },
+  {
+    value: "suspectedDuplicate",
+    label: "疑似重複",
+    count_key: "suspectedDuplicate",
+  },
+  { value: "pathCollision", label: "路徑碰撞", count_key: "pathCollision" },
+  { value: "missing", label: "檔案缺失", count_key: "missing" },
+];
+
+export const empty_library_pending_counts = (): LibraryPendingCounts => ({
+  all: 0,
+  review: 0,
+  candidates: 0,
+  scrapeFailed: 0,
+  suspectedDuplicate: 0,
+  pathCollision: 0,
+  missing: 0,
+});
+
 export interface LibraryFilterDraft {
   titleContains: string;
   status: string;
@@ -38,6 +73,8 @@ export interface LibraryFilterDraft {
   pathPrefix: string;
   hasMetadata: "" | "yes" | "no";
   tagIds: number[];
+  /** null = not in pending mode */
+  pendingKind: LibraryPendingKind | null;
   sortBy: LibrarySortField;
   sortDir: LibrarySortDir;
   page: number;
@@ -54,6 +91,7 @@ export function default_library_filter_draft(
     pathPrefix: "",
     hasMetadata: "",
     tagIds: [],
+    pendingKind: null,
     sortBy: "createdAt",
     sortDir: "desc",
     page: 1,
@@ -68,7 +106,8 @@ export function library_filters_active(draft: LibraryFilterDraft): boolean {
     draft.studio !== "" ||
     draft.pathPrefix !== "" ||
     draft.hasMetadata !== "" ||
-    draft.tagIds.length > 0
+    draft.tagIds.length > 0 ||
+    draft.pendingKind !== null
   );
 }
 
@@ -87,6 +126,7 @@ export function draft_to_library_query(draft: LibraryFilterDraft): LibraryQuery 
     pathPrefix: draft.pathPrefix.trim() || null,
     hasMetadata,
     tagIds: [...draft.tagIds],
+    pendingKind: draft.pendingKind,
     sortBy: draft.sortBy,
     sortDir: draft.sortDir,
     page: draft.page,
@@ -94,15 +134,53 @@ export function draft_to_library_query(draft: LibraryFilterDraft): LibraryQuery 
   };
 }
 
+/** Query for counts ignores pendingKind so chips stay consistent with other filters */
+export function draft_to_pending_counts_query(
+  draft: LibraryFilterDraft
+): LibraryQuery {
+  const query = draft_to_library_query(draft);
+  return {
+    ...query,
+    pendingKind: null,
+    page: null,
+    pageSize: null,
+  };
+}
+
 export function library_empty_message(
   total: number,
-  filtersActive: boolean
+  filtersActive: boolean,
+  pendingKind: LibraryPendingKind | null = null
 ): string | null {
   if (total > 0) return null;
+  if (pendingKind !== null) {
+    return "目前沒有符合「待處理」條件的檔案，可切換類型或清除條件後重試";
+  }
   if (filtersActive) {
     return "沒有符合目前篩選條件的檔案，可清除條件後重試";
   }
   return "尚無檔案，請先掃描目錄";
+}
+
+/** Chip label with count; zero stays visible without implying open work */
+export function library_pending_chip_label(
+  label: string,
+  count: number
+): string {
+  return `${label}（${count}）`;
+}
+
+export function library_pending_chip_class(
+  active: boolean,
+  count: number
+): string {
+  if (active) {
+    return "bg-slate-800 text-white border-slate-800";
+  }
+  if (count === 0) {
+    return "bg-gray-50 text-gray-400 border-gray-200";
+  }
+  return "bg-white text-gray-700 border-gray-300 hover:bg-gray-50";
 }
 
 export function library_total_pages(total: number, pageSize: number): number {

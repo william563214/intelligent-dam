@@ -9,9 +9,11 @@ import type {
   FieldProvenance,
   FileDetail,
   FileWithMetadata,
+  LibraryPendingCounts,
   LibraryQuery,
   LibraryQueryResult,
   MetadataMergePending,
+  ScrapeChoicePending,
   MetadataMergeResolveAction,
   OrganizeBatch,
   OrganizeExecutePlanItem,
@@ -49,6 +51,20 @@ export async function queryLibrary(
   query: LibraryQuery = {}
 ): Promise<LibraryQueryResult> {
   return await invoke("query_library_command", { query });
+}
+
+/** #134 pending-attention counts for library filter chips */
+export async function queryLibraryPendingCounts(
+  query: LibraryQuery = {}
+): Promise<LibraryPendingCounts> {
+  return await invoke("query_library_pending_counts_command", { query });
+}
+
+/** #134 load parked ThePornDB multi-match for a file */
+export async function getScrapeChoicePending(
+  fileId: number
+): Promise<ScrapeChoicePending | null> {
+  return await invoke("get_scrape_choice_pending_command", { fileId });
 }
 
 /** #130 backfill ffprobe media fields for rows still missing them */

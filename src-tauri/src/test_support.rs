@@ -2,19 +2,20 @@
 //! Not a stable application API — prefer `#[tauri::command]` wrappers in production.
 //! Gated behind the `test-support` cargo feature (enabled in CI test/clippy).
 
-pub use crate::commands::{
-    add_file_tag, backfill_media_info, clear_error_logs, clear_file_tags, enqueue_pipeline_jobs,
-    execute_batch_organize, get_all_files, get_error_logs, get_file_detail, get_file_tags,
-    get_last_undoable_organize_batch, get_or_create_tag, get_settings, insert_error_log,
-    list_duplicate_tombstones, list_studios, list_tags, preview_batch_organize,
-    preview_output_template, query_codec_distribution, query_library, remove_duplicate_tombstone,
-    resolve_path_collision, resolve_suspected_duplicate_with_enqueue, save_settings, scan_directory,
-    scan_multiple_directories, undo_last_organize_batch, EnqueueResult, PipelineOptionsInput,
-    PreviewTemplateResult, ResolvePathCollisionOutcome, ResolveSuspectedOutcome, ScanResult,
-};
 pub use crate::batch_organize::{
     OrganizeExecutePlanItem, OrganizeExecuteResult, OrganizePreviewItem, OrganizePreviewResult,
     OrganizeUndoResult,
+};
+pub use crate::commands::{
+    add_file_tag, backfill_media_info, clear_error_logs, clear_file_tags, enqueue_pipeline_jobs,
+    execute_batch_organize, get_all_files, get_error_logs, get_file_detail, get_file_tags,
+    get_last_undoable_organize_batch, get_or_create_tag, get_scrape_choice_pending, get_settings,
+    insert_error_log, list_duplicate_tombstones, list_studios, list_tags, preview_batch_organize,
+    preview_output_template, query_codec_distribution, query_library, query_library_pending_counts,
+    remove_duplicate_tombstone, resolve_path_collision, resolve_suspected_duplicate_with_enqueue,
+    save_settings, scan_directory, scan_multiple_directories, undo_last_organize_batch,
+    EnqueueResult, PipelineOptionsInput, PreviewTemplateResult, ResolvePathCollisionOutcome,
+    ResolveSuspectedOutcome, ScanResult,
 };
 
 /// Convenience wrapper without pipeline enqueue (integration tests).
@@ -29,20 +30,21 @@ pub fn resolve_suspected_duplicate(
 pub use crate::database::{
     current_schema_user_version, path_collision_tx_fault, CodecCount, CodecDistribution, Database,
     DuplicateTombstone, ErrorLogEntry, FileDetail, FileMediaInfoUpdate, FileWithMetadata, JobRow,
-    LibraryQuery, LibraryQueryResult, LibrarySortDir, LibrarySortField, Metadata, NewJobRow,
-    OrganizeBatch, OrganizeBatchItem, PathTombstoneAction, Tag,
+    LibraryPendingCounts, LibraryPendingKind, LibraryQuery, LibraryQueryResult, LibrarySortDir,
+    LibrarySortField, Metadata, NewJobRow, OrganizeBatch, OrganizeBatchItem, PathTombstoneAction,
+    ScrapeChoicePending, Tag,
 };
 pub use crate::file_stability::StabilityOptions;
 pub use crate::path_template::{
     discard_overwrite_backup, is_same_file_identity, move_file_overwrite_via_copy, overwrite_fault,
     read_fs_file_id, FsFileId,
 };
-pub use crate::scanner::{
-    log_interrupted_phash_recovery_failure, recover_interrupted_phash_processing,
-};
 pub use crate::pipeline::{
     finalize_move_fault, heal_identity_override, recover_pending_move_for, recover_pending_moves,
     PipelineOptions,
+};
+pub use crate::scanner::{
+    log_interrupted_phash_recovery_failure, recover_interrupted_phash_processing,
 };
 pub use crate::settings::{AppSettings, SettingsStore};
 pub use crate::task_queue::{max_terminal_jobs, JobKind, TaskQueue};

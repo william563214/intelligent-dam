@@ -1,7 +1,7 @@
 use crate::connectivity::{self, ConnectivityReport};
 use crate::database::{
-    CodecDistribution, Database, ErrorLogEntry, FileDetail, FileWithMetadata, LibraryQuery,
-    LibraryQueryResult, Metadata, Tag,
+    CodecDistribution, Database, ErrorLogEntry, FileDetail, FileWithMetadata, LibraryPendingCounts,
+    LibraryQuery, LibraryQueryResult, Metadata, ScrapeChoicePending, Tag,
 };
 use crate::ffmpeg;
 use crate::file_open::{
@@ -14,9 +14,9 @@ use crate::scanner::{
     self, ScanCoverProgressEvent, ScanMediaInfoProgressEvent, ScanPhashProgressEvent,
 };
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
-use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
 use crate::settings::{AppSettings, SettingsStore};
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
+use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
 use crate::watcher::{self, WatcherManager, WatcherStatus};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -84,7 +84,11 @@ const env_max_batch_enqueue: &str = "IDAM_MAX_BATCH_ENQUEUE";
 
 fn batch_enqueue_limit() -> usize {
     match std::env::var(env_max_batch_enqueue) {
-        Ok(v) => v.trim().parse::<usize>().unwrap_or(max_batch_enqueue).max(1),
+        Ok(v) => v
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(max_batch_enqueue)
+            .max(1),
         Err(_) => max_batch_enqueue,
     }
 }
@@ -109,8 +113,7 @@ fn normalize_scan_directories(dirs: &[String]) -> Vec<String> {
             continue;
         }
         if out.iter().any(|existing: &String| {
-            existing == &canon
-                || std::path::Path::new(existing) == std::path::Path::new(&canon)
+            existing == &canon || std::path::Path::new(existing) == std::path::Path::new(&canon)
         }) {
             continue;
         }
@@ -302,10 +305,8 @@ async fn finish_scan_import(
                 max_distance,
                 batch_size,
                 |progress| {
-                    completed_for_worker.store(
-                        progress.completed,
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                    completed_for_worker
+                        .store(progress.completed, std::sync::atomic::Ordering::SeqCst);
                     // Map helper phases onto the UI event phase name.
                     let phase = match progress.phase {
                         "before_batch" | "after_batch" => "batch",
@@ -359,10 +360,7 @@ async fn finish_scan_import(
             }
         }
     } else {
-        emit_scan_phash_progress(
-            app,
-            scanner::scan_phash_terminal_progress(0, 0, false),
-        );
+        emit_scan_phash_progress(app, scanner::scan_phash_terminal_progress(0, 0, false));
     }
 
     // Drop ids removed by phash near-dedup; unique by path upsert
@@ -497,6 +495,30 @@ pub fn query_library(
         .map_err(|e| format!("Failed to query library: {}", e))
 }
 
+/// Pending-attention counts for library filter chips (#134)
+pub fn query_library_pending_counts(
+    db: &Arc<Mutex<Database>>,
+    query: LibraryQuery,
+) -> Result<LibraryPendingCounts, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.query_library_pending_counts(&query)
+        .map_err(|e| format!("Failed to query library pending counts: {}", e))
+}
+
+/// Load parked ThePornDB multi-match for a file (#134)
+pub fn get_scrape_choice_pending(
+    db: &Arc<Mutex<Database>>,
+    file_id: i64,
+) -> Result<Option<ScrapeChoicePending>, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.get_scrape_choice_pending(file_id)
+        .map_err(|e| format!("Failed to get scrape choice pending: {}", e))
+}
+
 /// Single-file detail for the detail page (#132)
 pub fn get_file_detail(
     db: &Arc<Mutex<Database>>,
@@ -510,10 +532,7 @@ pub fn get_file_detail(
 }
 
 /// List tags for library filter toolbar (#99 / #101 foundation)
-pub fn list_tags(
-    db: &Arc<Mutex<Database>>,
-    category: Option<String>,
-) -> Result<Vec<Tag>, String> {
+pub fn list_tags(db: &Arc<Mutex<Database>>, category: Option<String>) -> Result<Vec<Tag>, String> {
     let db = db
         .lock()
         .map_err(|e| format!("Database lock error: {}", e))?;
@@ -550,9 +569,7 @@ pub fn backfill_media_info(
 }
 
 /// Aggregate video / audio codec and container counts (#130).
-pub fn query_codec_distribution(
-    db: &Arc<Mutex<Database>>,
-) -> Result<CodecDistribution, String> {
+pub fn query_codec_distribution(db: &Arc<Mutex<Database>>) -> Result<CodecDistribution, String> {
     let db = db
         .lock()
         .map_err(|e| format!("Database lock error: {}", e))?;
@@ -883,10 +900,7 @@ pub fn resolve_path_collision(
                 Ok(o) => o,
                 Err(e) => {
                     if let Ok(guard) = db.lock() {
-                        let _ = guard.clear_pending_move_to_logged(
-                            file_id,
-                            source.to_str(),
-                        );
+                        let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
                     }
                     let detail = format!("{e:#}");
                     let message = format!("Failed to overwrite move: {detail}");
@@ -962,10 +976,7 @@ pub fn resolve_path_collision(
                 }
                 // FS restored to pre-overwrite — drop stale intent
                 if let Ok(guard) = db.lock() {
-                    let _ = guard.clear_pending_move_to_logged(
-                        file_id,
-                        source.to_str(),
-                    );
+                    let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
                 }
                 return Err(format!("Failed to commit overwrite: {e}"));
             }
@@ -1027,9 +1038,7 @@ fn complete_crashed_overwrite(
                     Some(&detail),
                 );
             }
-            return Err(
-                "overwrite crash recovery refused: multiple idam-bak candidates".into(),
-            );
+            return Err("overwrite crash recovery refused: multiple idam-bak candidates".into());
         }
         path_template::OccupantBakLookup::Primary(p) => Some(p),
         path_template::OccupantBakLookup::Missing => None,
@@ -1069,9 +1078,7 @@ fn complete_crashed_overwrite(
 
     // B1: pending alone is never enough; identity alone only when no pending row
     if pending_matches && !identity_matches {
-        let dest_size = std::fs::metadata(desired)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let dest_size = std::fs::metadata(desired).map(|m| m.len()).unwrap_or(0);
         let bak_hint = bak
             .as_ref()
             .map(|p| p.display().to_string())
@@ -1097,9 +1104,7 @@ fn complete_crashed_overwrite(
 
     let allow = (pending_row.is_none() || pending_matches) && identity_matches;
     if !allow {
-        let dest_size = std::fs::metadata(desired)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let dest_size = std::fs::metadata(desired).map(|m| m.len()).unwrap_or(0);
         let bak_hint = bak
             .as_ref()
             .map(|p| p.display().to_string())
@@ -1217,10 +1222,7 @@ pub fn list_duplicate_tombstones(
 }
 
 /// Remove one tombstone by id (Settings UI).
-pub fn remove_duplicate_tombstone(
-    db: &Arc<Mutex<Database>>,
-    id: i64,
-) -> Result<bool, String> {
+pub fn remove_duplicate_tombstone(db: &Arc<Mutex<Database>>, id: i64) -> Result<bool, String> {
     let guard = db
         .lock()
         .map_err(|e| format!("Database lock error: {}", e))?;
@@ -1409,6 +1411,22 @@ pub async fn query_library_command(
 }
 
 #[tauri::command]
+pub async fn query_library_pending_counts_command(
+    query: LibraryQuery,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<LibraryPendingCounts, String> {
+    query_library_pending_counts(&db, query)
+}
+
+#[tauri::command]
+pub async fn get_scrape_choice_pending_command(
+    file_id: i64,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Option<ScrapeChoicePending>, String> {
+    get_scrape_choice_pending(&db, file_id)
+}
+
+#[tauri::command]
 pub async fn backfill_media_info_command(
     limit: Option<usize>,
     db: State<'_, Arc<Mutex<Database>>>,
@@ -1442,9 +1460,7 @@ pub async fn open_with_default_player_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {e}"))?;
+    let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
     open_library_file_with_default_player(&db, file_id, &SystemPathOpener)
 }
 
@@ -1455,9 +1471,7 @@ pub async fn reveal_in_explorer_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {e}"))?;
+    let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
     reveal_library_file_in_explorer(&db, file_id, &SystemPathOpener)
 }
 
@@ -1529,13 +1543,7 @@ pub fn resolve_path_collision_command(
     db: State<'_, Arc<Mutex<Database>>>,
     queue: State<'_, Arc<TaskQueue>>,
 ) -> Result<ResolvePathCollisionOutcome, String> {
-    resolve_path_collision(
-        &db,
-        &queue,
-        file_id,
-        &action,
-        confirmed.unwrap_or(false),
-    )
+    resolve_path_collision(&db, &queue, file_id, &action, confirmed.unwrap_or(false))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1606,9 +1614,7 @@ pub async fn start_watcher_command(
 
     let paths = watcher::resolve_watch_paths(&settings.scan_directories);
     if paths.is_empty() {
-        return Err(
-            "資料夾不存在：請先在設定中加入有效的掃描目錄".to_string(),
-        );
+        return Err("資料夾不存在：請先在設定中加入有效的掃描目錄".to_string());
     }
 
     // Stop prior session without blocking the async runtime on a long join
@@ -1640,10 +1646,7 @@ pub fn get_task_queue_status_command(
 }
 
 #[tauri::command]
-pub fn retry_task_command(
-    job_id: u64,
-    queue: State<'_, Arc<TaskQueue>>,
-) -> Result<u64, String> {
+pub fn retry_task_command(job_id: u64, queue: State<'_, Arc<TaskQueue>>) -> Result<u64, String> {
     queue.retry(job_id)
 }
 
@@ -1682,8 +1685,11 @@ pub async fn scrape_file_command(
 
     // 獲取檔案資訊並標為 processing（在 await 之前完成）
     let (file_path, phash, known_source_ids, previous_status) = {
-        let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
-        let file = db.get_file_by_id(file_id)
+        let db = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        let file = db
+            .get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
         if !std::path::Path::new(&file.path).exists() {
             db.update_file_status(file_id, file_status::missing)
@@ -1736,7 +1742,9 @@ pub async fn scrape_file_command(
                     .unwrap_or(0)
             );
             let persisted_result = {
-                let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+                let db = db
+                    .lock()
+                    .map_err(|e| format!("Database lock error: {}", e))?;
                 db.plan_and_persist_scrape_merge(crate::database::ScrapeMergePersistRequest {
                     file_id,
                     scraped: to_scrape_merge_input(&scraped_meta, source_type),
@@ -1759,20 +1767,15 @@ pub async fn scrape_file_command(
                 needs_choice: None,
             })
         }
-        Ok(ScrapeRunResult::NeedsChoice {
-            source,
-            candidates,
-        }) => {
-            // Restore prior status so watcher does not treat this as scrape_failed
+        Ok(ScrapeRunResult::NeedsChoice { source, candidates }) => {
+            // Park multi-match for library pending filter; status ready like merge pending (#134)
             {
-                let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
-                let restore = if previous_status == file_status::processing {
-                    file_status::ready
-                } else {
-                    previous_status.as_str()
-                };
-                db.update_file_status(file_id, restore)
-                    .map_err(|e| format!("Failed to restore status after needs_choice: {}", e))?;
+                let db = db
+                    .lock()
+                    .map_err(|e| format!("Database lock error: {}", e))?;
+                let _ = previous_status;
+                db.park_scrape_choice_pending(file_id, &source, &candidates)
+                    .map_err(|e| format!("Failed to persist scrape choice pending: {}", e))?;
             }
             Ok(ScrapeResult {
                 success: false,
@@ -1788,6 +1791,7 @@ pub async fn scrape_file_command(
         }
         Err(e) => {
             // AVDC 與 StashDB／ThePornDB 皆失敗時標記 scrape_failed 錯誤不可吞掉
+            // Also clear parked multi-match so counts stay consistent (#134 S1)
             let scrape_error = e.to_string();
             {
                 let db = db.lock().map_err(|lock_err| {
@@ -1796,7 +1800,7 @@ pub async fn scrape_file_command(
                         scrape_error, lock_err
                     )
                 })?;
-                db.update_file_status(file_id, file_status::scrape_failed)
+                db.mark_scrape_failed_clearing_choice(file_id)
                     .map_err(|status_err| {
                         format!(
                             "Scrape failed ({}); also failed to mark scrape_failed: {}",
@@ -1855,7 +1859,9 @@ pub async fn apply_scrape_candidate_command(
             .unwrap_or(0)
     );
     let persisted_result = {
-        let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+        let db = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
         let _ = db
             .get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
@@ -1887,7 +1893,9 @@ pub async fn update_file_metadata_command(
     metadata: Metadata,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
     db.update_metadata_manual(&metadata)
         .map_err(|e| format!("Failed to update metadata: {}", e))
 }
@@ -1899,7 +1907,9 @@ pub async fn unlock_metadata_field_command(
     field: String,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
     db.unlock_metadata_field(file_id, &field)
         .map_err(|e| format!("Failed to unlock field: {}", e))
 }
@@ -1911,7 +1921,9 @@ pub async fn lock_metadata_field_command(
     field: String,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
     db.lock_metadata_field_manual(file_id, &field)
         .map_err(|e| format!("Failed to lock field: {}", e))
 }
@@ -1921,7 +1933,9 @@ pub async fn list_metadata_merge_pending_command(
     file_id: Option<i64>,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<crate::database::MetadataMergePendingRow>, String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
     db.list_metadata_merge_pending(file_id)
         .map_err(|e| format!("Failed to list merge pending: {}", e))
 }
@@ -1934,7 +1948,9 @@ pub async fn resolve_metadata_merge_pending_command(
     action: String,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Option<i64>, String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
     db.resolve_metadata_merge_pending(file_id, &field, &action)
         .map_err(|e| format!("Failed to resolve merge pending: {}", e))
 }
@@ -1944,7 +1960,9 @@ pub async fn list_field_provenance_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<crate::database::FieldProvenanceRow>, String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
     let map = db
         .get_field_provenance_map(file_id)
         .map_err(|e| format!("Failed to list field provenance: {}", e))?;
@@ -1968,7 +1986,9 @@ pub async fn get_field_provenance_command(
     field: String,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Option<crate::database::FieldProvenanceRow>, String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
     db.get_field_provenance(file_id, &field)
         .map_err(|e| format!("Failed to read field provenance: {}", e))
 }
@@ -1978,7 +1998,9 @@ pub async fn get_field_provenance_command(
 pub async fn undo_last_metadata_change_batch_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<i64, String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
     let batch = db
         .latest_undoable_metadata_change_batch()
         .map_err(|e| format!("Failed to load metadata change batch: {}", e))?
@@ -1993,7 +2015,9 @@ pub async fn undo_metadata_change_batch_command(
     batch_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
     db.undo_metadata_change_batch(batch_id)
         .map_err(|e| format!("Failed to undo metadata change batch: {}", e))
 }
@@ -2003,7 +2027,9 @@ pub async fn undo_metadata_change_batch_for_file_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<i64, String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
     let batch = db
         .latest_undoable_metadata_change_batch_for_file(file_id)
         .map_err(|e| format!("Failed to load metadata change batch: {}", e))?
@@ -2020,8 +2046,11 @@ pub async fn generate_preview_command(
 ) -> Result<String, String> {
     // 獲取檔案資訊並標為 processing（在 await 之前完成）
     let (file_path, previous_status) = {
-        let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
-        let file = db.get_file_by_id(file_id)
+        let db = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        let file = db
+            .get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
         if !std::path::Path::new(&file.path).exists() {
             db.update_file_status(file_id, file_status::missing)
@@ -2033,14 +2062,14 @@ pub async fn generate_preview_command(
             .map_err(|e| format!("Failed to mark processing: {}", e))?;
         (PathBuf::from(&file.path), previous)
     };
-    
+
     // 生成輸出路徑
     let output_dir = std::env::temp_dir().join("intelligent_dam");
     std::fs::create_dir_all(&output_dir)
         .map_err(|e| format!("Failed to create output directory: {}", e))?;
-    
+
     let sprite_path = output_dir.join(format!("sprite_{}.jpg", file_id));
-    
+
     // 生成 Sprite Sheet（不需要持有鎖）
     let vtt_path_str = match ffmpeg::generate_sprite_sheet(
         &file_path,
@@ -2077,12 +2106,16 @@ pub async fn generate_preview_command(
             return Err(err_msg);
         }
     };
-    
+
     // 更新資料庫中的 sprite_sheet_path 並結束 processing
     {
-        let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
-        if let Some(mut metadata) = db.get_metadata(file_id)
-            .map_err(|e| format!("Failed to get metadata: {}", e))? {
+        let db = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        if let Some(mut metadata) = db
+            .get_metadata(file_id)
+            .map_err(|e| format!("Failed to get metadata: {}", e))?
+        {
             metadata.sprite_sheet_path = Some(vtt_path_str.clone());
             db.update_metadata(&metadata)
                 .map_err(|e| format!("Failed to update metadata: {}", e))?;
@@ -2105,7 +2138,7 @@ pub async fn generate_preview_command(
         db.update_file_status(file_id, next)
             .map_err(|e| format!("Failed to update status after preview: {}", e))?;
     }
-    
+
     Ok(vtt_path_str)
 }
 
@@ -2117,24 +2150,27 @@ pub async fn generate_thumbnail_command(
 ) -> Result<String, String> {
     // 獲取檔案資訊（在 await 之前完成）
     let file_path = {
-        let db = db.lock().map_err(|e| format!("Database lock error: {}", e))?;
-        let file = db.get_file_by_id(file_id)
+        let db = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        let file = db
+            .get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
         PathBuf::from(&file.path)
     };
-    
+
     // 生成輸出路徑
     let output_dir = std::env::temp_dir().join("intelligent_dam");
     std::fs::create_dir_all(&output_dir)
         .map_err(|e| format!("Failed to create output directory: {}", e))?;
-    
+
     let thumbnail_path = output_dir.join(format!("thumb_{}.jpg", file_id));
-    
+
     // 生成縮圖（不需要持有鎖）
     ffmpeg::generate_thumbnail(&file_path, &thumbnail_path, timestamp)
         .await
         .map_err(|e| format!("Failed to generate thumbnail: {}", e))?;
-    
+
     Ok(thumbnail_path.to_str().unwrap().to_string())
 }
 
@@ -2172,9 +2208,7 @@ pub fn get_error_logs_command(
 }
 
 #[tauri::command]
-pub fn clear_error_logs_command(
-    db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<usize, String> {
+pub fn clear_error_logs_command(db: State<'_, Arc<Mutex<Database>>>) -> Result<usize, String> {
     clear_error_logs(&db)
 }
 
@@ -2426,7 +2460,6 @@ pub async fn get_last_undoable_organize_batch_command(
         .map_err(|e| format!("get_last_undoable_organize_batch join error: {e}"))?
 }
 
-
 #[cfg(test)]
 mod managed_state_contract_tests {
     use super::get_settings;
@@ -2471,11 +2504,7 @@ mod path_tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "idam_canon_{}_{}",
-            std::process::id(),
-            nanos
-        ));
+        let dir = std::env::temp_dir().join(format!("idam_canon_{}_{}", std::process::id(), nanos));
         fs::create_dir_all(&dir).unwrap();
         let canon = canonicalize_user_path(dir.to_str().unwrap());
         assert!(!canon.is_empty());
@@ -2513,11 +2542,8 @@ mod path_tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "idam_save_abs_{}_{}",
-            std::process::id(),
-            nanos
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("idam_save_abs_{}_{}", std::process::id(), nanos));
         fs::create_dir_all(&dir).unwrap();
         let store = Mutex::new(SettingsStore::new(&dir));
 
@@ -2540,4 +2566,3 @@ mod path_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
-

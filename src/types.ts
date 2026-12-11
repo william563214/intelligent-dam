@@ -95,6 +95,16 @@ export type LibrarySortField = "createdAt" | "title" | "path" | "size";
 /** #99 library sort direction */
 export type LibrarySortDir = "asc" | "desc";
 
+/** #134 pending-attention filter kinds */
+export type LibraryPendingKind =
+  | "all"
+  | "review"
+  | "candidates"
+  | "scrapeFailed"
+  | "suspectedDuplicate"
+  | "pathCollision"
+  | "missing";
+
 /** #99 filter / sort / pagination input */
 export interface LibraryQuery {
   tagIds?: number[];
@@ -103,6 +113,8 @@ export interface LibraryQuery {
   studio?: string | null;
   hasMetadata?: boolean | null;
   titleContains?: string | null;
+  /** #134 pending-attention filter */
+  pendingKind?: LibraryPendingKind | null;
   sortBy?: LibrarySortField | null;
   sortDir?: LibrarySortDir | null;
   page?: number | null;
@@ -115,6 +127,17 @@ export interface LibraryQueryResult {
   total: number;
   page: number;
   pageSize: number;
+}
+
+/** #134 pending-attention counts (DISTINCT file ids; all = union) */
+export interface LibraryPendingCounts {
+  all: number;
+  review: number;
+  candidates: number;
+  scrapeFailed: number;
+  suspectedDuplicate: number;
+  pathCollision: number;
+  missing: number;
 }
 
 /** #132 single-file detail (FileWithMetadata + organize fields; no DB schema change) */
@@ -141,6 +164,14 @@ export interface ScrapeCandidate {
   kind: string;
   summary?: string | null;
   tags?: string[];
+}
+
+/** #134 parked ThePornDB multi-match */
+export interface ScrapeChoicePending {
+  fileId: number;
+  source: string;
+  candidates: ScrapeCandidate[];
+  createdAt: string;
 }
 
 export interface ScrapeResult {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   applyScrapeCandidate,
   generatePreview,
+  getScrapeChoicePending,
   listFieldProvenance,
   listMetadataMergePending,
   lockMetadataField,
@@ -90,11 +91,29 @@ export default function MetadataEditorPanel({
 
   // Only reset picker / edit mode when the file id changes
   // Same-id reloads (after scrape) must keep candidates visible (#103 / B1)
+  // Load durable multi-match parked by pipeline / prior scrape (#134)
   const file_id = file.file.id;
   useEffect(() => {
     setSelectedFile(file);
     setCandidates(null);
     setEditing(false);
+    let cancelled = false;
+    void getScrapeChoicePending(file_id)
+      .then((pending) => {
+        if (cancelled) return;
+        if (pending && pending.candidates.length > 0) {
+          setCandidates(pending.candidates);
+          setStatusMessage(
+            `此檔有未完成的多筆候選（來源 ${pending.source}）請挑選一筆`
+          );
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to load scrape choice pending:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
     // file is read when id changes; avoid clearing candidates on object identity churn
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file_id]);

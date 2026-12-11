@@ -8,6 +8,7 @@ import { default_library_filter_draft } from "./utils/libraryQuery";
 import { flush, h, mount } from "./test/domRender";
 
 const queryLibrary = vi.fn();
+const queryLibraryPendingCounts = vi.fn();
 const listTags = vi.fn(async () => []);
 const listStudios = vi.fn(async () => []);
 const getSettings = vi.fn(async () => ({ scanDirectories: [] }));
@@ -19,6 +20,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 vi.mock("./api", () => ({
   queryLibrary: (arg: unknown) => queryLibrary(arg),
+  queryLibraryPendingCounts: (arg: unknown) => queryLibraryPendingCounts(arg),
   listTags: () => listTags(),
   listStudios: () => listStudios(),
   getSettings: () => getSettings(),
@@ -49,11 +51,21 @@ describe("App hash routing", () => {
     window.location.hash = "";
     sessionStorage.clear();
     queryLibrary.mockReset();
+    queryLibraryPendingCounts.mockReset();
     queryLibrary.mockResolvedValue({
       items: [],
       total: 0,
       page: 1,
       pageSize: 40,
+    });
+    queryLibraryPendingCounts.mockResolvedValue({
+      all: 0,
+      review: 0,
+      candidates: 0,
+      scrapeFailed: 0,
+      suspectedDuplicate: 0,
+      pathCollision: 0,
+      missing: 0,
     });
     listTags.mockResolvedValue([]);
     listStudios.mockResolvedValue([]);
