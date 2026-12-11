@@ -5,10 +5,10 @@ use crate::settings::{BackupSchedule, SettingsStore};
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[allow(non_upper_case_globals)]
@@ -37,6 +37,13 @@ const startup_backup_min_interval: Duration = Duration::from_secs(6 * 60 * 60);
 #[allow(non_upper_case_globals)]
 const schedule_poll_interval: Duration = Duration::from_secs(60 * 60);
 
+/// Serialize backup and restore so scheduler never races a restore
+fn backup_ops_lock() -> &'static Mutex<()> {
+    #[allow(non_upper_case_globals)]
+    static backup_ops: OnceLock<Mutex<()>> = OnceLock::new();
+    backup_ops.get_or_init(|| Mutex::new(()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupFileInfo {
@@ -54,6 +61,40 @@ pub struct BackupResult {
     pub file_name: String,
     pub size_bytes: u64,
     pub deleted_old_count: usize,
+}
+
+/// Test-only fault injection after file replace before reopen (#111 blocker 2)
+#[cfg(any(test, feature = "test-support"))]
+pub mod restore_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static fail_reopen_flag: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn arm_fail_reopen() {
+        fail_reopen_flag.with(|f| f.set(true));
+    }
+
+    pub fn clear() {
+        fail_reopen_flag.with(|f| f.set(false));
+    }
+
+    pub fn should_fail_reopen() -> bool {
+        fail_reopen_flag.with(|f| {
+            let armed = f.get();
+            f.set(false);
+            armed
+        })
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+mod restore_fault {
+    pub fn should_fail_reopen() -> bool {
+        false
+    }
 }
 
 /// Resolve the directory that stores backup files
@@ -110,33 +151,106 @@ fn system_time_to_ms(now: SystemTime) -> u64 {
         .as_millis() as u64
 }
 
-/// Allocate a unique backup path under `dir`
-pub fn allocate_backup_path(dir: &Path, now: SystemTime, pre_restore: bool) -> PathBuf {
+fn backup_name_stem(now: SystemTime, pre_restore: bool, suffix: Option<u32>) -> String {
     let stamp = format_backup_timestamp(now);
     let marker = if pre_restore { pre_restore_marker } else { "" };
-    let primary = dir.join(format!(
-        "{backup_filename_prefix}{stamp}{marker}{backup_filename_suffix}"
-    ));
-    if !primary.exists() {
-        return primary;
-    }
-    // Collision: append numeric suffix (millisecond stamp still kept)
-    for suffix in 2u32..10_000 {
-        let candidate = dir.join(format!(
-            "{backup_filename_prefix}{stamp}{marker}-{suffix}{backup_filename_suffix}"
-        ));
-        if !candidate.exists() {
-            return candidate;
+    match suffix {
+        None | Some(0) | Some(1) => {
+            format!("{backup_filename_prefix}{stamp}{marker}{backup_filename_suffix}")
+        }
+        Some(n) => {
+            format!("{backup_filename_prefix}{stamp}{marker}-{n}{backup_filename_suffix}")
         }
     }
-    // Extremely unlikely fallback uses nanos
+}
+
+fn tmp_companion(final_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.tmp", final_path.display()))
+}
+
+/// Reserve a unique final backup path with `create_new` and a companion `.tmp`
+///
+/// Returns `(final_path, tmp_path)`. Caller writes into `tmp_path` then renames.
+pub fn allocate_backup_paths(
+    dir: &Path,
+    now: SystemTime,
+    pre_restore: bool,
+) -> Result<(PathBuf, PathBuf)> {
+    fs::create_dir_all(dir).with_context(|| format!("create backup dir {}", dir.display()))?;
+
+    let try_reserve = |name: String| -> Result<Option<(PathBuf, PathBuf)>> {
+        let final_path = dir.join(&name);
+        let tmp_path = tmp_companion(&final_path);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&final_path)
+        {
+            Ok(file) => {
+                drop(file);
+                // Clear any stale tmp beside a previous crash
+                let _ = fs::remove_file(&tmp_path);
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                {
+                    Ok(tmp) => {
+                        drop(tmp);
+                        Ok(Some((final_path, tmp_path)))
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&final_path);
+                        Err(anyhow!(
+                            "reserve tmp backup {}: {e}",
+                            tmp_path.display()
+                        ))
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(anyhow!(
+                "reserve backup {}: {e}",
+                final_path.display()
+            )),
+        }
+    };
+
+    if let Some(paths) = try_reserve(backup_name_stem(now, pre_restore, None))? {
+        return Ok(paths);
+    }
+    for suffix in 2u32..10_000 {
+        if let Some(paths) = try_reserve(backup_name_stem(now, pre_restore, Some(suffix)))? {
+            return Ok(paths);
+        }
+    }
     let nanos = now
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    dir.join(format!(
-        "{backup_filename_prefix}{stamp}{marker}-{nanos}{backup_filename_suffix}"
-    ))
+    let marker = if pre_restore { pre_restore_marker } else { "" };
+    try_reserve(format!(
+        "{backup_filename_prefix}{}{marker}-{nanos}{backup_filename_suffix}",
+        format_backup_timestamp(now)
+    ))?
+    .ok_or_else(|| anyhow!("unable to allocate unique backup filename"))
+}
+
+fn replace_file_atomically(tmp: &Path, final_path: &Path) -> Result<()> {
+    // Windows cannot rename over an existing reserved final file
+    if final_path.exists() {
+        fs::remove_file(final_path).with_context(|| {
+            format!("remove reserved backup {}", final_path.display())
+        })?;
+    }
+    fs::rename(tmp, final_path).with_context(|| {
+        format!(
+            "rename backup tmp {} → {}",
+            tmp.display(),
+            final_path.display()
+        )
+    })?;
+    Ok(())
 }
 
 pub fn is_backup_filename(name: &str) -> bool {
@@ -190,8 +304,24 @@ pub fn list_backups(backup_dir: &Path) -> Result<Vec<BackupFileInfo>> {
     Ok(rows)
 }
 
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 /// Delete oldest backups beyond `retention` (keeps newest N)
-pub fn enforce_retention(backup_dir: &Path, retention: u32) -> Result<usize> {
+///
+/// Paths in `exclude` are never deleted (protect restore source / pre-restore)
+pub fn enforce_retention_excluding(
+    backup_dir: &Path,
+    retention: u32,
+    exclude: &[&Path],
+) -> Result<usize> {
     let keep = retention.max(1) as usize;
     let rows = list_backups(backup_dir)?;
     if rows.len() <= keep {
@@ -199,13 +329,18 @@ pub fn enforce_retention(backup_dir: &Path, retention: u32) -> Result<usize> {
     }
     let mut deleted = 0usize;
     for old in rows.into_iter().skip(keep) {
+        let old_path = PathBuf::from(&old.path);
+        if exclude.iter().any(|p| same_path(p, &old_path)) {
+            continue;
+        }
+        // Never auto-delete pre-restore safety backups during aggressive cleanup
+        if old.file_name.contains(pre_restore_marker) {
+            continue;
+        }
         match fs::remove_file(&old.path) {
             Ok(()) => deleted += 1,
             Err(e) => {
-                eprintln!(
-                    "warn: failed to delete old backup {}: {e}",
-                    old.path
-                );
+                eprintln!("warn: failed to delete old backup {}: {e}", old.path);
             }
         }
     }
@@ -294,6 +429,18 @@ pub fn validate_backup_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn log_on_conn(
+    db: &Database,
+    category: &str,
+    path: Option<&str>,
+    message: &str,
+    detail: Option<&str>,
+) {
+    if let Err(e) = db.insert_error_log(category, None, path, message, detail) {
+        eprintln!("db_backup: failed to write ErrorLog: {e}");
+    }
+}
+
 fn log_db_message(
     db: &Arc<Mutex<Database>>,
     category: &str,
@@ -301,52 +448,84 @@ fn log_db_message(
     message: &str,
     detail: Option<&str>,
 ) {
-    if let Ok(guard) = db.lock() {
-        if let Err(e) = guard.insert_error_log(category, None, path, message, detail) {
-            eprintln!("db_backup: failed to write ErrorLog: {e}");
+    match db.try_lock() {
+        Ok(guard) => log_on_conn(&guard, category, path, message, detail),
+        Err(_) => {
+            // Avoid deadlock if caller already holds the DB mutex
+            eprintln!("db_backup: skip ErrorLog (db lock busy): {category}: {message}");
         }
     }
 }
 
-/// Create a backup of the live database using the online Backup API
-pub fn create_backup(
+fn write_backup_to_tmp(
     db: &Arc<Mutex<Database>>,
-    backup_dir: &Path,
-    retention: u32,
-    pre_restore: bool,
-) -> Result<BackupResult> {
-    fs::create_dir_all(backup_dir)
-        .with_context(|| format!("create backup dir {}", backup_dir.display()))?;
-
-    let dest = allocate_backup_path(backup_dir, SystemTime::now(), pre_restore);
-    let dest_str = dest.to_string_lossy().to_string();
-
+    tmp: &Path,
+) -> Result<()> {
     // Prefer secondary connection so the app Mutex is not held for the whole copy
     let src_path = {
         let guard = db
             .lock()
             .map_err(|e| anyhow!("Database lock error: {e}"))?;
         if guard.is_memory() {
-            // In-memory tests: backup through the live connection under lock
             guard
-                .online_backup_to(&dest)
-                .with_context(|| format!("online backup to {}", dest.display()))?;
-            None
-        } else {
-            Some(guard.path().to_path_buf())
+                .online_backup_to(tmp)
+                .with_context(|| format!("online backup to {}", tmp.display()))?;
+            return Ok(());
+        }
+        guard.path().to_path_buf()
+    };
+
+    Database::online_backup_via_secondary(&src_path, tmp)
+        .with_context(|| format!("online backup {} → {}", src_path.display(), tmp.display()))?;
+    Ok(())
+}
+
+fn create_backup_unlocked(
+    db: &Arc<Mutex<Database>>,
+    backup_dir: &Path,
+    retention: u32,
+    pre_restore: bool,
+    apply_retention: bool,
+    retention_exclude: &[&Path],
+) -> Result<BackupResult> {
+    let (final_path, tmp_path) =
+        allocate_backup_paths(backup_dir, SystemTime::now(), pre_restore)?;
+
+    let finish_err = |err: anyhow::Error| -> anyhow::Error {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(&final_path);
+        err
+    };
+
+    if let Err(e) = write_backup_to_tmp(db, &tmp_path) {
+        return Err(finish_err(e));
+    }
+
+    if let Err(e) = replace_file_atomically(&tmp_path, &final_path) {
+        return Err(finish_err(e));
+    }
+    let _ = fs::remove_file(&tmp_path);
+
+    let size_bytes = match fs::metadata(&final_path) {
+        Ok(meta) => meta.len(),
+        Err(e) => {
+            return Err(finish_err(anyhow!(
+                "stat backup {}: {e}",
+                final_path.display()
+            )));
         }
     };
 
-    if let Some(src) = src_path {
-        Database::online_backup_via_secondary(&src, &dest)
-            .with_context(|| format!("online backup {} → {}", src.display(), dest.display()))?;
-    }
+    let deleted_old_count = if apply_retention {
+        let mut exclude = retention_exclude.to_vec();
+        exclude.push(&final_path);
+        enforce_retention_excluding(backup_dir, retention, &exclude).unwrap_or(0)
+    } else {
+        0
+    };
 
-    let size_bytes = fs::metadata(&dest)
-        .with_context(|| format!("stat backup {}", dest.display()))?
-        .len();
-    let deleted_old_count = enforce_retention(backup_dir, retention).unwrap_or(0);
-    let file_name = dest
+    let dest_str = final_path.to_string_lossy().to_string();
+    let file_name = final_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("backup.db")
@@ -372,6 +551,28 @@ pub fn create_backup(
     })
 }
 
+/// Create a backup of the live database using the online Backup API
+pub fn create_backup(
+    db: &Arc<Mutex<Database>>,
+    backup_dir: &Path,
+    retention: u32,
+    pre_restore: bool,
+) -> Result<BackupResult> {
+    let _ops = backup_ops_lock()
+        .lock()
+        .map_err(|e| anyhow!("backup ops lock error: {e}"))?;
+    // Manual / scheduled backups apply retention; pre-restore callers should
+    // use create_backup_unlocked with apply_retention=false via restore path
+    create_backup_unlocked(
+        db,
+        backup_dir,
+        retention,
+        pre_restore,
+        !pre_restore,
+        &[],
+    )
+}
+
 fn sidecar_paths(db_path: &Path) -> (PathBuf, PathBuf) {
     let wal = PathBuf::from(format!("{}-wal", db_path.display()));
     let shm = PathBuf::from(format!("{}-shm", db_path.display()));
@@ -384,16 +585,77 @@ fn remove_sidecars(db_path: &Path) {
     let _ = fs::remove_file(&shm);
 }
 
+fn pre_replace_path(live_path: &Path) -> PathBuf {
+    live_path.with_extension("db.pre-replace")
+}
+
+fn rollback_pre_replace(live_path: &Path, backup_of_live: &Path) -> Result<()> {
+    if live_path.exists() {
+        let _ = fs::remove_file(live_path);
+    }
+    remove_sidecars(live_path);
+    if backup_of_live.exists() {
+        fs::rename(backup_of_live, live_path).with_context(|| {
+            format!(
+                "rollback pre-replace {} → {}",
+                backup_of_live.display(),
+                live_path.display()
+            )
+        })?;
+    }
+    remove_sidecars(live_path);
+    Ok(())
+}
+
 /// Replace live DB file with `backup_path` after validation and a pre-restore backup
 ///
-/// On Windows the live SQLite connection MUST be closed before rename/copy
+/// On Windows the live SQLite connection MUST be closed before rename/copy.
+/// Close → replace → reopen holds the DB mutex the whole time.
 pub fn restore_from_backup(
     db: &Arc<Mutex<Database>>,
     backup_path: &Path,
     backup_dir: &Path,
     retention: u32,
 ) -> Result<BackupResult> {
-    validate_backup_file(backup_path).inspect_err(|e| {
+    let _ops = backup_ops_lock()
+        .lock()
+        .map_err(|e| anyhow!("backup ops lock error: {e}"))?;
+
+    fs::create_dir_all(backup_dir)
+        .with_context(|| format!("create backup dir {}", backup_dir.display()))?;
+
+    // Stage a private copy of the chosen source FIRST so retention / races
+    // cannot delete the user-selected backup out from under us
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let source_staging = backup_dir.join(format!(".restore-source-staging-{nanos}.db"));
+    if source_staging.exists() {
+        let _ = fs::remove_file(&source_staging);
+    }
+    fs::copy(backup_path, &source_staging).inspect_err(|e| {
+        log_db_message(
+            db,
+            error_log_category_restore,
+            Some(&backup_path.to_string_lossy()),
+            "restore aborted: failed to stage source backup",
+            Some(&e.to_string()),
+        );
+    }).with_context(|| {
+        format!(
+            "copy restore source {} → {}",
+            backup_path.display(),
+            source_staging.display()
+        )
+    })?;
+
+    let cleanup_source_staging = || {
+        let _ = fs::remove_file(&source_staging);
+    };
+
+    if let Err(e) = validate_backup_file(&source_staging) {
+        cleanup_source_staging();
         log_db_message(
             db,
             error_log_category_restore,
@@ -401,73 +663,90 @@ pub fn restore_from_backup(
             "restore rejected: backup validation failed",
             Some(&e.to_string()),
         );
-    })?;
+        return Err(e);
+    }
 
-    // Safety backup of current DB while connection is still open
-    let pre = create_backup(db, backup_dir, retention, true).inspect_err(|e| {
-        log_db_message(
-            db,
-            error_log_category_restore,
-            None,
-            "restore aborted: failed to create pre-restore backup",
-            Some(&e.to_string()),
-        );
-    })?;
-
-    let live_path = {
-        let guard = db
-            .lock()
-            .map_err(|e| anyhow!("Database lock error: {e}"))?;
-        if guard.is_memory() {
-            bail!("無法對 in-memory 資料庫執行還原");
+    // Safety backup of current DB — do NOT run retention (Blocker 1)
+    let pre = match create_backup_unlocked(
+        db,
+        backup_dir,
+        retention,
+        true,
+        false,
+        &[backup_path, source_staging.as_path()],
+    ) {
+        Ok(pre) => pre,
+        Err(e) => {
+            cleanup_source_staging();
+            log_db_message(
+                db,
+                error_log_category_restore,
+                None,
+                "restore aborted: failed to create pre-restore backup",
+                Some(&e.to_string()),
+            );
+            return Err(e);
         }
-        guard.path().to_path_buf()
     };
 
-    // Stage the replacement beside the live DB first so failure leaves live intact
+    // Hold DB mutex for close → replace → reopen (Blocker 2)
+    let mut guard = db
+        .lock()
+        .map_err(|e| anyhow!("Database lock error: {e}"))?;
+
+    if guard.is_memory() {
+        cleanup_source_staging();
+        bail!("無法對 in-memory 資料庫執行還原");
+    }
+    let live_path = guard.path().to_path_buf();
+    let live_path_str = live_path
+        .to_str()
+        .ok_or_else(|| anyhow!("db path is not utf-8"))?
+        .to_string();
+
     let staged = live_path.with_extension("db.restore-staging");
     if staged.exists() {
         let _ = fs::remove_file(&staged);
     }
-    fs::copy(backup_path, &staged).with_context(|| {
-        format!(
-            "copy backup {} → staging {}",
-            backup_path.display(),
+    if let Err(e) = fs::copy(&source_staging, &staged) {
+        cleanup_source_staging();
+        log_on_conn(
+            &guard,
+            error_log_category_restore,
+            Some(&backup_path.to_string_lossy()),
+            "restore aborted: failed to stage replacement beside live db",
+            Some(&e.to_string()),
+        );
+        return Err(anyhow!(
+            "copy staged source → {}: {e}",
             staged.display()
-        )
-    })?;
+        ));
+    }
+    cleanup_source_staging();
 
-    // Close live connection (required on Windows before replace)
-    {
-        let mut guard = db
-            .lock()
-            .map_err(|e| anyhow!("Database lock error: {e}"))?;
-        let placeholder = Database::new(":memory:").context("open placeholder db")?;
-        let old = std::mem::replace(&mut *guard, placeholder);
-        if let Err(e) = old.close() {
-            // Try to reopen original so callers keep a usable handle
-            match Database::new(live_path.to_str().unwrap_or("")) {
-                Ok(reopened) => {
-                    *guard = reopened;
-                }
-                Err(reopen_err) => {
-                    eprintln!(
-                        "error: failed to close DB ({e}) and reopen ({}): {reopen_err}",
-                        live_path.display()
-                    );
-                }
+    // Close live connection while still holding the mutex
+    let placeholder = Database::new(":memory:").context("open placeholder db")?;
+    let old = std::mem::replace(&mut *guard, placeholder);
+    if let Err(e) = old.close() {
+        match Database::new(&live_path_str) {
+            Ok(reopened) => *guard = reopened,
+            Err(reopen_err) => {
+                eprintln!(
+                    "error: failed to close DB ({e}) and reopen ({}): {reopen_err}",
+                    live_path.display()
+                );
             }
-            let _ = fs::remove_file(&staged);
-            bail!("關閉資料庫連線失敗無法替換檔案: {e}");
         }
+        let _ = fs::remove_file(&staged);
+        bail!("關閉資料庫連線失敗無法替換檔案: {e}");
     }
 
-    // Live handle is closed replace files then reopen into the mutex
+    let backup_of_live = pre_replace_path(&live_path);
+    if backup_of_live.exists() {
+        let _ = fs::remove_file(&backup_of_live);
+    }
+
     let replace_result = (|| -> Result<()> {
-        let backup_of_live = live_path.with_extension("db.pre-replace");
-        if backup_of_live.exists() {
-            let _ = fs::remove_file(&backup_of_live);
-        }
         if live_path.exists() {
             fs::rename(&live_path, &backup_of_live).with_context(|| {
                 format!(
@@ -480,58 +759,36 @@ pub fn restore_from_backup(
         remove_sidecars(&live_path);
 
         match fs::rename(&staged, &live_path) {
-            Ok(()) => {
-                let _ = fs::remove_file(&backup_of_live);
-                Ok(())
-            }
-            Err(rename_err) => {
-                // Fall back to copy into place
-                match fs::copy(&staged, &live_path) {
-                    Ok(_) => {
-                        let _ = fs::remove_file(&staged);
-                        let _ = fs::remove_file(&backup_of_live);
-                        Ok(())
-                    }
-                    Err(copy_err) => {
-                        // Restore previous live file if we moved it aside
-                        if backup_of_live.exists() {
-                            let _ = fs::remove_file(&live_path);
-                            let _ = fs::rename(&backup_of_live, &live_path);
-                        }
-                        Err(anyhow!(
-                            "替換資料庫失敗 (rename: {rename_err}; copy: {copy_err})"
-                        ))
-                    }
+            Ok(()) => Ok(()),
+            Err(rename_err) => match fs::copy(&staged, &live_path) {
+                Ok(_) => {
+                    let _ = fs::remove_file(&staged);
+                    Ok(())
                 }
-            }
+                Err(copy_err) => {
+                    // Put original live file back before reopen attempt
+                    let _ = rollback_pre_replace(&live_path, &backup_of_live);
+                    Err(anyhow!(
+                        "替換資料庫失敗 (rename: {rename_err}; copy: {copy_err})"
+                    ))
+                }
+            },
         }
     })();
 
     if let Err(e) = replace_result {
-        // Reopen whatever is at live_path (hopefully original)
         remove_sidecars(&live_path);
-        let mut guard = db
-            .lock()
-            .map_err(|lock_err| anyhow!("Database lock error after failed replace: {lock_err}"))?;
-        match Database::new(
-            live_path
-                .to_str()
-                .ok_or_else(|| anyhow!("db path is not utf-8"))?,
-        ) {
+        let _ = fs::remove_file(&staged);
+        match Database::new(&live_path_str) {
             Ok(reopened) => *guard = reopened,
             Err(reopen_err) => {
-                log_db_message(
-                    db,
-                    error_log_category_restore,
-                    Some(&live_path.to_string_lossy()),
-                    "restore failed and could not reopen database",
-                    Some(&format!("{e:#}; reopen={reopen_err}")),
+                eprintln!(
+                    "error: restore replace failed ({e:#}) and reopen failed: {reopen_err}"
                 );
             }
         }
-        let _ = fs::remove_file(&staged);
-        log_db_message(
-            db,
+        log_on_conn(
+            &guard,
             error_log_category_restore,
             Some(&backup_path.to_string_lossy()),
             "restore failed during file replace",
@@ -541,32 +798,66 @@ pub fn restore_from_backup(
     }
 
     remove_sidecars(&live_path);
-    {
-        let mut guard = db
-            .lock()
-            .map_err(|e| anyhow!("Database lock error: {e}"))?;
-        let reopened = Database::new(
-            live_path
-                .to_str()
-                .ok_or_else(|| anyhow!("db path is not utf-8"))?,
-        )
-        .with_context(|| format!("reopen database after restore {}", live_path.display()))?;
-        *guard = reopened;
+
+    // Reopen under the same lock; only then discard .pre-replace
+    let reopen_result = if restore_fault::should_fail_reopen() {
+        Err(anyhow!("injected restore reopen failure"))
+    } else {
+        Database::new(&live_path_str)
+            .map_err(|e| anyhow!("reopen database after restore {}: {e}", live_path.display()))
+    };
+
+    match reopen_result {
+        Ok(reopened) => {
+            *guard = reopened;
+            let _ = fs::remove_file(&backup_of_live);
+            let _ = fs::remove_file(&staged);
+            // Retention after successful restore may run but must keep source + pre-restore
+            let pre_path = PathBuf::from(&pre.path);
+            let _ = enforce_retention_excluding(
+                backup_dir,
+                retention,
+                &[backup_path, pre_path.as_path()],
+            );
+            log_on_conn(
+                &guard,
+                error_log_category_restore,
+                Some(&backup_path.to_string_lossy()),
+                "database restored from backup",
+                Some(&format!(
+                    "pre_restore_backup={}; live={}",
+                    pre.path,
+                    live_path.display()
+                )),
+            );
+            Ok(pre)
+        }
+        Err(e) => {
+            // Roll original DB back from .pre-replace then reopen it
+            if let Err(rb) = rollback_pre_replace(&live_path, &backup_of_live) {
+                eprintln!("error: restore reopen failed and rollback failed: {rb:#}");
+            }
+            let _ = fs::remove_file(&staged);
+            match Database::new(&live_path_str) {
+                Ok(reopened) => {
+                    *guard = reopened;
+                    log_on_conn(
+                        &guard,
+                        error_log_category_restore,
+                        Some(&backup_path.to_string_lossy()),
+                        "restore failed on reopen; rolled back to previous database",
+                        Some(&format!("{e:#}")),
+                    );
+                }
+                Err(reopen_err) => {
+                    eprintln!(
+                        "error: restore reopen failed ({e:#}) and original reopen failed: {reopen_err}"
+                    );
+                }
+            }
+            Err(e)
+        }
     }
-
-    log_db_message(
-        db,
-        error_log_category_restore,
-        Some(&backup_path.to_string_lossy()),
-        "database restored from backup",
-        Some(&format!(
-            "pre_restore_backup={}; live={}",
-            pre.path,
-            live_path.display()
-        )),
-    );
-
-    Ok(pre)
 }
 
 /// Whether an automatic backup should run now for the given schedule
@@ -722,13 +1013,15 @@ mod tests {
     fn backup_filename_contains_millis_and_avoids_collision() {
         let dir = unique_dir("name");
         let now = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
-        let a = allocate_backup_path(&dir, now, false);
+        let (a, a_tmp) = allocate_backup_paths(&dir, now, false).expect("alloc a");
+        let _ = fs::remove_file(&a_tmp);
         let name = a.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with(backup_filename_prefix), "{name}");
         assert!(name.ends_with(".db"), "{name}");
         assert!(name.contains("-123"), "millis in name: {name}");
-        fs::write(&a, b"x").unwrap();
-        let b = allocate_backup_path(&dir, now, false);
+        // final already reserved via create_new
+        let (b, b_tmp) = allocate_backup_paths(&dir, now, false).expect("alloc b");
+        let _ = fs::remove_file(&b_tmp);
         assert_ne!(a, b);
         assert!(b
             .file_name()
@@ -747,6 +1040,11 @@ mod tests {
         let result = create_backup(&db, &backup_dir, 10, false).expect("backup");
         assert!(Path::new(&result.path).is_file());
         assert!(result.file_name.contains(backup_filename_prefix));
+        // No leftover tmp
+        assert!(
+            !PathBuf::from(format!("{}.tmp", result.path)).exists(),
+            "tmp must be cleaned"
+        );
 
         let restored = Database::new(&result.path).expect("open backup");
         let file = restored
@@ -766,16 +1064,14 @@ mod tests {
 
         for _ in 0..4 {
             create_backup(&db, &backup_dir, 100, false).expect("backup");
-            // Ensure distinct mtime ordering on coarse FS
             std::thread::sleep(Duration::from_millis(5));
         }
         let before = list_backups(&backup_dir).expect("list");
         assert!(before.len() >= 4);
-        let deleted = enforce_retention(&backup_dir, 2).expect("retain");
+        let deleted = enforce_retention_excluding(&backup_dir, 2, &[]).expect("retain");
         assert!(deleted >= 2);
         let after = list_backups(&backup_dir).expect("list2");
         assert_eq!(after.len(), 2);
-        // Newest two survive
         assert_eq!(after[0].file_name, before[0].file_name);
         assert_eq!(after[1].file_name, before[1].file_name);
     }
@@ -789,7 +1085,6 @@ mod tests {
 
         let snapshot = create_backup(&db, &backup_dir, 10, false).expect("snapshot");
 
-        // Mutate live DB after snapshot
         {
             let guard = db.lock().unwrap();
             guard
@@ -797,30 +1092,103 @@ mod tests {
                 .expect("insert b");
         }
 
-        let pre = restore_from_backup(
-            &db,
-            Path::new(&snapshot.path),
-            &backup_dir,
-            10,
-        )
-        .expect("restore");
+        let pre = restore_from_backup(&db, Path::new(&snapshot.path), &backup_dir, 10)
+            .expect("restore");
         assert!(pre.file_name.contains(pre_restore_marker));
         assert!(Path::new(&pre.path).is_file());
 
         let guard = db.lock().unwrap();
+        assert!(guard.get_file_by_path("/videos/a.mp4").unwrap().is_some());
         assert!(
-            guard
-                .get_file_by_path("/videos/a.mp4")
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            guard
-                .get_file_by_path("/videos/b.mp4")
-                .unwrap()
-                .is_none(),
+            guard.get_file_by_path("/videos/b.mp4").unwrap().is_none(),
             "post-snapshot row must disappear after restore"
         );
+    }
+
+    #[test]
+    fn restore_oldest_survives_when_retention_is_full() {
+        // Blocker 1: retention=1 must not delete the chosen oldest restore source
+        let dir = unique_dir("retain1");
+        let db_path = dir.join("live.db");
+        let backup_dir = dir.join("backups");
+        let db = seed_db(&db_path);
+
+        let oldest = create_backup(&db, &backup_dir, 100, false).expect("oldest");
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            let guard = db.lock().unwrap();
+            guard
+                .insert_file("/videos/newer-marker.mp4", 7, None)
+                .expect("marker");
+        }
+        let _newest = create_backup(&db, &backup_dir, 100, false).expect("newest");
+        assert!(Path::new(&oldest.path).is_file());
+
+        // Mutate live away from oldest snapshot
+        {
+            let guard = db.lock().unwrap();
+            guard
+                .insert_file("/videos/after.mp4", 1, None)
+                .expect("after");
+        }
+
+        restore_from_backup(&db, Path::new(&oldest.path), &backup_dir, 1)
+            .expect("restore oldest with retention=1");
+
+        assert!(
+            Path::new(&oldest.path).is_file(),
+            "selected restore source must still exist after restore"
+        );
+
+        let guard = db.lock().unwrap();
+        assert!(guard.get_file_by_path("/videos/a.mp4").unwrap().is_some());
+        assert!(
+            guard
+                .get_file_by_path("/videos/newer-marker.mp4")
+                .unwrap()
+                .is_none(),
+            "restored DB must match oldest snapshot"
+        );
+        assert!(guard.get_file_by_path("/videos/after.mp4").unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_reopen_failure_rolls_back_pre_replace() {
+        // Blocker 2: injected reopen failure must restore original DB from .pre-replace
+        let dir = unique_dir("reopen_fail");
+        let db_path = dir.join("live.db");
+        let backup_dir = dir.join("backups");
+        let db = seed_db(&db_path);
+
+        let snapshot = create_backup(&db, &backup_dir, 10, false).expect("snapshot");
+        {
+            let guard = db.lock().unwrap();
+            guard
+                .insert_file("/videos/keep-me.mp4", 42, None)
+                .expect("keep");
+        }
+
+        restore_fault::arm_fail_reopen();
+        let err = restore_from_backup(&db, Path::new(&snapshot.path), &backup_dir, 10)
+            .expect_err("injected reopen fail");
+        restore_fault::clear();
+        assert!(
+            err.to_string().contains("injected") || err.to_string().contains("reopen"),
+            "{err}"
+        );
+
+        let pre_replace = pre_replace_path(&db_path);
+        assert!(
+            !pre_replace.exists(),
+            ".pre-replace must be consumed by rollback"
+        );
+
+        let guard = db.lock().unwrap();
+        assert!(
+            guard.get_file_by_path("/videos/keep-me.mp4").unwrap().is_some(),
+            "original live data must survive reopen failure"
+        );
+        assert!(guard.get_file_by_path("/videos/a.mp4").unwrap().is_some());
     }
 
     #[test]

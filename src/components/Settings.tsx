@@ -1828,7 +1828,7 @@ export default function Settings() {
                         onClick={() =>
                           void handleRestoreBackup(row.path, row.fileName)
                         }
-                        disabled={restoreBusyPath === row.path || backupBusy}
+                        disabled={!!restoreBusyPath || backupBusy}
                         className="shrink-0 px-2 py-1 text-xs text-amber-900 border border-amber-300 rounded hover:bg-amber-50 disabled:opacity-50"
                       >
                         {restoreBusyPath === row.path ? "還原中…" : "還原"}

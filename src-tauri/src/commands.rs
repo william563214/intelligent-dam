@@ -1342,6 +1342,11 @@ pub fn save_settings(
         let store = settings_store
             .lock()
             .map_err(|e| format!("Settings lock error: {}", e))?;
+        // Keep server-side last_auto_backup_at_ms so a stale frontend value
+        // cannot wipe the scheduler watermark (#111)
+        if let Ok(existing) = store.load() {
+            settings.last_auto_backup_at_ms = existing.last_auto_backup_at_ms;
+        }
         store
             .save(&settings)
             .map_err(|e| format!("Failed to save settings: {}", e))?;

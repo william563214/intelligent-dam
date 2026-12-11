@@ -37,8 +37,8 @@ pub use crate::database::{
     Tag,
 };
 pub use crate::db_backup::{
-    create_backup, list_backups, restore_from_backup, validate_backup_file, BackupFileInfo,
-    BackupResult,
+    create_backup, list_backups, restore_fault, restore_from_backup, validate_backup_file,
+    BackupFileInfo, BackupResult,
 };
 pub use crate::settings::BackupSchedule;
 pub use crate::file_stability::StabilityOptions;
