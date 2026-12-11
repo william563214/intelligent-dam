@@ -7,7 +7,7 @@ use crate::phash;
 use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqliteResult};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -216,6 +216,19 @@ pub struct FileWithMetadata {
         rename = "pathCollision"
     )]
     pub path_collision: Option<PathCollisionInfo>,
+    /// Files.organized_at for library card organized check (#131)
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "organizedAt"
+    )]
+    pub organized_at: Option<String>,
+    /// True when metadata_merge_pending has any row for this file (#131)
+    #[serde(default, rename = "metadataMergePending")]
+    pub metadata_merge_pending: bool,
+    /// True when scrape_choice_pending has a row for this file (#131 + #134)
+    #[serde(default, rename = "scrapeChoicePending")]
+    pub scrape_choice_pending: bool,
 }
 
 /// Sort field for paginated library queries (#99)
@@ -365,14 +378,13 @@ pub struct ScrapeChoicePending {
 }
 
 /// Single-file detail for the scene-like detail page (#132)
-/// Flattens FileWithMetadata JSON and adds organize fields without schema change
+/// Flattens FileWithMetadata JSON and adds organize batch fields without schema change
+/// `organizedAt` / `metadataMergePending` ride on [`FileWithMetadata`] (#131)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDetail {
     #[serde(flatten)]
     pub item: FileWithMetadata,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub organized_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_organize_batch_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4461,9 +4473,12 @@ impl Database {
         // 列表時輕量核對磁碟路徑 缺檔 → missing 復現 → ready
         self.reconcile_missing_files()?;
 
-        // One query for all pending suspicions / collisions (avoids N+1)
+        // One query for all pending suspicions / collisions / card flags (avoids N+1)
         let suspected_map = self.load_pending_suspected_map()?;
         let collision_map = self.load_pending_path_collision_map()?;
+        let organized_map = self.load_organized_at_map()?;
+        let merge_pending_set = self.load_metadata_merge_pending_set()?;
+        let choice_pending_set = self.load_scrape_choice_pending_set()?;
 
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {file_select_columns} FROM Files ORDER BY created_at DESC"
@@ -4474,19 +4489,14 @@ impl Database {
         let mut result = Vec::new();
         for file in files {
             let file = file?;
-            let metadata = self.get_metadata(file.id)?;
-            let tags = self.get_file_tags(file.id)?;
-            let source_ids = self.get_scrape_source_ids(file.id)?;
-            let suspected_duplicate = suspected_map.get(&file.id).cloned();
-            let path_collision = collision_map.get(&file.id).cloned();
-            result.push(FileWithMetadata {
+            result.push(self.assemble_file_with_metadata(
                 file,
-                metadata,
-                tags,
-                source_ids,
-                suspected_duplicate,
-                path_collision,
-            });
+                &suspected_map,
+                &collision_map,
+                &organized_map,
+                &merge_pending_set,
+                &choice_pending_set,
+            )?);
         }
         Ok(result)
     }
@@ -4557,21 +4567,19 @@ impl Database {
 
         let suspected_map = self.load_pending_suspected_map()?;
         let collision_map = self.load_pending_path_collision_map()?;
+        let organized_map = self.load_organized_at_map()?;
+        let merge_pending_set = self.load_metadata_merge_pending_set()?;
+        let choice_pending_set = self.load_scrape_choice_pending_set()?;
         let mut items = Vec::with_capacity(files.len());
         for file in files {
-            let metadata = self.get_metadata(file.id)?;
-            let tags = self.get_file_tags(file.id)?;
-            let source_ids = self.get_scrape_source_ids(file.id)?;
-            let suspected_duplicate = suspected_map.get(&file.id).cloned();
-            let path_collision = collision_map.get(&file.id).cloned();
-            items.push(FileWithMetadata {
+            items.push(self.assemble_file_with_metadata(
                 file,
-                metadata,
-                tags,
-                source_ids,
-                suspected_duplicate,
-                path_collision,
-            });
+                &suspected_map,
+                &collision_map,
+                &organized_map,
+                &merge_pending_set,
+                &choice_pending_set,
+            )?);
         }
 
         Ok(LibraryQueryResult {
@@ -4734,6 +4742,29 @@ impl Database {
         Ok((where_sql, bind_values))
     }
 
+    fn assemble_file_with_metadata(
+        &self,
+        file: FileRecord,
+        suspected_map: &HashMap<i64, SuspectedDuplicateInfo>,
+        collision_map: &HashMap<i64, PathCollisionInfo>,
+        organized_map: &HashMap<i64, String>,
+        merge_pending_set: &HashSet<i64>,
+        choice_pending_set: &HashSet<i64>,
+    ) -> SqliteResult<FileWithMetadata> {
+        let id = file.id;
+        Ok(FileWithMetadata {
+            file,
+            metadata: self.get_metadata(id)?,
+            tags: self.get_file_tags(id)?,
+            source_ids: self.get_scrape_source_ids(id)?,
+            suspected_duplicate: suspected_map.get(&id).cloned(),
+            path_collision: collision_map.get(&id).cloned(),
+            organized_at: organized_map.get(&id).cloned(),
+            metadata_merge_pending: merge_pending_set.contains(&id),
+            scrape_choice_pending: choice_pending_set.contains(&id),
+        })
+    }
+
     fn prepare_library_query_tag_table(&self, tag_ids: &[i64]) -> SqliteResult<()> {
         self.conn.execute_batch(&format!(
             "CREATE TEMP TABLE IF NOT EXISTS {library_temp_tag_table} (
@@ -4812,6 +4843,8 @@ impl Database {
             .get(&file_id)
             .cloned();
         let organized_at = self.get_file_organized_at(file_id)?;
+        let metadata_merge_pending = self.file_has_metadata_merge_pending(file_id)?;
+        let scrape_choice_pending = self.has_scrape_choice_pending(file_id)?;
         let (last_organize_batch_id, last_organize_batch_at) =
             match self.latest_organize_batch_for_file(file_id)? {
                 Some((id, created_at)) => (Some(id), Some(created_at)),
@@ -4825,8 +4858,10 @@ impl Database {
                 source_ids,
                 suspected_duplicate,
                 path_collision,
+                organized_at,
+                metadata_merge_pending,
+                scrape_choice_pending,
             },
-            organized_at,
             last_organize_batch_id,
             last_organize_batch_at,
         }))
@@ -5074,6 +5109,57 @@ impl Database {
             map.insert(file_id, info);
         }
         Ok(map)
+    }
+
+    /// Batch map of Files.id → organized_at for library cards (#131)
+    fn load_organized_at_map(&self) -> SqliteResult<HashMap<i64, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, organized_at FROM Files WHERE organized_at IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (file_id, organized_at) = row?;
+            map.insert(file_id, organized_at);
+        }
+        Ok(map)
+    }
+
+    /// File ids that have any metadata_merge_pending row (#131)
+    fn load_metadata_merge_pending_set(&self) -> SqliteResult<HashSet<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT file_id FROM metadata_merge_pending")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        Ok(set)
+    }
+
+    /// File ids that have a scrape_choice_pending row (#131 + #134)
+    fn load_scrape_choice_pending_set(&self) -> SqliteResult<HashSet<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT file_id FROM scrape_choice_pending")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        Ok(set)
+    }
+
+    fn file_has_metadata_merge_pending(&self, file_id: i64) -> SqliteResult<bool> {
+        let flag: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM metadata_merge_pending WHERE file_id = ?1
+            )",
+            params![file_id],
+            |row| row.get(0),
+        )?;
+        Ok(flag != 0)
     }
 
     /// Persist a scrape / ffmpeg / move failure for the error log UI
@@ -8948,6 +9034,9 @@ mod tests {
             source_ids: Vec::new(),
             suspected_duplicate: None,
             path_collision: None,
+            organized_at: Some("2026-02-01T00:00:00Z".into()),
+            metadata_merge_pending: true,
+            scrape_choice_pending: true,
         };
         let value = serde_json::to_value(&payload).expect("serialize");
         assert!(value.get("file").is_some(), "expected nested file object");
@@ -8956,6 +9045,9 @@ mod tests {
         assert_eq!(value["file"]["path"], "/videos/a.mp4");
         assert!(value.get("metadata").is_some());
         assert!(value.get("tags").is_some());
+        assert_eq!(value["organizedAt"], "2026-02-01T00:00:00Z");
+        assert_eq!(value["metadataMergePending"], true);
+        assert_eq!(value["scrapeChoicePending"], true);
     }
 
     #[test]
@@ -14502,10 +14594,142 @@ mod tests {
             Some("StudioZ")
         );
         assert_eq!(detail.item.tags.len(), 2);
-        assert!(detail.organized_at.is_some());
+        assert!(detail.item.organized_at.is_some());
+        assert!(!detail.item.metadata_merge_pending);
+        assert!(!detail.item.scrape_choice_pending);
         assert_eq!(detail.last_organize_batch_id, Some(batch_id));
         assert!(detail.last_organize_batch_at.is_some());
         // v12 media fields ride on FileRecord via flatten (#130); UI display is #131
         assert!(detail.item.file.duration.is_none() || detail.item.file.duration.is_some());
+    }
+
+    #[test]
+    fn query_library_includes_card_flags_media_and_actors() {
+        let db = open_memory_db();
+        let root = ensure_temp_tests_dir().join(format!(
+            "lib-card-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = root.join("ready.mp4");
+        let file_id = seed_library_file(&db, &path, 1024, "2024-07-01 00:00:00", "ready");
+        db.update_file_media_info(
+            file_id,
+            &FileMediaInfoUpdate {
+                duration: Some(5025.4),
+                width: Some(1920),
+                height: Some(1080),
+                video_codec: Some("h264".into()),
+                media_probed_mtime: Some(1),
+                mtime: Some(1),
+                ..FileMediaInfoUpdate::default()
+            },
+        )
+        .expect("media");
+        db.mark_file_organized(file_id).expect("organized");
+        let actor_a = db
+            .get_or_create_tag("Ada", Some("Actor".into()))
+            .expect("actor a");
+        let actor_b = db
+            .get_or_create_tag("Bea", Some("Actor".into()))
+            .expect("actor b");
+        let tag = db
+            .get_or_create_tag("Outdoor", Some("Tag".into()))
+            .expect("tag");
+        db.add_file_tag(file_id, actor_a, 1.0).expect("link a");
+        db.add_file_tag(file_id, actor_b, 1.0).expect("link b");
+        db.add_file_tag(file_id, tag, 1.0).expect("link tag");
+        db.replace_merge_pending_for_file(
+            file_id,
+            "round-card",
+            &[MergeConflict {
+                field: "title".into(),
+                current_value: Some("Old".into()),
+                proposed_value: Some("New".into()),
+                current_origin: Some("manual".into()),
+                proposed_source: "stashdb".into(),
+                default_action: "keep".into(),
+            }],
+        )
+        .expect("pending");
+
+        let listed = db
+            .query_library(&LibraryQuery {
+                page: Some(1),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("query");
+        assert_eq!(listed.total, 1);
+        let item = &listed.items[0];
+        assert_eq!(item.file.id, file_id);
+        assert_eq!(item.file.duration, Some(5025.4));
+        assert_eq!(item.file.width, Some(1920));
+        assert_eq!(item.file.height, Some(1080));
+        assert!(item.organized_at.is_some());
+        assert!(item.metadata_merge_pending);
+        assert!(!item.scrape_choice_pending);
+        let categories: Vec<Option<&str>> = item
+            .tags
+            .iter()
+            .map(|t| t.category.as_deref())
+            .collect();
+        assert!(categories.iter().any(|c| c == &Some("Actor")));
+        assert!(categories.iter().any(|c| c == &Some("Tag")));
+
+        let detail = db
+            .get_file_detail(file_id)
+            .expect("detail")
+            .expect("present");
+        assert!(detail.item.organized_at.is_some());
+        assert!(detail.item.metadata_merge_pending);
+        assert!(!detail.item.scrape_choice_pending);
+        let json = serde_json::to_value(&detail).expect("json");
+        assert!(json.get("organizedAt").is_some());
+        assert_eq!(json["metadataMergePending"], true);
+        assert_eq!(json["scrapeChoicePending"], false);
+
+        let choice_path = root.join("choice.mp4");
+        let choice_id =
+            seed_library_file(&db, &choice_path, 512, "2024-07-02 00:00:00", "ready");
+        use crate::theporndb::ScrapeCandidate;
+        db.upsert_scrape_choice_pending(
+            choice_id,
+            "theporndb",
+            &[ScrapeCandidate {
+                source_id: "scenes/card".into(),
+                title: Some("Pick Me".into()),
+                date: None,
+                studio: None,
+                performers: vec![],
+                thumbnail_url: None,
+                kind: "scenes".into(),
+                summary: None,
+                tags: vec![],
+            }],
+        )
+        .expect("choice pending");
+        let choice_listed = db
+            .query_library(&LibraryQuery {
+                title_contains: Some("choice.mp4".into()),
+                page: Some(1),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("choice query");
+        assert_eq!(choice_listed.total, 1);
+        assert!(choice_listed.items[0].scrape_choice_pending);
+        assert!(!choice_listed.items[0].metadata_merge_pending);
+        let choice_detail = db
+            .get_file_detail(choice_id)
+            .expect("choice detail")
+            .expect("present");
+        assert!(choice_detail.item.scrape_choice_pending);
+        assert_eq!(
+            serde_json::to_value(&choice_detail).expect("json")["scrapeChoicePending"],
+            true
+        );
     }
 }

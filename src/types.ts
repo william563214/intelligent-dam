@@ -87,6 +87,12 @@ export interface FileWithMetadata {
   sourceIds?: ScrapeSourceId[];
   suspectedDuplicate?: SuspectedDuplicateInfo | null;
   pathCollision?: PathCollisionInfo | null;
+  /** Files.organized_at for card organized check (#131) */
+  organizedAt?: string | null;
+  /** True when metadata_merge_pending has rows for this file (#131) */
+  metadataMergePending?: boolean;
+  /** True when scrape_choice_pending has a row for this file (#131 + #134) */
+  scrapeChoicePending?: boolean;
 }
 
 /** #99 library sort field */
@@ -140,9 +146,8 @@ export interface LibraryPendingCounts {
   missing: number;
 }
 
-/** #132 single-file detail (FileWithMetadata + organize fields; no DB schema change) */
+/** #132 single-file detail (FileWithMetadata + organize batch fields; no DB schema change) */
 export interface FileDetail extends FileWithMetadata {
-  organizedAt?: string | null;
   lastOrganizeBatchId?: number | null;
   lastOrganizeBatchAt?: string | null;
 }
