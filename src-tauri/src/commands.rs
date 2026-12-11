@@ -281,18 +281,20 @@ async fn finish_scan_import(
     };
 
     // Short lock: insert rows (null phash ok; COALESCE keeps existing).
-    let (imported, mut jobs) = {
+    // Pass compute_phash so disabled mode never marks processing (#96 B2).
+    let (imported, jobs) = {
         let db = db
             .lock()
             .map_err(|e| format!("Database lock error: {}", e))?;
-        scanner::import_files_pending_phash(&db, &scanned, supp_ref, max_distance)
-            .map_err(|e| format!("Import failed: {}", e))?
+        scanner::import_files_pending_phash(
+            &db,
+            &scanned,
+            supp_ref,
+            max_distance,
+            settings.scan_compute_phash,
+        )
+        .map_err(|e| format!("Import failed: {}", e))?
     };
-
-    // Settings may disable scan-time phash (#96)
-    if !settings.scan_compute_phash {
-        jobs.clear();
-    }
 
     // ffprobe media info outside the async runtime; failures leave fields empty (#130)
     {
@@ -512,49 +514,94 @@ async fn finish_scan_import(
         });
     }
 
-    // Best-effort sprite sheets in the background when enabled (#96)
+    // Sprite generation goes through the task queue (respects concurrency) as
+    // preview-only pipeline jobs so scan does not stampede ffmpeg and does not
+    // race a later step_preview on the same file (#96).
     if settings.scan_generate_sprite && !file_ids.is_empty() {
-        let db_for_sprite = Arc::clone(db);
-        let ids_for_sprite = file_ids.clone();
-        let app_for_sprite = app.cloned();
-        let sprite_dir = resolve_sprite_output_dir(app);
-        let total = ids_for_sprite.len();
-        emit_scan_sprite_progress(
-            app,
-            ScanSpriteProgressEvent {
-                completed: 0,
-                total,
-                file_id: ids_for_sprite.first().copied(),
-                phase: "started".into(),
-            },
-        );
-        tokio::task::spawn_blocking(move || {
-            let outcomes =
-                scanner::ensure_scan_sprites(&db_for_sprite, &ids_for_sprite, &sprite_dir, false);
-            let mut completed = 0usize;
-            for (file_id, outcome) in &outcomes {
-                completed = completed.saturating_add(1);
-                match outcome {
-                    scanner::ScanSpriteOutcome::Written(path) => {
-                        eprintln!("scan sprite written for #{file_id}: {path}");
-                    }
-                    scanner::ScanSpriteOutcome::SkippedExisting => {}
-                    scanner::ScanSpriteOutcome::Failed(msg) => {
-                        eprintln!("warn: scan sprite skipped for #{file_id}: {msg}");
+        let needing_sprite = {
+            let guard = db
+                .lock()
+                .map_err(|e| format!("Database lock error: {}", e))?;
+            let mut ids = Vec::new();
+            for &file_id in &file_ids {
+                let has = guard
+                    .get_metadata(file_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.sprite_sheet_path)
+                    .map(|p| !p.trim().is_empty())
+                    .unwrap_or(false);
+                if !has {
+                    ids.push(file_id);
+                }
+            }
+            ids
+        };
+        if !needing_sprite.is_empty() {
+            let total = needing_sprite.len();
+            emit_scan_sprite_progress(
+                app,
+                ScanSpriteProgressEvent {
+                    completed: 0,
+                    total,
+                    file_id: needing_sprite.first().copied(),
+                    phase: "started".into(),
+                },
+            );
+            if let Some(app_handle) = app {
+                if let Err(e) = ensure_queue_ready(queue, Some(app_handle), db) {
+                    eprintln!("warn: queue not ready for scan sprites: {e}");
+                } else {
+                    let base = PipelineOptions {
+                        enable_scrape: false,
+                        enable_move: false,
+                        enable_preview: true,
+                    };
+                    let mut completed = 0usize;
+                    for file_id in needing_sprite {
+                        let options = {
+                            let guard = db.lock().map_err(|e| {
+                                format!("Database lock error: {}", e)
+                            })?;
+                            pipeline::options_for_existing_file(
+                                &guard,
+                                file_id,
+                                &base,
+                                Some(settings),
+                            )
+                            .unwrap_or_else(|_| base.clone())
+                        };
+                        if options.is_noop() {
+                            completed = completed.saturating_add(1);
+                            continue;
+                        }
+                        match queue.enqueue_pipeline(file_id, options, None) {
+                            Ok(job_id) => {
+                                eprintln!(
+                                    "scan: enqueued sprite/preview job {job_id} for file {file_id}"
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "warn: scan sprite enqueue failed for #{file_id}: {e}"
+                                );
+                            }
+                        }
+                        completed = completed.saturating_add(1);
+                        emit_scan_sprite_progress(
+                            app,
+                            ScanSpriteProgressEvent {
+                                completed,
+                                total,
+                                file_id: Some(file_id),
+                                phase: "progress".into(),
+                            },
+                        );
                     }
                 }
-                emit_scan_sprite_progress(
-                    app_for_sprite.as_ref(),
-                    ScanSpriteProgressEvent {
-                        completed,
-                        total,
-                        file_id: Some(*file_id),
-                        phase: "progress".into(),
-                    },
-                );
             }
             emit_scan_sprite_progress(
-                app_for_sprite.as_ref(),
+                app,
                 ScanSpriteProgressEvent {
                     completed: total,
                     total,
@@ -562,7 +609,7 @@ async fn finish_scan_import(
                     phase: "finished".into(),
                 },
             );
-        });
+        }
     }
 
     Ok(ScanResult {

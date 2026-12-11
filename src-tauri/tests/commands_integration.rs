@@ -126,6 +126,13 @@ async fn scan_skips_excluded_and_unchanged_without_force() {
     .await
     .expect("scan");
     assert_eq!(first.imported_count, 1);
+    // Only-new skips ready rows that already have a phash; seed one so the
+    // second pass exercises the unchanged-skip path (phash was disabled).
+    {
+        let db = fx.db.lock().expect("lock");
+        db.update_file_phash(first.file_ids[0], "0123456789abcdef")
+            .expect("seed phash");
+    }
 
     let second = scan_directory(
         media.to_string_lossy().to_string(),
@@ -149,6 +156,88 @@ async fn scan_skips_excluded_and_unchanged_without_force() {
     .await
     .expect("force rescan");
     assert_eq!(forced.imported_count, 1);
+}
+
+#[tokio::test]
+async fn scan_restores_missing_file_when_only_new() {
+    // External drive unplug/replug: missing row must return to ready (#96 B3)
+    let fx = Fixture::new();
+    let media = fx.temp().join("media_missing");
+    fs::create_dir_all(&media).expect("mkdir");
+    let video = media.join("drive.mp4");
+    fs::write(&video, b"drive").expect("write");
+
+    let mut settings = AppSettings::default();
+    settings.scan_compute_phash = false;
+    settings.scan_generate_cover = false;
+    settings.scan_generate_sprite = false;
+    settings.scan_force_rescan = false;
+
+    let first = scan_directory(
+        media.to_string_lossy().to_string(),
+        &fx.db,
+        &fx.queue,
+        &settings,
+        None,
+    )
+    .await
+    .expect("first scan");
+    assert_eq!(first.imported_count, 1);
+    let file_id = first.file_ids[0];
+    {
+        let db = fx.db.lock().expect("lock");
+        db.update_file_phash(file_id, "abcdef0123456789")
+            .expect("seed phash");
+        db.update_file_status(file_id, "missing")
+            .expect("mark missing");
+    }
+
+    let restored = scan_directory(
+        media.to_string_lossy().to_string(),
+        &fx.db,
+        &fx.queue,
+        &settings,
+        None,
+    )
+    .await
+    .expect("rescan restores missing");
+    assert_eq!(restored.imported_count, 1);
+    let row = {
+        let db = fx.db.lock().expect("lock");
+        db.get_file_by_id(file_id).expect("row")
+    };
+    assert_eq!(row.status, "ready");
+}
+
+#[tokio::test]
+async fn scan_compute_phash_off_leaves_ready() {
+    // Disabled phash must not leave newly scanned rows in processing (#96 B2)
+    let fx = Fixture::new();
+    let media = fx.temp().join("media_nophash");
+    fs::create_dir_all(&media).expect("mkdir");
+    fs::write(media.join("clip.mp4"), b"clip").expect("write");
+
+    let mut settings = AppSettings::default();
+    settings.scan_compute_phash = false;
+    settings.scan_generate_cover = false;
+    settings.scan_generate_sprite = false;
+
+    let result = scan_directory(
+        media.to_string_lossy().to_string(),
+        &fx.db,
+        &fx.queue,
+        &settings,
+        None,
+    )
+    .await
+    .expect("scan");
+    assert_eq!(result.imported_count, 1);
+    let row = {
+        let db = fx.db.lock().expect("lock");
+        db.get_file_by_id(result.file_ids[0]).expect("row")
+    };
+    assert_eq!(row.status, "ready");
+    assert!(row.phash.as_ref().map(|h| h.is_empty()).unwrap_or(true));
 }
 
 #[tokio::test]

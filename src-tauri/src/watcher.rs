@@ -502,17 +502,30 @@ fn ingest_worker(
 
         // Scan exclude patterns also apply to watcher ingest (#96)
         if let Some(ref settings) = settings {
-            if crate::settings::path_matches_scan_exclude(
-                &scanned.path,
-                &settings.scan_exclude_patterns,
-            ) {
+            let root = settings
+                .scan_directories
+                .iter()
+                .map(std::path::PathBuf::from)
+                .find(|r| scanned.path.starts_with(r));
+            let excluded = match root.as_ref() {
+                Some(r) => crate::settings::path_matches_scan_exclude_under_root(
+                    &scanned.path,
+                    r,
+                    &settings.scan_exclude_patterns,
+                ),
+                None => crate::settings::path_matches_scan_exclude(
+                    &scanned.path,
+                    &settings.scan_exclude_patterns,
+                ),
+            };
+            if excluded {
                 eprintln!("watcher: skip excluded path {}", scanned.path.display());
                 continue;
             }
         }
 
         // Short lock: register only
-        let (imported, mut jobs) = {
+        let (imported, jobs) = {
             let db_guard = match db.lock() {
                 Ok(g) => g,
                 Err(e) => {
@@ -524,11 +537,16 @@ fn ingest_worker(
                 Some(s) => s.effective_near_phash_max_distance(),
                 None => crate::phash::resolve_near_phash_max_distance(None),
             };
+            let compute_phash = settings
+                .as_ref()
+                .map(|s| s.scan_compute_phash)
+                .unwrap_or(true);
             match scanner::import_files_pending_phash(
                 &db_guard,
                 &[scanned],
                 Some(&suppressions),
                 max_distance,
+                compute_phash,
             ) {
                 Ok((entries, jobs)) => (entries.into_iter().next(), jobs),
                 Err(e) => {
@@ -546,15 +564,6 @@ fn ingest_worker(
                 }
             }
         };
-
-        // Settings may disable scan-time / watcher phash (#96)
-        if settings
-            .as_ref()
-            .map(|s| !s.scan_compute_phash)
-            .unwrap_or(false)
-        {
-            jobs.clear();
-        }
 
         // Exact phash dedup may have removed the provisional row during import
         let Some(entry) = imported else {

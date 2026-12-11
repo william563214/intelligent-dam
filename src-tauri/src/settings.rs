@@ -328,13 +328,51 @@ pub fn normalize_path_for_exclude_match(path: &str) -> String {
     path.replace('\\', "/").to_ascii_lowercase()
 }
 
-/// True when `path` matches any exclude rule (extension like `.part` or glob)
-pub fn path_matches_scan_exclude(path: &std::path::Path, patterns: &[String]) -> bool {
-    if patterns.is_empty() {
+/// Compiled scan exclude rules (extensions + precompiled globs) (#96)
+#[derive(Debug, Clone)]
+pub enum CompiledScanExclude {
+    Extension(String),
+    Glob(glob::Pattern),
+}
+
+/// Precompile exclude patterns once per walk / watcher session
+pub fn compile_scan_exclude_patterns(patterns: &[String]) -> Vec<CompiledScanExclude> {
+    let mut out = Vec::new();
+    for raw in patterns {
+        let pattern = raw.trim();
+        if pattern.is_empty() {
+            continue;
+        }
+        let pat_norm = normalize_path_for_exclude_match(pattern);
+        if !pat_norm.contains('/') && !pat_norm.contains('*') && !pat_norm.contains('?') {
+            let ext = pat_norm.trim_start_matches('.').to_string();
+            if !ext.is_empty() {
+                out.push(CompiledScanExclude::Extension(ext));
+            }
+            continue;
+        }
+        match glob::Pattern::new(&pat_norm) {
+            Ok(p) => out.push(CompiledScanExclude::Glob(p)),
+            Err(e) => {
+                eprintln!("warn: invalid scan exclude glob {pattern:?}: {e}");
+            }
+        }
+    }
+    out
+}
+
+/// True when `path` matches compiled exclude rules.
+///
+/// Glob patterns match against the path relative to `scan_root` when provided
+/// so a root folder name cannot accidentally exclude the whole library.
+pub fn path_matches_compiled_scan_exclude(
+    path: &std::path::Path,
+    scan_root: Option<&std::path::Path>,
+    compiled: &[CompiledScanExclude],
+) -> bool {
+    if compiled.is_empty() {
         return false;
     }
-    let path_str = path.to_string_lossy();
-    let normalized = normalize_path_for_exclude_match(&path_str);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -346,38 +384,50 @@ pub fn path_matches_scan_exclude(path: &std::path::Path, patterns: &[String]) ->
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    for raw in patterns {
-        let pattern = raw.trim();
-        if pattern.is_empty() {
-            continue;
-        }
-        let pat_norm = normalize_path_for_exclude_match(pattern);
+    let relative = match scan_root {
+        Some(root) => path
+            .strip_prefix(root)
+            .ok()
+            .map(|p| normalize_path_for_exclude_match(&p.to_string_lossy())),
+        None => None,
+    };
+    // Fallback for watcher / callers without a root: file name only for globs
+    let relative_or_name = relative.unwrap_or_else(|| file_name.clone());
 
-        // Bare extension rules: `.part` / `part` / `.tmp`
-        if !pat_norm.contains('/') && !pat_norm.contains('*') && !pat_norm.contains('?') {
-            let ext = pat_norm.trim_start_matches('.');
-            if !ext.is_empty() && extension == ext {
-                return true;
+    for rule in compiled {
+        match rule {
+            CompiledScanExclude::Extension(ext) => {
+                if !ext.is_empty() && extension == *ext {
+                    return true;
+                }
+                if file_name.ends_with(&format!(".{ext}")) || file_name == *ext {
+                    return true;
+                }
             }
-            // Also allow matching a full filename suffix like `.part`
-            if file_name.ends_with(&format!(".{ext}")) || file_name == pat_norm {
-                return true;
+            CompiledScanExclude::Glob(pattern) => {
+                if pattern.matches(&relative_or_name) || pattern.matches(&file_name) {
+                    return true;
+                }
             }
-            continue;
-        }
-
-        if glob_match(&pat_norm, &normalized) || glob_match(&pat_norm, &file_name) {
-            return true;
         }
     }
     false
 }
 
-fn glob_match(pattern: &str, candidate: &str) -> bool {
-    match glob::Pattern::new(pattern) {
-        Ok(p) => p.matches(candidate),
-        Err(_) => false,
-    }
+/// Convenience wrapper that compiles patterns then matches (tests / watcher)
+pub fn path_matches_scan_exclude(path: &std::path::Path, patterns: &[String]) -> bool {
+    let compiled = compile_scan_exclude_patterns(patterns);
+    path_matches_compiled_scan_exclude(path, None, &compiled)
+}
+
+/// Match with an explicit scan root (preferred for directory walks)
+pub fn path_matches_scan_exclude_under_root(
+    path: &std::path::Path,
+    scan_root: &std::path::Path,
+    patterns: &[String],
+) -> bool {
+    let compiled = compile_scan_exclude_patterns(patterns);
+    path_matches_compiled_scan_exclude(path, Some(scan_root), &compiled)
 }
 
 /// Per-source enable / priority / throttle (#97).
@@ -1113,20 +1163,37 @@ mod tests {
             "**/samples/**".to_string(),
             "*.sample.*".to_string(),
         ];
+        let root = std::path::Path::new("/videos");
+        assert!(path_matches_scan_exclude_under_root(
+            std::path::Path::new("/videos/clip.PART"),
+            root,
+            &patterns
+        ));
+        assert!(path_matches_scan_exclude_under_root(
+            std::path::Path::new("/videos/samples/a.mp4"),
+            root,
+            &patterns
+        ));
+        assert!(path_matches_scan_exclude_under_root(
+            std::path::Path::new("/videos/foo.sample.mp4"),
+            root,
+            &patterns
+        ));
+        assert!(!path_matches_scan_exclude_under_root(
+            std::path::Path::new("/videos/keep.mp4"),
+            root,
+            &patterns
+        ));
+        // Absolute-root name must not exclude the whole library via glob
+        let compiled = compile_scan_exclude_patterns(&["**/videos/**".to_string()]);
+        assert!(!path_matches_compiled_scan_exclude(
+            std::path::Path::new("/videos/keep.mp4"),
+            Some(root),
+            &compiled
+        ));
+        // Extension still matches without a root
         assert!(path_matches_scan_exclude(
             std::path::Path::new("/videos/clip.PART"),
-            &patterns
-        ));
-        assert!(path_matches_scan_exclude(
-            std::path::Path::new(r"C:\Library\Samples\a.mp4"),
-            &patterns
-        ));
-        assert!(path_matches_scan_exclude(
-            std::path::Path::new("/videos/foo.sample.mp4"),
-            &patterns
-        ));
-        assert!(!path_matches_scan_exclude(
-            std::path::Path::new("/videos/keep.mp4"),
             &patterns
         ));
     }
