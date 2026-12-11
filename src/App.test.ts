@@ -14,6 +14,7 @@ const listStudios = vi.fn(async () => []);
 const listTagCategories = vi.fn();
 const listActorCategories = vi.fn();
 const listStudioCategories = vi.fn();
+const getFolderTree = vi.fn();
 const getSettings = vi.fn(async () => ({ scanDirectories: [] }));
 const getLastUndoableOrganizeBatch = vi.fn(async () => null);
 
@@ -29,6 +30,7 @@ vi.mock("./api", () => ({
   listTagCategories: (arg: unknown) => listTagCategories(arg),
   listActorCategories: (arg: unknown) => listActorCategories(arg),
   listStudioCategories: (arg: unknown) => listStudioCategories(arg),
+  getFolderTree: () => getFolderTree(),
   getSettings: () => getSettings(),
   getLastUndoableOrganizeBatch: () => getLastUndoableOrganizeBatch(),
   enqueuePipelineJobs: vi.fn(),
@@ -61,6 +63,7 @@ describe("App hash routing", () => {
     listTagCategories.mockReset();
     listActorCategories.mockReset();
     listStudioCategories.mockReset();
+    getFolderTree.mockReset();
     queryLibrary.mockImplementation(async (query: { page?: number | null; pageSize?: number | null }) => ({
       items: [],
       total: 0,
@@ -81,6 +84,7 @@ describe("App hash routing", () => {
     listTagCategories.mockResolvedValue([]);
     listActorCategories.mockResolvedValue([]);
     listStudioCategories.mockResolvedValue([]);
+    getFolderTree.mockResolvedValue([]);
     getSettings.mockResolvedValue({ scanDirectories: [] });
     getLastUndoableOrganizeBatch.mockResolvedValue(null);
   });
@@ -108,6 +112,14 @@ describe("App hash routing", () => {
     ).toBe("#/tags");
     expect(parse_app_route("#/studios").kind).toBe("tab");
     expect(parse_app_route("#/actors").kind).toBe("tab");
+    expect(parse_app_route("#/folders").kind).toBe("tab");
+    expect(
+      format_app_route({
+        kind: "tab",
+        tab: "folders",
+        library: default_library_filter_draft(),
+      })
+    ).toBe("#/folders");
   });
 
   it("renders taxonomy tabs from hash routes (#101)", async () => {
@@ -121,6 +133,26 @@ describe("App hash routing", () => {
     expect(el.textContent).toContain("標籤");
     expect(el.textContent).toContain("Cool");
     expect(listTagCategories).toHaveBeenCalled();
+    await unmount();
+  });
+
+  it("renders folders tab from hash route (#100)", async () => {
+    getFolderTree.mockResolvedValue([
+      {
+        path: "/videos",
+        name: "videos",
+        directCount: 1,
+        totalCount: 1,
+        children: [],
+      },
+    ]);
+    window.location.hash = "#/folders";
+    const { default: App } = await import("./App");
+    const { el, unmount } = await mount(h(App));
+    await flush();
+    expect(el.textContent).toContain("資料夾");
+    expect(el.textContent).toContain("videos");
+    expect(getFolderTree).toHaveBeenCalled();
     await unmount();
   });
 

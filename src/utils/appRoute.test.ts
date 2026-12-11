@@ -61,6 +61,9 @@ describe("appRoute", () => {
     const actors = parse_app_route("#/actors");
     expect(actors.kind).toBe("tab");
     if (actors.kind === "tab") expect(actors.tab).toBe("actors");
+    const folders = parse_app_route("#/folders");
+    expect(folders.kind).toBe("tab");
+    if (folders.kind === "tab") expect(folders.tab).toBe("folders");
   });
 
   it("round-trips library draft via search params", () => {

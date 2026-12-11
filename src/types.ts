@@ -217,6 +217,17 @@ export interface CategoryListQuery {
 /** #101 taxonomy browse kinds */
 export type CategoryKind = "tags" | "studios" | "actors";
 
+/** #100 folder tree node from indexed Files.path */
+export interface FolderTreeNode {
+  path: string;
+  name: string;
+  directCount: number;
+  totalCount: number;
+  children: FolderTreeNode[];
+  /** Catch-all root for paths outside scan directories */
+  synthetic?: boolean;
+}
+
 /** #132 single-file detail (FileWithMetadata + organize batch fields; no DB schema change) */
 export interface FileDetail extends FileWithMetadata {
   lastOrganizeBatchId?: number | null;

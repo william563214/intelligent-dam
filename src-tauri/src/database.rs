@@ -5260,6 +5260,24 @@ impl Database {
         rows.collect()
     }
 
+    /// All indexed file paths for folder-tree construction (#100)
+    pub fn list_indexed_file_paths(&self) -> SqliteResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM Files ORDER BY path COLLATE NOCASE ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    /// Folder tree grouped by scan roots from indexed paths only (#100)
+    pub fn get_folder_tree(
+        &self,
+        scan_roots: &[String],
+    ) -> SqliteResult<Vec<crate::folder_tree::FolderTreeNode>> {
+        let paths = self.list_indexed_file_paths()?;
+        Ok(crate::folder_tree::build_folder_tree(&paths, scan_roots))
+    }
+
     /// Tags with file counts for the tag category page (#101)
     /// Excludes Actor category; uses DISTINCT file_id like query_library tag filters
     pub fn list_tag_categories(
@@ -15051,6 +15069,143 @@ mod tests {
             assert_eq!(path_prefix_like_pattern("/"), "/%");
             assert_eq!(path_prefix_like_pattern("/lib"), "/lib/%");
         }
+    }
+
+    #[test]
+    fn query_library_path_prefix_respects_separator_boundary() {
+        // movies/a must not match movies/ab (#100)
+        let db = open_memory_db();
+        let root = ensure_temp_tests_dir().join(format!(
+            "prefix-bound-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let id_a = seed_library_file(
+            &db,
+            &root.join("movies").join("a").join("one.mp4"),
+            10,
+            "2024-01-01 00:00:00",
+            "ready",
+        );
+        let id_ab = seed_library_file(
+            &db,
+            &root.join("movies").join("ab").join("two.mp4"),
+            20,
+            "2024-01-02 00:00:00",
+            "ready",
+        );
+        let prefix_a = root.join("movies").join("a");
+        let prefix_a = prefix_a.to_str().expect("utf8").to_string();
+        let prefix_ab = root.join("movies").join("ab");
+        let prefix_ab = prefix_ab.to_str().expect("utf8").to_string();
+
+        let only_a = db
+            .query_library(&LibraryQuery {
+                path_prefix: Some(prefix_a),
+                page_size: Some(20),
+                ..LibraryQuery::default()
+            })
+            .expect("prefix a");
+        let ids_a: Vec<i64> = only_a.items.iter().map(|i| i.file.id).collect();
+        assert!(ids_a.contains(&id_a));
+        assert!(!ids_a.contains(&id_ab));
+        assert_eq!(only_a.total, 1);
+
+        let only_ab = db
+            .query_library(&LibraryQuery {
+                path_prefix: Some(prefix_ab),
+                page_size: Some(20),
+                ..LibraryQuery::default()
+            })
+            .expect("prefix ab");
+        let ids_ab: Vec<i64> = only_ab.items.iter().map(|i| i.file.id).collect();
+        assert!(ids_ab.contains(&id_ab));
+        assert!(!ids_ab.contains(&id_a));
+        assert_eq!(only_ab.total, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_tree_counts_match_query_library_path_prefix() {
+        let db = open_memory_db();
+        let root = ensure_temp_tests_dir().join(format!(
+            "folder-tree-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let videos = root.join("videos");
+        let orphan = root.join("orphan");
+        let _ = seed_library_file(
+            &db,
+            &videos.join("root.mp4"),
+            1,
+            "2024-01-01 00:00:00",
+            "ready",
+        );
+        let _ = seed_library_file(
+            &db,
+            &videos.join("movies").join("x.mp4"),
+            2,
+            "2024-01-02 00:00:00",
+            "ready",
+        );
+        let _ = seed_library_file(
+            &db,
+            &videos.join("movies").join("action").join("y.mp4"),
+            3,
+            "2024-01-03 00:00:00",
+            "ready",
+        );
+        let _ = seed_library_file(
+            &db,
+            &orphan.join("z.mp4"),
+            4,
+            "2024-01-04 00:00:00",
+            "ready",
+        );
+
+        let videos_prefix = videos.to_str().expect("utf8").to_string();
+        let tree = db
+            .get_folder_tree(&[videos_prefix.clone()])
+            .expect("folder tree");
+        let videos_node = tree
+            .iter()
+            .find(|n| n.path == videos_prefix || n.path.ends_with("videos"))
+            .expect("videos");
+        assert_eq!(videos_node.direct_count, 1);
+        assert_eq!(videos_node.total_count, 3);
+        let movies = videos_node
+            .children
+            .iter()
+            .find(|n| n.name == "movies")
+            .expect("movies");
+        assert_eq!(movies.total_count, 2);
+
+        let q_videos = db
+            .query_library(&LibraryQuery {
+                path_prefix: Some(videos_prefix),
+                page_size: Some(50),
+                ..LibraryQuery::default()
+            })
+            .expect("q videos");
+        assert_eq!(q_videos.total, videos_node.total_count);
+
+        let q_movies = db
+            .query_library(&LibraryQuery {
+                path_prefix: Some(movies.path.clone()),
+                page_size: Some(50),
+                ..LibraryQuery::default()
+            })
+            .expect("q movies");
+        assert_eq!(q_movies.total, movies.total_count);
+
+        let other = tree.iter().find(|n| n.synthetic).expect("其他");
+        assert_eq!(other.total_count, 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

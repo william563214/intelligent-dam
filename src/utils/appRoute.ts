@@ -15,7 +15,8 @@ export type AppTab =
   | "settings"
   | "tags"
   | "studios"
-  | "actors";
+  | "actors"
+  | "folders";
 
 export type FileDetailTab = "overview" | "file" | "metadata";
 
@@ -38,6 +39,7 @@ const app_tabs: AppTab[] = [
   "tags",
   "studios",
   "actors",
+  "folders",
 ];
 const detail_tabs: FileDetailTab[] = ["overview", "file", "metadata"];
 const sort_fields: LibrarySortField[] = [
@@ -278,6 +280,9 @@ export function parse_app_route(
   }
   if (path === "/actors") {
     return { kind: "tab", tab: "actors", library };
+  }
+  if (path === "/folders") {
+    return { kind: "tab", tab: "folders", library };
   }
   if (path === "/" || path === "/library" || path === "/browser") {
     return { kind: "tab", tab: "browser", library };
