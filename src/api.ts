@@ -34,6 +34,7 @@ import type {
   ScanResult,
   ScrapeCandidate,
   ScrapeResult,
+  SaveSettingsOptions,
   SettingsResponse,
   Metadata,
   Tag,
@@ -317,8 +318,17 @@ export async function getSettings(): Promise<SettingsResponse> {
   return await invoke("get_settings_command");
 }
 
-export async function saveSettings(settings: AppSettings): Promise<void> {
-  return await invoke("save_settings_command", { settings });
+export async function saveSettings(
+  settings: AppSettings,
+  options?: SaveSettingsOptions
+): Promise<void> {
+  return await invoke("save_settings_command", {
+    settings,
+    secretOpts: {
+      clearStashdbApiKey: options?.clearStashdbApiKey ?? false,
+      clearTheporndbApiToken: options?.clearTheporndbApiToken ?? false,
+    },
+  });
 }
 
 export async function startWatcher(): Promise<WatcherStatus> {

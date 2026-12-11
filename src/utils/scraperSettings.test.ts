@@ -1,0 +1,81 @@
+import { describe, expect, it } from "vitest";
+import type { AppSettings } from "../types";
+import {
+  assign_scrape_priorities,
+  move_scrape_source,
+  ordered_scrape_source_keys,
+  secret_status_label,
+} from "./scraperSettings";
+
+const base_settings: AppSettings = {
+  scanDirectories: [],
+  avdcPath: "",
+  stashdbUrl: "https://stashdb.org/graphql",
+  stashdbApiKey: "",
+  theporndbUrl: "https://api.theporndb.net",
+  theporndbApiToken: "",
+  avdcSource: { enabled: true, priority: 1, requestIntervalMs: 1000 },
+  stashdbSource: { enabled: true, priority: 2, requestIntervalMs: 1000 },
+  theporndbSource: { enabled: false, priority: 3, requestIntervalMs: 1000 },
+  outputTemplate: "{{ext}}",
+  organizeOutputRoot: "",
+  organizeExcludePaths: [],
+  nearPhashMaxDistance: 4,
+  backupDir: "",
+  backupRetentionCount: 10,
+  backupSchedule: "off",
+  lastAutoBackupAtMs: null,
+};
+
+describe("scraperSettings", () => {
+  it("ordered_scrape_source_keys sorts by priority", () => {
+    const settings: AppSettings = {
+      ...base_settings,
+      avdcSource: { ...base_settings.avdcSource, priority: 3 },
+      stashdbSource: { ...base_settings.stashdbSource, priority: 1 },
+      theporndbSource: { ...base_settings.theporndbSource, priority: 2 },
+    };
+    expect(ordered_scrape_source_keys(settings)).toEqual([
+      "stashdb",
+      "theporndb",
+      "avdc",
+    ]);
+  });
+
+  it("move_scrape_source reassigns contiguous priorities", () => {
+    const moved = move_scrape_source(base_settings, "avdc", "down");
+    expect(ordered_scrape_source_keys(moved)).toEqual([
+      "stashdb",
+      "avdc",
+      "theporndb",
+    ]);
+    expect(moved.stashdbSource.priority).toBe(1);
+    expect(moved.avdcSource.priority).toBe(2);
+    expect(moved.theporndbSource.priority).toBe(3);
+  });
+
+  it("move_scrape_source no-ops at list edges", () => {
+    expect(move_scrape_source(base_settings, "avdc", "up")).toEqual(
+      base_settings
+    );
+    expect(move_scrape_source(base_settings, "theporndb", "down")).toEqual(
+      base_settings
+    );
+  });
+
+  it("assign_scrape_priorities writes 1-based ranks", () => {
+    const next = assign_scrape_priorities(base_settings, [
+      "theporndb",
+      "avdc",
+      "stashdb",
+    ]);
+    expect(next.theporndbSource.priority).toBe(1);
+    expect(next.avdcSource.priority).toBe(2);
+    expect(next.stashdbSource.priority).toBe(3);
+  });
+
+  it("secret_status_label reports configured state", () => {
+    expect(secret_status_label(true)).toBe("已設定");
+    expect(secret_status_label(false)).toBe("未設定");
+  });
+});

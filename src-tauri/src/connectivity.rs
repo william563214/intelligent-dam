@@ -7,7 +7,7 @@
 //! CI covers Linux Windows and macOS for these offline probe tests.
 
 use crate::ffmpeg;
-use crate::settings::{redact_secrets, settings_secrets, AppSettings};
+use crate::settings::{sanitize_error_message, settings_secrets, AppSettings};
 use serde::Serialize;
 use std::future::Future;
 use std::path::Path;
@@ -199,7 +199,7 @@ pub fn check_avdc(avdc_path: &str) -> ConnectivityCheck {
 
 fn sanitize_conn_message(settings: &AppSettings, message: String) -> String {
     let secrets = settings_secrets(settings);
-    redact_secrets(&message, &secrets)
+    sanitize_error_message(&message, &secrets)
 }
 
 /// StashDB GraphQL connectivity requires ApiKey then posts a light query.
