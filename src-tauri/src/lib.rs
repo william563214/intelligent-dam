@@ -1,6 +1,7 @@
 mod database;
 mod batch_organize;
 mod connectivity;
+mod file_open;
 mod file_stability;
 mod file_status;
 mod metadata_merge;
@@ -287,6 +288,8 @@ pub fn run() {
             commands::backfill_media_info_command,
             commands::query_codec_distribution_command,
             commands::get_file_detail_command,
+            commands::open_with_default_player_command,
+            commands::reveal_in_explorer_command,
             commands::list_tags_command,
             commands::list_studios_command,
             commands::scrape_file_command,

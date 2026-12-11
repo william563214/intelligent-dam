@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
+  "description": "Capability for the main window. opener:default covers mailto/tel/http(s) open-url plus reveal-item-in-dir for any future webview use of the plugin. #133 open/reveal of library videos goes through Rust commands (file_id lookup + disk check) that call tauri-plugin-opener free functions / OpenerExt — those bypass capability scopes, so we intentionally do NOT grant opener:allow-open-path to the webview (keeps arbitrary path open off the frontend IPC surface).",
   "windows": ["main"],
   "permissions": [
     "core:default",

@@ -4,6 +4,9 @@ use crate::database::{
     LibraryQueryResult, Metadata, Tag,
 };
 use crate::ffmpeg;
+use crate::file_open::{
+    open_library_file_with_default_player, reveal_library_file_in_explorer, SystemPathOpener,
+};
 use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
@@ -1429,6 +1432,33 @@ pub async fn get_file_detail_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Option<FileDetail>, String> {
     get_file_detail(&db, file_id)
+}
+
+/// #133 Open a library file with the OS default player after DB + disk checks.
+/// Uses Rust-side opener APIs (not webview `plugin:opener|open_path`), so
+/// `opener:allow-open-path` is not granted in capabilities.
+#[tauri::command]
+pub async fn open_with_default_player_command(
+    file_id: i64,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<(), String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {e}"))?;
+    open_library_file_with_default_player(&db, file_id, &SystemPathOpener)
+}
+
+/// #133 Reveal a library file in the system file explorer after DB + disk checks.
+/// Same capability boundary as `open_with_default_player_command`.
+#[tauri::command]
+pub async fn reveal_in_explorer_command(
+    file_id: i64,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<(), String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {e}"))?;
+    reveal_library_file_in_explorer(&db, file_id, &SystemPathOpener)
 }
 
 #[tauri::command]

@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getFileDetail } from "../api";
+import {
+  getFileDetail,
+  openWithDefaultPlayer,
+  revealInExplorer,
+} from "../api";
 import type { FileDetail, FileWithMetadata, Tag } from "../types";
 import {
   file_detail_missing_message,
@@ -12,12 +16,14 @@ import { status_badge_class, status_label } from "../utils/fileStatus";
 import {
   builtin_player_placeholder,
   display_title,
-  external_player_placeholder,
   file_detail_as_with_metadata,
   file_detail_tab_options,
   format_file_size,
+  open_with_default_player_label,
+  open_with_default_player_title,
   organize_batch_label,
-  reveal_in_explorer_placeholder,
+  reveal_in_explorer_label,
+  reveal_in_explorer_title,
   split_actor_and_tags,
 } from "../utils/fileDetail";
 import {
@@ -44,6 +50,8 @@ export default function FileDetailPage({
   const [missing, setMissing] = useState(false);
   const [coverUrl, setCoverUrl] = useState<string | null>(null);
   const [copyMessage, setCopyMessage] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState<"open" | "reveal" | null>(null);
   const detail_request_id = useRef(0);
 
   const loadDetail = useCallback(async () => {
@@ -145,6 +153,32 @@ export default function FileDetailPage({
       setCopyMessage("已複製路徑");
     } catch {
       setCopyMessage("複製失敗");
+    }
+  };
+
+  const runOpenWithDefaultPlayer = async () => {
+    if (!detail || actionBusy) return;
+    setActionBusy("open");
+    setActionError(null);
+    try {
+      await openWithDefaultPlayer(detail.file.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const runRevealInExplorer = async () => {
+    if (!detail || actionBusy) return;
+    setActionBusy("reveal");
+    setActionError(null);
+    try {
+      await revealInExplorer(detail.file.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(null);
     }
   };
 
@@ -271,24 +305,38 @@ export default function FileDetailPage({
             ) : null}
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-2 items-center">
             <button
               type="button"
-              disabled
-              title={external_player_placeholder}
-              className="px-3 py-1.5 text-sm bg-gray-200 text-gray-500 rounded cursor-not-allowed"
+              disabled={actionBusy !== null}
+              title={open_with_default_player_title}
+              onClick={() => void runOpenWithDefaultPlayer()}
+              className="px-3 py-1.5 text-sm bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              用預設播放器開啟
+              {actionBusy === "open"
+                ? "開啟中..."
+                : open_with_default_player_label}
             </button>
             <button
               type="button"
-              disabled
-              title={reveal_in_explorer_placeholder}
-              className="px-3 py-1.5 text-sm bg-gray-200 text-gray-500 rounded cursor-not-allowed"
+              disabled={actionBusy !== null}
+              title={reveal_in_explorer_title}
+              onClick={() => void runRevealInExplorer()}
+              className="px-3 py-1.5 text-sm bg-gray-100 text-gray-800 rounded hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              在檔案總管中顯示
+              {actionBusy === "reveal"
+                ? "開啟總管中..."
+                : reveal_in_explorer_label}
             </button>
           </div>
+          {actionError ? (
+            <div
+              role="alert"
+              className="text-sm text-red-600 bg-red-50 border border-red-100 rounded px-3 py-2"
+            >
+              {actionError}
+            </div>
+          ) : null}
 
           <div className="bg-white rounded-lg shadow p-4 space-y-3">
             <h2 className="text-2xl font-bold text-gray-900">{title}</h2>

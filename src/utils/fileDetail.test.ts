@@ -5,7 +5,9 @@ import {
   file_detail_as_with_metadata,
   file_detail_tab_options,
   format_file_size,
+  open_with_default_player_label,
   organize_batch_label,
+  reveal_in_explorer_label,
   split_actor_and_tags,
 } from "./fileDetail";
 
@@ -78,5 +80,10 @@ describe("fileDetail helpers", () => {
       "file",
       "metadata",
     ]);
+  });
+
+  it("exposes open and reveal action labels (#133)", () => {
+    expect(open_with_default_player_label).toContain("預設播放器");
+    expect(reveal_in_explorer_label).toContain("檔案總管");
   });
 });
