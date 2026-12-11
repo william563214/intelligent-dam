@@ -300,6 +300,9 @@ export interface ScraperSourceSettings {
   requestIntervalMs: number;
 }
 
+/** Automatic DB backup schedule (#111) — matches settings.json snake_case */
+export type BackupSchedule = "off" | "on_startup" | "daily";
+
 export interface AppSettings {
   scanDirectories: string[];
   avdcPath: string;
@@ -319,6 +322,28 @@ export interface AppSettings {
   organizeExcludePaths: string[];
   /** Max Hamming distance for near-phash suspected matches (default 4) */
   nearPhashMaxDistance: number;
+  /** Optional backup folder; empty uses app data backups/ */
+  backupDir: string;
+  /** Keep newest N backup files (min 1) */
+  backupRetentionCount: number;
+  /** off / on_startup / daily */
+  backupSchedule: BackupSchedule;
+  /** Last successful automatic backup (UTC millis); optional */
+  lastAutoBackupAtMs?: number | null;
+}
+
+export interface BackupFileInfo {
+  fileName: string;
+  path: string;
+  sizeBytes: number;
+  modifiedAtMs: number;
+}
+
+export interface BackupResult {
+  path: string;
+  fileName: string;
+  sizeBytes: number;
+  deletedOldCount: number;
 }
 
 /** get_settings_command response (flatten AppSettings + env override metadata) */

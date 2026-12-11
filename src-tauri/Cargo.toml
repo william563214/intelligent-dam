@@ -17,6 +17,10 @@ default = []
 # Test-only helpers (drain_for_test, arm_fault, test_support re-exports). Not for release.
 test-support = []
 
+# Tests often use Default::default() then assign fields; keep --all-targets clippy green
+[lints.clippy]
+field_reassign_with_default = "allow"
+
 [build-dependencies]
 # 與目前 Cargo.lock 對齊 使用 ~ 釘住相容範圍 避免 minor 漂移
 tauri-build = { version = "~2.5.2", features = [] }
@@ -27,7 +31,7 @@ tauri-plugin-opener = "~2.5.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.31", features = ["bundled", "backup"] }
 reqwest = { version = "0.11", features = ["json"] }
 notify = "6.1"
 fs4 = { version = "1.1", default-features = false, features = ["sync"] }

@@ -51,6 +51,17 @@ fn default_true() -> bool {
     true
 }
 
+#[allow(non_upper_case_globals)]
+const default_backup_retention_count_value: u32 = 10;
+
+fn default_backup_retention_count() -> u32 {
+    default_backup_retention_count_value
+}
+
+fn default_backup_schedule() -> BackupSchedule {
+    BackupSchedule::Off
+}
+
 fn default_request_interval_ms() -> u64 {
     default_request_interval_ms_value
 }
@@ -128,6 +139,21 @@ pub fn settings_secrets(settings: &AppSettings) -> Vec<&str> {
     secrets
 }
 
+/// Automatic database backup schedule (#111)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupSchedule {
+    #[default]
+    Off,
+    OnStartup,
+    Daily,
+}
+
+/// Clamp retention so cleanup never deletes everything
+pub fn clamp_backup_retention_count(value: u32) -> u32 {
+    value.max(1)
+}
+
 /// Per-source enable / priority / throttle (#97).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -184,6 +210,18 @@ pub struct AppSettings {
     /// Env `IDAM_NEAR_PHASH_MAX_DISTANCE` overrides at resolve time.
     #[serde(default = "default_near_phash_max_distance_setting")]
     pub near_phash_max_distance: u32,
+    /// Optional override for SQLite backup directory (#111). Empty = app_data/backups
+    #[serde(default)]
+    pub backup_dir: String,
+    /// Keep the newest N backup files (minimum 1, default 10)
+    #[serde(default = "default_backup_retention_count")]
+    pub backup_retention_count: u32,
+    /// off / onStartup / daily automatic backup
+    #[serde(default = "default_backup_schedule")]
+    pub backup_schedule: BackupSchedule,
+    /// UTC millis since epoch of the last successful automatic backup
+    #[serde(default)]
+    pub last_auto_backup_at_ms: Option<u64>,
 }
 
 impl Default for AppSettings {
@@ -202,6 +240,10 @@ impl Default for AppSettings {
             organize_output_root: String::new(),
             organize_exclude_paths: Vec::new(),
             near_phash_max_distance: default_near_phash_max_distance_setting(),
+            backup_dir: String::new(),
+            backup_retention_count: default_backup_retention_count_value,
+            backup_schedule: BackupSchedule::Off,
+            last_auto_backup_at_ms: None,
         }
     }
 }
@@ -247,6 +289,11 @@ impl AppSettings {
             .collect();
         self.organize_exclude_paths.sort();
         self.organize_exclude_paths.dedup();
+        self.backup_dir = self.backup_dir.trim().to_string();
+        if !self.backup_dir.is_empty() {
+            self.backup_dir = crate::path_template::normalize_db_path(&self.backup_dir);
+        }
+        self.backup_retention_count = clamp_backup_retention_count(self.backup_retention_count);
     }
 
     /// Base directory for relative `output_template` rendering (#124)
@@ -295,6 +342,11 @@ impl SettingsStore {
         Self {
             path: app_data_dir.join(settings_filename),
         }
+    }
+
+    /// Parent directory of settings.json (app data dir)
+    pub fn app_data_dir(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new("."))
     }
 
     fn temp_path(&self) -> PathBuf {

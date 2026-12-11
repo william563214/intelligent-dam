@@ -8,7 +8,7 @@ use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqliteResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -802,6 +802,8 @@ pub struct NewJobRow<'a> {
 
 pub struct Database {
     conn: Connection,
+    /// On-disk path (`:memory:` for in-memory DBs)
+    path: PathBuf,
 }
 
 /// 目前程式支援的 schema user_version
@@ -821,8 +823,7 @@ pub struct Database {
 /// 14 = #109 Files rating / play_count / last_played_at
 const SCHEMA_USER_VERSION: i32 = 14;
 
-/// 對外查詢目前程式支援的 schema user_version（整合測試用）
-#[cfg(any(test, feature = "test-support"))]
+/// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
 pub fn current_schema_user_version() -> i32 {
     SCHEMA_USER_VERSION
 }
@@ -843,9 +844,87 @@ const library_temp_tag_table: &str = "_lib_query_tags";
 impl Database {
     pub fn new(db_path: &str) -> SqliteResult<Self> {
         let conn = Connection::open(db_path)?;
-        let db = Database { conn };
+        // WAL keeps readers available during online backup when a second
+        // connection is used fail soft so older / exotic FS still open
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA busy_timeout=5000;",
+        );
+        let db = Database {
+            conn,
+            path: PathBuf::from(db_path),
+        };
         db.init_schema()?;
         Ok(db)
+    }
+
+    /// Absolute or logical path passed to `Database::new`
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// True when this handle is not a filesystem database
+    pub fn is_memory(&self) -> bool {
+        self.path.as_os_str() == ":memory:" || self.path.as_os_str().is_empty()
+    }
+
+    /// Close the SQLite handle so the on-disk file can be replaced (Windows lock)
+    pub fn close(self) -> SqliteResult<()> {
+        self.conn.close().map_err(|(_conn, err)| err)
+    }
+
+    /// Online backup of the live connection into `dest` (SQLite Backup API)
+    pub fn online_backup_to(&self, dest: &Path) -> SqliteResult<()> {
+        use rusqlite::backup::Backup;
+        use std::time::Duration;
+
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                    Some(format!("create backup dir {}: {e}", parent.display())),
+                )
+            })?;
+        }
+
+        let mut dst = Connection::open(dest)?;
+        {
+            let backup = Backup::new(&self.conn, &mut dst)?;
+            backup.run_to_completion(100, Duration::from_millis(5), None)?;
+        }
+        // Ensure destination is a clean single-file snapshot
+        let _ = dst.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
+    /// Open a second connection to the same file and online-backup without
+    /// holding the primary `Mutex<Database>` for the whole copy
+    pub fn online_backup_via_secondary(src_path: &Path, dest: &Path) -> SqliteResult<()> {
+        use rusqlite::backup::Backup;
+        use std::time::Duration;
+
+        if src_path.as_os_str() == ":memory:" {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+                Some("cannot secondary-backup an in-memory database".into()),
+            ));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                    Some(format!("create backup dir {}: {e}", parent.display())),
+                )
+            })?;
+        }
+        let src = Connection::open(src_path)?;
+        let mut dst = Connection::open(dest)?;
+        {
+            let backup = Backup::new(&src, &mut dst)?;
+            backup.run_to_completion(100, Duration::from_millis(5), None)?;
+        }
+        let _ = dst.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
     }
 
     fn init_schema(&self) -> SqliteResult<()> {

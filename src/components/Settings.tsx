@@ -14,9 +14,15 @@ import {
   testConnectivity,
   canonicalizePath,
   previewOutputTemplate,
+  getBackupDir,
+  listDatabaseBackups,
+  createDatabaseBackup,
+  restoreDatabaseBackup,
 } from "../api";
 import type {
   AppSettings,
+  BackupFileInfo,
+  BackupSchedule,
   ConnectivityReport,
   DuplicateTombstone,
   PipelineProgressEvent,
@@ -30,6 +36,15 @@ import {
   is_absolute_path,
   organize_paths_absolute_error,
 } from "../utils/absolutePath";
+import {
+  backup_schedule_options,
+  clamp_backup_retention_count,
+  default_backup_retention_count,
+  format_backup_modified_at,
+  format_backup_size,
+  handle_confirm_restore,
+  sort_backups_newest_first,
+} from "../utils/dbBackupSettings";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   refresh_tombstone_list,
@@ -56,6 +71,10 @@ const default_settings: AppSettings = {
   organizeOutputRoot: "",
   organizeExcludePaths: [],
   nearPhashMaxDistance: 4,
+  backupDir: "",
+  backupRetentionCount: default_backup_retention_count,
+  backupSchedule: "off",
+  lastAutoBackupAtMs: null,
 };
 
 const legacy_settings_key = "intelligent_dam_settings";
@@ -82,6 +101,13 @@ function settings_from_response(loaded: AppSettings): AppSettings {
     organizeExcludePaths: loaded.organizeExcludePaths ?? [],
     nearPhashMaxDistance:
       loaded.nearPhashMaxDistance ?? default_settings.nearPhashMaxDistance,
+    backupDir: loaded.backupDir ?? "",
+    backupRetentionCount: clamp_backup_retention_count(
+      loaded.backupRetentionCount ?? default_settings.backupRetentionCount
+    ),
+    backupSchedule: (loaded.backupSchedule ??
+      default_settings.backupSchedule) as BackupSchedule,
+    lastAutoBackupAtMs: loaded.lastAutoBackupAtMs ?? null,
   };
 }
 
@@ -126,6 +152,12 @@ export default function Settings() {
     string | null
   >(null);
   const [templatePreviewBusy, setTemplatePreviewBusy] = useState(false);
+  const [resolvedBackupDir, setResolvedBackupDir] = useState<string>("");
+  const [backups, setBackups] = useState<BackupFileInfo[]>([]);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [restoreBusyPath, setRestoreBusyPath] = useState<string | null>(null);
+  const [backupMessage, setBackupMessage] = useState<string | null>(null);
+  const [manualRestorePath, setManualRestorePath] = useState("");
 
   useEffect(() => {
     loadSettings();
@@ -133,6 +165,7 @@ export default function Settings() {
     refreshWatcherStatus();
     refreshQueueStatus();
     void refreshTombstones();
+    void refreshBackups();
   }, []);
 
   const refreshTombstones = async () => {
@@ -140,6 +173,102 @@ export default function Settings() {
       setTombstones(await refresh_tombstone_list());
     } catch (e) {
       console.error("Failed to list tombstones:", e);
+    }
+  };
+
+  const refreshBackups = async () => {
+    try {
+      const [dir, rows] = await Promise.all([
+        getBackupDir(),
+        listDatabaseBackups(),
+      ]);
+      setResolvedBackupDir(dir);
+      setBackups(sort_backups_newest_first(rows));
+    } catch (e) {
+      console.error("Failed to list backups:", e);
+      setBackupMessage(
+        `無法載入備份清單: ${e instanceof Error ? e.message : String(e)}`
+      );
+    }
+  };
+
+  const handlePickBackupDir = async () => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "選擇備份資料夾",
+      });
+      if (typeof selected === "string" && selected.trim()) {
+        const canon = await canonicalizePath(selected);
+        setSettings((prev) => ({ ...prev, backupDir: canon || selected }));
+      }
+    } catch (e) {
+      console.error("Failed to pick backup dir:", e);
+    }
+  };
+
+  const handleCreateBackup = async () => {
+    try {
+      setBackupBusy(true);
+      setBackupMessage(null);
+      // Persist current backup settings before creating so path/retention apply
+      if (!loadError) {
+        await saveSettings({
+          ...settings,
+          backupRetentionCount: clamp_backup_retention_count(
+            settings.backupRetentionCount
+          ),
+        });
+      }
+      const result = await createDatabaseBackup();
+      setBackupMessage(
+        `備份完成：${result.fileName}（${format_backup_size(result.sizeBytes)}）`
+      );
+      await refreshBackups();
+    } catch (e) {
+      setBackupMessage(
+        `備份失敗: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreBackup = async (path: string, label: string) => {
+    const confirmed = await handle_confirm_restore(label);
+    if (!confirmed) {
+      return;
+    }
+    try {
+      setRestoreBusyPath(path);
+      setBackupMessage(null);
+      const pre = await restoreDatabaseBackup(path);
+      setBackupMessage(
+        `還原完成。還原前安全備份：${pre.fileName}。請確認資料庫狀態。`
+      );
+      await refreshBackups();
+    } catch (e) {
+      setBackupMessage(
+        `還原失敗: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setRestoreBusyPath(null);
+    }
+  };
+
+  const handlePickRestoreFile = async () => {
+    try {
+      const selected = await open({
+        multiple: false,
+        title: "選擇備份檔",
+        filters: [{ name: "SQLite", extensions: ["db"] }],
+      });
+      if (typeof selected === "string" && selected.trim()) {
+        setManualRestorePath(selected);
+      }
+    } catch (e) {
+      console.error("Failed to pick restore file:", e);
     }
   };
 
@@ -1568,6 +1697,187 @@ export default function Settings() {
               </span>
             </li>
           </ul>
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">
+            資料庫備份與還原
+          </label>
+          <p className="mb-3 text-xs text-gray-500">
+            使用 SQLite 線上備份 API，執行中不會鎖死應用程式。還原前會先自動備份目前資料庫。
+          </p>
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs text-gray-600 mb-1">
+                備份資料夾（空白則使用應用資料目錄下的 backups/）
+              </label>
+              <div className="flex space-x-2">
+                <input
+                  type="text"
+                  value={settings.backupDir}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      backupDir: e.target.value,
+                    }))
+                  }
+                  placeholder={resolvedBackupDir || "預設 backups/"}
+                  className="flex-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handlePickBackupDir()}
+                  className="px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700"
+                >
+                  瀏覽…
+                </button>
+              </div>
+              {resolvedBackupDir && (
+                <p className="mt-1 text-xs text-gray-500 truncate">
+                  目前解析路徑：{resolvedBackupDir}
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-end gap-4">
+              <div>
+                <label className="block text-xs text-gray-600 mb-1">
+                  保留份數（最新 N 份）
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={settings.backupRetentionCount}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      backupRetentionCount: clamp_backup_retention_count(
+                        Number(e.target.value)
+                      ),
+                    }))
+                  }
+                  className="w-28 px-3 py-2 border border-gray-300 rounded-md text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-gray-600 mb-1">
+                  自動備份排程
+                </label>
+                <select
+                  value={settings.backupSchedule}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      backupSchedule: e.target.value as BackupSchedule,
+                    }))
+                  }
+                  className="px-3 py-2 border border-gray-300 rounded-md text-sm"
+                >
+                  {backup_schedule_options.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCreateBackup()}
+                disabled={backupBusy || !!loadError}
+                className="px-4 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:bg-gray-400"
+              >
+                {backupBusy ? "備份中..." : "立即備份"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void refreshBackups()}
+                className="px-3 py-2 text-sm bg-gray-200 rounded hover:bg-gray-300"
+              >
+                重新整理清單
+              </button>
+            </div>
+
+            {backupMessage && (
+              <p className="text-sm text-gray-700 bg-gray-50 border border-gray-200 rounded px-3 py-2">
+                {backupMessage}
+              </p>
+            )}
+
+            <div>
+              <div className="text-xs font-medium text-gray-600 mb-1">
+                備份清單
+              </div>
+              {backups.length === 0 ? (
+                <p className="text-sm text-gray-400">尚無備份檔</p>
+              ) : (
+                <ul className="space-y-2 max-h-56 overflow-y-auto border border-gray-200 rounded-md p-2">
+                  {backups.map((row) => (
+                    <li
+                      key={row.path}
+                      className="flex items-start justify-between gap-2 text-sm"
+                    >
+                      <div className="min-w-0 break-all">
+                        <div className="font-mono text-xs">{row.fileName}</div>
+                        <div className="text-xs text-gray-500">
+                          {format_backup_modified_at(row.modifiedAtMs)} ·{" "}
+                          {format_backup_size(row.sizeBytes)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleRestoreBackup(row.path, row.fileName)
+                        }
+                        disabled={!!restoreBusyPath || backupBusy}
+                        className="shrink-0 px-2 py-1 text-xs text-amber-900 border border-amber-300 rounded hover:bg-amber-50 disabled:opacity-50"
+                      >
+                        {restoreBusyPath === row.path ? "還原中…" : "還原"}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs text-gray-600 mb-1">
+                從指定備份檔還原
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  value={manualRestorePath}
+                  onChange={(e) => setManualRestorePath(e.target.value)}
+                  placeholder="備份檔完整路徑"
+                  className="flex-1 min-w-[12rem] px-3 py-2 border border-gray-300 rounded-md text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handlePickRestoreFile()}
+                  className="px-3 py-2 bg-slate-600 text-white rounded hover:bg-slate-700 text-sm"
+                >
+                  選擇檔案…
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleRestoreBackup(
+                      manualRestorePath,
+                      manualRestorePath
+                    )
+                  }
+                  disabled={
+                    !manualRestorePath.trim() ||
+                    !!restoreBusyPath ||
+                    backupBusy
+                  }
+                  className="px-3 py-2 bg-amber-600 text-white rounded hover:bg-amber-700 disabled:bg-gray-400 text-sm"
+                >
+                  還原此檔
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div className="pt-4 border-t">

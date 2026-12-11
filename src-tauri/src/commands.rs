@@ -1316,6 +1316,13 @@ fn validate_organize_absolute_paths(settings: &AppSettings) -> Result<(), String
             ));
         }
     }
+    if !settings.backup_dir.is_empty()
+        && !crate::path_template::is_absolute_user_path(&settings.backup_dir)
+    {
+        return Err(
+            "backup_dir must be an absolute path (Windows drive or UNC included)".into(),
+        );
+    }
     Ok(())
 }
 
@@ -1335,6 +1342,11 @@ pub fn save_settings(
         let store = settings_store
             .lock()
             .map_err(|e| format!("Settings lock error: {}", e))?;
+        // Keep server-side last_auto_backup_at_ms so a stale frontend value
+        // cannot wipe the scheduler watermark (#111)
+        if let Ok(existing) = store.load() {
+            settings.last_auto_backup_at_ms = existing.last_auto_backup_at_ms;
+        }
         store
             .save(&settings)
             .map_err(|e| format!("Failed to save settings: {}", e))?;
@@ -1728,6 +1740,84 @@ pub async fn save_settings_command(
     }
 
     Ok(())
+}
+
+fn backup_dir_from_store(settings_store: &Mutex<SettingsStore>) -> Result<PathBuf, String> {
+    let store = settings_store
+        .lock()
+        .map_err(|e| format!("Settings lock error: {e}"))?;
+    let settings = store
+        .load()
+        .map_err(|e| format!("Failed to load settings: {e}"))?;
+    Ok(crate::db_backup::resolve_backup_dir(
+        store.app_data_dir(),
+        &settings.backup_dir,
+    ))
+}
+
+fn backup_retention_from_store(settings_store: &Mutex<SettingsStore>) -> Result<u32, String> {
+    let store = settings_store
+        .lock()
+        .map_err(|e| format!("Settings lock error: {e}"))?;
+    let settings = store
+        .load()
+        .map_err(|e| format!("Failed to load settings: {e}"))?;
+    Ok(settings.backup_retention_count.max(1))
+}
+
+/// Resolved backup directory (custom or app_data/backups)
+#[tauri::command]
+pub fn get_backup_dir_command(
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<String, String> {
+    backup_dir_from_store(&settings_store).map(|p| p.to_string_lossy().to_string())
+}
+
+/// List backup files in the configured backup directory
+#[tauri::command]
+pub fn list_database_backups_command(
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<Vec<crate::db_backup::BackupFileInfo>, String> {
+    let dir = backup_dir_from_store(&settings_store)?;
+    crate::db_backup::list_backups(&dir).map_err(|e| format!("{e:#}"))
+}
+
+/// Create a manual database backup now
+#[tauri::command]
+pub async fn create_database_backup_command(
+    db: State<'_, Arc<Mutex<Database>>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<crate::db_backup::BackupResult, String> {
+    let dir = backup_dir_from_store(&settings_store)?;
+    let retention = backup_retention_from_store(&settings_store)?;
+    let db = db.inner().clone();
+    tokio::task::spawn_blocking(move || crate::db_backup::create_backup(&db, &dir, retention, false))
+        .await
+        .map_err(|e| format!("create_database_backup join error: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Restore library database from a validated backup file
+#[tauri::command]
+pub async fn restore_database_backup_command(
+    path: String,
+    db: State<'_, Arc<Mutex<Database>>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<crate::db_backup::BackupResult, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("請指定備份檔路徑".into());
+    }
+    let backup_path = PathBuf::from(crate::path_template::normalize_db_path(trimmed));
+    let dir = backup_dir_from_store(&settings_store)?;
+    let retention = backup_retention_from_store(&settings_store)?;
+    let db = db.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        crate::db_backup::restore_from_backup(&db, &backup_path, &dir, retention)
+    })
+    .await
+    .map_err(|e| format!("restore_database_backup join error: {e}"))?
+    .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]

@@ -4,6 +4,7 @@
 mod database;
 mod batch_organize;
 mod connectivity;
+mod db_backup;
 mod file_open;
 mod file_stability;
 mod file_status;
@@ -269,6 +270,37 @@ pub fn run() {
                     }
                 }
             }
+            // #111: startup auto-backup then background daily scheduler
+            {
+                let startup_store = Mutex::new(SettingsStore::new(&app_data_dir));
+                match db_backup::maybe_run_auto_backup(
+                    &db,
+                    &startup_store,
+                    db_backup::AutoBackupTrigger::Startup,
+                ) {
+                    Ok(Some(result)) => {
+                        eprintln!(
+                            "info: startup database backup created at {}",
+                            result.path
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("warn: startup database backup failed: {e:#}");
+                        if let Ok(guard) = db.lock() {
+                            let _ = guard.insert_error_log(
+                                "backup",
+                                None,
+                                None,
+                                "startup database backup failed",
+                                Some(&format!("{e:#}")),
+                            );
+                        }
+                    }
+                }
+                db_backup::spawn_backup_scheduler(Arc::clone(&db), app_data_dir.clone());
+            }
+
             let db: ManagedDatabase = db;
             let settings_managed: ManagedSettingsStore = Mutex::new(settings_store);
             let queue: ManagedTaskQueue = queue;
@@ -335,6 +367,10 @@ pub fn run() {
             commands::resolve_metadata_merge_pending_command,
             commands::get_field_provenance_command,
             commands::list_field_provenance_command,
+            commands::list_database_backups_command,
+            commands::create_database_backup_command,
+            commands::restore_database_backup_command,
+            commands::get_backup_dir_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
