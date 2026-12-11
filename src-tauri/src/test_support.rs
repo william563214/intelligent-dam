@@ -36,6 +36,11 @@ pub use crate::database::{
     Metadata, NewJobRow, OrganizeBatch, OrganizeBatchItem, PathTombstoneAction, ScrapeChoicePending,
     Tag,
 };
+pub use crate::db_backup::{
+    create_backup, list_backups, restore_from_backup, validate_backup_file, BackupFileInfo,
+    BackupResult,
+};
+pub use crate::settings::BackupSchedule;
 pub use crate::file_stability::StabilityOptions;
 pub use crate::path_template::{
     discard_overwrite_backup, is_same_file_identity, move_file_overwrite_via_copy, overwrite_fault,

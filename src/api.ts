@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
+  BackupFileInfo,
+  BackupResult,
   BatchEditFilesMetadataRequest,
   BatchEditFilesMetadataResult,
   CategoryListItem,
@@ -384,4 +386,26 @@ export async function getLastUndoableOrganizeBatch(): Promise<OrganizeBatch | nu
 
 export async function canonicalizePath(path: string): Promise<string> {
   return await invoke("canonicalize_path_command", { path });
+}
+
+/** #111: resolved backup directory path */
+export async function getBackupDir(): Promise<string> {
+  return await invoke("get_backup_dir_command");
+}
+
+/** #111: list backup files in the configured directory */
+export async function listDatabaseBackups(): Promise<BackupFileInfo[]> {
+  return await invoke("list_database_backups_command");
+}
+
+/** #111: create a manual database backup */
+export async function createDatabaseBackup(): Promise<BackupResult> {
+  return await invoke("create_database_backup_command");
+}
+
+/** #111: restore database from a backup file path */
+export async function restoreDatabaseBackup(
+  path: string
+): Promise<BackupResult> {
+  return await invoke("restore_database_backup_command", { path });
 }
