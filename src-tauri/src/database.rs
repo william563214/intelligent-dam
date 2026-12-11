@@ -1643,6 +1643,13 @@ impl Database {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<()> {
             self.ensure_scrape_choice_pending_table()?;
+            #[cfg(any(test, feature = "test-support"))]
+            if migration_13_tx_fault::should_fail_after_table() {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some("injected migration_13 fault after table".into()),
+                ));
+            }
             self.set_user_version(13)?;
             self.conn.execute("COMMIT", [])?;
             Ok(())
@@ -4577,58 +4584,50 @@ impl Database {
 
     /// Pending-attention counts under the same non-pending filters as [#99] (#134)
     /// `pending_kind` / pagination on the input are ignored
+    /// Does not re-run full-library missing reconcile (caller / list query owns that) (#134 S4)
     pub fn query_library_pending_counts(
         &self,
         query: &LibraryQuery,
     ) -> SqliteResult<LibraryPendingCounts> {
-        self.reconcile_missing_files()?;
-
         let mut base = query.clone();
         base.pending_kind = None;
         base.page = None;
         base.page_size = None;
 
         let (base_where, bind_values) = self.build_library_query_where(&base)?;
-        let and_prefix = if base_where.is_empty() {
-            "WHERE ".to_string()
-        } else {
-            format!("{base_where} AND ")
-        };
+        let review_p = library_pending_predicate(LibraryPendingKind::Review);
+        let candidates_p = library_pending_predicate(LibraryPendingKind::Candidates);
+        let failed_p = library_pending_predicate(LibraryPendingKind::ScrapeFailed);
+        let dup_p = library_pending_predicate(LibraryPendingKind::SuspectedDuplicate);
+        let coll_p = library_pending_predicate(LibraryPendingKind::PathCollision);
+        let missing_p = library_pending_predicate(LibraryPendingKind::Missing);
+        let all_p = library_pending_predicate(LibraryPendingKind::All);
 
-        let count_with = |extra: &str| -> SqliteResult<u64> {
-            let sql = format!(
-                "SELECT COUNT(*)
-                 FROM Files f
-                 LEFT JOIN Metadata m ON m.file_id = f.id
-                 {and_prefix}{extra}"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let n: i64 = stmt.query_row(rusqlite::params_from_iter(bind_values.iter()), |row| {
-                row.get(0)
-            })?;
-            Ok(n as u64)
-        };
-
-        let review = count_with(library_pending_predicate(LibraryPendingKind::Review))?;
-        let candidates = count_with(library_pending_predicate(LibraryPendingKind::Candidates))?;
-        let scrape_failed =
-            count_with(library_pending_predicate(LibraryPendingKind::ScrapeFailed))?;
-        let suspected_duplicate = count_with(library_pending_predicate(
-            LibraryPendingKind::SuspectedDuplicate,
-        ))?;
-        let path_collision =
-            count_with(library_pending_predicate(LibraryPendingKind::PathCollision))?;
-        let missing = count_with(library_pending_predicate(LibraryPendingKind::Missing))?;
-        let all = count_with(library_pending_predicate(LibraryPendingKind::All))?;
-
-        Ok(LibraryPendingCounts {
-            all,
-            review,
-            candidates,
-            scrape_failed,
-            suspected_duplicate,
-            path_collision,
-            missing,
+        // Single scan with conditional sums (avoids 7 separate COUNT queries)
+        let sql = format!(
+            "SELECT
+                COALESCE(SUM(CASE WHEN {review_p} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {candidates_p} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {failed_p} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {dup_p} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {coll_p} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {missing_p} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {all_p} THEN 1 ELSE 0 END), 0)
+             FROM Files f
+             LEFT JOIN Metadata m ON m.file_id = f.id
+             {base_where}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        stmt.query_row(rusqlite::params_from_iter(bind_values.iter()), |row| {
+            Ok(LibraryPendingCounts {
+                review: row.get::<_, i64>(0)? as u64,
+                candidates: row.get::<_, i64>(1)? as u64,
+                scrape_failed: row.get::<_, i64>(2)? as u64,
+                suspected_duplicate: row.get::<_, i64>(3)? as u64,
+                path_collision: row.get::<_, i64>(4)? as u64,
+                missing: row.get::<_, i64>(5)? as u64,
+                all: row.get::<_, i64>(6)? as u64,
+            })
         })
     }
 
@@ -4935,6 +4934,53 @@ impl Database {
             params![file_id],
         )?;
         Ok(())
+    }
+
+    /// Park multi-match + set ready in one transaction (#134)
+    pub fn park_scrape_choice_pending(
+        &self,
+        file_id: i64,
+        source: &str,
+        candidates: &[crate::theporndb::ScrapeCandidate],
+    ) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.upsert_scrape_choice_pending(file_id, source, candidates)?;
+            self.update_file_status(file_id, file_status::ready)?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after park_scrape_choice_pending: {rb}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Mark scrape_failed and clear any parked multi-match in one transaction (#134 S1)
+    pub fn mark_scrape_failed_clearing_choice(&self, file_id: i64) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.update_file_status(file_id, file_status::scrape_failed)?;
+            self.clear_scrape_choice_pending(file_id)?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!(
+                        "warn: ROLLBACK failed after mark_scrape_failed_clearing_choice: {rb}"
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     /// True when a multi-match pick is still outstanding (#134)
@@ -6994,6 +7040,38 @@ pub mod migration_11_tx_fault {
 
     pub fn should_fail_after_indexes() -> bool {
         fail_after_indexes.with(|f| {
+            if f.get() {
+                f.set(false);
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+/// Test-only fault injection mid v12→v13 migration (after table before user_version)
+#[cfg(any(test, feature = "test-support"))]
+pub mod migration_13_tx_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static fail_after_table: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[allow(dead_code)]
+    pub fn arm_fail_after_table() {
+        fail_after_table.with(|f| f.set(true));
+    }
+
+    #[allow(dead_code)]
+    pub fn clear() {
+        fail_after_table.with(|f| f.set(false));
+    }
+
+    pub fn should_fail_after_table() -> bool {
+        fail_after_table.with(|f| {
             if f.get() {
                 f.set(false);
                 true
@@ -13494,6 +13572,122 @@ mod tests {
     }
 
     #[test]
+    fn mark_scrape_failed_clearing_choice_removes_pending_in_one_tx() {
+        use crate::theporndb::ScrapeCandidate;
+        let db = open_memory_db();
+        let file_id = db
+            .insert_file("/lib/clear-choice.mp4", 1, None)
+            .expect("ins");
+        let candidate = ScrapeCandidate {
+            source_id: "scenes/9".into(),
+            title: Some("Old".into()),
+            date: None,
+            studio: None,
+            performers: vec![],
+            thumbnail_url: None,
+            kind: "scenes".into(),
+            summary: None,
+            tags: vec![],
+        };
+        db.park_scrape_choice_pending(file_id, "theporndb", &[candidate])
+            .expect("park");
+        assert!(db.has_scrape_choice_pending(file_id).expect("has"));
+        db.mark_scrape_failed_clearing_choice(file_id)
+            .expect("fail clear");
+        assert_eq!(
+            db.get_file_by_id(file_id).expect("row").status,
+            file_status::scrape_failed
+        );
+        assert!(!db.has_scrape_choice_pending(file_id).expect("cleared"));
+        let counts = db
+            .query_library_pending_counts(&LibraryQuery::default())
+            .expect("counts");
+        assert_eq!(counts.candidates, 0);
+        assert_eq!(counts.scrape_failed, 1);
+    }
+
+    #[test]
+    fn delete_file_cascades_scrape_choice_pending() {
+        use crate::theporndb::ScrapeCandidate;
+        let db = open_memory_db();
+        let file_id = db.insert_file("/lib/cascade.mp4", 1, None).expect("ins");
+        db.upsert_scrape_choice_pending(
+            file_id,
+            "theporndb",
+            &[ScrapeCandidate {
+                source_id: "scenes/1".into(),
+                title: None,
+                date: None,
+                studio: None,
+                performers: vec![],
+                thumbnail_url: None,
+                kind: "scenes".into(),
+                summary: None,
+                tags: vec![],
+            }],
+        )
+        .expect("pending");
+        assert!(db.has_scrape_choice_pending(file_id).expect("has"));
+        db.delete_file_record(file_id).expect("delete");
+        let n: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM scrape_choice_pending WHERE file_id = ?1",
+                params![file_id],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(n, 0, "ON DELETE CASCADE must clear scrape_choice_pending");
+    }
+
+    #[test]
+    fn plan_and_persist_scrape_merge_clears_scrape_choice_pending() {
+        use crate::metadata_merge::ScrapeMergeInput;
+        use crate::theporndb::ScrapeCandidate;
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/lib/merge-clear.mp4");
+        db.upsert_scrape_choice_pending(
+            file_id,
+            "theporndb",
+            &[ScrapeCandidate {
+                source_id: "scenes/2".into(),
+                title: Some("Parked".into()),
+                date: None,
+                studio: None,
+                performers: vec![],
+                thumbnail_url: None,
+                kind: "scenes".into(),
+                summary: None,
+                tags: vec![],
+            }],
+        )
+        .expect("park");
+        assert!(db.has_scrape_choice_pending(file_id).expect("has"));
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: Some("Applied".into()),
+                studio: Some("Studio".into()),
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "scraped_theporndb".into(),
+                source_type: "scraped_theporndb".into(),
+                existing_sprite: None,
+            },
+            Some(("theporndb", "scenes/2")),
+            "round-clear",
+        ))
+        .expect("persist");
+        assert!(
+            !db.has_scrape_choice_pending(file_id).expect("cleared"),
+            "successful scrape merge must clear parked candidates"
+        );
+    }
+
+    #[test]
     fn fresh_db_has_library_query_indexes() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
@@ -13968,6 +14162,91 @@ mod tests {
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         assert!(files_has_column(&db, "video_codec"));
         assert!(files_has_column(&db, "media_probed_mtime"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn stamp_v12_without_scrape_choice_pending(path: &Path) {
+        {
+            let db = Database::new(path.to_str().expect("utf8")).expect("fresh");
+            let _ = db
+                .insert_file("/lib/keep/v12-seed.mp4", 11, None)
+                .expect("seed");
+            db.conn
+                .execute_batch("DROP TABLE IF EXISTS scrape_choice_pending;")
+                .expect("drop scrape_choice_pending");
+            db.set_user_version(12).expect("stamp v12");
+        }
+        assert_eq!(raw_user_version(path), 12);
+        {
+            let conn = Connection::open(path).expect("raw");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'table' AND name = 'scrape_choice_pending'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(n, 0, "precondition: scrape_choice_pending absent");
+        }
+    }
+
+    #[test]
+    fn migration_13_upgrades_from_v12_and_is_idempotent() {
+        let path = temp_db_path("v12-to-v13-upgrade");
+        stamp_v12_without_scrape_choice_pending(&path);
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(db.table_exists("scrape_choice_pending").expect("table"));
+        let file_id = db
+            .conn
+            .query_row(
+                "SELECT id FROM Files WHERE path LIKE '%v12-seed%'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("seed row");
+        assert!(file_id > 0);
+        drop(db);
+        let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
+        assert_eq!(db2.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(db2.table_exists("scrape_choice_pending").expect("table"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_13_rolls_back_on_mid_failure() {
+        let path = temp_db_path("v12-mig13-rollback");
+        stamp_v12_without_scrape_choice_pending(&path);
+        migration_13_tx_fault::arm_fail_after_table();
+        let err = match Database::new(path.to_str().expect("utf8")) {
+            Ok(_) => {
+                migration_13_tx_fault::clear();
+                panic!("faulted open must fail");
+            }
+            Err(e) => e,
+        };
+        migration_13_tx_fault::clear();
+        assert!(
+            err.to_string().contains("injected migration_13 fault"),
+            "unexpected: {err}"
+        );
+        assert_eq!(raw_user_version(&path), 12, "user_version must stay 12");
+        {
+            let conn = Connection::open(&path).expect("raw");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'table' AND name = 'scrape_choice_pending'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(n, 0, "DDL must roll back with migration fault");
+        }
+        let db = Database::new(path.to_str().expect("utf8")).expect("retry");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(db.table_exists("scrape_choice_pending").expect("table"));
         let _ = std::fs::remove_file(&path);
     }
 

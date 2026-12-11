@@ -154,16 +154,24 @@ export default function FileBrowser({
     }
   }, []);
 
-  const loadPendingCounts = useCallback(async (draft: LibraryFilterDraft) => {
-    try {
-      const counts = await queryLibraryPendingCounts(
-        draft_to_pending_counts_query(draft)
-      );
-      setPendingCounts(counts);
-    } catch (err) {
-      console.error("Failed to load library pending counts:", err);
-    }
-  }, []);
+  const loadPendingCounts = useCallback(
+    async (draft: LibraryFilterDraft, request_id: number) => {
+      try {
+        const counts = await queryLibraryPendingCounts(
+          draft_to_pending_counts_query(draft)
+        );
+        if (
+          !should_apply_library_response(request_id, request_id_ref.current)
+        ) {
+          return;
+        }
+        setPendingCounts(counts);
+      } catch (err) {
+        console.error("Failed to load library pending counts:", err);
+      }
+    },
+    []
+  );
 
   const loadFiles = useCallback(
     async (draft: LibraryFilterDraft) => {
@@ -174,7 +182,7 @@ export default function FileBrowser({
         setError(null);
         const [result] = await Promise.all([
           queryLibrary(draft_to_library_query(draft)),
-          loadPendingCounts(draft),
+          loadPendingCounts(draft, request_id),
         ]);
         if (
           !should_apply_library_response(request_id, request_id_ref.current)
@@ -215,7 +223,7 @@ export default function FileBrowser({
         const draft = filter_ref.current;
         void Promise.all([
           queryLibrary(draft_to_library_query(draft)),
-          loadPendingCounts(draft),
+          loadPendingCounts(draft, request_id),
         ])
           .then(([result]) => {
             if (

@@ -749,15 +749,15 @@ fn step_scrape(db: &Arc<Mutex<Database>>, file_id: i64, settings: &AppSettings) 
                 .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
             // Auto pipeline cannot pick among multiple hits; park for library pending filter (#134)
             // Status stays ready (same as metadata_merge_pending) — not scrape_failed
-            guard.upsert_scrape_choice_pending(file_id, &source, &candidates)?;
-            guard.update_file_status(file_id, file_status::ready)?;
+            guard.park_scrape_choice_pending(file_id, &source, &candidates)?;
             anyhow::bail!("scrape needs manual candidate choice (ThePornDB multi-match)")
         }
         Err(e) => {
             let guard = db
                 .lock()
                 .map_err(|lock_err| anyhow::anyhow!("scrape failed ({}); lock: {}", e, lock_err))?;
-            guard.update_file_status(file_id, file_status::scrape_failed)?;
+            // Clear parked multi-match so failure is not also counted as candidates (#134 S1)
+            guard.mark_scrape_failed_clearing_choice(file_id)?;
             Err(e)
         }
     }
@@ -2980,6 +2980,43 @@ mod tests {
         assert_eq!(
             db.get_file_by_id(file_id).unwrap().status,
             file_status::scrape_failed
+        );
+    }
+
+    #[test]
+    fn is_already_scraped_true_when_scrape_choice_pending() {
+        use crate::theporndb::ScrapeCandidate;
+        let db = open_db();
+        let file_id = db
+            .insert_file("/tmp/idam-choice-pending.mp4", 1, None)
+            .unwrap();
+        assert!(!is_already_scraped(&db, file_id).unwrap());
+        db.park_scrape_choice_pending(
+            file_id,
+            "theporndb",
+            &[ScrapeCandidate {
+                source_id: "scenes/7".into(),
+                title: Some("Pick".into()),
+                date: None,
+                studio: None,
+                performers: vec![],
+                thumbnail_url: None,
+                kind: "scenes".into(),
+                summary: None,
+                tags: vec![],
+            }],
+        )
+        .unwrap();
+        assert!(
+            is_already_scraped(&db, file_id).unwrap(),
+            "parked multi-match must block auto re-scrape"
+        );
+        let softened =
+            options_for_existing_file(&db, file_id, &PipelineOptions::default(), None).unwrap();
+        assert!(!softened.enable_scrape);
+        assert_eq!(
+            db.get_file_by_id(file_id).unwrap().status,
+            file_status::ready
         );
     }
 

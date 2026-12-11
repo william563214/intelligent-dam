@@ -1460,9 +1460,7 @@ pub async fn open_with_default_player_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {e}"))?;
+    let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
     open_library_file_with_default_player(&db, file_id, &SystemPathOpener)
 }
 
@@ -1473,9 +1471,7 @@ pub async fn reveal_in_explorer_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {e}"))?;
+    let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
     reveal_library_file_in_explorer(&db, file_id, &SystemPathOpener)
 }
 
@@ -1777,11 +1773,9 @@ pub async fn scrape_file_command(
                 let db = db
                     .lock()
                     .map_err(|e| format!("Database lock error: {}", e))?;
-                db.upsert_scrape_choice_pending(file_id, &source, &candidates)
-                    .map_err(|e| format!("Failed to persist scrape choice pending: {}", e))?;
                 let _ = previous_status;
-                db.update_file_status(file_id, file_status::ready)
-                    .map_err(|e| format!("Failed to restore status after needs_choice: {}", e))?;
+                db.park_scrape_choice_pending(file_id, &source, &candidates)
+                    .map_err(|e| format!("Failed to persist scrape choice pending: {}", e))?;
             }
             Ok(ScrapeResult {
                 success: false,
@@ -1797,6 +1791,7 @@ pub async fn scrape_file_command(
         }
         Err(e) => {
             // AVDC 與 StashDB／ThePornDB 皆失敗時標記 scrape_failed 錯誤不可吞掉
+            // Also clear parked multi-match so counts stay consistent (#134 S1)
             let scrape_error = e.to_string();
             {
                 let db = db.lock().map_err(|lock_err| {
@@ -1805,7 +1800,7 @@ pub async fn scrape_file_command(
                         scrape_error, lock_err
                     )
                 })?;
-                db.update_file_status(file_id, file_status::scrape_failed)
+                db.mark_scrape_failed_clearing_choice(file_id)
                     .map_err(|status_err| {
                         format!(
                             "Scrape failed ({}); also failed to mark scrape_failed: {}",
