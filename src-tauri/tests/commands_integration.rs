@@ -6,6 +6,8 @@
 //! Windows: `build.rs` embeds Common-Controls v6 so this harness can load
 //! (avoids STATUS_ENTRYPOINT_NOT_FOUND via TaskDialogIndirect / comctl32).
 
+#![allow(clippy::field_reassign_with_default)]
+
 use intelligent_dam_lib::test_support::{
     add_file_tag, clear_error_logs, clear_file_tags, current_schema_user_version,
     discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files, get_error_logs,

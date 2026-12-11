@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
+  BatchEditFilesMetadataRequest,
+  BatchEditFilesMetadataResult,
   CategoryListItem,
   CategoryListQuery,
   CodecDistribution,
@@ -53,6 +55,20 @@ export async function queryLibrary(
   query: LibraryQuery = {}
 ): Promise<LibraryQueryResult> {
   return await invoke("query_library_command", { query });
+}
+
+/** #110 all matching file ids for current filters (ignores pagination) */
+export async function listFilteredFileIds(
+  query: LibraryQuery = {}
+): Promise<number[]> {
+  return await invoke("list_filtered_file_ids_command", { query });
+}
+
+/** #110 batch edit tags / actors / studio in one transaction */
+export async function batchEditFilesMetadata(
+  request: BatchEditFilesMetadataRequest
+): Promise<BatchEditFilesMetadataResult> {
+  return await invoke("batch_edit_files_metadata_command", { request });
 }
 
 /** #134 pending-attention counts for library filter chips */

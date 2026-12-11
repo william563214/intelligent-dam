@@ -190,7 +190,8 @@ fn collection_sets_equal(a: &[String], b: &[String]) -> bool {
     ka == kb
 }
 
-fn dedupe_preserve_order(names: &[String]) -> Vec<String> {
+/// Trim empty skip then dedupe by compare key while preserving first-seen order
+pub fn dedupe_preserve_order(names: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for n in names {

@@ -148,6 +148,41 @@ export interface LibraryQueryResult {
   pageSize: number;
 }
 
+/** #110 tags / actors edit mode */
+export type CollectionEditMode = "keep" | "add" | "remove" | "replace";
+
+/** #110 studio edit mode */
+export type StudioEditMode = "keep" | "set" | "clear";
+
+/** #110 one tags or actors edit op */
+export interface CollectionEditOp {
+  mode: CollectionEditMode;
+  names?: string[];
+}
+
+/** #110 studio edit op */
+export interface StudioEditOp {
+  mode: StudioEditMode;
+  value?: string | null;
+}
+
+/** #110 batch edit request */
+export interface BatchEditFilesMetadataRequest {
+  fileIds: number[];
+  tags?: CollectionEditOp | null;
+  actors?: CollectionEditOp | null;
+  studio?: StudioEditOp | null;
+}
+
+/** #110 batch edit result summary */
+export interface BatchEditFilesMetadataResult {
+  affectedFiles: number;
+  tagsChanged: number;
+  actorsChanged: number;
+  studioChanged: number;
+  changeBatchId?: number | null;
+}
+
 /** #134 pending-attention counts (DISTINCT file ids; all = union) */
 export interface LibraryPendingCounts {
   all: number;

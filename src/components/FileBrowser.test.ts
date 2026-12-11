@@ -8,9 +8,11 @@ import { flush, h, mount } from "../test/domRender";
 
 const queryLibrary = vi.fn();
 const queryLibraryPendingCounts = vi.fn();
-const listTags = vi.fn(async () => []);
-const listStudios = vi.fn(async () => []);
-const getSettings = vi.fn(async () => ({ scanDirectories: [] }));
+const listFilteredFileIds = vi.fn();
+const batchEditFilesMetadata = vi.fn();
+const listTags = vi.fn(async (): Promise<{ id: number; name: string; category: string }[]> => []);
+const listStudios = vi.fn(async (): Promise<string[]> => []);
+const getSettings = vi.fn(async () => ({ scanDirectories: [] as string[] }));
 const getLastUndoableOrganizeBatch = vi.fn(async () => null);
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -20,6 +22,8 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("../api", () => ({
   queryLibrary: (arg: unknown) => queryLibrary(arg),
   queryLibraryPendingCounts: (arg: unknown) => queryLibraryPendingCounts(arg),
+  listFilteredFileIds: (arg: unknown) => listFilteredFileIds(arg),
+  batchEditFilesMetadata: (arg: unknown) => batchEditFilesMetadata(arg),
   listTags: () => listTags(),
   listStudios: () => listStudios(),
   getSettings: () => getSettings(),
@@ -79,6 +83,8 @@ describe("FileBrowser view modes", () => {
     document.body.innerHTML = "";
     queryLibrary.mockReset();
     queryLibraryPendingCounts.mockReset();
+    listFilteredFileIds.mockReset();
+    batchEditFilesMetadata.mockReset();
     queryLibrary.mockResolvedValue({
       items: [sample_item(1, "Alpha"), sample_item(2, "Beta")],
       total: 2,
@@ -94,8 +100,19 @@ describe("FileBrowser view modes", () => {
       pathCollision: 0,
       missing: 0,
     });
-    listTags.mockResolvedValue([]);
-    listStudios.mockResolvedValue([]);
+    listFilteredFileIds.mockResolvedValue([1, 2, 3]);
+    batchEditFilesMetadata.mockResolvedValue({
+      affectedFiles: 2,
+      tagsChanged: 2,
+      actorsChanged: 0,
+      studioChanged: 0,
+      changeBatchId: 1,
+    });
+    listTags.mockResolvedValue([
+      { id: 1, name: "Hot", category: "Tag" },
+      { id: 2, name: "Ada", category: "Actor" },
+    ]);
+    listStudios.mockResolvedValue(["StudioA"]);
     getSettings.mockResolvedValue({ scanDirectories: [] });
     getLastUndoableOrganizeBatch.mockResolvedValue(null);
   });
@@ -123,7 +140,7 @@ describe("FileBrowser view modes", () => {
     await act(async () => {
       first_checkbox.click();
     });
-    expect(el.textContent).toContain("已選 1 / 2");
+    expect(el.textContent).toContain("已選 1／篩選 2");
 
     await act(async () => {
       (
@@ -135,7 +152,7 @@ describe("FileBrowser view modes", () => {
     await flush();
     expect(el.querySelector("[data-testid=library-view-list]")).toBeTruthy();
     expect(el.querySelector("[data-testid=library-view-grid]")).toBeNull();
-    expect(el.textContent).toContain("已選 1 / 2");
+    expect(el.textContent).toContain("已選 1／篩選 2");
     expect(localStorage.getItem(library_view_mode_storage_key)).toBe("list");
     expect(
       (
@@ -154,7 +171,7 @@ describe("FileBrowser view modes", () => {
     });
     await flush();
     expect(el.querySelector("[data-testid=library-view-wall]")).toBeTruthy();
-    expect(el.textContent).toContain("已選 1 / 2");
+    expect(el.textContent).toContain("已選 1／篩選 2");
     expect(localStorage.getItem(library_view_mode_storage_key)).toBe("wall");
     expect(
       Array.from(
@@ -278,6 +295,55 @@ describe("FileBrowser view modes", () => {
     await flush();
     expect(queryLibrary.mock.calls.length).toBe(calls_before);
     expect(el.querySelector("[data-testid=library-view-wall]")).toBeTruthy();
+    await unmount();
+  });
+
+  it("disables batch edit until selection and opens dialog with selected ids", async () => {
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+
+    const batch_edit = el.querySelector(
+      "[data-testid=library-batch-edit]"
+    ) as HTMLButtonElement;
+    expect(batch_edit.disabled).toBe(true);
+
+    const first_checkbox = el.querySelector(
+      "[data-testid=library-view-grid] input[type=checkbox]"
+    ) as HTMLInputElement;
+    await act(async () => {
+      first_checkbox.click();
+    });
+    expect(batch_edit.disabled).toBe(false);
+
+    await act(async () => {
+      batch_edit.click();
+    });
+    await flush();
+    expect(
+      el.querySelector("[data-testid=batch-metadata-edit-dialog]")
+    ).toBeTruthy();
+    expect(el.textContent).toContain("已選 1 部影片");
+    await unmount();
+  });
+
+  it("selects all filtered ids across pages", async () => {
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+
+    await act(async () => {
+      (
+        el.querySelector(
+          "[data-testid=library-select-filtered]"
+        ) as HTMLButtonElement
+      ).click();
+    });
+    await settle_browser();
+
+    expect(listFilteredFileIds).toHaveBeenCalled();
+    expect(el.textContent).toContain("已選 3／篩選 2");
+    expect(el.textContent).toContain("已全選目前篩選 3 部");
     await unmount();
   });
 });
