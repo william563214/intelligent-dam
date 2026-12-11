@@ -298,14 +298,64 @@ fn bump_file(root_node: &mut MutNode, segments: &[String], root_path: &str) {
     }
 }
 
+/// Normalize like Files.path storage without canonicalize
+fn normalize_db_only(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    strip_trailing_seps(&crate::path_template::normalize_db_path(trimmed))
+}
+
+/// Canonicalize when on-disk then normalize for cross-form compares
 fn normalize_input_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    // Prefer project normalizer then strip trailing seps for tree keys
-    let normalized = crate::path_template::normalize_db_path(trimmed);
-    strip_trailing_seps(&normalized)
+    let path = std::path::Path::new(trimmed);
+    let source = if path.exists() {
+        path.canonicalize()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| trimmed.to_string())
+    } else {
+        trimmed.to_string()
+    };
+    strip_trailing_seps(&crate::path_template::normalize_db_path(&source))
+}
+
+fn walk_up_parents(path: &str, levels: usize) -> Option<String> {
+    let mut cur = path.to_string();
+    for _ in 0..levels {
+        cur = path_parent(&cur)?;
+    }
+    Some(cur)
+}
+
+/// Match file to scan root returning root path in the file's spelling + folder segments
+/// so node.path aligns with query_library pathPrefix against Files.path
+fn match_file_to_scan_root(
+    file_path: &str,
+    scan_root: &str,
+) -> Option<(String, Vec<String>)> {
+    let parent = path_parent(file_path)?;
+    let root_norm = normalize_db_only(scan_root);
+    if !root_norm.is_empty() && path_is_under_prefix(file_path, &root_norm) {
+        let segs = relative_folder_segments(file_path, &root_norm)?;
+        return Some((root_norm, segs));
+    }
+    // Windows short/long or \\?\ scan-root vs Files.path spelling
+    if !crate::path_template::path_is_under(file_path, scan_root) {
+        return None;
+    }
+    let file_res = normalize_input_path(file_path);
+    let root_res = normalize_input_path(scan_root);
+    if file_res.is_empty() || root_res.is_empty() {
+        return None;
+    }
+    let segs = relative_folder_segments(&file_res, &root_res).unwrap_or_default();
+    let root_in_file = walk_up_parents(&parent, segs.len())?;
+    Some((root_in_file, segs))
 }
 
 fn dedupe_preserve_longest_first(roots: Vec<String>) -> Vec<String> {
@@ -330,11 +380,16 @@ fn dedupe_preserve_longest_first(roots: Vec<String>) -> Vec<String> {
     out
 }
 
-fn find_best_root<'a>(file_path: &str, roots: &'a [String]) -> Option<&'a str> {
-    roots
-        .iter()
-        .find(|root| path_is_under_prefix(file_path, root))
-        .map(|s| s.as_str())
+fn find_best_root_match(
+    file_path: &str,
+    roots: &[String],
+) -> Option<(String, Vec<String>)> {
+    for root in roots {
+        if let Some(m) = match_file_to_scan_root(file_path, root) {
+            return Some(m);
+        }
+    }
+    None
 }
 
 /// Segments under synthetic other: full absolute folder chain excluding filename
@@ -422,31 +477,21 @@ fn bump_orphan(other: &mut MutNode, segments: &[String], style_sep: char) {
 
 /// Build folder forest from indexed file paths and configured scan roots (#100)
 pub fn build_folder_tree(file_paths: &[String], scan_roots: &[String]) -> Vec<FolderTreeNode> {
+    // Keep raw scan roots longest-first; matching may canonicalize when on-disk
     let roots = dedupe_preserve_longest_first(
         scan_roots
             .iter()
-            .map(|s| normalize_input_path(s))
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect(),
     );
 
     let mut root_nodes: BTreeMap<String, MutNode> = BTreeMap::new();
-    for root in &roots {
-        let key = unify_seps(root).to_ascii_lowercase();
-        root_nodes.entry(key).or_insert_with(|| MutNode {
-            path: root.clone(),
-            name: path_file_name(root),
-            direct_count: 0,
-            total_count: 0,
-            children: BTreeMap::new(),
-            synthetic: false,
-        });
-    }
-
     let mut other: Option<MutNode> = None;
 
     for raw in file_paths {
-        let file_path = normalize_input_path(raw);
+        // Keep Files.path spelling so node.path works as query_library pathPrefix
+        let file_path = normalize_db_only(raw);
         if file_path.is_empty() {
             continue;
         }
@@ -455,19 +500,17 @@ pub fn build_folder_tree(file_paths: &[String], scan_roots: &[String]) -> Vec<Fo
             continue;
         }
 
-        if let Some(root) = find_best_root(&file_path, &roots) {
-            let key = unify_seps(root).to_ascii_lowercase();
+        if let Some((root_path, segments)) = find_best_root_match(&file_path, &roots) {
+            let key = unify_seps(&root_path).to_ascii_lowercase();
             let node = root_nodes.entry(key).or_insert_with(|| MutNode {
-                path: root.to_string(),
-                name: path_file_name(root),
+                path: root_path.clone(),
+                name: path_file_name(&root_path),
                 direct_count: 0,
                 total_count: 0,
                 children: BTreeMap::new(),
                 synthetic: false,
             });
-            if let Some(segments) = relative_folder_segments(&file_path, root) {
-                bump_file(node, &segments, root);
-            }
+            bump_file(node, &segments, &root_path);
             continue;
         }
 

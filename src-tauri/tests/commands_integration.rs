@@ -336,10 +336,10 @@ fn folder_tree_command_matches_library_path_prefix() {
     save_settings(&fx.settings, settings).expect("save settings");
 
     let tree = get_folder_tree(&fx.db, &fx.settings).expect("folder tree");
-    let videos_prefix = videos.to_str().expect("utf8");
+    // Node path uses Files.path spelling so pathPrefix matches query_library
     let videos_node = tree
         .iter()
-        .find(|n| n.path == videos_prefix)
+        .find(|n| !n.synthetic && n.name == "videos")
         .expect("videos root");
     assert_eq!(videos_node.direct_count, 1);
     assert_eq!(videos_node.total_count, 2);
@@ -353,7 +353,7 @@ fn folder_tree_command_matches_library_path_prefix() {
     let by_videos = query_library(
         &fx.db,
         LibraryQuery {
-            path_prefix: Some(videos_prefix.to_string()),
+            path_prefix: Some(videos_node.path.clone()),
             ..LibraryQuery::default()
         },
     )
