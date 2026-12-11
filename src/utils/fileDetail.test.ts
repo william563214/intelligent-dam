@@ -5,8 +5,11 @@ import {
   file_detail_as_with_metadata,
   file_detail_tab_options,
   format_file_size,
+  format_last_played_at,
+  format_play_count,
   open_with_default_player_label,
   organize_batch_label,
+  rating_clear_label,
   reveal_in_explorer_label,
   split_actor_and_tags,
 } from "./fileDetail";
@@ -88,5 +91,15 @@ describe("fileDetail helpers", () => {
   it("exposes open and reveal action labels (#133)", () => {
     expect(open_with_default_player_label).toContain("預設播放器");
     expect(reveal_in_explorer_label).toContain("檔案總管");
+  });
+
+  it("formats play stats and rating labels (#109)", () => {
+    expect(format_play_count(undefined)).toBe("0");
+    expect(format_play_count(7)).toBe("7");
+    expect(format_last_played_at(null)).toBe("尚未觀看");
+    expect(format_last_played_at("2024-01-02 03:04:05")).toBe(
+      "2024-01-02 03:04:05"
+    );
+    expect(rating_clear_label).toContain("清除");
   });
 });

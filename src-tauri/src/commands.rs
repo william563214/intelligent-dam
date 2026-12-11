@@ -4,9 +4,7 @@ use crate::database::{
     LibraryQuery, LibraryQueryResult, Metadata, ScrapeChoicePending, Tag,
 };
 use crate::ffmpeg;
-use crate::file_open::{
-    open_library_file_with_default_player, reveal_library_file_in_explorer, SystemPathOpener,
-};
+use crate::file_open::{resolve_existing_library_path, PathOpener, SystemPathOpener};
 use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
@@ -1455,24 +1453,57 @@ pub async fn get_file_detail_command(
 /// #133 Open a library file with the OS default player after DB + disk checks.
 /// Uses Rust-side opener APIs (not webview `plugin:opener|open_path`), so
 /// `opener:allow-open-path` is not granted in capabilities.
+/// #109: release DB mutex before opener; bump play_count only after success.
 #[tauri::command]
 pub async fn open_with_default_player_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
-    open_library_file_with_default_player(&db, file_id, &SystemPathOpener)
+    let path = {
+        let guard = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
+        resolve_existing_library_path(&guard, file_id)?
+    };
+    SystemPathOpener.open_with_default_player(&path)?;
+    let guard = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
+    guard
+        .record_file_play(file_id)
+        .map_err(|e| format!("更新播放紀錄失敗：{e}"))?;
+    Ok(())
 }
 
 /// #133 Reveal a library file in the system file explorer after DB + disk checks.
 /// Same capability boundary as `open_with_default_player_command`.
+/// Reveal must not increment play_count (#109).
 #[tauri::command]
 pub async fn reveal_in_explorer_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
+    let path = {
+        let guard = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
+        resolve_existing_library_path(&guard, file_id)?
+    };
+    SystemPathOpener.reveal_in_explorer(&path)
+}
+
+/// #109 Set or clear a file's 1..=5 star rating (`None` clears).
+pub fn set_file_rating(
+    db: &Arc<Mutex<Database>>,
+    file_id: i64,
+    rating: Option<i64>,
+) -> Result<(), String> {
     let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
-    reveal_library_file_in_explorer(&db, file_id, &SystemPathOpener)
+    db.set_file_rating(file_id, rating)
+        .map_err(|e| format!("Failed to set file rating: {e}"))
+}
+
+#[tauri::command]
+pub async fn set_file_rating_command(
+    file_id: i64,
+    rating: Option<i64>,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<(), String> {
+    set_file_rating(&db, file_id, rating)
 }
 
 #[tauri::command]

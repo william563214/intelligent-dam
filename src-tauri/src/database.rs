@@ -41,11 +41,29 @@ pub struct FileRecord {
     /// FS mtime stamped when ffprobe was last attempted (success or failure) (#130 B1)
     #[serde(default)]
     pub media_probed_mtime: Option<i64>,
+    /// User star rating 1..=5 (#109); None = unset
+    #[serde(default)]
+    pub rating: Option<i64>,
+    /// Times opened with the OS default player from DAM (#109)
+    #[serde(default)]
+    pub play_count: i64,
+    /// Last successful default-player open (#109); TEXT like organized_at
+    #[serde(default)]
+    pub last_played_at: Option<String>,
 }
 
 /// Columns selected for [`FileRecord`] mapping (order matches [`map_file_record`])
 #[allow(non_upper_case_globals)]
-const file_select_columns: &str = "id, path, size, created_at, phash, status, duration, width, height, video_codec, audio_codec, bitrate, framerate, mtime, media_probed_mtime";
+const file_select_columns: &str = "id, path, size, created_at, phash, status, duration, width, height, video_codec, audio_codec, bitrate, framerate, mtime, media_probed_mtime, rating, play_count, last_played_at";
+
+/// Prefixed Files columns for JOIN queries (order matches [`map_file_record`])
+#[allow(non_upper_case_globals)]
+const file_select_columns_f: &str = "f.id, f.path, f.size, f.created_at, f.phash, f.status, f.duration, f.width, f.height, f.video_codec, f.audio_codec, f.bitrate, f.framerate, f.mtime, f.media_probed_mtime, f.rating, f.play_count, f.last_played_at";
+
+#[allow(non_upper_case_globals)]
+const rating_min: i64 = 1;
+#[allow(non_upper_case_globals)]
+const rating_max: i64 = 5;
 
 fn map_file_record(row: &rusqlite::Row<'_>) -> SqliteResult<FileRecord> {
     Ok(FileRecord {
@@ -64,6 +82,9 @@ fn map_file_record(row: &rusqlite::Row<'_>) -> SqliteResult<FileRecord> {
         framerate: row.get(12)?,
         mtime: row.get(13)?,
         media_probed_mtime: row.get(14)?,
+        rating: row.get(15)?,
+        play_count: row.get::<_, i64>(16).unwrap_or(0),
+        last_played_at: row.get(17)?,
     })
 }
 
@@ -231,7 +252,7 @@ pub struct FileWithMetadata {
     pub scrape_choice_pending: bool,
 }
 
-/// Sort field for paginated library queries (#99)
+/// Sort field for paginated library queries (#99 / #109)
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum LibrarySortField {
@@ -240,6 +261,9 @@ pub enum LibrarySortField {
     Title,
     Path,
     Size,
+    Rating,
+    PlayCount,
+    LastPlayedAt,
 }
 
 /// Sort direction for paginated library queries (#99)
@@ -663,7 +687,8 @@ pub struct Database {
 /// 11 = #99 library query indexes (status / size / created_at / studio / title / FileTags.tag_id)
 /// 12 = #130 Files media info columns (duration / width / codecs / mtime)
 /// 13 = #134 scrape_choice_pending (ThePornDB multi-match awaiting pick)
-const SCHEMA_USER_VERSION: i32 = 13;
+/// 14 = #109 Files rating / play_count / last_played_at
+const SCHEMA_USER_VERSION: i32 = 14;
 
 /// 對外查詢目前程式支援的 schema user_version（整合測試用）
 #[cfg(any(test, feature = "test-support"))]
@@ -742,6 +767,10 @@ impl Database {
         // Mid-flight v13 may stamp without scrape_choice_pending — repair.
         if version_after >= 13 {
             self.ensure_v13_tables()?;
+        }
+        // Mid-flight v14 may stamp without rating / play stats columns — repair.
+        if version_after >= 14 {
+            self.ensure_v14_columns()?;
         }
         // #61 / #63: idempotent repair of legacy path strings (no schema bump).
         // Trailing seps + Windows prefixes/separators; NFC rewrite only on macOS.
@@ -1269,6 +1298,7 @@ impl Database {
             11 => self.migration_11_library_query_indexes(),
             12 => self.migration_12_media_info_columns(),
             13 => self.migration_13_scrape_choice_pending(),
+            14 => self.migration_14_rating_play_stats(),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -1710,6 +1740,97 @@ impl Database {
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
                     eprintln!("warn: ROLLBACK failed after ensure_v13_tables error: {rb}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// #109 rating / play_count / last_played_at on Files
+    fn migration_14_rating_play_stats(&self) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.ensure_rating_play_columns()?;
+            #[cfg(any(test, feature = "test-support"))]
+            if migration_14_tx_fault::should_fail_after_columns() {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some("injected migration_14 fault after columns".into()),
+                ));
+            }
+            self.set_user_version(14)?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!(
+                        "warn: ROLLBACK failed after rating/play stats migration error: {rb}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Idempotent ADD for #109 rating / play stats (shared by migration_14 and repair)
+    fn ensure_rating_play_columns(&self) -> SqliteResult<()> {
+        if !self.files_column_exists("rating")? {
+            self.conn.execute(
+                "ALTER TABLE Files ADD COLUMN rating INTEGER \
+                 CHECK (rating IS NULL OR (rating >= 1 AND rating <= 5))",
+                [],
+            )?;
+        }
+        if !self.files_column_exists("play_count")? {
+            self.conn.execute(
+                "ALTER TABLE Files ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !self.files_column_exists("last_played_at")? {
+            // Match Files.organized_at DATETIME / CURRENT_TIMESTAMP style
+            self.conn
+                .execute("ALTER TABLE Files ADD COLUMN last_played_at DATETIME", [])?;
+        }
+        self.conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_files_rating ON Files(rating);
+            CREATE INDEX IF NOT EXISTS idx_files_play_count ON Files(play_count);
+            CREATE INDEX IF NOT EXISTS idx_files_last_played_at ON Files(last_played_at);
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Repair mid-flight v14 that stamped without rating / play stats columns
+    fn ensure_v14_columns(&self) -> SqliteResult<()> {
+        let need_repair = !self.files_column_exists("rating")?
+            || !self.files_column_exists("play_count")?
+            || !self.files_column_exists("last_played_at")?;
+        if !need_repair {
+            self.conn.execute_batch(
+                "
+                CREATE INDEX IF NOT EXISTS idx_files_rating ON Files(rating);
+                CREATE INDEX IF NOT EXISTS idx_files_play_count ON Files(play_count);
+                CREATE INDEX IF NOT EXISTS idx_files_last_played_at ON Files(last_played_at);
+                ",
+            )?;
+            return Ok(());
+        }
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.ensure_rating_play_columns()?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after ensure_v14_columns error: {rb}");
                 }
                 Err(e)
             }
@@ -3156,6 +3277,54 @@ impl Database {
         Ok(v.filter(|s| !s.trim().is_empty()))
     }
 
+    /// Set or clear user rating (#109). `None` clears; `Some(1..=5)` sets.
+    pub fn set_file_rating(&self, file_id: i64, rating: Option<i64>) -> SqliteResult<()> {
+        if !self.file_row_exists(file_id)? {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "file_id={file_id} not found"
+            )));
+        }
+        if let Some(value) = rating {
+            if !(rating_min..=rating_max).contains(&value) {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "rating must be {rating_min}..={rating_max} or null, got {value}"
+                )));
+            }
+        }
+        let changed = self.conn.execute(
+            "UPDATE Files SET rating = ?1 WHERE id = ?2",
+            params![rating, file_id],
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "file_id={file_id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Increment play_count and stamp last_played_at after a successful open (#109)
+    pub fn record_file_play(&self, file_id: i64) -> SqliteResult<()> {
+        if !self.file_row_exists(file_id)? {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "file_id={file_id} not found"
+            )));
+        }
+        let changed = self.conn.execute(
+            "UPDATE Files
+             SET play_count = play_count + 1,
+                 last_played_at = CURRENT_TIMESTAMP
+             WHERE id = ?1",
+            params![file_id],
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "file_id={file_id} not found"
+            )));
+        }
+        Ok(())
+    }
+
     /// True when a Files row with this id exists
     pub fn file_row_exists(&self, file_id: i64) -> SqliteResult<bool> {
         let n: i64 = self.conn.query_row(
@@ -4526,6 +4695,16 @@ impl Database {
             LibrarySortField::Title => format!(
                 "(m.title IS NULL OR TRIM(m.title) = '') ASC, m.title COLLATE NOCASE {dir_sql}, f.id {dir_sql}"
             ),
+            // NULLS last for both directions (same pattern as title)
+            LibrarySortField::Rating => {
+                format!("(f.rating IS NULL) ASC, f.rating {dir_sql}, f.id {dir_sql}")
+            }
+            LibrarySortField::PlayCount => format!("f.play_count {dir_sql}, f.id {dir_sql}"),
+            LibrarySortField::LastPlayedAt => {
+                format!(
+                    "(f.last_played_at IS NULL) ASC, f.last_played_at {dir_sql}, f.id {dir_sql}"
+                )
+            }
         };
 
         let (where_sql, bind_values) = self.build_library_query_where(query)?;
@@ -4544,9 +4723,7 @@ impl Database {
         };
 
         let list_sql = format!(
-            "SELECT f.id, f.path, f.size, f.created_at, f.phash, f.status,
-                    f.duration, f.width, f.height, f.video_codec, f.audio_codec,
-                    f.bitrate, f.framerate, f.mtime, f.media_probed_mtime
+            "SELECT {file_select_columns_f}
              FROM Files f
              LEFT JOIN Metadata m ON m.file_id = f.id
              {where_sql}
@@ -5113,9 +5290,9 @@ impl Database {
 
     /// Batch map of Files.id → organized_at for library cards (#131)
     fn load_organized_at_map(&self) -> SqliteResult<HashMap<i64, String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, organized_at FROM Files WHERE organized_at IS NOT NULL",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, organized_at FROM Files WHERE organized_at IS NOT NULL")?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let mut map = HashMap::new();
         for row in rows {
@@ -7200,6 +7377,38 @@ pub mod migration_12_tx_fault {
     }
 }
 
+/// Test-only fault injection mid v13→v14 migration (after columns before user_version)
+#[cfg(any(test, feature = "test-support"))]
+pub mod migration_14_tx_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static fail_after_columns: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[allow(dead_code)]
+    pub fn arm_fail_after_columns() {
+        fail_after_columns.with(|f| f.set(true));
+    }
+
+    #[allow(dead_code)]
+    pub fn clear() {
+        fail_after_columns.with(|f| f.set(false));
+    }
+
+    pub fn should_fail_after_columns() -> bool {
+        fail_after_columns.with(|f| {
+            if f.get() {
+                f.set(false);
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
 /// Test-only fault injection after overwrite FS success / before COMMIT
 #[cfg(any(test, feature = "test-support"))]
 pub mod path_collision_tx_fault {
@@ -9028,6 +9237,9 @@ mod tests {
                 framerate: None,
                 mtime: None,
                 media_probed_mtime: None,
+                rating: Some(4),
+                play_count: 2,
+                last_played_at: Some("2026-02-02 00:00:00".into()),
             },
             metadata: None,
             tags: Vec::new(),
@@ -9048,6 +9260,9 @@ mod tests {
         assert_eq!(value["organizedAt"], "2026-02-01T00:00:00Z");
         assert_eq!(value["metadataMergePending"], true);
         assert_eq!(value["scrapeChoicePending"], true);
+        assert_eq!(value["file"]["rating"], 4);
+        assert_eq!(value["file"]["play_count"], 2);
+        assert_eq!(value["file"]["last_played_at"], "2026-02-02 00:00:00");
     }
 
     #[test]
@@ -9773,7 +9988,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 13);
+        assert_eq!(SCHEMA_USER_VERSION, 14);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -10154,13 +10369,22 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_lands_at_schema_v13() {
+    fn fresh_db_lands_at_schema_v14() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 13);
+        assert_eq!(SCHEMA_USER_VERSION, 14);
         assert!(
             db.table_exists("scrape_choice_pending").expect("scp"),
             "fresh DB must have scrape_choice_pending"
+        );
+        assert!(files_has_column(&db, "rating"), "fresh DB must have rating");
+        assert!(
+            files_has_column(&db, "play_count"),
+            "fresh DB must have play_count"
+        );
+        assert!(
+            files_has_column(&db, "last_played_at"),
+            "fresh DB must have last_played_at"
         );
         let scrape_ids: i64 = db
             .conn
@@ -10737,7 +10961,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 13);
+        assert_eq!(SCHEMA_USER_VERSION, 14);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -10877,7 +11101,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 13);
+        assert_eq!(SCHEMA_USER_VERSION, 14);
 
         for table in [
             "field_provenance",
@@ -14342,6 +14566,230 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    fn stamp_v13_without_rating_play_columns(path: &Path) {
+        {
+            let db = Database::new(path.to_str().expect("utf8")).expect("fresh");
+            let _ = db
+                .insert_file("/lib/keep/v13-seed.mp4", 11, None)
+                .expect("seed");
+            db.conn
+                .execute_batch(
+                    "
+                    DROP INDEX IF EXISTS idx_files_rating;
+                    DROP INDEX IF EXISTS idx_files_play_count;
+                    DROP INDEX IF EXISTS idx_files_last_played_at;
+                    ALTER TABLE Files DROP COLUMN rating;
+                    ALTER TABLE Files DROP COLUMN play_count;
+                    ALTER TABLE Files DROP COLUMN last_played_at;
+                    ",
+                )
+                .expect("drop rating/play columns");
+            db.set_user_version(13).expect("stamp v13");
+        }
+        assert_eq!(raw_user_version(path), 13);
+        {
+            let conn = Connection::open(path).expect("raw");
+            let cols: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(Files)").unwrap();
+                stmt.query_map([], |row| row.get::<_, String>(1))
+                    .unwrap()
+                    .map(|c| c.unwrap())
+                    .collect()
+            };
+            for name in ["rating", "play_count", "last_played_at"] {
+                assert!(
+                    !cols.iter().any(|c| c == name),
+                    "precondition: {name} must be absent"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn migration_14_upgrades_from_v13_preserves_data_and_is_idempotent() {
+        let path = temp_db_path("v13-to-v14-upgrade");
+        stamp_v13_without_rating_play_columns(&path);
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        for name in ["rating", "play_count", "last_played_at"] {
+            assert!(files_has_column(&db, name), "missing column {name}");
+        }
+        assert_eq!(library_index_count(&db, "idx_files_rating"), 1);
+        assert_eq!(library_index_count(&db, "idx_files_play_count"), 1);
+        assert_eq!(library_index_count(&db, "idx_files_last_played_at"), 1);
+        let row = db.get_file_by_id(1).expect("row");
+        assert_eq!(row.path, normalize_db_path("/lib/keep/v13-seed.mp4"));
+        assert_eq!(row.rating, None);
+        assert_eq!(row.play_count, 0);
+        assert_eq!(row.last_played_at, None);
+        drop(db);
+        let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
+        assert_eq!(db2.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(files_has_column(&db2, "rating"));
+        assert!(files_has_column(&db2, "play_count"));
+        assert!(files_has_column(&db2, "last_played_at"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_14_rolls_back_on_mid_failure() {
+        let path = temp_db_path("v13-mig14-rollback");
+        stamp_v13_without_rating_play_columns(&path);
+        assert_eq!(raw_user_version(&path), 13);
+
+        migration_14_tx_fault::arm_fail_after_columns();
+        let err = match Database::new(path.to_str().expect("utf8")) {
+            Ok(_) => {
+                migration_14_tx_fault::clear();
+                panic!("faulted open must fail");
+            }
+            Err(e) => e,
+        };
+        migration_14_tx_fault::clear();
+        assert!(
+            err.to_string().contains("injected migration_14 fault"),
+            "unexpected: {err}"
+        );
+        assert_eq!(raw_user_version(&path), 13, "user_version must stay 13");
+        {
+            let conn = Connection::open(&path).expect("raw");
+            let cols: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(Files)").unwrap();
+                stmt.query_map([], |row| row.get::<_, String>(1))
+                    .unwrap()
+                    .map(|c| c.unwrap())
+                    .collect()
+            };
+            assert!(
+                !cols.iter().any(|c| c == "rating"),
+                "DDL must roll back with migration fault"
+            );
+        }
+
+        let db = Database::new(path.to_str().expect("utf8")).expect("retry");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(files_has_column(&db, "rating"));
+        assert!(files_has_column(&db, "play_count"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_14_is_idempotent_when_columns_already_present() {
+        let path = temp_db_path("v13-mig14-idempotent");
+        stamp_v13_without_rating_play_columns(&path);
+        {
+            let conn = Connection::open(&path).expect("raw");
+            conn.execute_batch(
+                "
+                ALTER TABLE Files ADD COLUMN rating INTEGER
+                    CHECK (rating IS NULL OR (rating >= 1 AND rating <= 5));
+                ALTER TABLE Files ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE Files ADD COLUMN last_played_at DATETIME;
+                ",
+            )
+            .expect("pre-add columns");
+            assert_eq!(raw_user_version(&path), 13);
+        }
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(files_has_column(&db, "rating"));
+        assert!(files_has_column(&db, "last_played_at"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_file_rating_and_record_file_play() {
+        let db = open_memory_db();
+        let id = db
+            .insert_file("/lib/rate-play.mp4", 10, None)
+            .expect("insert");
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.rating, None);
+        assert_eq!(row.play_count, 0);
+        assert_eq!(row.last_played_at, None);
+
+        db.set_file_rating(id, Some(5)).expect("rate 5");
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.rating, Some(5));
+
+        db.set_file_rating(id, None).expect("clear");
+        assert_eq!(db.get_file_by_id(id).expect("row").rating, None);
+
+        let err = db.set_file_rating(id, Some(0)).expect_err("0 invalid");
+        assert!(err.to_string().contains("rating must be"), "{err}");
+        let err = db.set_file_rating(id, Some(6)).expect_err("6 invalid");
+        assert!(err.to_string().contains("rating must be"), "{err}");
+
+        db.record_file_play(id).expect("play 1");
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.play_count, 1);
+        assert!(row.last_played_at.is_some());
+        let first_played = row.last_played_at.clone().unwrap();
+
+        db.record_file_play(id).expect("play 2");
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.play_count, 2);
+        assert!(row.last_played_at.is_some());
+        assert!(!first_played.is_empty());
+
+        let detail = db.get_file_detail(id).expect("detail").expect("some");
+        assert_eq!(detail.item.file.play_count, 2);
+        assert_eq!(detail.item.file.rating, None);
+
+        db.set_file_rating(id, Some(3)).expect("rate 3");
+        let page = db
+            .query_library(&LibraryQuery {
+                sort_by: Some(LibrarySortField::Rating),
+                sort_dir: Some(LibrarySortDir::Desc),
+                page: Some(1),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("query");
+        assert_eq!(page.items[0].file.id, id);
+        assert_eq!(page.items[0].file.rating, Some(3));
+    }
+
+    #[test]
+    fn library_sort_by_play_count_and_last_played_at() {
+        let db = open_memory_db();
+        let a = db.insert_file("/lib/a.mp4", 1, None).expect("a");
+        let b = db.insert_file("/lib/b.mp4", 2, None).expect("b");
+        let c = db.insert_file("/lib/c.mp4", 3, None).expect("c");
+        db.record_file_play(b).expect("b1");
+        db.record_file_play(b).expect("b2");
+        db.record_file_play(a).expect("a1");
+        // c never played — NULL last_played_at / play_count 0
+
+        let by_plays = db
+            .query_library(&LibraryQuery {
+                sort_by: Some(LibrarySortField::PlayCount),
+                sort_dir: Some(LibrarySortDir::Desc),
+                page: Some(1),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("plays");
+        assert_eq!(
+            by_plays.items.iter().map(|i| i.file.id).collect::<Vec<_>>(),
+            vec![b, a, c]
+        );
+
+        let by_last = db
+            .query_library(&LibraryQuery {
+                sort_by: Some(LibrarySortField::LastPlayedAt),
+                sort_dir: Some(LibrarySortDir::Desc),
+                page: Some(1),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("last");
+        // NULL last_played_at (c) sorts last
+        assert_eq!(by_last.items[2].file.id, c);
+        assert!(by_last.items[0].file.last_played_at.is_some());
+        assert!(by_last.items[1].file.last_played_at.is_some());
+    }
+
     #[test]
     fn update_file_media_info_and_codec_distribution() {
         let db = open_memory_db();
@@ -14444,6 +14892,9 @@ mod tests {
             framerate: None,
             mtime: Some(100),
             media_probed_mtime: None,
+            rating: None,
+            play_count: 0,
+            last_played_at: None,
         };
         assert!(Database::record_needs_media_info(&row));
         row.media_probed_mtime = Some(100);
@@ -14671,11 +15122,8 @@ mod tests {
         assert!(item.organized_at.is_some());
         assert!(item.metadata_merge_pending);
         assert!(!item.scrape_choice_pending);
-        let categories: Vec<Option<&str>> = item
-            .tags
-            .iter()
-            .map(|t| t.category.as_deref())
-            .collect();
+        let categories: Vec<Option<&str>> =
+            item.tags.iter().map(|t| t.category.as_deref()).collect();
         assert!(categories.iter().any(|c| c == &Some("Actor")));
         assert!(categories.iter().any(|c| c == &Some("Tag")));
 
@@ -14692,8 +15140,7 @@ mod tests {
         assert_eq!(json["scrapeChoicePending"], false);
 
         let choice_path = root.join("choice.mp4");
-        let choice_id =
-            seed_library_file(&db, &choice_path, 512, "2024-07-02 00:00:00", "ready");
+        let choice_id = seed_library_file(&db, &choice_path, 512, "2024-07-02 00:00:00", "ready");
         use crate::theporndb::ScrapeCandidate;
         db.upsert_scrape_choice_pending(
             choice_id,

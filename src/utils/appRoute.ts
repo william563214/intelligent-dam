@@ -25,7 +25,15 @@ export const library_filter_storage_key = "idam.libraryFilter";
 
 const app_tabs: AppTab[] = ["browser", "organize", "errors", "settings"];
 const detail_tabs: FileDetailTab[] = ["overview", "file", "metadata"];
-const sort_fields: LibrarySortField[] = ["createdAt", "title", "path", "size"];
+const sort_fields: LibrarySortField[] = [
+  "createdAt",
+  "title",
+  "path",
+  "size",
+  "rating",
+  "playCount",
+  "lastPlayedAt",
+];
 const sort_dirs: LibrarySortDir[] = ["asc", "desc"];
 
 /** Query keys that count as library filter state in the hash */

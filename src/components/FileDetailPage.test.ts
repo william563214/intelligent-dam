@@ -10,6 +10,7 @@ import {
   builtin_player_placeholder,
   file_detail_tab_options,
   open_with_default_player_label,
+  rating_clear_label,
   reveal_in_explorer_label,
 } from "../utils/fileDetail";
 import { file_detail_hash } from "./FileDetailPage";
@@ -19,11 +20,13 @@ import type { FileDetail } from "../types";
 const getFileDetail = vi.fn();
 const openWithDefaultPlayer = vi.fn();
 const revealInExplorer = vi.fn();
+const setFileRating = vi.fn();
 
 vi.mock("../api", () => ({
   getFileDetail: (...args: unknown[]) => getFileDetail(...args),
   openWithDefaultPlayer: (...args: unknown[]) => openWithDefaultPlayer(...args),
   revealInExplorer: (...args: unknown[]) => revealInExplorer(...args),
+  setFileRating: (...args: unknown[]) => setFileRating(...args),
 }));
 
 const sample_detail: FileDetail = {
@@ -34,6 +37,9 @@ const sample_detail: FileDetail = {
     created_at: "2024-01-01",
     phash: null,
     status: "ready",
+    rating: 3,
+    play_count: 2,
+    last_played_at: "2024-04-01 12:00:00",
   },
   metadata: {
     file_id: 42,
@@ -57,6 +63,7 @@ describe("FileDetailPage routing surface", () => {
     getFileDetail.mockReset();
     openWithDefaultPlayer.mockReset();
     revealInExplorer.mockReset();
+    setFileRating.mockReset();
   });
 
   it("builds deep-link hashes for a file id", () => {
@@ -125,6 +132,10 @@ describe("FileDetailPage routing surface", () => {
     await flush();
     await flush();
 
+    expect(el.textContent).toContain("播放次數：2");
+    expect(el.textContent).toContain("上次觀看：2024-04-01 12:00:00");
+    expect(el.textContent).toContain(rating_clear_label);
+
     const buttons = Array.from(el.querySelectorAll("button"));
     const openBtn = buttons.find((b) =>
       b.textContent?.includes(open_with_default_player_label)
@@ -135,12 +146,25 @@ describe("FileDetailPage routing surface", () => {
     expect(openBtn).toBeTruthy();
     expect(revealBtn).toBeTruthy();
 
+    const after_open: FileDetail = {
+      ...sample_detail,
+      file: {
+        ...sample_detail.file,
+        play_count: 3,
+        last_played_at: "2024-04-02 08:00:00",
+      },
+    };
+    getFileDetail.mockResolvedValueOnce(after_open);
+
     await act(async () => {
       openBtn!.click();
       await Promise.resolve();
     });
     await flush();
+    await flush();
     expect(openWithDefaultPlayer).toHaveBeenCalledWith(42);
+    expect(el.textContent).toContain("播放次數：3");
+    expect(el.textContent).toContain("上次觀看：2024-04-02 08:00:00");
 
     await act(async () => {
       revealBtn!.click();
@@ -148,6 +172,36 @@ describe("FileDetailPage routing surface", () => {
     });
     await flush();
     expect(revealInExplorer).toHaveBeenCalledWith(42);
+    await unmount();
+  });
+
+  it("sets rating from star buttons (#109)", async () => {
+    getFileDetail.mockResolvedValue({
+      ...sample_detail,
+      file: { ...sample_detail.file, rating: null },
+    });
+    setFileRating.mockResolvedValue(undefined);
+    const { default: FileDetailPage } = await import("./FileDetailPage");
+    const { el, unmount } = await mount(
+      h(FileDetailPage, {
+        fileId: 42,
+        detailTab: "overview",
+        library: default_library_filter_draft(),
+      })
+    );
+    await flush();
+    await flush();
+
+    const star4 = el.querySelector(
+      'button[aria-label="4 星"]'
+    ) as HTMLButtonElement;
+    expect(star4).toBeTruthy();
+    await act(async () => {
+      star4.click();
+      await Promise.resolve();
+    });
+    await flush();
+    expect(setFileRating).toHaveBeenCalledWith(42, 4);
     await unmount();
   });
 

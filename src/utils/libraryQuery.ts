@@ -16,6 +16,9 @@ export const library_sort_options: {
   { value: "title", label: "標題" },
   { value: "path", label: "路徑" },
   { value: "size", label: "檔案大小" },
+  { value: "rating", label: "評分" },
+  { value: "playCount", label: "播放次數" },
+  { value: "lastPlayedAt", label: "上次觀看" },
 ];
 
 export const library_status_options: { value: string; label: string }[] = [

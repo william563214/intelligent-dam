@@ -96,6 +96,14 @@ export async function revealInExplorer(fileId: number): Promise<void> {
   return await invoke("reveal_in_explorer_command", { fileId });
 }
 
+/** #109 set or clear 1..=5 star rating (`null` clears) */
+export async function setFileRating(
+  fileId: number,
+  rating: number | null
+): Promise<void> {
+  return await invoke("set_file_rating_command", { fileId, rating });
+}
+
 /** #99 / #101 foundation: list tags for filter toolbar */
 export async function listTags(category?: string | null): Promise<Tag[]> {
   return await invoke("list_tags_command", {

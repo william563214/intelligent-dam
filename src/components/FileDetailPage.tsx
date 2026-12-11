@@ -3,6 +3,7 @@ import {
   getFileDetail,
   openWithDefaultPlayer,
   revealInExplorer,
+  setFileRating,
 } from "../api";
 import type { FileDetail, FileWithMetadata, Tag } from "../types";
 import {
@@ -19,9 +20,13 @@ import {
   file_detail_as_with_metadata,
   file_detail_tab_options,
   format_file_size,
+  format_last_played_at,
+  format_play_count,
   open_with_default_player_label,
   open_with_default_player_title,
   organize_batch_label,
+  rating_clear_label,
+  rating_stars,
   reveal_in_explorer_label,
   reveal_in_explorer_title,
   split_actor_and_tags,
@@ -52,6 +57,7 @@ export default function FileDetailPage({
   const [copyMessage, setCopyMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState<"open" | "reveal" | null>(null);
+  const [ratingBusy, setRatingBusy] = useState(false);
   const detail_request_id = useRef(0);
 
   const loadDetail = useCallback(async () => {
@@ -162,6 +168,11 @@ export default function FileDetailPage({
     setActionError(null);
     try {
       await openWithDefaultPlayer(detail.file.id);
+      const row = await getFileDetail(detail.file.id);
+      if (row) {
+        setDetail(row);
+        setMissing(false);
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -179,6 +190,25 @@ export default function FileDetailPage({
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setActionBusy(null);
+    }
+  };
+
+  const runSetRating = async (next: number | null) => {
+    if (!detail || ratingBusy) return;
+    const current = detail.file.rating ?? null;
+    const value = next != null && next === current ? null : next;
+    setRatingBusy(true);
+    setActionError(null);
+    try {
+      await setFileRating(detail.file.id, value);
+      setDetail({
+        ...detail,
+        file: { ...detail.file, rating: value },
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRatingBusy(false);
     }
   };
 
@@ -340,6 +370,60 @@ export default function FileDetailPage({
 
           <div className="bg-white rounded-lg shadow p-4 space-y-3">
             <h2 className="text-2xl font-bold text-gray-900">{title}</h2>
+            <div className="space-y-2">
+              <div className="text-sm text-gray-500">評分</div>
+              <div
+                className="flex flex-wrap items-center gap-1"
+                role="group"
+                aria-label="影片評分"
+              >
+                {rating_stars.map((star) => {
+                  const active =
+                    detail.file.rating != null && star <= detail.file.rating;
+                  return (
+                    <button
+                      key={star}
+                      type="button"
+                      disabled={ratingBusy || actionBusy !== null}
+                      aria-label={`${star} 星`}
+                      aria-pressed={detail.file.rating === star}
+                      title={
+                        detail.file.rating === star
+                          ? "再次點擊可清除評分"
+                          : `設為 ${star} 星`
+                      }
+                      onClick={() => void runSetRating(star)}
+                      className={`h-8 w-8 text-lg leading-none rounded ${
+                        active
+                          ? "text-amber-500"
+                          : "text-gray-300 hover:text-amber-400"
+                      } disabled:opacity-50 disabled:cursor-not-allowed`}
+                    >
+                      ★
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  disabled={
+                    ratingBusy ||
+                    actionBusy !== null ||
+                    detail.file.rating == null
+                  }
+                  onClick={() => void runSetRating(null)}
+                  className="ml-2 px-2 py-1 text-xs text-gray-600 bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {rating_clear_label}
+                </button>
+              </div>
+              <p className="text-sm text-gray-700">
+                播放次數：{format_play_count(detail.file.play_count)}
+              </p>
+              <p className="text-sm text-gray-700">
+                上次觀看：
+                {format_last_played_at(detail.file.last_played_at)}
+              </p>
+            </div>
             {detail.metadata?.studio ? (
               <p className="text-sm text-gray-700">
                 廠商：
