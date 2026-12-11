@@ -1,3 +1,6 @@
+// Pre-existing test style uses Default then field assign clippy all-targets
+#![cfg_attr(test, allow(clippy::field_reassign_with_default))]
+
 mod database;
 mod batch_organize;
 mod connectivity;
@@ -280,6 +283,8 @@ pub fn run() {
             commands::scan_multiple_directories_command,
             commands::get_all_files_command,
             commands::query_library_command,
+            commands::list_filtered_file_ids_command,
+            commands::batch_edit_files_metadata_command,
             commands::query_library_pending_counts_command,
             commands::get_scrape_choice_pending_command,
             commands::backfill_media_info_command,

@@ -1,8 +1,8 @@
 use crate::connectivity::{self, ConnectivityReport};
 use crate::database::{
-    CategoryListItem, CategoryListQuery, CodecDistribution, Database, ErrorLogEntry, FileDetail,
-    FileWithMetadata, LibraryPendingCounts, LibraryQuery, LibraryQueryResult, Metadata,
-    ScrapeChoicePending, Tag,
+    BatchEditFilesMetadataRequest, BatchEditFilesMetadataResult, CategoryListItem,
+    CategoryListQuery, CodecDistribution, Database, ErrorLogEntry, FileDetail, FileWithMetadata,
+    LibraryPendingCounts, LibraryQuery, LibraryQueryResult, Metadata, ScrapeChoicePending, Tag,
 };
 use crate::ffmpeg;
 use crate::file_open::{resolve_existing_library_path, PathOpener, SystemPathOpener};
@@ -492,6 +492,30 @@ pub fn query_library(
         .map_err(|e| format!("Database lock error: {}", e))?;
     db.query_library(&query)
         .map_err(|e| format!("Failed to query library: {}", e))
+}
+
+/// All matching file ids for current library filters ignoring pagination (#110)
+pub fn list_filtered_file_ids(
+    db: &Arc<Mutex<Database>>,
+    query: LibraryQuery,
+) -> Result<Vec<i64>, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.list_filtered_file_ids(&query)
+        .map_err(|e| format!("Failed to list filtered file ids: {}", e))
+}
+
+/// Batch edit tags / actors / studio in one SQLite transaction (#110)
+pub fn batch_edit_files_metadata(
+    db: &Arc<Mutex<Database>>,
+    request: BatchEditFilesMetadataRequest,
+) -> Result<BatchEditFilesMetadataResult, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    db.batch_edit_files_metadata(&request)
+        .map_err(|e| format!("Failed to batch edit metadata: {}", e))
 }
 
 /// Pending-attention counts for library filter chips (#134)
@@ -1443,6 +1467,25 @@ pub async fn query_library_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<LibraryQueryResult, String> {
     query_library(&db, query)
+}
+
+#[tauri::command]
+pub async fn list_filtered_file_ids_command(
+    query: LibraryQuery,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Vec<i64>, String> {
+    list_filtered_file_ids(&db, query)
+}
+
+#[tauri::command]
+pub async fn batch_edit_files_metadata_command(
+    request: BatchEditFilesMetadataRequest,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<BatchEditFilesMetadataResult, String> {
+    let db_arc = Arc::clone(&db);
+    tokio::task::spawn_blocking(move || batch_edit_files_metadata(&db_arc, request))
+        .await
+        .map_err(|e| format!("batch_edit_files_metadata join error: {e}"))?
 }
 
 #[tauri::command]

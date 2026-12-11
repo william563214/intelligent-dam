@@ -395,6 +395,78 @@ pub struct LibraryQueryResult {
     pub page_size: u32,
 }
 
+/// Collection edit mode for tags / actors (#110)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum CollectionEditMode {
+    #[default]
+    Keep,
+    Add,
+    Remove,
+    Replace,
+}
+
+/// Studio edit mode (#110)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum StudioEditMode {
+    #[default]
+    Keep,
+    Set,
+    Clear,
+}
+
+/// One tags or actors edit op (#110)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionEditOp {
+    #[serde(default)]
+    pub mode: CollectionEditMode,
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+/// Studio edit op (#110)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioEditOp {
+    #[serde(default)]
+    pub mode: StudioEditMode,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+/// Batch edit request for tags / actors / studio (#110)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchEditFilesMetadataRequest {
+    #[serde(default)]
+    pub file_ids: Vec<i64>,
+    #[serde(default)]
+    pub tags: Option<CollectionEditOp>,
+    #[serde(default)]
+    pub actors: Option<CollectionEditOp>,
+    #[serde(default)]
+    pub studio: Option<StudioEditOp>,
+}
+
+/// Batch edit summary (#110)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchEditFilesMetadataResult {
+    /// Files that had at least one field changed
+    pub affected_files: u64,
+    pub tags_changed: u64,
+    pub actors_changed: u64,
+    pub studio_changed: u64,
+    /// MetadataChangeBatches id when any change was logged
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_batch_id: Option<i64>,
+}
+
+#[allow(non_upper_case_globals)]
+const metadata_change_kind_manual_batch: &str = "manual_batch";
+
 /// Per-category pending file counts (#134)
 /// Each field is DISTINCT file_id; `all` is the union (not the sum)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -4826,6 +4898,53 @@ impl Database {
         })
     }
 
+    /// All file ids matching the current library filters ignoring pagination (#110)
+    pub fn list_filtered_file_ids(&self, query: &LibraryQuery) -> SqliteResult<Vec<i64>> {
+        self.reconcile_missing_files()?;
+
+        let mut q = query.clone();
+        q.page = None;
+        q.page_size = None;
+
+        let sort_by = q.sort_by.unwrap_or_default();
+        let sort_dir = q.sort_dir.unwrap_or_default();
+        let dir_sql = match sort_dir {
+            LibrarySortDir::Asc => "ASC",
+            LibrarySortDir::Desc => "DESC",
+        };
+        let order_sql = match sort_by {
+            LibrarySortField::CreatedAt => format!("f.created_at {dir_sql}, f.id {dir_sql}"),
+            LibrarySortField::Path => format!("f.path COLLATE NOCASE {dir_sql}, f.id {dir_sql}"),
+            LibrarySortField::Size => format!("f.size {dir_sql}, f.id {dir_sql}"),
+            LibrarySortField::Title => format!(
+                "(m.title IS NULL OR TRIM(m.title) = '') ASC, m.title COLLATE NOCASE {dir_sql}, f.id {dir_sql}"
+            ),
+            LibrarySortField::Rating => {
+                format!("(f.rating IS NULL) ASC, f.rating {dir_sql}, f.id {dir_sql}")
+            }
+            LibrarySortField::PlayCount => format!("f.play_count {dir_sql}, f.id {dir_sql}"),
+            LibrarySortField::LastPlayedAt => {
+                format!(
+                    "(f.last_played_at IS NULL) ASC, f.last_played_at {dir_sql}, f.id {dir_sql}"
+                )
+            }
+        };
+
+        let (where_sql, bind_values) = self.build_library_query_where(&q)?;
+        let list_sql = format!(
+            "SELECT f.id
+             FROM Files f
+             LEFT JOIN Metadata m ON m.file_id = f.id
+             {where_sql}
+             ORDER BY {order_sql}"
+        );
+        let mut stmt = self.conn.prepare(&list_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_values.iter()), |row| {
+            row.get::<_, i64>(0)
+        })?;
+        rows.collect()
+    }
+
     /// Pending-attention counts under the same non-pending filters as [#99] (#134)
     /// `pending_kind` / pagination on the input are ignored
     /// Does not re-run full-library missing reconcile (caller / list query owns that) (#134 S4)
@@ -6362,6 +6481,322 @@ impl Database {
             )));
         }
         self.upsert_field_provenance(file_id, field, metadata_merge::origin_manual, true)
+    }
+
+    /// Batch edit tags / actors / studio for many files in one transaction (#110)
+    ///
+    /// Any missing file_id or invalid op fails the whole batch (ROLLBACK).
+    /// Changed fields are marked origin=manual locked=1 so scrape fill-empty
+    /// will not overwrite nonempty manual values (ADR 0002 / #77).
+    pub fn batch_edit_files_metadata(
+        &self,
+        request: &BatchEditFilesMetadataRequest,
+    ) -> SqliteResult<BatchEditFilesMetadataResult> {
+        Self::validate_batch_edit_request(request)?;
+
+        // Dedupe while preserving caller order
+        let mut seen = HashSet::new();
+        let mut file_ids = Vec::new();
+        for id in &request.file_ids {
+            if *id <= 0 {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "invalid file_id: {id}"
+                )));
+            }
+            if seen.insert(*id) {
+                file_ids.push(*id);
+            }
+        }
+
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let outcome = (|| -> SqliteResult<BatchEditFilesMetadataResult> {
+            let mut change_items: Vec<(i64, MergeFill)> = Vec::new();
+            let mut tags_changed = 0u64;
+            let mut actors_changed = 0u64;
+            let mut studio_changed = 0u64;
+            let mut affected_files = 0u64;
+
+            for file_id in &file_ids {
+                if !self.file_row_exists(*file_id)? {
+                    return Err(rusqlite::Error::InvalidParameterName(format!(
+                        "file_id={file_id} not found"
+                    )));
+                }
+
+                let mut file_changed = false;
+
+                if let Some(op) = request.tags.as_ref() {
+                    if let Some(fill) = self.apply_collection_edit_op(
+                        *file_id,
+                        metadata_merge::tag_category,
+                        metadata_merge::field_tags,
+                        op,
+                    )? {
+                        tags_changed += 1;
+                        file_changed = true;
+                        change_items.push((*file_id, fill));
+                    }
+                }
+
+                if let Some(op) = request.actors.as_ref() {
+                    if let Some(fill) = self.apply_collection_edit_op(
+                        *file_id,
+                        metadata_merge::actor_category,
+                        metadata_merge::field_actors,
+                        op,
+                    )? {
+                        actors_changed += 1;
+                        file_changed = true;
+                        change_items.push((*file_id, fill));
+                    }
+                }
+
+                if let Some(op) = request.studio.as_ref() {
+                    if let Some(fill) = self.apply_studio_edit_op(*file_id, op)? {
+                        studio_changed += 1;
+                        file_changed = true;
+                        change_items.push((*file_id, fill));
+                    }
+                }
+
+                if file_changed {
+                    affected_files += 1;
+                }
+            }
+
+            let change_batch_id = self.insert_metadata_change_batch_multi(
+                metadata_change_kind_manual_batch,
+                None,
+                Some("batch_edit_files_metadata"),
+                &change_items,
+            )?;
+
+            Ok(BatchEditFilesMetadataResult {
+                affected_files,
+                tags_changed,
+                actors_changed,
+                studio_changed,
+                change_batch_id,
+            })
+        })();
+
+        match outcome {
+            Ok(result) => {
+                self.conn.execute("COMMIT", [])?;
+                Ok(result)
+            }
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after batch_edit_files_metadata: {rb}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn validate_batch_edit_request(request: &BatchEditFilesMetadataRequest) -> SqliteResult<()> {
+        if request.file_ids.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "file_ids must not be empty".into(),
+            ));
+        }
+
+        let tags_active = request
+            .tags
+            .as_ref()
+            .is_some_and(|op| op.mode != CollectionEditMode::Keep);
+        let actors_active = request
+            .actors
+            .as_ref()
+            .is_some_and(|op| op.mode != CollectionEditMode::Keep);
+        let studio_active = request
+            .studio
+            .as_ref()
+            .is_some_and(|op| op.mode != StudioEditMode::Keep);
+        if !tags_active && !actors_active && !studio_active {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "batch edit requires at least one non-keep op".into(),
+            ));
+        }
+
+        if let Some(op) = request.tags.as_ref() {
+            Self::validate_collection_edit_op("tags", op)?;
+        }
+        if let Some(op) = request.actors.as_ref() {
+            Self::validate_collection_edit_op("actors", op)?;
+        }
+        if let Some(op) = request.studio.as_ref() {
+            if op.mode == StudioEditMode::Set {
+                // Blank set is treated as clear at apply time so no extra check here
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_collection_edit_op(label: &str, op: &CollectionEditOp) -> SqliteResult<()> {
+        match op.mode {
+            CollectionEditMode::Keep => Ok(()),
+            CollectionEditMode::Add | CollectionEditMode::Remove => {
+                let names = metadata_merge::dedupe_preserve_order(&op.names);
+                if names.is_empty() {
+                    return Err(rusqlite::Error::InvalidParameterName(format!(
+                        "{label} {mode:?} requires at least one name",
+                        mode = op.mode
+                    )));
+                }
+                Ok(())
+            }
+            CollectionEditMode::Replace => Ok(()),
+        }
+    }
+
+    /// Apply one tags/actors edit; returns a change-log fill only when the set changed
+    fn apply_collection_edit_op(
+        &self,
+        file_id: i64,
+        category: &str,
+        field: &str,
+        op: &CollectionEditOp,
+    ) -> SqliteResult<Option<MergeFill>> {
+        if op.mode == CollectionEditMode::Keep {
+            return Ok(None);
+        }
+
+        let old_entries = self.current_collection_entries(file_id, category)?;
+        let old_names: Vec<String> = old_entries.iter().map(|e| e.name.clone()).collect();
+        let op_names = metadata_merge::dedupe_preserve_order(&op.names);
+
+        let new_names: Vec<String> = match op.mode {
+            CollectionEditMode::Keep => return Ok(None),
+            CollectionEditMode::Add => {
+                let mut out = old_names.clone();
+                let mut seen: HashSet<String> = out
+                    .iter()
+                    .map(|n| metadata_merge::collection_compare_key(n))
+                    .collect();
+                for name in op_names {
+                    let key = metadata_merge::collection_compare_key(&name);
+                    if seen.insert(key) {
+                        out.push(name);
+                    }
+                }
+                out
+            }
+            CollectionEditMode::Remove => {
+                let remove_keys: HashSet<String> = op_names
+                    .iter()
+                    .map(|n| metadata_merge::collection_compare_key(n))
+                    .collect();
+                old_names
+                    .iter()
+                    .filter(|n| !remove_keys.contains(&metadata_merge::collection_compare_key(n)))
+                    .cloned()
+                    .collect()
+            }
+            CollectionEditMode::Replace => op_names,
+        };
+
+        if metadata_merge_sets_equal(&old_names, &new_names) {
+            return Ok(None);
+        }
+
+        let prov = self.get_field_provenance(file_id, field)?;
+        let old_origin = prov.as_ref().map(|p| p.origin.clone());
+        let old_locked = prov.as_ref().map(|p| p.locked).unwrap_or(false);
+        let old_value = Some(Self::serialize_collection_entries(&old_entries));
+
+        self.write_collection_names(file_id, category, &new_names)?;
+        self.lock_metadata_field_manual(file_id, field)?;
+        self.clear_pending_field(file_id, field)?;
+
+        let new_entries = self.current_collection_entries(file_id, category)?;
+        let new_value = Self::serialize_collection_entries(&new_entries);
+
+        Ok(Some(MergeFill {
+            field: field.to_string(),
+            new_value,
+            old_value,
+            new_origin: metadata_merge::origin_manual.to_string(),
+            old_origin,
+            new_locked: true,
+            old_locked,
+            collection_names: Some(new_names),
+        }))
+    }
+
+    /// Apply studio keep/set/clear; blank set is treated as clear
+    fn apply_studio_edit_op(
+        &self,
+        file_id: i64,
+        op: &StudioEditOp,
+    ) -> SqliteResult<Option<MergeFill>> {
+        let next = match op.mode {
+            StudioEditMode::Keep => return Ok(None),
+            StudioEditMode::Clear => None,
+            StudioEditMode::Set => Self::normalize_optional_scalar(op.value.as_deref()),
+        };
+
+        let prev = self.current_scalar_field_value(file_id, metadata_merge::field_studio)?;
+        if prev == next {
+            return Ok(None);
+        }
+
+        let prov = self.get_field_provenance(file_id, metadata_merge::field_studio)?;
+        let old_origin = prov.as_ref().map(|p| p.origin.clone());
+        let old_locked = prov.as_ref().map(|p| p.locked).unwrap_or(false);
+
+        self.set_scalar_field_value(file_id, metadata_merge::field_studio, next.as_deref())?;
+        self.lock_metadata_field_manual(file_id, metadata_merge::field_studio)?;
+        self.clear_pending_field(file_id, metadata_merge::field_studio)?;
+
+        Ok(Some(MergeFill {
+            field: metadata_merge::field_studio.to_string(),
+            new_value: next.clone().unwrap_or_default(),
+            old_value: prev,
+            new_origin: metadata_merge::origin_manual.to_string(),
+            old_origin,
+            new_locked: true,
+            old_locked,
+            collection_names: None,
+        }))
+    }
+
+    fn insert_metadata_change_batch_multi(
+        &self,
+        kind: &str,
+        scrape_round_id: Option<&str>,
+        note: Option<&str>,
+        items: &[(i64, MergeFill)],
+    ) -> SqliteResult<Option<i64>> {
+        if items.is_empty() {
+            return Ok(None);
+        }
+        self.conn.execute(
+            "INSERT INTO MetadataChangeBatches (status, kind, scrape_round_id, note)
+             VALUES ('applied', ?1, ?2, ?3)",
+            params![kind, scrape_round_id, note],
+        )?;
+        let batch_id = self.conn.last_insert_rowid();
+        for (file_id, fill) in items {
+            self.conn.execute(
+                "INSERT INTO MetadataChangeItems (
+                    batch_id, file_id, field, old_value, new_value,
+                    old_origin, new_origin, old_locked, new_locked
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    batch_id,
+                    file_id,
+                    fill.field,
+                    fill.old_value,
+                    fill.new_value,
+                    fill.old_origin,
+                    fill.new_origin,
+                    if fill.old_locked { 1 } else { 0 },
+                    if fill.new_locked { 1 } else { 0 },
+                ],
+            )?;
+        }
+        Ok(Some(batch_id))
     }
 
     fn clear_pending_field(&self, file_id: i64, field: &str) -> SqliteResult<()> {
@@ -15317,7 +15752,7 @@ mod tests {
         let mut stmt = db.conn.prepare(&sql).expect("prepare");
         let plan: Vec<String> = stmt
             .query_map(params![file_status::missing, 50i64], |row| {
-                Ok(row.get::<_, String>(3)?)
+                row.get::<_, String>(3)
             })
             .expect("map")
             .map(|r| r.expect("row"))
@@ -15537,5 +15972,337 @@ mod tests {
             serde_json::to_value(&choice_detail).expect("json")["scrapeChoicePending"],
             true
         );
+    }
+
+    #[test]
+    fn batch_edit_add_remove_replace_tags_and_actors() {
+        let db = open_memory_db();
+        let a = insert_test_file(&db, "/tmp/batch-edit-a.mp4");
+        let b = insert_test_file(&db, "/tmp/batch-edit-b.mp4");
+        db.write_collection_names(a, "Tag", &["Old".into(), "Keep".into()])
+            .expect("seed a tags");
+        db.write_collection_names(a, "Actor", &["Alice".into()])
+            .expect("seed a actors");
+        db.write_collection_names(b, "Tag", &["Keep".into()])
+            .expect("seed b tags");
+
+        let result = db
+            .batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+                file_ids: vec![a, b],
+                tags: Some(CollectionEditOp {
+                    mode: CollectionEditMode::Add,
+                    names: vec!["New".into(), "keep".into()],
+                }),
+                actors: Some(CollectionEditOp {
+                    mode: CollectionEditMode::Add,
+                    names: vec!["Bob".into()],
+                }),
+                studio: None,
+            })
+            .expect("add");
+        assert_eq!(result.affected_files, 2);
+        assert_eq!(result.tags_changed, 2);
+        assert_eq!(result.actors_changed, 2);
+        assert!(result.change_batch_id.is_some());
+
+        let a_tags = db.current_collection_names(a, "Tag").expect("a tags");
+        assert!(metadata_merge_sets_equal(
+            &a_tags,
+            &["Old".into(), "Keep".into(), "New".into()]
+        ));
+        let b_tags = db.current_collection_names(b, "Tag").expect("b tags");
+        assert!(metadata_merge_sets_equal(
+            &b_tags,
+            &["Keep".into(), "New".into()]
+        ));
+        assert!(metadata_merge_sets_equal(
+            &db.current_collection_names(a, "Actor").expect("a actors"),
+            &["Alice".into(), "Bob".into()]
+        ));
+        assert!(metadata_merge_sets_equal(
+            &db.current_collection_names(b, "Actor").expect("b actors"),
+            &["Bob".into()]
+        ));
+
+        db.batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+            file_ids: vec![a, b],
+            tags: Some(CollectionEditOp {
+                mode: CollectionEditMode::Remove,
+                names: vec!["OLD".into()],
+            }),
+            actors: None,
+            studio: None,
+        })
+        .expect("remove");
+        assert!(metadata_merge_sets_equal(
+            &db.current_collection_names(a, "Tag").expect("a after remove"),
+            &["Keep".into(), "New".into()]
+        ));
+
+        db.batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+            file_ids: vec![a, b],
+            tags: Some(CollectionEditOp {
+                mode: CollectionEditMode::Replace,
+                names: vec!["Only".into()],
+            }),
+            actors: Some(CollectionEditOp {
+                mode: CollectionEditMode::Replace,
+                names: vec![],
+            }),
+            studio: None,
+        })
+        .expect("replace");
+        assert!(metadata_merge_sets_equal(
+            &db.current_collection_names(a, "Tag").expect("a replace"),
+            &["Only".into()]
+        ));
+        assert!(metadata_merge_sets_equal(
+            &db.current_collection_names(b, "Tag").expect("b replace"),
+            &["Only".into()]
+        ));
+        assert!(db
+            .current_collection_names(a, "Actor")
+            .expect("a actors clear")
+            .is_empty());
+        assert!(db
+            .current_collection_names(b, "Actor")
+            .expect("b actors clear")
+            .is_empty());
+    }
+
+    #[test]
+    fn batch_edit_studio_set_and_clear() {
+        let db = open_memory_db();
+        let a = insert_test_file(&db, "/tmp/batch-studio-a.mp4");
+        let b = insert_test_file(&db, "/tmp/batch-studio-b.mp4");
+        db.set_scalar_field_value(a, "studio", Some("StudioA"))
+            .expect("seed a");
+
+        let set_result = db
+            .batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+                file_ids: vec![a, b],
+                tags: None,
+                actors: None,
+                studio: Some(StudioEditOp {
+                    mode: StudioEditMode::Set,
+                    value: Some("  StudioX  ".into()),
+                }),
+            })
+            .expect("set");
+        assert_eq!(set_result.studio_changed, 2);
+        assert_eq!(
+            db.current_scalar_field_value(a, "studio")
+                .expect("a")
+                .as_deref(),
+            Some("StudioX")
+        );
+        assert_eq!(
+            db.current_scalar_field_value(b, "studio")
+                .expect("b")
+                .as_deref(),
+            Some("StudioX")
+        );
+
+        let clear_result = db
+            .batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+                file_ids: vec![a, b],
+                tags: None,
+                actors: None,
+                studio: Some(StudioEditOp {
+                    mode: StudioEditMode::Clear,
+                    value: None,
+                }),
+            })
+            .expect("clear");
+        assert_eq!(clear_result.studio_changed, 2);
+        assert_eq!(
+            db.current_scalar_field_value(a, "studio").expect("a clear"),
+            None
+        );
+        assert_eq!(
+            db.current_scalar_field_value(b, "studio").expect("b clear"),
+            None
+        );
+    }
+
+    #[test]
+    fn batch_edit_missing_file_rolls_back_all() {
+        let db = open_memory_db();
+        let a = insert_test_file(&db, "/tmp/batch-rollback-a.mp4");
+        db.write_collection_names(a, "Tag", &["KeepMe".into()])
+            .expect("seed");
+        db.set_scalar_field_value(a, "studio", Some("Orig"))
+            .expect("studio");
+
+        let err = db
+            .batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+                file_ids: vec![a, 9_999_999],
+                tags: Some(CollectionEditOp {
+                    mode: CollectionEditMode::Replace,
+                    names: vec!["ShouldNotPersist".into()],
+                }),
+                actors: None,
+                studio: Some(StudioEditOp {
+                    mode: StudioEditMode::Set,
+                    value: Some("Gone".into()),
+                }),
+            })
+            .expect_err("missing file");
+        assert!(err.to_string().contains("not found"), "{err}");
+
+        assert!(metadata_merge_sets_equal(
+            &db.current_collection_names(a, "Tag").expect("tags"),
+            &["KeepMe".into()]
+        ));
+        assert_eq!(
+            db.current_scalar_field_value(a, "studio")
+                .expect("studio")
+                .as_deref(),
+            Some("Orig")
+        );
+        assert!(db
+            .get_field_provenance(a, "tags")
+            .expect("prov")
+            .is_none());
+        assert!(db
+            .latest_undoable_metadata_change_batch()
+            .expect("batch")
+            .is_none());
+    }
+
+    #[test]
+    fn batch_edit_marks_manual_locked_and_scrape_does_not_overwrite() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/batch-lock-scrape.mp4");
+        db.batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+            file_ids: vec![file_id],
+            tags: Some(CollectionEditOp {
+                mode: CollectionEditMode::Replace,
+                names: vec!["ManualTag".into()],
+            }),
+            actors: Some(CollectionEditOp {
+                mode: CollectionEditMode::Replace,
+                names: vec!["ManualActor".into()],
+            }),
+            studio: Some(StudioEditOp {
+                mode: StudioEditMode::Set,
+                value: Some("ManualStudio".into()),
+            }),
+        })
+        .expect("batch");
+
+        for field in ["tags", "actors", "studio"] {
+            let prov = db
+                .get_field_provenance(file_id, field)
+                .expect("prov")
+                .expect("row");
+            assert_eq!(prov.origin, "manual", "{field}");
+            assert!(prov.locked, "{field}");
+        }
+
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: Some("ScrapedTitle".into()),
+                studio: Some("ScrapedStudio".into()),
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec!["ScrapedTag".into()],
+                actors: vec!["ScrapedActor".into()],
+                proposed_source: "avdc".into(),
+                source_type: "scraped_avdc".into(),
+                existing_sprite: None,
+            },
+            None,
+            "round-batch-lock",
+        ))
+        .expect("scrape");
+
+        assert_eq!(
+            db.current_scalar_field_value(file_id, "studio")
+                .expect("studio")
+                .as_deref(),
+            Some("ManualStudio")
+        );
+        assert!(metadata_merge_sets_equal(
+            &db.current_collection_names(file_id, "Tag").expect("tags"),
+            &["ManualTag".into()]
+        ));
+        assert!(metadata_merge_sets_equal(
+            &db.current_collection_names(file_id, "Actor")
+                .expect("actors"),
+            &["ManualActor".into()]
+        ));
+        // Title was empty so scrape may fill it; studio/tags/actors stay manual
+        let meta = db.get_metadata(file_id).expect("m").expect("row");
+        assert_eq!(meta.title.as_deref(), Some("ScrapedTitle"));
+    }
+
+    #[test]
+    fn batch_edit_keep_does_not_touch_provenance() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/batch-keep.mp4");
+        db.set_scalar_field_value(file_id, "studio", Some("Stay"))
+            .expect("studio");
+        db.write_collection_names(file_id, "Tag", &["StayTag".into()])
+            .expect("tags");
+
+        db.batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+            file_ids: vec![file_id],
+            tags: Some(CollectionEditOp {
+                mode: CollectionEditMode::Keep,
+                names: vec![],
+            }),
+            actors: Some(CollectionEditOp {
+                mode: CollectionEditMode::Keep,
+                names: vec![],
+            }),
+            studio: Some(StudioEditOp {
+                mode: StudioEditMode::Set,
+                value: Some("Changed".into()),
+            }),
+        })
+        .expect("mixed");
+
+        assert!(db.get_field_provenance(file_id, "tags").expect("t").is_none());
+        assert!(db
+            .get_field_provenance(file_id, "actors")
+            .expect("a")
+            .is_none());
+        let studio = db
+            .get_field_provenance(file_id, "studio")
+            .expect("s")
+            .expect("row");
+        assert_eq!(studio.origin, "manual");
+        assert!(studio.locked);
+        assert!(metadata_merge_sets_equal(
+            &db.current_collection_names(file_id, "Tag").expect("tags"),
+            &["StayTag".into()]
+        ));
+    }
+
+    #[test]
+    fn list_filtered_file_ids_ignores_pagination() {
+        let db = open_memory_db();
+        let a = insert_test_file(&db, "/tmp/filter-ids-a.mp4");
+        let b = insert_test_file(&db, "/tmp/filter-ids-b.mp4");
+        let _c = insert_test_file(&db, "/tmp/other-c.mp4");
+        db.set_scalar_field_value(a, "studio", Some("StudioF"))
+            .expect("a");
+        db.set_scalar_field_value(b, "studio", Some("StudioF"))
+            .expect("b");
+
+        let ids = db
+            .list_filtered_file_ids(&LibraryQuery {
+                studio: Some("StudioF".into()),
+                page: Some(1),
+                page_size: Some(1),
+                ..LibraryQuery::default()
+            })
+            .expect("ids");
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&a));
+        assert!(ids.contains(&b));
     }
 }

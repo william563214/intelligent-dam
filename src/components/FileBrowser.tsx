@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
+  batchEditFilesMetadata,
   enqueuePipelineJobs,
   executeBatchOrganize,
   getLastUndoableOrganizeBatch,
   getSettings,
+  listFilteredFileIds,
   listStudios,
   listTags,
   organizeEligibleFiles,
@@ -14,6 +16,7 @@ import {
   undoLastOrganizeBatch,
 } from "../api";
 import type {
+  BatchEditFilesMetadataRequest,
   FileWithMetadata,
   LibraryPendingCounts,
   LibraryPendingKind,
@@ -39,6 +42,7 @@ import {
   handle_confirm_batch_undo,
   plans_from_preview_items,
 } from "../utils/batchOrganizeConfirm";
+import { library_selection_scope_key } from "../utils/batchEditConfirm";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import { serialize_library_draft } from "../utils/appRoute";
 import {
@@ -68,6 +72,7 @@ import {
   write_library_view_mode,
   type LibraryViewMode,
 } from "../utils/libraryViewMode";
+import BatchMetadataEditDialog from "./BatchMetadataEditDialog";
 import VideoCard from "./VideoCard";
 import VideoListRow from "./VideoListRow";
 import VideoWallTile from "./VideoWallTile";
@@ -114,6 +119,7 @@ export default function FileBrowser({
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchMessage, setBatchMessage] = useState<string | null>(null);
+  const [batchEditOpen, setBatchEditOpen] = useState(false);
   const [resolveBusyId, setResolveBusyId] = useState<number | null>(null);
   const [organizePreview, setOrganizePreview] =
     useState<OrganizePreviewResult | null>(null);
@@ -133,6 +139,7 @@ export default function FileBrowser({
   const filter_ref = useRef(filter);
   filter_ref.current = filter;
   const request_id_ref = useRef(0);
+  const selection_scope_ref = useRef(library_selection_scope_key(filter));
   // Ignore library prop echoes that originated from this browser
   const last_external_library_ref = useRef(
     serialize_library_draft(normalize_library_draft(library))
@@ -150,10 +157,12 @@ export default function FileBrowser({
       setFilter(next);
       last_external_library_ref.current = serialize_library_draft(next);
       onLibraryChange?.(next);
-      setSelected((prev) => {
-        const valid = new Set(result.items.map((f) => f.file.id));
-        return new Set([...prev].filter((id) => valid.has(id)));
-      });
+      // Clear selection only when filter scope changes keep cross-page picks
+      const scope = library_selection_scope_key(next);
+      if (scope !== selection_scope_ref.current) {
+        selection_scope_ref.current = scope;
+        setSelected(new Set());
+      }
       // Clear loading here so a scan refresh that superseded loadFiles
       // does not leave the UI stuck on 載入中
       setLoading(false);
@@ -423,8 +432,53 @@ export default function FileBrowser({
     setSelected(new Set(files.map((f) => f.file.id)));
   };
 
+  const selectAllFiltered = async () => {
+    try {
+      setBatchBusy(true);
+      setBatchMessage(null);
+      const ids = await listFilteredFileIds(
+        draft_to_library_query(filter_ref.current)
+      );
+      selection_scope_ref.current = library_selection_scope_key(
+        filter_ref.current
+      );
+      setSelected(new Set(ids));
+      setBatchMessage(`已全選目前篩選 ${ids.length} 部`);
+    } catch (err) {
+      setBatchMessage(
+        `全選目前篩選失敗: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const clearSelection = () => {
     setSelected(new Set());
+  };
+
+  const runBatchEdit = async (request: BatchEditFilesMetadataRequest) => {
+    try {
+      setBatchBusy(true);
+      setBatchMessage(null);
+      const result = await batchEditFilesMetadata(request);
+      setBatchMessage(
+        `批次編輯完成：影響 ${result.affectedFiles} 部（標籤 ${result.tagsChanged}／演員 ${result.actorsChanged}／廠商 ${result.studioChanged}）`
+      );
+      setBatchEditOpen(false);
+      clearSelection();
+      await Promise.all([
+        loadFiles(filter_ref.current),
+        loadFilterOptions(),
+      ]);
+    } catch (err) {
+      setBatchMessage(
+        `批次編輯失敗: ${err instanceof Error ? err.message : String(err)}`
+      );
+      throw err;
+    } finally {
+      setBatchBusy(false);
+    }
   };
 
   const runBatch = async (
@@ -914,25 +968,45 @@ export default function FileBrowser({
       )}
 
       <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg bg-white p-3 shadow">
-        <span className="text-sm text-gray-600">
-          已選 {selected.size} / {files.length}
+        <span className="text-sm text-gray-600" data-testid="library-selection-count">
+          已選 {selected.size}／篩選 {total}（本頁 {files.length}）
         </span>
         <button
           type="button"
           onClick={selectAll}
           disabled={files.length === 0}
           className="px-3 py-1 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
+          data-testid="library-select-page"
         >
-          全選
+          全選本頁
+        </button>
+        <button
+          type="button"
+          onClick={() => void selectAllFiltered()}
+          disabled={batchBusy || total === 0}
+          className="px-3 py-1 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
+          data-testid="library-select-filtered"
+        >
+          全選目前篩選
         </button>
         <button
           type="button"
           onClick={clearSelection}
           className="px-3 py-1 text-sm bg-gray-100 rounded hover:bg-gray-200"
+          data-testid="library-clear-selection"
         >
           清除選取
         </button>
         <span className="mx-1 h-4 w-px bg-gray-200" />
+        <button
+          type="button"
+          disabled={batchBusy || selected.size === 0}
+          onClick={() => setBatchEditOpen(true)}
+          className="px-3 py-1 text-sm bg-sky-600 text-white rounded hover:bg-sky-700 disabled:bg-gray-400"
+          data-testid="library-batch-edit"
+        >
+          批次編輯
+        </button>
         <button
           type="button"
           disabled={batchBusy || selected.size === 0}
@@ -1113,6 +1187,19 @@ export default function FileBrowser({
             />
           ))}
         </div>
+      )}
+
+      {batchEditOpen && (
+        <BatchMetadataEditDialog
+          fileIds={[...selected]}
+          availableTags={availableTags}
+          availableStudios={availableStudios}
+          busy={batchBusy}
+          onClose={() => {
+            if (!batchBusy) setBatchEditOpen(false);
+          }}
+          onSubmit={runBatchEdit}
+        />
       )}
     </div>
   );
