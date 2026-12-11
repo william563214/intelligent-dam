@@ -26,8 +26,8 @@ use database::Database;
 use settings::SettingsStore;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
 use task_queue::TaskQueue;
+use tauri::Manager;
 use watcher::WatcherManager;
 
 /// Managed DB type (`app.manage(db)`). Command params must use `State<'_, ManagedDatabase>`.
@@ -46,10 +46,7 @@ pub(crate) type ManagedTaskQueue = Arc<TaskQueue>;
 const database_error_dialog_title: &str = "Intelligent DAM — 資料庫錯誤";
 
 /// 組裝資料庫初始化失敗的使用者訊息 供對話框與日誌共用
-pub(crate) fn format_database_init_error(
-    db_path: &Path,
-    err: &impl std::fmt::Display,
-) -> String {
+pub(crate) fn format_database_init_error(db_path: &Path, err: &impl std::fmt::Display) -> String {
     format!(
         "無法初始化資料庫 應用程式即將結束\n\n路徑: {}\n錯誤: {}\n\n若持續失敗 請備份後刪除損壞的資料庫檔再重試",
         db_path.display(),
@@ -239,9 +236,7 @@ pub fn run() {
             // #34 recover running→queued once after DB init, then resume if work remains
             match queue.bind_database(Arc::clone(&db)) {
                 Ok(()) => {
-                    if let Err(e) =
-                        queue.resume_if_pending(app.handle().clone(), Arc::clone(&db))
-                    {
+                    if let Err(e) = queue.resume_if_pending(app.handle().clone(), Arc::clone(&db)) {
                         eprintln!("warn: task queue resume failed: {e}");
                         if let Ok(guard) = db.lock() {
                             if let Err(log_err) = guard.insert_error_log(
@@ -285,6 +280,8 @@ pub fn run() {
             commands::scan_multiple_directories_command,
             commands::get_all_files_command,
             commands::query_library_command,
+            commands::query_library_pending_counts_command,
+            commands::get_scrape_choice_pending_command,
             commands::backfill_media_info_command,
             commands::query_codec_distribution_command,
             commands::get_file_detail_command,

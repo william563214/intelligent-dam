@@ -8,14 +8,15 @@
 
 use intelligent_dam_lib::test_support::{
     add_file_tag, clear_error_logs, clear_file_tags, current_schema_user_version,
-    discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files, get_error_logs, get_file_detail,
-    get_file_tags, get_or_create_tag, get_settings, heal_identity_override, insert_error_log,
-    is_same_file_identity, list_duplicate_tombstones, move_file_overwrite_via_copy, overwrite_fault,
-    path_collision_tx_fault, preview_output_template, read_fs_file_id, recover_pending_moves,
-    remove_duplicate_tombstone, resolve_path_collision, resolve_suspected_duplicate,
-    resolve_suspected_duplicate_with_enqueue, save_settings, scan_directory,
-    scan_multiple_directories, AppSettings, Database, Metadata, PipelineOptions,
-    ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore, TaskQueue,
+    discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files, get_error_logs,
+    get_file_detail, get_file_tags, get_or_create_tag, get_settings, heal_identity_override,
+    insert_error_log, is_same_file_identity, list_duplicate_tombstones,
+    move_file_overwrite_via_copy, overwrite_fault, path_collision_tx_fault,
+    preview_output_template, read_fs_file_id, recover_pending_moves, remove_duplicate_tombstone,
+    resolve_path_collision, resolve_suspected_duplicate, resolve_suspected_duplicate_with_enqueue,
+    save_settings, scan_directory, scan_multiple_directories, AppSettings, Database, Metadata,
+    PipelineOptions, ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore,
+    TaskQueue,
 };
 use std::fs;
 use std::path::Path;
@@ -55,7 +56,7 @@ fn fresh_temp_db_applies_user_version_migrations() {
     let db = Database::new(path.to_str().expect("utf8")).expect("open");
     let version = db.read_user_version().expect("user_version");
     assert_eq!(version, current_schema_user_version());
-    assert_eq!(current_schema_user_version(), 12);
+    assert_eq!(current_schema_user_version(), 13);
 }
 
 #[test]
@@ -150,7 +151,11 @@ fn get_file_detail_command_returns_row_or_none() {
         .expect("present");
     assert_eq!(detail.item.file.id, file_id);
     assert_eq!(
-        detail.item.metadata.as_ref().and_then(|m| m.title.as_deref()),
+        detail
+            .item
+            .metadata
+            .as_ref()
+            .and_then(|m| m.title.as_deref()),
         Some("Detail Clip")
     );
     assert_eq!(
@@ -331,18 +336,10 @@ fn resolve_suspected_confirm_ignore_and_errors() {
     let (keeper, near) = {
         let db = fx.db.lock().expect("lock");
         let (keeper, _) = db
-            .upsert_file(
-                &keeper_path_str,
-                1,
-                Some("0000000000000000".into()),
-            )
+            .upsert_file(&keeper_path_str, 1, Some("0000000000000000".into()))
             .expect("keeper");
         let (near, _) = db
-            .upsert_file(
-                &near_path_str,
-                2,
-                Some("000000000000000f".into()),
-            )
+            .upsert_file(&near_path_str, 2, Some("000000000000000f".into()))
             .expect("near");
         db.mark_suspected_duplicate_atomic(near, keeper, 4, None)
             .expect("mark");
@@ -383,26 +380,17 @@ fn resolve_suspected_confirm_ignore_and_errors() {
     let (keeper2, near2) = {
         let db = fx.db.lock().expect("lock");
         let (keeper2, _) = db
-            .upsert_file(
-                &keeper2_path_str,
-                3,
-                Some("ffffffffffffffff".into()),
-            )
+            .upsert_file(&keeper2_path_str, 3, Some("ffffffffffffffff".into()))
             .expect("k2");
         let (near2, _) = db
-            .upsert_file(
-                &near2_path_str,
-                4,
-                Some("fffffffffffffffc".into()),
-            )
+            .upsert_file(&near2_path_str, 4, Some("fffffffffffffffc".into()))
             .expect("n2");
         db.mark_suspected_duplicate_atomic(near2, keeper2, 2, None)
             .expect("mark2");
         (keeper2, near2)
     };
 
-    let ignored =
-        resolve_suspected_duplicate(&fx.db, &fx.queue, near2, "ignore").expect("ignore");
+    let ignored = resolve_suspected_duplicate(&fx.db, &fx.queue, near2, "ignore").expect("ignore");
     match ignored {
         ResolveSuspectedOutcome::Ignored {
             file,
@@ -466,10 +454,7 @@ fn confirm_failure_rolls_back_to_recoverable_state() {
             db.get_file_by_id(near).unwrap().status,
             "suspected_duplicate"
         );
-        assert!(db
-            .get_pending_suspected_duplicate(near)
-            .unwrap()
-            .is_some());
+        assert!(db.get_pending_suspected_duplicate(near).unwrap().is_some());
         assert!(db
             .get_duplicate_tombstone_by_path(near_path.to_str().unwrap())
             .unwrap()
@@ -583,10 +568,7 @@ fn deleting_keeper_restores_flagged_file_to_ready() {
     );
     db.delete_file_record(keeper).expect("delete keeper");
     assert_eq!(db.get_file_by_id(near).unwrap().status, "ready");
-    assert!(db
-        .get_pending_suspected_duplicate(near)
-        .unwrap()
-        .is_none());
+    assert!(db.get_pending_suspected_duplicate(near).unwrap().is_none());
 }
 
 #[test]
@@ -598,7 +580,10 @@ fn preview_output_template_renders_sample_with_helpers() {
     .expect("preview");
     assert!(
         preview.rendered_path.ends_with("StudioX/2024_Sam....mp4")
-            || preview.rendered_path.replace('\\', "/").ends_with("StudioX/2024_Sam....mp4"),
+            || preview
+                .rendered_path
+                .replace('\\', "/")
+                .ends_with("StudioX/2024_Sam....mp4"),
         "got {}",
         preview.rendered_path
     );
@@ -634,12 +619,8 @@ fn path_collision_suffix_skip_overwrite_flow() {
             source_type: Some("test".to_string()),
         })
         .expect("meta");
-        db.mark_path_collision_atomic(
-            id,
-            occupied.to_str().expect("utf8"),
-            Some(occupant),
-        )
-        .expect("mark collision");
+        db.mark_path_collision_atomic(id, occupied.to_str().expect("utf8"), Some(occupant))
+            .expect("mark collision");
         (id, occupant)
     };
 
@@ -660,12 +641,8 @@ fn path_collision_suffix_skip_overwrite_flow() {
 
     {
         let db = fx.db.lock().expect("lock");
-        db.mark_path_collision_atomic(
-            file_id,
-            occupied.to_str().expect("utf8"),
-            Some(occupant_id),
-        )
-        .expect("re-mark");
+        db.mark_path_collision_atomic(file_id, occupied.to_str().expect("utf8"), Some(occupant_id))
+            .expect("re-mark");
     }
     let suffix =
         resolve_path_collision(&fx.db, &fx.queue, file_id, "suffix", false).expect("suffix");
@@ -691,12 +668,8 @@ fn path_collision_suffix_skip_overwrite_flow() {
         let (id, _) = db
             .upsert_file(incoming2.to_str().expect("utf8"), 5, None)
             .expect("incoming2");
-        db.mark_path_collision_atomic(
-            id,
-            occupied.to_str().expect("utf8"),
-            Some(occupant_id),
-        )
-        .expect("mark2");
+        db.mark_path_collision_atomic(id, occupied.to_str().expect("utf8"), Some(occupant_id))
+            .expect("mark2");
         id
     };
     let overwrite =
@@ -746,21 +719,20 @@ fn path_collision_overwrite_fs_failure_leaves_pending_and_occupant() {
         let (id, _) = db
             .upsert_file(incoming.to_str().expect("utf8"), 4, None)
             .expect("incoming");
-        db.mark_path_collision_atomic(
-            id,
-            occupied.to_str().expect("utf8"),
-            Some(occupant),
-        )
-        .expect("mark");
+        db.mark_path_collision_atomic(id, occupied.to_str().expect("utf8"), Some(occupant))
+            .expect("mark");
         let occ_path = db.get_file_by_id(occupant).expect("occ").path;
         (id, occupant, occ_path)
     };
 
     overwrite_fault::arm_fail_after_backup();
-    let err = resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true)
-        .expect_err("fs fail");
+    let err =
+        resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true).expect_err("fs fail");
     overwrite_fault::clear();
-    assert!(err.contains("injected") || err.contains("overwrite"), "{err}");
+    assert!(
+        err.contains("injected") || err.contains("overwrite"),
+        "{err}"
+    );
 
     assert!(occupied.exists());
     assert_eq!(fs::read(&occupied).unwrap(), b"old-bytes");
@@ -794,12 +766,8 @@ fn path_collision_overwrite_restore_failure_writes_error_log() {
         let (id, _) = db
             .upsert_file(incoming.to_str().expect("utf8"), 4, None)
             .expect("incoming");
-        db.mark_path_collision_atomic(
-            id,
-            occupied.to_str().expect("utf8"),
-            Some(occupant),
-        )
-        .expect("mark");
+        db.mark_path_collision_atomic(id, occupied.to_str().expect("utf8"), Some(occupant))
+            .expect("mark");
         id
     };
 
@@ -846,12 +814,8 @@ fn path_collision_overwrite_db_failure_restores_files() {
         let (id, _) = db
             .upsert_file(incoming.to_str().expect("utf8"), 4, None)
             .expect("incoming");
-        db.mark_path_collision_atomic(
-            id,
-            occupied.to_str().expect("utf8"),
-            Some(occupant),
-        )
-        .expect("mark");
+        db.mark_path_collision_atomic(id, occupied.to_str().expect("utf8"), Some(occupant))
+            .expect("mark");
         (
             id,
             occupant,
@@ -861,13 +825,10 @@ fn path_collision_overwrite_db_failure_restores_files() {
     };
 
     path_collision_tx_fault::arm_fail_commit();
-    let err = resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true)
-        .expect_err("db fail");
+    let err =
+        resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true).expect_err("db fail");
     path_collision_tx_fault::clear();
-    assert!(
-        err.contains("injected") || err.contains("commit"),
-        "{err}"
-    );
+    assert!(err.contains("injected") || err.contains("commit"), "{err}");
 
     assert!(occupied.exists(), "occupant file restored");
     assert_eq!(fs::read(&occupied).unwrap(), b"old-bytes");
@@ -905,12 +866,8 @@ fn path_collision_overwrite_requeries_when_occupant_already_moved() {
         let (id, _) = db
             .upsert_file(incoming.to_str().expect("utf8"), 4, None)
             .expect("incoming");
-        db.mark_path_collision_atomic(
-            id,
-            occupied.to_str().expect("utf8"),
-            Some(occupant),
-        )
-        .expect("mark");
+        db.mark_path_collision_atomic(id, occupied.to_str().expect("utf8"), Some(occupant))
+            .expect("mark");
         // Occupant row moved away; disk file at desired is now untracked
         db.update_file_path(occupant, moved_away.to_str().expect("utf8"))
             .expect("move occupant path");
@@ -932,7 +889,10 @@ fn path_collision_overwrite_requeries_when_occupant_already_moved() {
         db.get_file_by_id(stale_occupant).expect("stale")
     };
     assert_eq!(stale.path, moved_away.to_string_lossy());
-    assert_ne!(stale.status, "missing", "stale occupant must not be marked missing");
+    assert_ne!(
+        stale.status, "missing",
+        "stale occupant must not be marked missing"
+    );
 }
 
 #[test]
@@ -1011,7 +971,10 @@ fn path_collision_overwrite_crash_before_commit_recovers_on_restart() {
         db.list_error_logs(20).unwrap().iter().any(|e| {
             e.category == "path_collision"
                 && e.message.contains("completed overwrite after crash")
-                && e.detail.as_deref().unwrap_or("").contains("Demo.mp4.idam-bak")
+                && e.detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Demo.mp4.idam-bak")
         }),
         "recovery should log bak path for cleanup"
     );
@@ -1068,13 +1031,8 @@ fn setup_crashed_overwrite(
 fn path_collision_overwrite_crash_defers_when_source_parent_unreachable() {
     // S-A: offline volume → retryable; mover stays path_collision; bak kept
     let fx = Fixture::new();
-    let (file_id, _occupied, bak, _mover_path) = setup_crashed_overwrite(
-        &fx,
-        "n4_offline",
-        b"new-bytes",
-        b"old-bytes",
-        None,
-    );
+    let (file_id, _occupied, bak, _mover_path) =
+        setup_crashed_overwrite(&fx, "n4_offline", b"new-bytes", b"old-bytes", None);
     // #61: update_file_path stores normalize_db_path (Windows / → \)
     let offline_path = "/idam-offline-vol-xyz/media/incoming.mp4";
     let stored_path = {
@@ -1083,11 +1041,10 @@ fn path_collision_overwrite_crash_defers_when_source_parent_unreachable() {
             .expect("point mover at offline parent");
         db.get_file_by_id(file_id).expect("mover").path
     };
-    let err = resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true)
-        .expect_err("offline");
+    let err =
+        resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true).expect_err("offline");
     assert!(
-        err.to_lowercase().contains("retryable")
-            || err.to_lowercase().contains("unreachable"),
+        err.to_lowercase().contains("retryable") || err.to_lowercase().contains("unreachable"),
         "expected retryable offline error got {err}"
     );
     assert!(bak.exists(), "bak kept while offline");
@@ -1101,13 +1058,8 @@ fn path_collision_overwrite_crash_defers_when_source_parent_unreachable() {
 fn path_collision_overwrite_crash_recovers_without_bak_when_identity_matches() {
     // N1: bak already gone but dest matches mover → complete commit (like #60 heal)
     let fx = Fixture::new();
-    let (file_id, occupied, bak, _mover_path) = setup_crashed_overwrite(
-        &fx,
-        "n4_no_bak",
-        b"new-bytes",
-        b"old-bytes",
-        None,
-    );
+    let (file_id, occupied, bak, _mover_path) =
+        setup_crashed_overwrite(&fx, "n4_no_bak", b"new-bytes", b"old-bytes", None);
     fs::remove_file(&bak).expect("drop bak");
     let outcome =
         resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true).expect("recover");
@@ -1127,13 +1079,8 @@ fn path_collision_overwrite_crash_recovers_without_bak_when_identity_matches() {
 #[test]
 fn path_collision_overwrite_crash_refuses_size_mismatch_keeps_bak() {
     let fx = Fixture::new();
-    let (file_id, occupied, bak, mover_path) = setup_crashed_overwrite(
-        &fx,
-        "n4_size",
-        b"new-bytes",
-        b"old-bytes",
-        None,
-    );
+    let (file_id, occupied, bak, mover_path) =
+        setup_crashed_overwrite(&fx, "n4_size", b"new-bytes", b"old-bytes", None);
     // No pending → size/phash backup path must still refuse a mismatched dest
     {
         let db = fx.db.lock().expect("lock");
@@ -1151,12 +1098,16 @@ fn path_collision_overwrite_crash_refuses_size_mismatch_keeps_bak() {
     assert!(occupied.exists(), "dest kept");
     let db = fx.db.lock().expect("lock");
     let mover = db.get_file_by_id(file_id).expect("mover");
-    assert_eq!(mover.status, "path_collision", "mover must not be marked missing");
+    assert_eq!(
+        mover.status, "path_collision",
+        "mover must not be marked missing"
+    );
     assert_eq!(mover.path, mover_path);
     assert!(
-        db.list_error_logs(20).unwrap().iter().any(|e| {
-            e.category == "path_collision" && e.message.contains("does not match")
-        }),
+        db.list_error_logs(20)
+            .unwrap()
+            .iter()
+            .any(|e| { e.category == "path_collision" && e.message.contains("does not match") }),
         "ErrorLog on size mismatch"
     );
 }
@@ -1190,9 +1141,10 @@ fn path_collision_overwrite_crash_refuses_phash_mismatch_keeps_bak() {
     assert_eq!(mover.status, "path_collision");
     assert_eq!(mover.path, mover_path);
     assert!(
-        db.list_error_logs(20).unwrap().iter().any(|e| {
-            e.category == "path_collision" && e.message.contains("does not match")
-        }),
+        db.list_error_logs(20)
+            .unwrap()
+            .iter()
+            .any(|e| { e.category == "path_collision" && e.message.contains("does not match") }),
         "ErrorLog on phash mismatch"
     );
 }
@@ -1200,13 +1152,8 @@ fn path_collision_overwrite_crash_refuses_phash_mismatch_keeps_bak() {
 #[test]
 fn path_collision_overwrite_crash_refuses_multiple_baks_keeps_them() {
     let fx = Fixture::new();
-    let (file_id, occupied, bak, mover_path) = setup_crashed_overwrite(
-        &fx,
-        "n4_multi_bak",
-        b"new-bytes",
-        b"old-bytes",
-        None,
-    );
+    let (file_id, occupied, bak, mover_path) =
+        setup_crashed_overwrite(&fx, "n4_multi_bak", b"new-bytes", b"old-bytes", None);
     let bak2 = occupied.parent().unwrap().join("Demo.mp4.idam-bak-2");
     fs::write(&bak2, b"other-old").expect("bak2");
     let err = resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true)
@@ -1223,9 +1170,10 @@ fn path_collision_overwrite_crash_refuses_multiple_baks_keeps_them() {
     assert_eq!(mover.status, "path_collision");
     assert_eq!(mover.path, mover_path);
     assert!(
-        db.list_error_logs(20).unwrap().iter().any(|e| {
-            e.category == "path_collision" && e.message.contains("multiple idam-bak")
-        }),
+        db.list_error_logs(20)
+            .unwrap()
+            .iter()
+            .any(|e| { e.category == "path_collision" && e.message.contains("multiple idam-bak") }),
         "ErrorLog on ambiguous bak"
     );
 }
@@ -1437,7 +1385,10 @@ fn startup_recover_refuses_exact_duplicate_different_fs_id() {
     assert!(db.get_pending_move_to(file_id).unwrap().is_some());
     assert_eq!(db.get_file_by_id(file_id).unwrap().status, "path_collision");
     assert!(
-        db.list_error_logs(20).unwrap().iter().any(|e| e.message.contains("fs id")),
+        db.list_error_logs(20)
+            .unwrap()
+            .iter()
+            .any(|e| e.message.contains("fs id")),
         "ErrorLog on fs id mismatch"
     );
 }

@@ -10,10 +10,13 @@ import {
   organizeEligibleFiles,
   previewBatchOrganize,
   queryLibrary,
+  queryLibraryPendingCounts,
   undoLastOrganizeBatch,
 } from "../api";
 import type {
   FileWithMetadata,
+  LibraryPendingCounts,
+  LibraryPendingKind,
   LibraryQueryResult,
   OrganizeBatch,
   OrganizePreviewResult,
@@ -40,9 +43,14 @@ import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   default_library_filter_draft,
   draft_to_library_query,
+  draft_to_pending_counts_query,
+  empty_library_pending_counts,
   library_empty_message,
   library_filters_active,
   library_metadata_options,
+  library_pending_chip_class,
+  library_pending_chip_label,
+  library_pending_kind_options,
   library_sort_options,
   library_status_options,
   library_total_pages,
@@ -69,7 +77,14 @@ export default function FileBrowser({
   const [files, setFiles] = useState<FileWithMetadata[]>([]);
   const [total, setTotal] = useState(0);
   const [filter, setFilter] = useState<LibraryFilterDraft>(() =>
-    library ? { ...library } : default_library_filter_draft()
+    library
+      ? {
+          ...default_library_filter_draft(),
+          ...library,
+          tagIds: [...(library.tagIds || [])],
+          pendingKind: library.pendingKind ?? null,
+        }
+      : default_library_filter_draft()
   );
   const [titleInput, setTitleInput] = useState(
     () => library?.titleContains ?? ""
@@ -77,6 +92,9 @@ export default function FileBrowser({
   const [availableTags, setAvailableTags] = useState<Tag[]>([]);
   const [availableStudios, setAvailableStudios] = useState<string[]>([]);
   const [scanRoots, setScanRoots] = useState<string[]>([]);
+  const [pendingCounts, setPendingCounts] = useState<LibraryPendingCounts>(
+    empty_library_pending_counts
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -136,6 +154,17 @@ export default function FileBrowser({
     }
   }, []);
 
+  const loadPendingCounts = useCallback(async (draft: LibraryFilterDraft) => {
+    try {
+      const counts = await queryLibraryPendingCounts(
+        draft_to_pending_counts_query(draft)
+      );
+      setPendingCounts(counts);
+    } catch (err) {
+      console.error("Failed to load library pending counts:", err);
+    }
+  }, []);
+
   const loadFiles = useCallback(
     async (draft: LibraryFilterDraft) => {
       const request_id = next_library_request_id(request_id_ref.current);
@@ -143,7 +172,10 @@ export default function FileBrowser({
       try {
         setLoading(true);
         setError(null);
-        const result = await queryLibrary(draft_to_library_query(draft));
+        const [result] = await Promise.all([
+          queryLibrary(draft_to_library_query(draft)),
+          loadPendingCounts(draft),
+        ]);
         if (
           !should_apply_library_response(request_id, request_id_ref.current)
         ) {
@@ -163,7 +195,7 @@ export default function FileBrowser({
         }
       }
     },
-    [applyLibraryResult]
+    [applyLibraryResult, loadPendingCounts]
   );
 
   useEffect(() => {
@@ -180,8 +212,12 @@ export default function FileBrowser({
       refresh_timer.current = setTimeout(() => {
         const request_id = next_library_request_id(request_id_ref.current);
         request_id_ref.current = request_id;
-        void queryLibrary(draft_to_library_query(filter_ref.current))
-          .then((result) => {
+        const draft = filter_ref.current;
+        void Promise.all([
+          queryLibrary(draft_to_library_query(draft)),
+          loadPendingCounts(draft),
+        ])
+          .then(([result]) => {
             if (
               !should_apply_library_response(
                 request_id,
@@ -202,7 +238,7 @@ export default function FileBrowser({
           });
       }, 250);
     },
-    [applyLibraryResult]
+    [applyLibraryResult, loadPendingCounts]
   );
 
   useEffect(() => {
@@ -530,8 +566,16 @@ export default function FileBrowser({
     }
   };
 
+  const setPendingKind = (kind: LibraryPendingKind | null) => {
+    applyFilterPatch({ pendingKind: kind, page: 1 });
+  };
+
   const filtersActive = library_filters_active(filter);
-  const emptyMessage = library_empty_message(total, filtersActive);
+  const emptyMessage = library_empty_message(
+    total,
+    filtersActive,
+    filter.pendingKind
+  );
   const totalPages = library_total_pages(total, filter.pageSize);
 
   return (
@@ -592,6 +636,40 @@ export default function FileBrowser({
       </div>
 
       <div className="mb-4 space-y-3 rounded-lg bg-white p-3 shadow">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm text-gray-600">待處理</span>
+          {library_pending_kind_options.map((opt) => {
+            const count = pendingCounts[opt.count_key];
+            const active = filter.pendingKind === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setPendingKind(active ? null : opt.value)}
+                className={`px-2.5 py-1 text-xs rounded border ${library_pending_chip_class(
+                  active,
+                  count
+                )}`}
+                title={
+                  count === 0
+                    ? `${opt.label}目前沒有待辦`
+                    : `篩選${opt.label}`
+                }
+              >
+                {library_pending_chip_label(opt.label, count)}
+              </button>
+            );
+          })}
+          {filter.pendingKind !== null && (
+            <button
+              type="button"
+              onClick={() => setPendingKind(null)}
+              className="px-2 py-1 text-xs text-gray-600 underline"
+            >
+              離開待處理
+            </button>
+          )}
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <input
             type="search"

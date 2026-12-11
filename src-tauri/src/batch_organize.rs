@@ -101,8 +101,7 @@ pub fn filter_organize_file_ids(
     let mut filtered = Vec::with_capacity(file_ids.len());
     for id in file_ids {
         match paths.get(&id) {
-            Some(path)
-                if path_template::path_is_under_any_prepared(path, &exclude_roots) => {}
+            Some(path) if path_template::path_is_under_any_prepared(path, &exclude_roots) => {}
             // Fail-open: keep ids with no Files row so preview/enqueue can
             // report missing/error rather than hide the id (#126 N6)
             _ => filtered.push(id),
@@ -344,11 +343,8 @@ pub fn execute_batch_organize(
 
     let file_ids: Vec<i64> = plans.iter().map(|p| p.file_id).collect();
     let preview = preview_batch_organize(db, settings, Some(file_ids))?;
-    let preview_by_id: HashMap<i64, OrganizePreviewItem> = preview
-        .items
-        .into_iter()
-        .map(|i| (i.file_id, i))
-        .collect();
+    let preview_by_id: HashMap<i64, OrganizePreviewItem> =
+        preview.items.into_iter().map(|i| (i.file_id, i)).collect();
 
     let mut new_items: Vec<PendingBatchRow> = Vec::with_capacity(plans.len());
     let mut plan_changed = 0usize;
@@ -469,8 +465,7 @@ pub fn execute_batch_organize(
         skipped += 1;
         let mut preview = live.clone();
         // Keep the confirmed plan dst for audit when the file vanished mid-flight
-        if !file_exists || live.outcome == OUTCOME_ERROR || live.outcome == OUTCOME_MISSING
-        {
+        if !file_exists || live.outcome == OUTCOME_ERROR || live.outcome == OUTCOME_MISSING {
             preview.dst_path = planned_dst;
         }
         new_items.push(PendingBatchRow {
@@ -504,11 +499,7 @@ pub fn execute_batch_organize(
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        guard.create_organize_batch_with_items(
-            "executing",
-            Some("batch organize"),
-            &batch_rows,
-        )?
+        guard.create_organize_batch_with_items("executing", Some("batch organize"), &batch_rows)?
     };
 
     let mut moved = 0usize;
@@ -590,11 +581,7 @@ pub fn execute_batch_organize(
                     .unwrap_or(false);
                 if still_pending {
                     // Keep moving so startup reconcile / pending recovery can finish
-                    guard.update_organize_batch_item_status(
-                        item.id,
-                        "moving",
-                        Some(&detail),
-                    )?;
+                    guard.update_organize_batch_item_status(item.id, "moving", Some(&detail))?;
                 } else {
                     guard.update_organize_batch_item_status(item.id, "failed", Some(&detail))?;
                     failed += 1;
@@ -849,15 +836,8 @@ fn undo_one_item(
     }
 
     let organized = OrganizedAtWrite::Restore(item.src_organized_at.clone());
-    pipeline::finalize_move_with_organized(
-        db,
-        file_id,
-        dest,
-        src,
-        suppressions,
-        organized,
-    )
-    .with_context(|| format!("undo move {} → {}", item.dst_path, item.src_path))?;
+    pipeline::finalize_move_with_organized(db, file_id, dest, src, suppressions, organized)
+        .with_context(|| format!("undo move {} → {}", item.dst_path, item.src_path))?;
 
     {
         let guard = db
@@ -886,12 +866,7 @@ fn refuse_undo(
     let guard = db
         .lock()
         .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-    guard.record_organize_undo_refusal(
-        item.id,
-        permanent,
-        detail,
-        MAX_ORGANIZE_UNDO_ATTEMPTS,
-    )?;
+    guard.record_organize_undo_refusal(item.id, permanent, detail, MAX_ORGANIZE_UNDO_ATTEMPTS)?;
     let _ = guard.insert_error_log(
         "batch_undo",
         item.file_id,
@@ -914,9 +889,7 @@ pub fn reconcile_organize_batches_after_recovery(db: &Arc<Mutex<Database>>) -> R
 mod tests {
     use super::*;
     use crate::database::Metadata;
-    use crate::pipeline::{
-        self, finalize_move_fault, recover_pending_moves, PipelineOptions,
-    };
+    use crate::pipeline::{self, finalize_move_fault, recover_pending_moves, PipelineOptions};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1022,9 +995,8 @@ mod tests {
         let preview =
             preview_batch_organize(&db, &settings, Some(vec![id_a, id_b])).expect("preview");
         assert_eq!(preview.move_count, 2);
-        let expected_prefix = path_template::normalize_db_path(
-            out_root.join("Studio").to_str().expect("utf8"),
-        );
+        let expected_prefix =
+            path_template::normalize_db_path(out_root.join("Studio").to_str().expect("utf8"));
         for item in &preview.items {
             assert_eq!(item.outcome, OUTCOME_MOVE);
             assert!(
@@ -1099,8 +1071,8 @@ mod tests {
         let mut settings = settings_with_template("{{studio}}/{{title}}.{{ext}}");
         settings.organize_exclude_paths = vec![root.join("games").to_string_lossy().to_string()];
 
-        let preview = preview_batch_organize(&db, &settings, Some(vec![keep_id, skip_id]))
-            .expect("preview");
+        let preview =
+            preview_batch_organize(&db, &settings, Some(vec![keep_id, skip_id])).expect("preview");
         assert_eq!(preview.items.len(), 1);
         assert_eq!(preview.items[0].file_id, keep_id);
         assert!(keep.is_file() && skip.is_file(), "preview must not move");
@@ -1303,9 +1275,8 @@ mod tests {
         }
         let settings = settings_with_template("lib/{{title}}.{{ext}}");
         let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
-        let exec =
-            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
-                .expect("exec");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
         assert_eq!(exec.moved, 1);
         let dest = PathBuf::from(
             &exec
@@ -1345,9 +1316,8 @@ mod tests {
         }
         let settings = settings_with_template("lib/{{title}}.{{ext}}");
         let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
-        let exec =
-            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
-                .expect("exec");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
         assert_eq!(exec.moved, 1);
         let undo = undo_last_organize_batch(&db, None).expect("undo");
         assert_eq!(undo.undone, 1);
@@ -1370,9 +1340,8 @@ mod tests {
         let id = seed_file(&db, &src, "Alpha");
         let settings = settings_with_template("lib/{{title}}.{{ext}}");
         let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
-        let exec =
-            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
-                .expect("exec");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
         assert_eq!(exec.moved, 1);
         {
             let guard = db.lock().expect("lock");
@@ -1454,15 +1423,10 @@ mod tests {
         }
         let settings = settings_with_template("lib/{{title}}.{{ext}}");
         let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
-        let exec =
-            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
-                .expect("exec");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
         assert_eq!(exec.moved, 1);
-        let moved = exec
-            .items
-            .iter()
-            .find(|i| i.status == "moved")
-            .unwrap();
+        let moved = exec.items.iter().find(|i| i.status == "moved").unwrap();
         let dest = PathBuf::from(&moved.dst_path);
         assert!(
             moved.src_organized_at.is_none(),
@@ -1556,15 +1520,10 @@ mod tests {
         };
         let settings = settings_with_template("lib/{{title}}.{{ext}}");
         let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
-        let exec =
-            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
-                .expect("exec");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
         assert_eq!(exec.moved, 1);
-        let moved = exec
-            .items
-            .iter()
-            .find(|i| i.status == "moved")
-            .unwrap();
+        let moved = exec.items.iter().find(|i| i.status == "moved").unwrap();
         let dest = PathBuf::from(&moved.dst_path);
         assert_eq!(
             moved.src_organized_at.as_deref(),
@@ -1587,7 +1546,9 @@ mod tests {
 
         {
             let guard = db.lock().expect("lock");
-            guard.clear_file_organized_at(id).expect("clear before recover");
+            guard
+                .clear_file_organized_at(id)
+                .expect("clear before recover");
             assert!(!file_has_organized_at_col(&guard, id));
         }
 
@@ -1633,9 +1594,8 @@ mod tests {
         let id = seed_file(&db, &src, "Alpha");
         let settings = settings_with_template("lib/{{title}}.{{ext}}");
         let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
-        let exec =
-            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
-                .expect("exec");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
         assert_eq!(exec.moved, 1);
         let dest = {
             let guard = db.lock().unwrap();
@@ -1688,9 +1648,8 @@ mod tests {
         );
 
         // Only move-outcome plans are confirmed; collision stays out of the batch
-        let exec =
-            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
-                .expect("exec");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
         assert_eq!(exec.moved, 1, "only ok file moves");
         assert!(src_bad.is_file(), "failed/skipped source stays");
 
@@ -1715,9 +1674,8 @@ mod tests {
 
         let preview =
             preview_batch_organize(&db, &settings, Some(vec![id1, id2])).expect("preview");
-        let exec =
-            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
-                .expect("exec");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
         assert_eq!(exec.moved, 2);
 
         let dest1 = {
@@ -1811,7 +1769,10 @@ mod tests {
         let root = temp_root("schema-v8");
         let db = open_db(&root);
         let guard = db.lock().expect("lock");
-        assert_eq!(guard.read_user_version().unwrap(), 12);
+        assert_eq!(
+            guard.read_user_version().unwrap(),
+            crate::database::current_schema_user_version()
+        );
         let batch = guard.create_organize_batch("completed", None).unwrap();
         assert!(batch > 0);
         let _ = fs::remove_dir_all(&root);
@@ -1822,8 +1783,7 @@ mod tests {
         let root = temp_root("error-src");
         let db = open_db(&root);
         let settings = settings_with_template("lib/{{title}}.{{ext}}");
-        let preview =
-            preview_batch_organize(&db, &settings, Some(vec![999_999])).expect("preview");
+        let preview = preview_batch_organize(&db, &settings, Some(vec![999_999])).expect("preview");
         assert_eq!(preview.items[0].outcome, OUTCOME_ERROR);
         assert!(!preview.items[0].src_path.is_empty());
         let _ = fs::remove_dir_all(&root);

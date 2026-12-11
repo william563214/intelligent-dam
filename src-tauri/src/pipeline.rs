@@ -113,9 +113,7 @@ pub struct PipelineResult {
 }
 
 fn stopped(stop_flag: Option<&AtomicBool>) -> bool {
-    stop_flag
-        .map(|f| f.load(Ordering::SeqCst))
-        .unwrap_or(false)
+    stop_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false)
 }
 
 fn persist_step_error(
@@ -138,11 +136,15 @@ fn persist_step_error(
     }
 }
 
-/// True when scrape already ran (success with source_type or scrape_failed)
+/// True when scrape already ran (success with source_type scrape_failed or parked multi-match)
 /// Used to skip re-scrape when a move lands back under the watch tree
 pub fn is_already_scraped(db: &Database, file_id: i64) -> Result<bool> {
     let file = db.get_file_by_id(file_id)?;
     if file.status == file_status::scrape_failed {
+        return Ok(true);
+    }
+    // Parked ThePornDB multi-match awaiting manual pick (#134) — do not auto re-scrape
+    if db.has_scrape_choice_pending(file_id)? {
         return Ok(true);
     }
     if let Some(meta) = db.get_metadata(file_id)? {
@@ -299,17 +301,16 @@ pub fn run_for_file(
                     path,
                     step: "pipeline".to_string(),
                     status: "skipped".to_string(),
-                    message: Some("skipped: suspected_duplicate (awaiting confirm/ignore)".to_string()),
+                    message: Some(
+                        "skipped: suspected_duplicate (awaiting confirm/ignore)".to_string(),
+                    ),
                     new_path: None,
                 },
             );
             return result;
         }
         if status == file_status::path_collision {
-            eprintln!(
-                "pipeline: soft-skip path_collision file_id {}",
-                file_id
-            );
+            eprintln!("pipeline: soft-skip path_collision file_id {}", file_id);
             let path = current_path(db, file_id).unwrap_or_default();
             emit_progress(
                 app,
@@ -676,11 +677,7 @@ fn emit_progress(app: &AppHandle, payload: PipelineProgressEvent) {
 
 /// Scrape using persisted settings Persist success or mark scrape_failed
 /// Returns Ok(true) on metadata write Ok(false) should not happen; Err on I/O
-fn step_scrape(
-    db: &Arc<Mutex<Database>>,
-    file_id: i64,
-    settings: &AppSettings,
-) -> Result<bool> {
+fn step_scrape(db: &Arc<Mutex<Database>>, file_id: i64, settings: &AppSettings) -> Result<bool> {
     let (file_path, phash) = {
         let guard = db
             .lock()
@@ -710,8 +707,12 @@ fn step_scrape(
             .collect::<Vec<_>>()
     };
 
-    let scrape_outcome =
-        runtime.block_on(scrape_metadata(&file_path, phash, settings, &known_source_ids));
+    let scrape_outcome = runtime.block_on(scrape_metadata(
+        &file_path,
+        phash,
+        settings,
+        &known_source_ids,
+    ));
 
     match scrape_outcome {
         Ok(ScrapeRunResult::Matched {
@@ -742,12 +743,14 @@ fn step_scrape(
             })?;
             Ok(true)
         }
-        Ok(ScrapeRunResult::NeedsChoice { .. }) => {
+        Ok(ScrapeRunResult::NeedsChoice { source, candidates }) => {
             let guard = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-            // Auto pipeline cannot pick among multiple hits; leave for manual organize
-            guard.update_file_status(file_id, file_status::scrape_failed)?;
+            // Auto pipeline cannot pick among multiple hits; park for library pending filter (#134)
+            // Status stays ready (same as metadata_merge_pending) — not scrape_failed
+            guard.upsert_scrape_choice_pending(file_id, &source, &candidates)?;
+            guard.update_file_status(file_id, file_status::ready)?;
             anyhow::bail!("scrape needs manual candidate choice (ThePornDB multi-match)")
         }
         Err(e) => {
@@ -949,9 +952,7 @@ fn heal_move_after_crash(
     let allow = (pending_row.is_none() || pending_matches) && identity_matches;
 
     if pending_matches && !identity_matches {
-        let dest_size = std::fs::metadata(desired)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let dest_size = std::fs::metadata(desired).map(|m| m.len()).unwrap_or(0);
         let detail = format!(
             "source={} dest={} db_size={} dest_size={} phash={:?} pending={:?} bak_leftover={}",
             source.display(),
@@ -982,9 +983,7 @@ fn heal_move_after_crash(
     }
 
     if !allow {
-        let dest_size = std::fs::metadata(desired)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let dest_size = std::fs::metadata(desired).map(|m| m.len()).unwrap_or(0);
         let detail = format!(
             "source={} dest={} db_size={} dest_size={} phash={:?} pending={:?} bak_leftover={}",
             source.display(),
@@ -1513,13 +1512,9 @@ fn finalize_move_inner(
         supp.suppress(dest);
     }
 
-    if let Err(e) = move_file(source, dest).with_context(|| {
-        format!(
-            "Failed to move {} → {}",
-            source.display(),
-            dest.display()
-        )
-    }) {
+    if let Err(e) = move_file(source, dest)
+        .with_context(|| format!("Failed to move {} → {}", source.display(), dest.display()))
+    {
         // Pre-FS failure: drop intent so startup does not try to complete a no-op
         if let Ok(guard) = db.lock() {
             let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
@@ -1554,12 +1549,7 @@ fn finalize_move_inner(
         } else {
             // heal clears pending_move_to and applies organized_at in the same transaction
             guard
-                .heal_moved_path_with_organized(
-                    file_id,
-                    &file.path,
-                    &new_path_str,
-                    organized,
-                )
+                .heal_moved_path_with_organized(file_id, &file.path, &new_path_str, organized)
                 .map_err(|e| anyhow::anyhow!("Failed to commit moved path: {}", e))
         }
     };
@@ -1615,9 +1605,9 @@ fn step_preview(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<String> {
     ) {
         Ok(path) => path,
         Err(e) => {
-            let guard = db
-                .lock()
-                .map_err(|lock_err| anyhow::anyhow!("preview failed ({}); lock: {}", e, lock_err))?;
+            let guard = db.lock().map_err(|lock_err| {
+                anyhow::anyhow!("preview failed ({}); lock: {}", e, lock_err)
+            })?;
             let _ = guard.update_file_status(file_id, &previous_status);
             return Err(e);
         }
@@ -1753,13 +1743,9 @@ mod tests {
             !destination_equals_source(&db, file_id, &settings).expect("check"),
             "leftover under old inbox layout must still need a move"
         );
-        let opts = options_for_existing_file(
-            &db,
-            file_id,
-            &PipelineOptions::default(),
-            Some(&settings),
-        )
-        .expect("opts");
+        let opts =
+            options_for_existing_file(&db, file_id, &PipelineOptions::default(), Some(&settings))
+                .expect("opts");
         assert!(
             opts.enable_move,
             "one-click / manual enqueue must keep move enabled"
@@ -1893,10 +1879,7 @@ mod tests {
         let guard = arc.lock().unwrap();
         let file = guard.get_file_by_id(file_id).unwrap();
         assert_eq!(file.status, file_status::path_collision);
-        assert!(guard
-            .get_pending_path_collision(file_id)
-            .unwrap()
-            .is_some());
+        assert!(guard.get_pending_path_collision(file_id).unwrap().is_some());
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1936,9 +1919,7 @@ mod tests {
         assert!(matches!(first, MoveStepOutcome::CollisionPending { .. }));
         {
             let guard = arc.lock().unwrap();
-            guard
-                .resolve_path_collision(file_id, "skip")
-                .expect("skip");
+            guard.resolve_path_collision(file_id, "skip").expect("skip");
             assert_eq!(
                 guard.get_file_by_id(file_id).unwrap().status,
                 file_status::ready
@@ -1951,10 +1932,7 @@ mod tests {
             guard.get_file_by_id(file_id).unwrap().status,
             file_status::ready
         );
-        assert!(guard
-            .get_pending_path_collision(file_id)
-            .unwrap()
-            .is_none());
+        assert!(guard.get_pending_path_collision(file_id).unwrap().is_none());
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2183,10 +2161,7 @@ mod tests {
             logs.iter().any(|e| {
                 e.category == "move"
                     && e.message.contains("heal refused")
-                    && e.detail
-                        .as_deref()
-                        .unwrap_or("")
-                        .contains("db_size=")
+                    && e.detail.as_deref().unwrap_or("").contains("db_size=")
             }),
             "expected ErrorLog on heal refuse got {logs:?}"
         );
@@ -2244,9 +2219,11 @@ mod tests {
         let file = guard.get_file_by_id(file_id).unwrap();
         assert_eq!(file.path, old_path);
         assert!(
-            guard.list_error_logs(20).unwrap().iter().any(|e| {
-                e.category == "move" && e.message.contains("heal refused")
-            }),
+            guard
+                .list_error_logs(20)
+                .unwrap()
+                .iter()
+                .any(|e| { e.category == "move" && e.message.contains("heal refused") }),
             "ErrorLog required on phash mismatch"
         );
         drop(guard);
@@ -2440,9 +2417,11 @@ mod tests {
         let file = guard.get_file_by_id(file_id).unwrap();
         assert_eq!(file.path, old_path);
         assert!(
-            guard.list_error_logs(20).unwrap().iter().any(|e| {
-                e.message.contains("sidecar")
-            }),
+            guard
+                .list_error_logs(20)
+                .unwrap()
+                .iter()
+                .any(|e| { e.message.contains("sidecar") }),
             "ErrorLog for sidecar heal refuse"
         );
         drop(guard);
@@ -2496,9 +2475,11 @@ mod tests {
         let guard = arc.lock().unwrap();
         assert_eq!(guard.get_file_by_id(file_id).unwrap().path, old_path);
         assert!(
-            guard.list_error_logs(20).unwrap().iter().any(|e| {
-                e.category == "move" && e.message.contains("owned by another")
-            }),
+            guard
+                .list_error_logs(20)
+                .unwrap()
+                .iter()
+                .any(|e| { e.category == "move" && e.message.contains("owned by another") }),
             "ErrorLog on occupant refuse must use category move"
         );
         drop(guard);
@@ -2637,7 +2618,10 @@ mod tests {
         assert!(matches!(outcome, MoveStepOutcome::Moved(_)));
         let guard = arc.lock().unwrap();
         assert_eq!(guard.get_pending_move_to(file_id).unwrap(), None);
-        assert_eq!(Path::new(&guard.get_file_by_id(file_id).unwrap().path), desired.as_path());
+        assert_eq!(
+            Path::new(&guard.get_file_by_id(file_id).unwrap().path),
+            desired.as_path()
+        );
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2653,7 +2637,9 @@ mod tests {
             .insert_file(src.to_str().unwrap(), 10, None)
             .expect("insert");
         let dest = dir.join("StudioA").join("out.mp4");
-        let src_id = path_template::read_fs_file_id(&src).unwrap().expect("src id");
+        let src_id = path_template::read_fs_file_id(&src)
+            .unwrap()
+            .expect("src id");
         db.set_pending_move_to(file_id, dest.to_str().unwrap(), Some(src_id))
             .expect("pending");
         let arc = Arc::new(Mutex::new(db));
@@ -2661,7 +2647,10 @@ mod tests {
         assert_eq!(n, 1);
         let guard = arc.lock().unwrap();
         assert_eq!(guard.get_pending_move_to(file_id).unwrap(), None);
-        assert_eq!(Path::new(&guard.get_file_by_id(file_id).unwrap().path), src.as_path());
+        assert_eq!(
+            Path::new(&guard.get_file_by_id(file_id).unwrap().path),
+            src.as_path()
+        );
         assert!(src.exists());
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
@@ -2681,7 +2670,9 @@ mod tests {
         let dest = dir.join("StudioA").join("2024-06-01_Demo.mp4");
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::rename(&src, &dest).unwrap();
-        let dest_id = path_template::read_fs_file_id(&dest).unwrap().expect("dest id");
+        let dest_id = path_template::read_fs_file_id(&dest)
+            .unwrap()
+            .expect("dest id");
         db.set_pending_move_to(file_id, dest.to_str().unwrap(), Some(dest_id))
             .expect("pending");
         // Pending + size/phash both required (B1); fs id matches after same-volume rename
@@ -2690,7 +2681,10 @@ mod tests {
         assert_eq!(n, 1);
         let guard = arc.lock().unwrap();
         assert_eq!(guard.get_pending_move_to(file_id).unwrap(), None);
-        assert_eq!(Path::new(&guard.get_file_by_id(file_id).unwrap().path), dest.as_path());
+        assert_eq!(
+            Path::new(&guard.get_file_by_id(file_id).unwrap().path),
+            dest.as_path()
+        );
         assert_eq!(fs::read(&dest).unwrap(), payload);
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
@@ -2723,7 +2717,9 @@ mod tests {
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::write(&src, b"recorded").unwrap(); // 8 bytes in DB
         fs::write(&dest, b"DIFFERENT-SIZE-PAYLOAD").unwrap();
-        let dest_id = path_template::read_fs_file_id(&dest).unwrap().expect("dest id");
+        let dest_id = path_template::read_fs_file_id(&dest)
+            .unwrap()
+            .expect("dest id");
         let db = open_db();
         let file_id = db
             .insert_file(src.to_str().unwrap(), 8, None)
@@ -2761,7 +2757,9 @@ mod tests {
         let src = dir.join("ABC-100.mp4");
         fs::write(&src, b"original").unwrap();
         let db = open_db();
-        let file_id = db.insert_file(src.to_str().unwrap(), 8, None).expect("insert");
+        let file_id = db
+            .insert_file(src.to_str().unwrap(), 8, None)
+            .expect("insert");
         db.update_metadata(&Metadata {
             file_id,
             title: Some("Demo".to_string()),
@@ -2781,7 +2779,9 @@ mod tests {
         fs::create_dir_all(desired.parent().unwrap()).unwrap();
         // Dest size != DB size
         fs::write(&desired, b"DIFFERENT-SIZE-PAYLOAD").unwrap();
-        let desired_id = path_template::read_fs_file_id(&desired).unwrap().expect("id");
+        let desired_id = path_template::read_fs_file_id(&desired)
+            .unwrap()
+            .expect("id");
         fs::remove_file(&src).unwrap();
         db.set_pending_move_to(file_id, desired.to_str().unwrap(), Some(desired_id))
             .expect("pending");
@@ -2817,7 +2817,9 @@ mod tests {
         fs::write(&src, same).unwrap();
         fs::write(&dest, same).unwrap(); // different file, same bytes
         let src_id = path_template::read_fs_file_id(&src).unwrap().expect("src");
-        let dest_id = path_template::read_fs_file_id(&dest).unwrap().expect("dest");
+        let dest_id = path_template::read_fs_file_id(&dest)
+            .unwrap()
+            .expect("dest");
         assert_ne!(src_id, dest_id, "precondition: distinct files");
         let db = open_db();
         let file_id = db
@@ -2832,9 +2834,11 @@ mod tests {
         let guard = arc.lock().unwrap();
         assert!(guard.get_pending_move_to(file_id).unwrap().is_some());
         assert!(
-            guard.list_error_logs(20).unwrap().iter().any(|e| {
-                e.message.contains("fs id") || e.message.contains("keeping pending")
-            }),
+            guard
+                .list_error_logs(20)
+                .unwrap()
+                .iter()
+                .any(|e| { e.message.contains("fs id") || e.message.contains("keeping pending") }),
             "ErrorLog on fs id mismatch"
         );
         drop(guard);
@@ -2850,9 +2854,7 @@ mod tests {
         fs::write(&src, b"x").unwrap();
 
         let db = open_db();
-        let file_id = db
-            .insert_file(src.to_str().unwrap(), 1, None)
-            .unwrap();
+        let file_id = db.insert_file(src.to_str().unwrap(), 1, None).unwrap();
         // Simulate scrape_failed with no metadata
         db.update_file_status(file_id, file_status::scrape_failed)
             .unwrap();
@@ -2896,10 +2898,7 @@ mod tests {
             Path::new("/library"),
         )
         .unwrap();
-        assert_eq!(
-            dest,
-            PathBuf::from("/library/Stu/Actor/ABC-1_Title.mp4")
-        );
+        assert_eq!(dest, PathBuf::from("/library/Stu/Actor/ABC-1_Title.mp4"));
     }
 
     #[test]
@@ -2911,9 +2910,7 @@ mod tests {
         fs::write(&src, b"video").unwrap();
 
         let db = open_db();
-        let file_id = db
-            .insert_file(src.to_str().unwrap(), 5, None)
-            .unwrap();
+        let file_id = db.insert_file(src.to_str().unwrap(), 5, None).unwrap();
         db.update_metadata(&Metadata {
             file_id,
             title: Some("Kept".to_string()),
@@ -2995,9 +2992,7 @@ mod tests {
         fs::write(&dest, b"data").unwrap();
 
         let db = open_db();
-        let file_id = db
-            .insert_file(dest.to_str().unwrap(), 4, None)
-            .unwrap();
+        let file_id = db.insert_file(dest.to_str().unwrap(), 4, None).unwrap();
         db.update_metadata(&Metadata {
             file_id,
             title: Some("Title".to_string()),

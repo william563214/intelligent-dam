@@ -6,11 +6,13 @@ import { flush, h, mount } from "../test/domRender";
 const scrapeFile = vi.fn();
 const listMetadataMergePending = vi.fn();
 const listFieldProvenance = vi.fn();
+const getScrapeChoicePending = vi.fn();
 
 vi.mock("../api", () => ({
   scrapeFile,
   applyScrapeCandidate: vi.fn(),
   generatePreview: vi.fn(),
+  getScrapeChoicePending,
   listFieldProvenance,
   listMetadataMergePending,
   lockMetadataField: vi.fn(),
@@ -60,8 +62,10 @@ describe("MetadataEditorPanel B1", () => {
     scrapeFile.mockReset();
     listMetadataMergePending.mockReset();
     listFieldProvenance.mockReset();
+    getScrapeChoicePending.mockReset();
     listMetadataMergePending.mockResolvedValue([]);
     listFieldProvenance.mockResolvedValue([]);
+    getScrapeChoicePending.mockResolvedValue(null);
   });
 
   it("keeps scrape candidates after same-id reload (B1)", async () => {

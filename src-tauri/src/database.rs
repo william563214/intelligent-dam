@@ -238,6 +238,61 @@ pub enum LibrarySortDir {
     Desc,
 }
 
+/// Pending-attention category for library filter (#134)
+/// Counts and filters use DISTINCT file ids; `All` is the union of the six kinds
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LibraryPendingKind {
+    All,
+    Review,
+    Candidates,
+    ScrapeFailed,
+    SuspectedDuplicate,
+    PathCollision,
+    Missing,
+}
+
+/// SQL predicate for one pending-attention kind (#134)
+/// Suspected duplicate / path collision use resolution='pending' tables
+fn library_pending_predicate(kind: LibraryPendingKind) -> &'static str {
+    match kind {
+        LibraryPendingKind::All => {
+            "(EXISTS (SELECT 1 FROM metadata_merge_pending mmp WHERE mmp.file_id = f.id)
+              OR EXISTS (SELECT 1 FROM scrape_choice_pending scp WHERE scp.file_id = f.id)
+              OR f.status = 'scrape_failed'
+              OR EXISTS (
+                    SELECT 1 FROM SuspectedDuplicates sd
+                    WHERE sd.file_id = f.id AND sd.resolution = 'pending'
+              )
+              OR EXISTS (
+                    SELECT 1 FROM PathCollisions pc
+                    WHERE pc.file_id = f.id AND pc.resolution = 'pending'
+              )
+              OR f.status = 'missing')"
+        }
+        LibraryPendingKind::Review => {
+            "EXISTS (SELECT 1 FROM metadata_merge_pending mmp WHERE mmp.file_id = f.id)"
+        }
+        LibraryPendingKind::Candidates => {
+            "EXISTS (SELECT 1 FROM scrape_choice_pending scp WHERE scp.file_id = f.id)"
+        }
+        LibraryPendingKind::ScrapeFailed => "f.status = 'scrape_failed'",
+        LibraryPendingKind::SuspectedDuplicate => {
+            "EXISTS (
+                SELECT 1 FROM SuspectedDuplicates sd
+                WHERE sd.file_id = f.id AND sd.resolution = 'pending'
+            )"
+        }
+        LibraryPendingKind::PathCollision => {
+            "EXISTS (
+                SELECT 1 FROM PathCollisions pc
+                WHERE pc.file_id = f.id AND pc.resolution = 'pending'
+            )"
+        }
+        LibraryPendingKind::Missing => "f.status = 'missing'",
+    }
+}
+
 /// Filter / sort / pagination input for library browser (#99)
 /// Also the foundation for folder tree (#100) and category pages (#101)
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -261,6 +316,9 @@ pub struct LibraryQuery {
     /// Simple title / path contains (not FTS5 #76)
     #[serde(default)]
     pub title_contains: Option<String>,
+    /// Pending-attention filter (#134); combines with other filters via AND
+    #[serde(default)]
+    pub pending_kind: Option<LibraryPendingKind>,
     #[serde(default)]
     pub sort_by: Option<LibrarySortField>,
     #[serde(default)]
@@ -280,6 +338,30 @@ pub struct LibraryQueryResult {
     pub total: u64,
     pub page: u32,
     pub page_size: u32,
+}
+
+/// Per-category pending file counts (#134)
+/// Each field is DISTINCT file_id; `all` is the union (not the sum)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryPendingCounts {
+    pub all: u64,
+    pub review: u64,
+    pub candidates: u64,
+    pub scrape_failed: u64,
+    pub suspected_duplicate: u64,
+    pub path_collision: u64,
+    pub missing: u64,
+}
+
+/// Durable ThePornDB multi-match awaiting manual pick (#134)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrapeChoicePending {
+    pub file_id: i64,
+    pub source: String,
+    pub candidates: Vec<crate::theporndb::ScrapeCandidate>,
+    pub created_at: String,
 }
 
 /// Single-file detail for the scene-like detail page (#132)
@@ -567,7 +649,9 @@ pub struct Database {
 /// 9 = #108 ScrapeSourceIds
 /// 10 = #77 field_provenance / metadata_merge_pending / MetadataChangeBatches
 /// 11 = #99 library query indexes (status / size / created_at / studio / title / FileTags.tag_id)
-const SCHEMA_USER_VERSION: i32 = 12;
+/// 12 = #130 Files media info columns (duration / width / codecs / mtime)
+/// 13 = #134 scrape_choice_pending (ThePornDB multi-match awaiting pick)
+const SCHEMA_USER_VERSION: i32 = 13;
 
 /// 對外查詢目前程式支援的 schema user_version（整合測試用）
 #[cfg(any(test, feature = "test-support"))]
@@ -642,6 +726,10 @@ impl Database {
         // Mid-flight v12 may stamp without media info columns — repair.
         if version_after >= 12 {
             self.ensure_v12_columns()?;
+        }
+        // Mid-flight v13 may stamp without scrape_choice_pending — repair.
+        if version_after >= 13 {
+            self.ensure_v13_tables()?;
         }
         // #61 / #63: idempotent repair of legacy path strings (no schema bump).
         // Trailing seps + Windows prefixes/separators; NFC rewrite only on macOS.
@@ -1168,6 +1256,7 @@ impl Database {
             10 => self.migration_10_metadata_merge_policy(),
             11 => self.migration_11_library_query_indexes(),
             12 => self.migration_12_media_info_columns(),
+            13 => self.migration_13_scrape_choice_pending(),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -1490,8 +1579,10 @@ impl Database {
         ];
         for (name, sql_type) in columns {
             if !self.files_column_exists(name)? {
-                self.conn
-                    .execute(&format!("ALTER TABLE Files ADD COLUMN {name} {sql_type}"), [])?;
+                self.conn.execute(
+                    &format!("ALTER TABLE Files ADD COLUMN {name} {sql_type}"),
+                    [],
+                )?;
             }
         }
         // Drop unused codec indexes from early drafts (#130 S4)
@@ -1541,6 +1632,65 @@ impl Database {
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
                     eprintln!("warn: ROLLBACK failed after ensure_v12_columns error: {rb}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// #134 durable ThePornDB multi-match awaiting manual pick
+    fn migration_13_scrape_choice_pending(&self) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.ensure_scrape_choice_pending_table()?;
+            self.set_user_version(13)?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!(
+                        "warn: ROLLBACK failed after scrape_choice_pending migration error: {rb}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn ensure_scrape_choice_pending_table(&self) -> SqliteResult<()> {
+        self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS scrape_choice_pending (
+                file_id INTEGER PRIMARY KEY,
+                source TEXT NOT NULL,
+                candidates_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (file_id) REFERENCES Files(id) ON DELETE CASCADE
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Repair mid-flight v13 that stamped without scrape_choice_pending
+    fn ensure_v13_tables(&self) -> SqliteResult<()> {
+        if self.table_exists("scrape_choice_pending")? {
+            return Ok(());
+        }
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.ensure_scrape_choice_pending_table()?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after ensure_v13_tables error: {rb}");
                 }
                 Err(e)
             }
@@ -2747,9 +2897,7 @@ impl Database {
                 Ok(()) => {}
                 Err(e) => {
                     if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                        eprintln!(
-                            "warn: ROLLBACK failed after media info batch write: {rb}"
-                        );
+                        eprintln!("warn: ROLLBACK failed after media info batch write: {rb}");
                     }
                     return Err(e);
                 }
@@ -2792,10 +2940,7 @@ impl Database {
     ";
 
     /// Paths still needing a probe attempt for background / command backfill (#130 SF3).
-    pub fn list_files_needing_media_info(
-        &self,
-        limit: usize,
-    ) -> SqliteResult<Vec<(i64, String)>> {
+    pub fn list_files_needing_media_info(&self, limit: usize) -> SqliteResult<Vec<(i64, String)>> {
         let limit = limit.max(1) as i64;
         let mut stmt = self.conn.prepare(Self::list_files_needing_media_info_sql)?;
         let rows = stmt.query_map(params![file_status::missing, limit], |row| {
@@ -2821,9 +2966,9 @@ impl Database {
              ORDER BY c DESC, name COLLATE NOCASE ASC",
         )?;
         // Container from path extension in Rust (portable across SQLite builds)
-        let mut stmt = self.conn.prepare(
-            "SELECT path FROM Files WHERE status != ?1 ORDER BY id ASC",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM Files WHERE status != ?1 ORDER BY id ASC")?;
         let paths = stmt
             .query_map(params![file_status::missing], |row| row.get::<_, String>(0))?
             .collect::<SqliteResult<Vec<_>>>()?;
@@ -4149,11 +4294,7 @@ impl Database {
 
     /// Set cover_image only when empty. Never touches other Metadata columns.
     /// Returns `true` when the cover was written, `false` when skipped (already set).
-    pub fn set_cover_image_if_empty(
-        &self,
-        file_id: i64,
-        cover_path: &str,
-    ) -> SqliteResult<bool> {
+    pub fn set_cover_image_if_empty(&self, file_id: i64, cover_path: &str) -> SqliteResult<bool> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let outcome = (|| -> SqliteResult<bool> {
             let updated = self.conn.execute(
@@ -4370,6 +4511,132 @@ impl Database {
             ),
         };
 
+        let (where_sql, bind_values) = self.build_library_query_where(query)?;
+
+        let count_sql = format!(
+            "SELECT COUNT(*)
+             FROM Files f
+             LEFT JOIN Metadata m ON m.file_id = f.id
+             {where_sql}"
+        );
+        let total: u64 = {
+            let mut stmt = self.conn.prepare(&count_sql)?;
+            stmt.query_row(rusqlite::params_from_iter(bind_values.iter()), |row| {
+                row.get::<_, i64>(0)
+            })? as u64
+        };
+
+        let list_sql = format!(
+            "SELECT f.id, f.path, f.size, f.created_at, f.phash, f.status,
+                    f.duration, f.width, f.height, f.video_codec, f.audio_codec,
+                    f.bitrate, f.framerate, f.mtime, f.media_probed_mtime
+             FROM Files f
+             LEFT JOIN Metadata m ON m.file_id = f.id
+             {where_sql}
+             ORDER BY {order_sql}
+             LIMIT ? OFFSET ?"
+        );
+        let mut list_binds = bind_values;
+        list_binds.push(Value::Integer(i64::from(page_size)));
+        list_binds.push(Value::Integer(offset as i64));
+
+        let mut stmt = self.conn.prepare(&list_sql)?;
+        let files = stmt
+            .query_map(
+                rusqlite::params_from_iter(list_binds.iter()),
+                map_file_record,
+            )?
+            .collect::<SqliteResult<Vec<_>>>()?;
+
+        let suspected_map = self.load_pending_suspected_map()?;
+        let collision_map = self.load_pending_path_collision_map()?;
+        let mut items = Vec::with_capacity(files.len());
+        for file in files {
+            let metadata = self.get_metadata(file.id)?;
+            let tags = self.get_file_tags(file.id)?;
+            let source_ids = self.get_scrape_source_ids(file.id)?;
+            let suspected_duplicate = suspected_map.get(&file.id).cloned();
+            let path_collision = collision_map.get(&file.id).cloned();
+            items.push(FileWithMetadata {
+                file,
+                metadata,
+                tags,
+                source_ids,
+                suspected_duplicate,
+                path_collision,
+            });
+        }
+
+        Ok(LibraryQueryResult {
+            items,
+            total,
+            page,
+            page_size,
+        })
+    }
+
+    /// Pending-attention counts under the same non-pending filters as [#99] (#134)
+    /// `pending_kind` / pagination on the input are ignored
+    pub fn query_library_pending_counts(
+        &self,
+        query: &LibraryQuery,
+    ) -> SqliteResult<LibraryPendingCounts> {
+        self.reconcile_missing_files()?;
+
+        let mut base = query.clone();
+        base.pending_kind = None;
+        base.page = None;
+        base.page_size = None;
+
+        let (base_where, bind_values) = self.build_library_query_where(&base)?;
+        let and_prefix = if base_where.is_empty() {
+            "WHERE ".to_string()
+        } else {
+            format!("{base_where} AND ")
+        };
+
+        let count_with = |extra: &str| -> SqliteResult<u64> {
+            let sql = format!(
+                "SELECT COUNT(*)
+                 FROM Files f
+                 LEFT JOIN Metadata m ON m.file_id = f.id
+                 {and_prefix}{extra}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let n: i64 = stmt.query_row(rusqlite::params_from_iter(bind_values.iter()), |row| {
+                row.get(0)
+            })?;
+            Ok(n as u64)
+        };
+
+        let review = count_with(library_pending_predicate(LibraryPendingKind::Review))?;
+        let candidates = count_with(library_pending_predicate(LibraryPendingKind::Candidates))?;
+        let scrape_failed =
+            count_with(library_pending_predicate(LibraryPendingKind::ScrapeFailed))?;
+        let suspected_duplicate = count_with(library_pending_predicate(
+            LibraryPendingKind::SuspectedDuplicate,
+        ))?;
+        let path_collision =
+            count_with(library_pending_predicate(LibraryPendingKind::PathCollision))?;
+        let missing = count_with(library_pending_predicate(LibraryPendingKind::Missing))?;
+        let all = count_with(library_pending_predicate(LibraryPendingKind::All))?;
+
+        Ok(LibraryPendingCounts {
+            all,
+            review,
+            candidates,
+            scrape_failed,
+            suspected_duplicate,
+            path_collision,
+            missing,
+        })
+    }
+
+    /// Shared WHERE builder for library list + pending counts (#99 / #134)
+    fn build_library_query_where(
+        &self,
+        query: &LibraryQuery,
+    ) -> SqliteResult<(String, Vec<Value>)> {
         let tag_ids: Vec<i64> = query
             .tag_ids
             .iter()
@@ -4396,6 +4663,10 @@ impl Database {
             }
             where_parts.push("f.status = ?".into());
             bind_values.push(Value::Text(status));
+        }
+
+        if let Some(kind) = query.pending_kind {
+            where_parts.push(library_pending_predicate(kind).to_string());
         }
 
         if let Some(raw_prefix) = query
@@ -4461,64 +4732,7 @@ impl Database {
         } else {
             format!("WHERE {}", where_parts.join(" AND "))
         };
-
-        let count_sql = format!(
-            "SELECT COUNT(*)
-             FROM Files f
-             LEFT JOIN Metadata m ON m.file_id = f.id
-             {where_sql}"
-        );
-        let total: u64 = {
-            let mut stmt = self.conn.prepare(&count_sql)?;
-            stmt.query_row(rusqlite::params_from_iter(bind_values.iter()), |row| {
-                row.get::<_, i64>(0)
-            })? as u64
-        };
-
-        let list_sql = format!(
-            "SELECT f.id, f.path, f.size, f.created_at, f.phash, f.status,
-                    f.duration, f.width, f.height, f.video_codec, f.audio_codec,
-                    f.bitrate, f.framerate, f.mtime, f.media_probed_mtime
-             FROM Files f
-             LEFT JOIN Metadata m ON m.file_id = f.id
-             {where_sql}
-             ORDER BY {order_sql}
-             LIMIT ? OFFSET ?"
-        );
-        let mut list_binds = bind_values;
-        list_binds.push(Value::Integer(i64::from(page_size)));
-        list_binds.push(Value::Integer(offset as i64));
-
-        let mut stmt = self.conn.prepare(&list_sql)?;
-        let files = stmt
-            .query_map(rusqlite::params_from_iter(list_binds.iter()), map_file_record)?
-            .collect::<SqliteResult<Vec<_>>>()?;
-
-        let suspected_map = self.load_pending_suspected_map()?;
-        let collision_map = self.load_pending_path_collision_map()?;
-        let mut items = Vec::with_capacity(files.len());
-        for file in files {
-            let metadata = self.get_metadata(file.id)?;
-            let tags = self.get_file_tags(file.id)?;
-            let source_ids = self.get_scrape_source_ids(file.id)?;
-            let suspected_duplicate = suspected_map.get(&file.id).cloned();
-            let path_collision = collision_map.get(&file.id).cloned();
-            items.push(FileWithMetadata {
-                file,
-                metadata,
-                tags,
-                source_ids,
-                suspected_duplicate,
-                path_collision,
-            });
-        }
-
-        Ok(LibraryQueryResult {
-            items,
-            total,
-            page,
-            page_size,
-        })
+        Ok((where_sql, bind_values))
     }
 
     fn prepare_library_query_tag_table(&self, tag_ids: &[i64]) -> SqliteResult<()> {
@@ -4593,10 +4807,7 @@ impl Database {
         let metadata = self.get_metadata(file_id)?;
         let tags = self.get_file_tags(file_id)?;
         let source_ids = self.get_scrape_source_ids(file_id)?;
-        let suspected_duplicate = self
-            .load_pending_suspected_map()?
-            .get(&file_id)
-            .cloned();
+        let suspected_duplicate = self.load_pending_suspected_map()?.get(&file_id).cloned();
         let path_collision = self
             .load_pending_path_collision_map()?
             .get(&file_id)
@@ -4693,6 +4904,78 @@ impl Database {
             params![file_id, source, remote_id],
         )?;
         Ok(())
+    }
+
+    /// Persist ThePornDB multi-match for later manual pick (#134)
+    pub fn upsert_scrape_choice_pending(
+        &self,
+        file_id: i64,
+        source: &str,
+        candidates: &[crate::theporndb::ScrapeCandidate],
+    ) -> SqliteResult<()> {
+        let json = serde_json::to_string(candidates)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let now = self.sql_now()?;
+        self.conn.execute(
+            "INSERT INTO scrape_choice_pending (file_id, source, candidates_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(file_id) DO UPDATE SET
+                source = excluded.source,
+                candidates_json = excluded.candidates_json,
+                created_at = excluded.created_at",
+            params![file_id, source, json, now],
+        )?;
+        Ok(())
+    }
+
+    /// Clear durable multi-match after pick or successful rescrape (#134)
+    pub fn clear_scrape_choice_pending(&self, file_id: i64) -> SqliteResult<()> {
+        self.conn.execute(
+            "DELETE FROM scrape_choice_pending WHERE file_id = ?1",
+            params![file_id],
+        )?;
+        Ok(())
+    }
+
+    /// True when a multi-match pick is still outstanding (#134)
+    pub fn has_scrape_choice_pending(&self, file_id: i64) -> SqliteResult<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM scrape_choice_pending WHERE file_id = ?1",
+            params![file_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Load durable multi-match for manual pick UI (#134)
+    pub fn get_scrape_choice_pending(
+        &self,
+        file_id: i64,
+    ) -> SqliteResult<Option<ScrapeChoicePending>> {
+        self.conn
+            .query_row(
+                "SELECT file_id, source, candidates_json, created_at
+                 FROM scrape_choice_pending WHERE file_id = ?1",
+                params![file_id],
+                |row| {
+                    let json: String = row.get(2)?;
+                    let candidates: Vec<crate::theporndb::ScrapeCandidate> =
+                        serde_json::from_str(&json).map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                2,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })?;
+                    Ok(ScrapeChoicePending {
+                        file_id: row.get(0)?,
+                        source: row.get(1)?,
+                        candidates,
+                        created_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
     }
 
     fn load_pending_suspected_map(
@@ -5466,12 +5749,7 @@ impl Database {
         self.apply_missing_status(file_id, &row.0, &row.1)
     }
 
-    fn apply_missing_status(
-        &self,
-        id: i64,
-        path: &str,
-        status: &str,
-    ) -> SqliteResult<bool> {
+    fn apply_missing_status(&self, id: i64, path: &str, status: &str) -> SqliteResult<bool> {
         let exists = Path::new(path).exists();
         if !exists && status != file_status::missing {
             self.update_file_status(id, file_status::missing)?;
@@ -6532,6 +6810,8 @@ impl Database {
             )?;
 
             self.replace_merge_pending_for_file(file_id, request.scrape_round_id, &plan.conflicts)?;
+            // Successful scrape / pick clears any parked multi-match (#134)
+            self.clear_scrape_choice_pending(file_id)?;
 
             // Fail after batch + pending writes so the test verifies those roll back
             #[cfg(any(test, feature = "test-support"))]
@@ -8845,9 +9125,7 @@ mod tests {
         let missing_id = ids.iter().copied().max().unwrap_or(0) + 1000;
         ids.push(missing_id);
 
-        let got = db
-            .get_file_paths_by_ids_chunked(&ids, 2)
-            .expect("chunked");
+        let got = db.get_file_paths_by_ids_chunked(&ids, 2).expect("chunked");
         assert_eq!(got.len(), expected.len());
         for (id, path) in &expected {
             assert_eq!(
@@ -9325,7 +9603,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 12);
+        assert_eq!(SCHEMA_USER_VERSION, 13);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -9706,10 +9984,14 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_lands_at_schema_v12() {
+    fn fresh_db_lands_at_schema_v13() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 12);
+        assert_eq!(SCHEMA_USER_VERSION, 13);
+        assert!(
+            db.table_exists("scrape_choice_pending").expect("scp"),
+            "fresh DB must have scrape_choice_pending"
+        );
         let scrape_ids: i64 = db
             .conn
             .query_row(
@@ -10285,7 +10567,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 12);
+        assert_eq!(SCHEMA_USER_VERSION, 13);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -10425,7 +10707,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 12);
+        assert_eq!(SCHEMA_USER_VERSION, 13);
 
         for table in [
             "field_provenance",
@@ -12766,7 +13048,9 @@ mod tests {
         let tag_cool = db
             .get_or_create_tag("Cool", Some("Tag".into()))
             .expect("tag");
-        let tag_hot = db.get_or_create_tag("Hot", Some("Tag".into())).expect("tag");
+        let tag_hot = db
+            .get_or_create_tag("Hot", Some("Tag".into()))
+            .expect("tag");
         db.add_file_tag(a, tag_cool, 1.0).expect("link");
         db.add_file_tag(a, tag_hot, 1.0).expect("link");
         db.add_file_tag(b, tag_cool, 1.0).expect("link");
@@ -12843,11 +13127,7 @@ mod tests {
             })
             .expect("sort size");
         assert_eq!(
-            by_size
-                .items
-                .iter()
-                .map(|i| i.file.id)
-                .collect::<Vec<_>>(),
+            by_size.items.iter().map(|i| i.file.id).collect::<Vec<_>>(),
             vec![d, a, b]
         );
 
@@ -12926,6 +13206,290 @@ mod tests {
         let studios = db.list_studios().expect("studios");
         assert_eq!(studios, vec!["StudioX".to_string(), "StudioY".to_string()]);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn query_library_pending_kinds_counts_combine_and_paginate() {
+        use crate::theporndb::ScrapeCandidate;
+
+        let db = open_memory_db();
+        assert!(
+            db.table_exists("scrape_choice_pending").expect("table"),
+            "v13 scrape_choice_pending must exist on fresh DB"
+        );
+
+        let root = ensure_temp_tests_dir().join(format!(
+            "lib-pending-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dir = root.join("lib");
+
+        let review_id = seed_library_file(
+            &db,
+            &dir.join("review.mp4"),
+            10,
+            "2024-02-01 00:00:00",
+            "ready",
+        );
+        let cand_id = seed_library_file(
+            &db,
+            &dir.join("cand.mp4"),
+            20,
+            "2024-02-02 00:00:00",
+            "ready",
+        );
+        let fail_id = seed_library_file(
+            &db,
+            &dir.join("fail.mp4"),
+            30,
+            "2024-02-03 00:00:00",
+            "scrape_failed",
+        );
+        let dup_keeper = seed_library_file(
+            &db,
+            &dir.join("keeper.mp4"),
+            40,
+            "2024-02-04 00:00:00",
+            "ready",
+        );
+        let dup_id = seed_library_file(
+            &db,
+            &dir.join("dup.mp4"),
+            50,
+            "2024-02-05 00:00:00",
+            "ready",
+        );
+        let coll_id = seed_library_file(
+            &db,
+            &dir.join("coll.mp4"),
+            60,
+            "2024-02-06 00:00:00",
+            "ready",
+        );
+        let miss_path = dir.join("miss.mp4");
+        let miss_id = seed_library_file(&db, &miss_path, 70, "2024-02-07 00:00:00", "missing");
+        // Remove on-disk file so reconcile_missing_files keeps status=missing
+        std::fs::remove_file(&miss_path).expect("unlink missing fixture");
+        let clean_id = seed_library_file(
+            &db,
+            &dir.join("clean.mp4"),
+            80,
+            "2024-02-08 00:00:00",
+            "ready",
+        );
+        // Overlap: review + candidates on same file must count once in `all`
+        let both_id = seed_library_file(
+            &db,
+            &dir.join("both.mp4"),
+            90,
+            "2024-02-09 00:00:00",
+            "ready",
+        );
+
+        db.update_metadata(&Metadata {
+            file_id: review_id,
+            title: Some("Review Title".into()),
+            studio: Some("StudioA".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta review");
+        db.update_metadata(&Metadata {
+            file_id: both_id,
+            title: Some("Both Title".into()),
+            studio: Some("StudioA".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta both");
+        db.update_metadata(&Metadata {
+            file_id: fail_id,
+            title: Some("Fail Title".into()),
+            studio: Some("StudioB".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta fail");
+
+        db.replace_merge_pending_for_file(
+            review_id,
+            "round-review",
+            &[crate::metadata_merge::MergeConflict {
+                field: "title".into(),
+                current_value: Some("old".into()),
+                proposed_value: Some("new".into()),
+                current_origin: Some("manual".into()),
+                proposed_source: "scraped_avdc".into(),
+                default_action: "keep".into(),
+            }],
+        )
+        .expect("review pending");
+        db.replace_merge_pending_for_file(
+            both_id,
+            "round-both",
+            &[crate::metadata_merge::MergeConflict {
+                field: "studio".into(),
+                current_value: Some("A".into()),
+                proposed_value: Some("B".into()),
+                current_origin: Some("manual".into()),
+                proposed_source: "scraped_avdc".into(),
+                default_action: "keep".into(),
+            }],
+        )
+        .expect("both review");
+
+        let candidate = ScrapeCandidate {
+            source_id: "scenes/1".into(),
+            title: Some("Cand".into()),
+            date: None,
+            studio: None,
+            performers: vec![],
+            thumbnail_url: None,
+            kind: "scenes".into(),
+            summary: None,
+            tags: vec![],
+        };
+        db.upsert_scrape_choice_pending(cand_id, "theporndb", &[candidate.clone()])
+            .expect("cand");
+        db.upsert_scrape_choice_pending(both_id, "theporndb", &[candidate])
+            .expect("both cand");
+
+        db.mark_suspected_duplicate_atomic(dup_id, dup_keeper, 3, None)
+            .expect("dup");
+        db.upsert_path_collision(coll_id, &dir.join("occupied.mp4").to_string_lossy(), None)
+            .expect("coll");
+        db.update_file_status(coll_id, file_status::path_collision)
+            .expect("coll status");
+
+        let counts = db
+            .query_library_pending_counts(&LibraryQuery::default())
+            .expect("counts");
+        assert_eq!(counts.review, 2, "review+both");
+        assert_eq!(counts.candidates, 2, "cand+both");
+        assert_eq!(counts.scrape_failed, 1);
+        assert_eq!(counts.suspected_duplicate, 1);
+        assert_eq!(counts.path_collision, 1);
+        assert_eq!(counts.missing, 1);
+        // 7 distinct: review cand fail dup coll miss both (clean excluded)
+        assert_eq!(counts.all, 7);
+        assert!(
+            counts.all
+                < counts.review
+                    + counts.candidates
+                    + counts.scrape_failed
+                    + counts.suspected_duplicate
+                    + counts.path_collision
+                    + counts.missing,
+            "all must be DISTINCT union not sum"
+        );
+
+        let all_q = db
+            .query_library(&LibraryQuery {
+                pending_kind: Some(LibraryPendingKind::All),
+                sort_by: Some(LibrarySortField::CreatedAt),
+                sort_dir: Some(LibrarySortDir::Asc),
+                page: Some(1),
+                page_size: Some(3),
+                ..LibraryQuery::default()
+            })
+            .expect("all pending page1");
+        assert_eq!(all_q.total, counts.all);
+        assert_eq!(all_q.items.len(), 3);
+        let page2 = db
+            .query_library(&LibraryQuery {
+                pending_kind: Some(LibraryPendingKind::All),
+                sort_by: Some(LibrarySortField::CreatedAt),
+                sort_dir: Some(LibrarySortDir::Asc),
+                page: Some(2),
+                page_size: Some(3),
+                ..LibraryQuery::default()
+            })
+            .expect("all pending page2");
+        assert_eq!(page2.items.len(), 3);
+        let page3 = db
+            .query_library(&LibraryQuery {
+                pending_kind: Some(LibraryPendingKind::All),
+                sort_by: Some(LibrarySortField::CreatedAt),
+                sort_dir: Some(LibrarySortDir::Asc),
+                page: Some(3),
+                page_size: Some(3),
+                ..LibraryQuery::default()
+            })
+            .expect("all pending page3");
+        assert_eq!(page3.items.len(), 1);
+
+        for (kind, expect_id, expect_total) in [
+            (LibraryPendingKind::Review, review_id, 2u64),
+            (LibraryPendingKind::Candidates, cand_id, 2),
+            (LibraryPendingKind::ScrapeFailed, fail_id, 1),
+            (LibraryPendingKind::SuspectedDuplicate, dup_id, 1),
+            (LibraryPendingKind::PathCollision, coll_id, 1),
+            (LibraryPendingKind::Missing, miss_id, 1),
+        ] {
+            let result = db
+                .query_library(&LibraryQuery {
+                    pending_kind: Some(kind),
+                    page_size: Some(20),
+                    ..LibraryQuery::default()
+                })
+                .unwrap_or_else(|_| panic!("query {kind:?}"));
+            assert_eq!(result.total, expect_total, "{kind:?} total");
+            assert!(
+                result.items.iter().any(|i| i.file.id == expect_id),
+                "{kind:?} must include {expect_id}"
+            );
+            assert!(
+                !result.items.iter().any(|i| i.file.id == clean_id),
+                "{kind:?} must exclude clean"
+            );
+        }
+
+        // Combine pending with studio filter
+        let studio_a = db
+            .query_library(&LibraryQuery {
+                pending_kind: Some(LibraryPendingKind::All),
+                studio: Some("StudioA".into()),
+                page_size: Some(20),
+                ..LibraryQuery::default()
+            })
+            .expect("studio+pending");
+        assert_eq!(studio_a.total, 2);
+        let studio_ids: Vec<i64> = studio_a.items.iter().map(|i| i.file.id).collect();
+        assert!(studio_ids.contains(&review_id) && studio_ids.contains(&both_id));
+
+        let studio_counts = db
+            .query_library_pending_counts(&LibraryQuery {
+                studio: Some("StudioA".into()),
+                ..LibraryQuery::default()
+            })
+            .expect("studio counts");
+        assert_eq!(studio_counts.all, 2);
+        assert_eq!(studio_counts.review, 2);
+        assert_eq!(studio_counts.candidates, 1);
+        assert_eq!(studio_counts.scrape_failed, 0);
+
+        // Clear candidates → counts drop; successful persist clears pending
+        db.clear_scrape_choice_pending(cand_id).expect("clear");
+        let after_clear = db
+            .query_library_pending_counts(&LibraryQuery::default())
+            .expect("after clear");
+        assert_eq!(after_clear.candidates, 1);
+        assert_eq!(after_clear.all, 6);
+
+        let _ = clean_id;
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -13307,7 +13871,7 @@ mod tests {
         }
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
-        assert_eq!(db.get_user_version().expect("uv"), 12);
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         for name in [
             "duration",
             "width",
@@ -13324,13 +13888,14 @@ mod tests {
         assert_eq!(library_index_count(&db, "idx_files_media_unprobed"), 1);
         assert_eq!(library_index_count(&db, "idx_files_video_codec"), 0);
         assert_eq!(library_index_count(&db, "idx_files_audio_codec"), 0);
+        assert!(db.table_exists("scrape_choice_pending").expect("scp"));
         let row = db.get_file_by_id(1).expect("row");
         assert_eq!(row.path, normalize_db_path("/lib/keep/v11-seed.mp4"));
         assert!(Database::record_needs_media_info(&row));
         drop(db);
 
         let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
-        assert_eq!(db2.get_user_version().expect("uv"), 12);
+        assert_eq!(db2.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         assert!(files_has_column(&db2, "duration"));
         assert!(files_has_column(&db2, "media_probed_mtime"));
         let _ = std::fs::remove_file(&path);
@@ -13409,12 +13974,8 @@ mod tests {
     #[test]
     fn update_file_media_info_and_codec_distribution() {
         let db = open_memory_db();
-        let a = db
-            .insert_file("/lib/a.mp4", 1, None)
-            .expect("insert a");
-        let b = db
-            .insert_file("/lib/b.mkv", 2, None)
-            .expect("insert b");
+        let a = db.insert_file("/lib/a.mp4", 1, None).expect("insert a");
+        let b = db.insert_file("/lib/b.mkv", 2, None).expect("insert b");
         assert!(db.file_needs_media_info(a).expect("needs"));
         db.update_file_media_info(
             a,
@@ -13489,11 +14050,7 @@ mod tests {
                 ..LibraryQuery::default()
             })
             .expect("query");
-        let item = page
-            .items
-            .iter()
-            .find(|i| i.file.id == a)
-            .expect("item a");
+        let item = page.items.iter().find(|i| i.file.id == a).expect("item a");
         assert_eq!(item.file.width, Some(1920));
         assert_eq!(item.file.audio_codec.as_deref(), Some("aac"));
     }
@@ -13650,7 +14207,11 @@ mod tests {
             .expect("present");
         assert_eq!(detail.item.file.id, file_id);
         assert_eq!(
-            detail.item.metadata.as_ref().and_then(|m| m.title.as_deref()),
+            detail
+                .item
+                .metadata
+                .as_ref()
+                .and_then(|m| m.title.as_deref()),
             Some("Detail Title")
         );
         assert_eq!(
