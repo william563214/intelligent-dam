@@ -51,6 +51,42 @@ fn default_true() -> bool {
     true
 }
 
+fn default_false() -> bool {
+    false
+}
+
+#[allow(non_upper_case_globals)]
+const default_queue_concurrency_value: u32 = 2;
+
+#[allow(non_upper_case_globals)]
+const min_queue_concurrency: u32 = 1;
+
+#[allow(non_upper_case_globals)]
+const max_queue_concurrency: u32 = 16;
+
+#[allow(non_upper_case_globals)]
+const default_queue_max_attempts_value: u32 = 3;
+
+#[allow(non_upper_case_globals)]
+const min_queue_max_attempts: u32 = 1;
+
+#[allow(non_upper_case_globals)]
+const max_queue_max_attempts: u32 = 10;
+
+#[allow(non_upper_case_globals)]
+pub const env_queue_concurrency: &str = "IDAM_QUEUE_CONCURRENCY";
+
+#[allow(non_upper_case_globals)]
+pub const env_queue_max_attempts: &str = "IDAM_QUEUE_MAX_ATTEMPTS";
+
+fn default_queue_concurrency() -> u32 {
+    default_queue_concurrency_value
+}
+
+fn default_queue_max_attempts() -> u32 {
+    default_queue_max_attempts_value
+}
+
 #[allow(non_upper_case_globals)]
 const default_backup_retention_count_value: u32 = 10;
 
@@ -207,6 +243,143 @@ pub fn clamp_backup_retention_count(value: u32) -> u32 {
     value.max(1)
 }
 
+/// Clamp queue concurrency into `1..=16`
+pub fn clamp_queue_concurrency(value: u32) -> u32 {
+    value.clamp(min_queue_concurrency, max_queue_concurrency)
+}
+
+/// Clamp queue max attempts into `1..=10`
+pub fn clamp_queue_max_attempts(value: u32) -> u32 {
+    value.clamp(min_queue_max_attempts, max_queue_max_attempts)
+}
+
+/// Parse `IDAM_QUEUE_CONCURRENCY` when set and valid
+pub fn parse_env_queue_concurrency() -> Option<u32> {
+    parse_env_u32_clamped(
+        env_queue_concurrency,
+        std::env::var(env_queue_concurrency).ok().as_deref(),
+        clamp_queue_concurrency,
+    )
+}
+
+/// Parse `IDAM_QUEUE_MAX_ATTEMPTS` when set and valid
+pub fn parse_env_queue_max_attempts() -> Option<u32> {
+    parse_env_u32_clamped(
+        env_queue_max_attempts,
+        std::env::var(env_queue_max_attempts).ok().as_deref(),
+        clamp_queue_max_attempts,
+    )
+}
+
+/// Pure env parse helper for tests (no process env)
+pub fn parse_env_u32_clamped(
+    env_name: &str,
+    raw: Option<&str>,
+    clamp: fn(u32) -> u32,
+) -> Option<u32> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    match trimmed.parse::<u32>() {
+        Ok(v) => {
+            let clamped = clamp(v);
+            if clamped != v {
+                eprintln!("warn: {env_name}={v} out of range; using {clamped}");
+            }
+            Some(clamped)
+        }
+        Err(_) => {
+            eprintln!("warn: invalid {env_name}={trimmed:?}; ignoring env override");
+            None
+        }
+    }
+}
+
+/// Resolve effective queue concurrency: env wins over settings over default
+pub fn resolve_queue_concurrency(settings_value: Option<u32>) -> u32 {
+    resolve_queue_concurrency_from(settings_value, parse_env_queue_concurrency())
+}
+
+/// Pure resolver for tests
+pub fn resolve_queue_concurrency_from(
+    settings_value: Option<u32>,
+    env_override: Option<u32>,
+) -> u32 {
+    env_override
+        .or_else(|| settings_value.map(clamp_queue_concurrency))
+        .unwrap_or(default_queue_concurrency_value)
+}
+
+/// Resolve effective queue max attempts: env wins over settings over default
+pub fn resolve_queue_max_attempts(settings_value: Option<u32>) -> u32 {
+    resolve_queue_max_attempts_from(settings_value, parse_env_queue_max_attempts())
+}
+
+/// Pure resolver for tests
+pub fn resolve_queue_max_attempts_from(
+    settings_value: Option<u32>,
+    env_override: Option<u32>,
+) -> u32 {
+    env_override
+        .or_else(|| settings_value.map(clamp_queue_max_attempts))
+        .unwrap_or(default_queue_max_attempts_value)
+}
+
+/// Normalize path for exclude matching (lowercase forward slashes)
+pub fn normalize_path_for_exclude_match(path: &str) -> String {
+    path.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// True when `path` matches any exclude rule (extension like `.part` or glob)
+pub fn path_matches_scan_exclude(path: &std::path::Path, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let path_str = path.to_string_lossy();
+    let normalized = normalize_path_for_exclude_match(&path_str);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    for raw in patterns {
+        let pattern = raw.trim();
+        if pattern.is_empty() {
+            continue;
+        }
+        let pat_norm = normalize_path_for_exclude_match(pattern);
+
+        // Bare extension rules: `.part` / `part` / `.tmp`
+        if !pat_norm.contains('/') && !pat_norm.contains('*') && !pat_norm.contains('?') {
+            let ext = pat_norm.trim_start_matches('.');
+            if !ext.is_empty() && extension == ext {
+                return true;
+            }
+            // Also allow matching a full filename suffix like `.part`
+            if file_name.ends_with(&format!(".{ext}")) || file_name == pat_norm {
+                return true;
+            }
+            continue;
+        }
+
+        if glob_match(&pat_norm, &normalized) || glob_match(&pat_norm, &file_name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn glob_match(pattern: &str, candidate: &str) -> bool {
+    match glob::Pattern::new(pattern) {
+        Ok(p) => p.matches(candidate),
+        Err(_) => false,
+    }
+}
+
 /// Per-source enable / priority / throttle (#97).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -275,6 +448,27 @@ pub struct AppSettings {
     /// UTC millis since epoch of the last successful automatic backup
     #[serde(default)]
     pub last_auto_backup_at_ms: Option<u64>,
+    /// Scan: compute perceptual hash (default true) (#96)
+    #[serde(default = "default_true")]
+    pub scan_compute_phash: bool,
+    /// Scan: extract cover thumbnail (default true) (#96)
+    #[serde(default = "default_true")]
+    pub scan_generate_cover: bool,
+    /// Scan / pipeline preview: generate sprite sheet (default true) (#96)
+    #[serde(default = "default_true")]
+    pub scan_generate_sprite: bool,
+    /// Task queue worker concurrency persisted in settings (env may override)
+    #[serde(default = "default_queue_concurrency")]
+    pub queue_concurrency: u32,
+    /// Max attempts per queue job (env may override)
+    #[serde(default = "default_queue_max_attempts")]
+    pub queue_max_attempts: u32,
+    /// Exclude rules for scan walk (extensions like `.part` or globs) (#96)
+    #[serde(default)]
+    pub scan_exclude_patterns: Vec<String>,
+    /// When true force-rescan all files; when false skip unchanged library rows (#96)
+    #[serde(default = "default_false")]
+    pub scan_force_rescan: bool,
 }
 
 impl Default for AppSettings {
@@ -297,6 +491,13 @@ impl Default for AppSettings {
             backup_retention_count: default_backup_retention_count_value,
             backup_schedule: BackupSchedule::Off,
             last_auto_backup_at_ms: None,
+            scan_compute_phash: true,
+            scan_generate_cover: true,
+            scan_generate_sprite: true,
+            queue_concurrency: default_queue_concurrency_value,
+            queue_max_attempts: default_queue_max_attempts_value,
+            scan_exclude_patterns: Vec::new(),
+            scan_force_rescan: false,
         }
     }
 }
@@ -305,6 +506,16 @@ impl AppSettings {
     /// Effective near-phash threshold (env wins over this setting).
     pub fn effective_near_phash_max_distance(&self) -> u32 {
         crate::phash::resolve_near_phash_max_distance(Some(self.near_phash_max_distance))
+    }
+
+    /// Effective queue concurrency (env wins over this setting).
+    pub fn effective_queue_concurrency(&self) -> u32 {
+        resolve_queue_concurrency(Some(self.queue_concurrency))
+    }
+
+    /// Effective queue max attempts (env wins over this setting).
+    pub fn effective_queue_max_attempts(&self) -> u32 {
+        resolve_queue_max_attempts(Some(self.queue_max_attempts))
     }
 
     /// Normalize fields before persist.
@@ -347,6 +558,16 @@ impl AppSettings {
             self.backup_dir = crate::path_template::normalize_db_path(&self.backup_dir);
         }
         self.backup_retention_count = clamp_backup_retention_count(self.backup_retention_count);
+        self.queue_concurrency = clamp_queue_concurrency(self.queue_concurrency);
+        self.queue_max_attempts = clamp_queue_max_attempts(self.queue_max_attempts);
+        self.scan_exclude_patterns = self
+            .scan_exclude_patterns
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        self.scan_exclude_patterns.sort();
+        self.scan_exclude_patterns.dedup();
     }
 
     /// Base directory for relative `output_template` rendering (#124)
@@ -828,6 +1049,106 @@ mod tests {
         let meta = fs::metadata(dir.join(settings_filename)).unwrap();
         let mode = meta.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "expected 0600 got {:o}", mode);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_legacy_json_missing_scan_queue_fields_uses_defaults() {
+        let dir = unique_temp_dir("legacy_scan_queue");
+        let store = SettingsStore::new(&dir);
+        fs::write(
+            dir.join(settings_filename),
+            r#"{"scanDirectories":[],"avdcPath":"","stashdbUrl":"https://stashdb.org/graphql","outputTemplate":"{{ext}}"}"#,
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.scan_compute_phash);
+        assert!(loaded.scan_generate_cover);
+        assert!(loaded.scan_generate_sprite);
+        assert_eq!(loaded.queue_concurrency, default_queue_concurrency_value);
+        assert_eq!(loaded.queue_max_attempts, default_queue_max_attempts_value);
+        assert!(loaded.scan_exclude_patterns.is_empty());
+        assert!(!loaded.scan_force_rescan);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_clamps_queue_concurrency_and_max_attempts() {
+        let dir = unique_temp_dir("clamp_queue");
+        let store = SettingsStore::new(&dir);
+        let mut settings = AppSettings::default();
+        settings.queue_concurrency = 99;
+        settings.queue_max_attempts = 0;
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.queue_concurrency, max_queue_concurrency);
+        assert_eq!(loaded.queue_max_attempts, min_queue_max_attempts);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_queue_values_prefer_env_override() {
+        assert_eq!(
+            resolve_queue_concurrency_from(Some(4), Some(8)),
+            8
+        );
+        assert_eq!(
+            resolve_queue_concurrency_from(Some(4), None),
+            4
+        );
+        assert_eq!(
+            resolve_queue_max_attempts_from(Some(5), Some(2)),
+            2
+        );
+        assert_eq!(
+            resolve_queue_max_attempts_from(None, None),
+            default_queue_max_attempts_value
+        );
+    }
+
+    #[test]
+    fn scan_exclude_matches_extension_and_glob_case_insensitive() {
+        let patterns = vec![
+            ".part".to_string(),
+            "**/samples/**".to_string(),
+            "*.sample.*".to_string(),
+        ];
+        assert!(path_matches_scan_exclude(
+            std::path::Path::new("/videos/clip.PART"),
+            &patterns
+        ));
+        assert!(path_matches_scan_exclude(
+            std::path::Path::new(r"C:\Library\Samples\a.mp4"),
+            &patterns
+        ));
+        assert!(path_matches_scan_exclude(
+            std::path::Path::new("/videos/foo.sample.mp4"),
+            &patterns
+        ));
+        assert!(!path_matches_scan_exclude(
+            std::path::Path::new("/videos/keep.mp4"),
+            &patterns
+        ));
+    }
+
+    #[test]
+    fn save_and_load_scan_queue_roundtrip() {
+        let dir = unique_temp_dir("scan_queue_roundtrip");
+        let store = SettingsStore::new(&dir);
+        let mut settings = AppSettings::default();
+        settings.scan_compute_phash = false;
+        settings.scan_generate_cover = false;
+        settings.scan_generate_sprite = true;
+        settings.queue_concurrency = 4;
+        settings.queue_max_attempts = 5;
+        settings.scan_exclude_patterns =
+            vec![".tmp".to_string(), " **/samples/** ".to_string()];
+        settings.scan_force_rescan = true;
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+        let mut expected = settings.clone();
+        expected.normalize_for_save();
+        assert_eq!(loaded, expected);
         let _ = fs::remove_dir_all(&dir);
     }
 }

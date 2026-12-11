@@ -241,6 +241,12 @@ pub fn options_for_existing_file(
     if has_sprite(db, file_id)? {
         opts.enable_preview = false;
     }
+    // Settings scan_generate_sprite also gates pipeline preview (#96)
+    if let Some(settings) = settings {
+        if !settings.scan_generate_sprite {
+            opts.enable_preview = false;
+        }
+    }
     if opts.enable_move {
         if let Some(settings) = settings {
             let file = db.get_file_by_id(file_id)?;

@@ -4733,6 +4733,110 @@ impl Database {
         }
     }
 
+    /// Set sprite_sheet_path only when empty. Never touches other Metadata columns.
+    pub fn set_sprite_sheet_path_if_empty(
+        &self,
+        file_id: i64,
+        sprite_path: &str,
+    ) -> SqliteResult<bool> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let outcome = (|| -> SqliteResult<bool> {
+            let updated = self.conn.execute(
+                "UPDATE Metadata SET sprite_sheet_path = ?1
+                 WHERE file_id = ?2
+                   AND (sprite_sheet_path IS NULL OR trim(sprite_sheet_path) = '')",
+                params![sprite_path, file_id],
+            )?;
+            if updated > 0 {
+                return Ok(true);
+            }
+
+            let exists: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM Metadata WHERE file_id = ?1",
+                params![file_id],
+                |row| row.get(0),
+            )?;
+            if exists > 0 {
+                return Ok(false);
+            }
+
+            self.conn.execute(
+                "INSERT INTO Metadata (file_id, sprite_sheet_path) VALUES (?1, ?2)",
+                params![file_id, sprite_path],
+            )?;
+            Ok(true)
+        })();
+
+        match outcome {
+            Ok(v) => {
+                self.conn.execute("COMMIT", [])?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute("ROLLBACK", []);
+                Err(e)
+            }
+        }
+    }
+
+    /// Overwrite cover_image (create Metadata row if needed).
+    pub fn set_cover_image(&self, file_id: i64, cover_path: &str) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let outcome = (|| -> SqliteResult<()> {
+            let updated = self.conn.execute(
+                "UPDATE Metadata SET cover_image = ?1 WHERE file_id = ?2",
+                params![cover_path, file_id],
+            )?;
+            if updated > 0 {
+                return Ok(());
+            }
+            self.conn.execute(
+                "INSERT INTO Metadata (file_id, cover_image) VALUES (?1, ?2)",
+                params![file_id, cover_path],
+            )?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                self.conn.execute("COMMIT", [])?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute("ROLLBACK", []);
+                Err(e)
+            }
+        }
+    }
+
+    /// Overwrite sprite_sheet_path (create Metadata row if needed).
+    pub fn set_sprite_sheet_path(&self, file_id: i64, sprite_path: &str) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let outcome = (|| -> SqliteResult<()> {
+            let updated = self.conn.execute(
+                "UPDATE Metadata SET sprite_sheet_path = ?1 WHERE file_id = ?2",
+                params![sprite_path, file_id],
+            )?;
+            if updated > 0 {
+                return Ok(());
+            }
+            self.conn.execute(
+                "INSERT INTO Metadata (file_id, sprite_sheet_path) VALUES (?1, ?2)",
+                params![file_id, sprite_path],
+            )?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                self.conn.execute("COMMIT", [])?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute("ROLLBACK", []);
+                Err(e)
+            }
+        }
+    }
+
     pub fn get_metadata(&self, file_id: i64) -> SqliteResult<Option<Metadata>> {
         match self.conn.query_row(
             "SELECT file_id, title, studio, release_date, summary, cover_image, sprite_sheet_path, source_type

@@ -13,9 +13,10 @@ pub use crate::commands::{
     get_settings, insert_error_log, list_actor_categories, list_duplicate_tombstones,
     list_studio_categories, list_studios, list_tag_categories, list_tags, preview_batch_organize,
     preview_output_template, query_codec_distribution, query_library, query_library_pending_counts,
-    remove_duplicate_tombstone, resolve_path_collision, resolve_suspected_duplicate_with_enqueue,
-    save_settings, scan_directory, scan_multiple_directories, set_file_rating,
-    undo_last_organize_batch, EnqueueResult, PipelineOptionsInput, PreviewTemplateResult,
+    regenerate_assets, remove_duplicate_tombstone, resolve_path_collision,
+    resolve_suspected_duplicate_with_enqueue, save_settings, scan_directory,
+    scan_multiple_directories, set_file_rating, undo_last_organize_batch, EnqueueResult,
+    PipelineOptionsInput, PreviewTemplateResult, RegenerateAssetsRequest, RegenerateAssetsResult,
     ResolvePathCollisionOutcome, ResolveSuspectedOutcome, ScanResult,
 };
 pub use crate::folder_tree::{build_folder_tree, FolderTreeNode};

@@ -15,10 +15,11 @@ use intelligent_dam_lib::test_support::{
     heal_identity_override, insert_error_log, is_same_file_identity, list_actor_categories,
     list_duplicate_tombstones, list_studio_categories, list_tag_categories,
     move_file_overwrite_via_copy, overwrite_fault, path_collision_tx_fault, preview_output_template,
-    query_library, read_fs_file_id, recover_pending_moves, remove_duplicate_tombstone,
-    resolve_path_collision, resolve_suspected_duplicate, resolve_suspected_duplicate_with_enqueue,
-    save_settings, scan_directory, scan_multiple_directories, AppSettings, CategoryListQuery,
-    CategorySortBy, CategorySortDir, Database, LibraryQuery, Metadata, PipelineOptions,
+    query_library, read_fs_file_id, recover_pending_moves, regenerate_assets,
+    remove_duplicate_tombstone, resolve_path_collision, resolve_suspected_duplicate,
+    resolve_suspected_duplicate_with_enqueue, save_settings, scan_directory,
+    scan_multiple_directories, AppSettings, CategoryListQuery, CategorySortBy, CategorySortDir,
+    Database, LibraryQuery, Metadata, PipelineOptions, RegenerateAssetsRequest,
     ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore, TaskQueue,
 };
 use std::fs;
@@ -67,20 +68,109 @@ fn settings_roundtrip_and_load_defaults() {
     let fx = Fixture::new();
     let loaded = get_settings(&fx.settings).expect("default load");
     assert!(loaded.scan_directories.is_empty());
+    assert!(loaded.scan_compute_phash);
+    assert_eq!(loaded.queue_concurrency, 2);
+    assert_eq!(loaded.queue_max_attempts, 3);
+    assert!(!loaded.scan_force_rescan);
 
     let scan_dir = fx.temp().join("library");
     fs::create_dir_all(&scan_dir).expect("mkdir");
     let mut settings = AppSettings::default();
     settings.scan_directories = vec![scan_dir.to_string_lossy().to_string()];
     settings.stashdb_url = "https://example.test".to_string();
+    settings.scan_compute_phash = false;
+    settings.queue_concurrency = 4;
+    settings.queue_max_attempts = 5;
+    settings.scan_exclude_patterns = vec![".part".to_string()];
+    settings.scan_force_rescan = true;
 
     let saved = save_settings(&fx.settings, settings).expect("save");
     assert_eq!(saved.stashdb_url, "https://example.test");
     assert_eq!(saved.scan_directories.len(), 1);
+    assert!(!saved.scan_compute_phash);
+    assert_eq!(saved.queue_concurrency, 4);
+    assert_eq!(saved.queue_max_attempts, 5);
+    assert!(saved.scan_force_rescan);
 
     let again = get_settings(&fx.settings).expect("reload");
     assert_eq!(again.stashdb_url, "https://example.test");
     assert_eq!(again.scan_directories, saved.scan_directories);
+    assert!(!again.scan_compute_phash);
+    assert_eq!(again.queue_concurrency, 4);
+    assert_eq!(again.scan_exclude_patterns, vec![".part".to_string()]);
+}
+
+#[tokio::test]
+async fn scan_skips_excluded_and_unchanged_without_force() {
+    let fx = Fixture::new();
+    let media = fx.temp().join("media_exclude");
+    let samples = media.join("samples");
+    fs::create_dir_all(&samples).expect("mkdir");
+    fs::write(media.join("keep.mp4"), b"keep").expect("write");
+    fs::write(samples.join("skip.mp4"), b"skip").expect("write");
+
+    let mut settings = AppSettings::default();
+    settings.scan_exclude_patterns = vec!["**/samples/**".to_string()];
+    settings.scan_compute_phash = false;
+    settings.scan_generate_cover = false;
+    settings.scan_generate_sprite = false;
+    settings.scan_force_rescan = false;
+
+    let first = scan_directory(
+        media.to_string_lossy().to_string(),
+        &fx.db,
+        &fx.queue,
+        &settings,
+        None,
+    )
+    .await
+    .expect("scan");
+    assert_eq!(first.imported_count, 1);
+
+    let second = scan_directory(
+        media.to_string_lossy().to_string(),
+        &fx.db,
+        &fx.queue,
+        &settings,
+        None,
+    )
+    .await
+    .expect("rescan only-new");
+    assert_eq!(second.imported_count, 0, "unchanged file should be skipped");
+
+    settings.scan_force_rescan = true;
+    let forced = scan_directory(
+        media.to_string_lossy().to_string(),
+        &fx.db,
+        &fx.queue,
+        &settings,
+        None,
+    )
+    .await
+    .expect("force rescan");
+    assert_eq!(forced.imported_count, 1);
+}
+
+#[tokio::test]
+async fn regenerate_assets_rejects_empty_selection() {
+    let fx = Fixture::new();
+    let settings = AppSettings::default();
+    let err = regenerate_assets(
+        &fx.db,
+        &fx.queue,
+        &settings,
+        RegenerateAssetsRequest {
+            file_ids: vec![],
+            compute_phash: false,
+            generate_cover: false,
+            generate_sprite: false,
+            force: false,
+        },
+        None,
+    )
+    .await
+    .expect_err("empty selection");
+    assert!(err.contains("至少"), "{err}");
 }
 
 #[tokio::test]

@@ -341,6 +341,20 @@ export interface AppSettings {
   backupSchedule: BackupSchedule;
   /** Last successful automatic backup (UTC millis); optional */
   lastAutoBackupAtMs?: number | null;
+  /** Scan: compute perceptual hash (default true) */
+  scanComputePhash: boolean;
+  /** Scan: extract cover thumbnail (default true) */
+  scanGenerateCover: boolean;
+  /** Scan / pipeline preview: generate sprite (default true) */
+  scanGenerateSprite: boolean;
+  /** Task queue worker concurrency (1..=16, default 2) */
+  queueConcurrency: number;
+  /** Max attempts per queue job (1..=10, default 3) */
+  queueMaxAttempts: number;
+  /** Exclude rules for scan (extensions like `.part` or globs) */
+  scanExcludePatterns: string[];
+  /** When true force-rescan; when false skip unchanged library rows */
+  scanForceRescan: boolean;
 }
 
 export interface BackupFileInfo {
@@ -365,6 +379,28 @@ export interface SettingsResponse extends AppSettings {
   hasTheporndbApiToken: boolean;
   nearPhashEnvOverride: number | null;
   effectiveNearPhashMaxDistance: number;
+  queueConcurrencyEnvOverride: number | null;
+  effectiveQueueConcurrency: number;
+  queueMaxAttemptsEnvOverride: number | null;
+  effectiveQueueMaxAttempts: number;
+}
+
+/** regenerate_assets_command request (#96) */
+export interface RegenerateAssetsRequest {
+  fileIds?: number[];
+  computePhash: boolean;
+  generateCover: boolean;
+  generateSprite: boolean;
+  force: boolean;
+}
+
+export interface RegenerateAssetsResult {
+  phashAttempted: number;
+  phashWritten: number;
+  coverAttempted: number;
+  coverWritten: number;
+  spriteAttempted: number;
+  spriteWritten: number;
 }
 
 /** Optional secret wipe flags for save_settings_command (#97) */

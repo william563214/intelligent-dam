@@ -183,8 +183,23 @@ pub fn is_video_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Options for directory walk (#96)
+#[derive(Debug, Clone, Default)]
+pub struct ScanWalkOptions {
+    pub exclude_patterns: Vec<String>,
+}
+
 /// Walk a directory and collect video files. No DB and no ffmpeg.
+#[allow(dead_code)]
 pub fn scan_directory<P: AsRef<Path>>(path: P) -> Result<Vec<ScannedFile>> {
+    scan_directory_with_options(path, &ScanWalkOptions::default())
+}
+
+/// Walk a directory applying exclude patterns (#96)
+pub fn scan_directory_with_options<P: AsRef<Path>>(
+    path: P,
+    options: &ScanWalkOptions,
+) -> Result<Vec<ScannedFile>> {
     let mut files = Vec::new();
 
     for entry in WalkDir::new(path)
@@ -193,6 +208,10 @@ pub fn scan_directory<P: AsRef<Path>>(path: P) -> Result<Vec<ScannedFile>> {
         .filter(|e| e.file_type().is_file())
     {
         let path = entry.path();
+
+        if crate::settings::path_matches_scan_exclude(path, &options.exclude_patterns) {
+            continue;
+        }
 
         if is_video_path(path) {
             let metadata = std::fs::metadata(path)
@@ -217,10 +236,19 @@ pub fn scan_directory<P: AsRef<Path>>(path: P) -> Result<Vec<ScannedFile>> {
 }
 
 /// Walk multiple directories. Continues on per-directory errors.
+#[allow(dead_code)]
 pub fn scan_directories(paths: &[String]) -> Vec<ScannedFile> {
+    scan_directories_with_options(paths, &ScanWalkOptions::default())
+}
+
+/// Walk multiple directories with exclude patterns (#96)
+pub fn scan_directories_with_options(
+    paths: &[String],
+    options: &ScanWalkOptions,
+) -> Vec<ScannedFile> {
     let mut all = Vec::new();
     for path in paths {
-        match scan_directory(path) {
+        match scan_directory_with_options(path, options) {
             Ok(files) => all.extend(files),
             Err(e) => {
                 eprintln!("Failed to scan directory {}: {}", path, e);
@@ -228,6 +256,43 @@ pub fn scan_directories(paths: &[String]) -> Vec<ScannedFile> {
         }
     }
     all
+}
+
+/// True when an existing library row is unchanged vs the scanned file (#96)
+pub fn scanned_file_unchanged_in_library(existing: &crate::database::FileRecord, scanned: &ScannedFile) -> bool {
+    if existing.size != scanned.size {
+        return false;
+    }
+    match (existing.mtime, scanned.mtime) {
+        (Some(db_mtime), Some(scan_mtime)) => db_mtime == scan_mtime,
+        // Size match is enough when either side lacks mtime
+        _ => true,
+    }
+}
+
+/// Drop scanned files that already exist unchanged unless force_rescan (#96)
+pub fn filter_scanned_for_rescan_mode(
+    db: &Database,
+    files: &[ScannedFile],
+    force_rescan: bool,
+) -> Result<Vec<ScannedFile>> {
+    if force_rescan {
+        return Ok(files.to_vec());
+    }
+    let mut kept = Vec::with_capacity(files.len());
+    for file in files {
+        let path_str = match file.path.to_str() {
+            Some(s) => s,
+            None => continue,
+        };
+        match db.get_file_by_path(path_str)? {
+            Some(existing) if scanned_file_unchanged_in_library(&existing, file) => {
+                // Skip already-imported unchanged row
+            }
+            _ => kept.push(file.clone()),
+        }
+    }
+    Ok(kept)
 }
 
 /// Compute perceptual hash for a video file (ffmpeg). Safe outside DB lock.
@@ -1328,6 +1393,346 @@ pub fn ensure_scan_covers(
     outcomes
 }
 
+/// Outcome of best-effort scan sprite generation (#96)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanSpriteOutcome {
+    SkippedExisting,
+    Written(String),
+    Failed(String),
+}
+
+/// UI payload while background scan sprite generation runs
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSpriteProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub file_id: Option<i64>,
+    /// started | progress | finished | failed
+    pub phase: String,
+}
+
+#[allow(non_upper_case_globals)]
+pub const scan_sprite_progress_event: &str = "scan-sprite-progress";
+
+/// Sprite files live under `{app_data}/sprites/`
+pub fn sprite_output_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("sprites")
+}
+
+/// True when Metadata.sprite_sheet_path already has a non-empty value
+pub fn sprite_already_present(existing: Option<&str>) -> bool {
+    existing.map(|s| !s.trim().is_empty()).unwrap_or(false)
+}
+
+fn unique_sprite_staging_path(sprite_dir: &Path, file_id: i64) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    sprite_dir.join(format!("sprite_{file_id}_{nanos}.jpg"))
+}
+
+/// Collect sprite jobs for ids that still need a sprite (or all when force)
+pub fn collect_sprite_jobs(
+    db: &Database,
+    file_ids: &[i64],
+    force: bool,
+) -> Result<Vec<CoverExtractJob>> {
+    let mut jobs = Vec::new();
+    for &file_id in file_ids {
+        let file = match db.get_file_by_id(file_id) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        if !force {
+            let existing = match db.get_metadata(file_id)? {
+                Some(meta) => meta.sprite_sheet_path,
+                None => None,
+            };
+            if sprite_already_present(existing.as_deref()) {
+                continue;
+            }
+        }
+        jobs.push(CoverExtractJob {
+            file_id,
+            video_path: PathBuf::from(file.path),
+        });
+    }
+    Ok(jobs)
+}
+
+/// Run sprite generation for many ids without holding the DB during ffmpeg.
+pub fn ensure_scan_sprites(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    file_ids: &[i64],
+    sprite_dir: &Path,
+    force: bool,
+) -> Vec<(i64, ScanSpriteOutcome)> {
+    if file_ids.is_empty() {
+        return Vec::new();
+    }
+
+    if !crate::ffmpeg::check_ffmpeg_available() {
+        let msg = "ffmpeg not available; scan sprite batch skipped".to_string();
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
+        }
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanSpriteOutcome::Failed(msg.clone())))
+            .collect();
+    }
+
+    let jobs = {
+        let guard = match db.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                return file_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            ScanSpriteOutcome::Failed(format!("Database lock error: {e}")),
+                        )
+                    })
+                    .collect();
+            }
+        };
+        match collect_sprite_jobs(&guard, file_ids, force) {
+            Ok(j) => j,
+            Err(e) => {
+                return file_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            ScanSpriteOutcome::Failed(format!("collect sprite jobs: {e:#}")),
+                        )
+                    })
+                    .collect();
+            }
+        }
+    };
+
+    let mut outcomes = Vec::with_capacity(file_ids.len());
+    let mut attempted = std::collections::HashSet::new();
+
+    if let Err(e) = std::fs::create_dir_all(sprite_dir) {
+        let msg = format!("sprite output dir: {e}");
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
+        }
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanSpriteOutcome::Failed(msg.clone())))
+            .collect();
+    }
+
+    for job in jobs {
+        attempted.insert(job.file_id);
+        let staging_path = unique_sprite_staging_path(sprite_dir, job.file_id);
+        match crate::ffmpeg::generate_sprite_sheet_blocking(
+            &job.video_path,
+            &staging_path,
+            (crate::ffmpeg::sprite_grid_cols, crate::ffmpeg::sprite_grid_rows),
+        ) {
+            Ok(vtt_path) => {
+                let write_outcome = match db.lock() {
+                    Ok(guard) => {
+                        let result = if force {
+                            guard
+                                .set_sprite_sheet_path(job.file_id, &vtt_path)
+                                .map(|_| ScanSpriteOutcome::Written(vtt_path.clone()))
+                        } else {
+                            guard
+                                .set_sprite_sheet_path_if_empty(job.file_id, &vtt_path)
+                                .map(|wrote| {
+                                    if wrote {
+                                        ScanSpriteOutcome::Written(vtt_path.clone())
+                                    } else {
+                                        remove_path_quiet(Path::new(&vtt_path));
+                                        remove_path_quiet(&staging_path);
+                                        ScanSpriteOutcome::SkippedExisting
+                                    }
+                                })
+                        };
+                        match result {
+                            Ok(outcome) => outcome,
+                            Err(e) => {
+                                remove_path_quiet(Path::new(&vtt_path));
+                                remove_path_quiet(&staging_path);
+                                let msg = format!("sprite metadata write: {e}");
+                                let _ = guard.insert_error_log(
+                                    "ffmpeg",
+                                    Some(job.file_id),
+                                    job.video_path.to_str(),
+                                    &msg,
+                                    None,
+                                );
+                                ScanSpriteOutcome::Failed(msg)
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        remove_path_quiet(Path::new(&vtt_path));
+                        remove_path_quiet(&staging_path);
+                        ScanSpriteOutcome::Failed(format!("Database lock error: {e}"))
+                    }
+                };
+                outcomes.push((job.file_id, write_outcome));
+            }
+            Err(e) => {
+                remove_path_quiet(&staging_path);
+                let msg = format!("scan sprite generate failed: {e:#}");
+                if let Ok(guard) = db.lock() {
+                    let _ = guard.insert_error_log(
+                        "ffmpeg",
+                        Some(job.file_id),
+                        job.video_path.to_str(),
+                        &msg,
+                        None,
+                    );
+                }
+                outcomes.push((job.file_id, ScanSpriteOutcome::Failed(msg)));
+            }
+        }
+    }
+
+    for &file_id in file_ids {
+        if !attempted.contains(&file_id) && !outcomes.iter().any(|(id, _)| *id == file_id) {
+            outcomes.push((file_id, ScanSpriteOutcome::SkippedExisting));
+        }
+    }
+
+    outcomes
+}
+
+/// Collect cover jobs optionally forcing re-extract (#96 regenerate)
+pub fn collect_cover_extract_jobs_with_force(
+    db: &Database,
+    file_ids: &[i64],
+    force: bool,
+) -> Result<Vec<CoverExtractJob>> {
+    if !force {
+        return collect_cover_extract_jobs(db, file_ids);
+    }
+    let mut jobs = Vec::new();
+    for &file_id in file_ids {
+        let file = match db.get_file_by_id(file_id) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        jobs.push(CoverExtractJob {
+            file_id,
+            video_path: PathBuf::from(file.path),
+        });
+    }
+    Ok(jobs)
+}
+
+/// Cover ensure with optional force overwrite (#96 regenerate)
+pub fn ensure_scan_covers_with_force(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    file_ids: &[i64],
+    cover_dir: &Path,
+    force: bool,
+) -> Vec<(i64, ScanCoverOutcome)> {
+    if !force {
+        return ensure_scan_covers(db, file_ids, cover_dir);
+    }
+    if file_ids.is_empty() {
+        return Vec::new();
+    }
+    if !crate::ffmpeg::check_ffmpeg_available() {
+        let msg = "ffmpeg not available; cover regenerate skipped".to_string();
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanCoverOutcome::Failed(msg.clone())))
+            .collect();
+    }
+    let jobs = {
+        let guard = match db.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                return file_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            ScanCoverOutcome::Failed(format!("Database lock error: {e}")),
+                        )
+                    })
+                    .collect();
+            }
+        };
+        match collect_cover_extract_jobs_with_force(&guard, file_ids, true) {
+            Ok(j) => j,
+            Err(e) => {
+                return file_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            ScanCoverOutcome::Failed(format!("collect cover jobs: {e:#}")),
+                        )
+                    })
+                    .collect();
+            }
+        }
+    };
+    let _ = std::fs::create_dir_all(cover_dir);
+    let mut outcomes = Vec::new();
+    for job in jobs {
+        let staging_path = unique_cover_staging_path(cover_dir, job.file_id);
+        match crate::ffmpeg::generate_thumbnail_blocking(&job.video_path, &staging_path, None) {
+            Ok(()) => {
+                if !cover_file_non_empty(&staging_path) {
+                    remove_path_quiet(&staging_path);
+                    outcomes.push((
+                        job.file_id,
+                        ScanCoverOutcome::Failed("cover extract produced empty file".into()),
+                    ));
+                    continue;
+                }
+                let cover_str = match staging_path.to_str() {
+                    Some(s) => s.to_string(),
+                    None => {
+                        remove_path_quiet(&staging_path);
+                        outcomes.push((
+                            job.file_id,
+                            ScanCoverOutcome::Failed("cover path is not utf-8".into()),
+                        ));
+                        continue;
+                    }
+                };
+                let write_outcome = match db.lock() {
+                    Ok(guard) => match guard.set_cover_image(job.file_id, &cover_str) {
+                        Ok(()) => ScanCoverOutcome::Written(cover_str),
+                        Err(e) => {
+                            remove_path_quiet(&staging_path);
+                            ScanCoverOutcome::Failed(format!("cover metadata write: {e}"))
+                        }
+                    },
+                    Err(e) => {
+                        remove_path_quiet(&staging_path);
+                        ScanCoverOutcome::Failed(format!("Database lock error: {e}"))
+                    }
+                };
+                outcomes.push((job.file_id, write_outcome));
+            }
+            Err(e) => {
+                remove_path_quiet(&staging_path);
+                outcomes.push((
+                    job.file_id,
+                    ScanCoverOutcome::Failed(format!("cover extract failed: {e:#}")),
+                ));
+            }
+        }
+    }
+    outcomes
+}
+
 /// Short-lock friendly write-back of computed phashes.
 /// Exact → remove provisional + PathSuppress; near → suspected_duplicate (keep).
 /// Only clears processing→ready on surviving non-suspected rows.
@@ -1515,6 +1920,65 @@ mod tests {
         assert!(is_video_path(Path::new("/tmp/a.MKV")));
         assert!(!is_video_path(Path::new("/tmp/a.txt")));
         assert!(!is_video_path(Path::new("/tmp/noext")));
+    }
+
+    #[test]
+    fn scan_directory_respects_exclude_patterns() {
+        let dir = unique_cover_dir("exclude_walk");
+        let keep = dir.join("keep.mp4");
+        let nested = dir.join("samples");
+        fs::create_dir_all(&nested).unwrap();
+        let sample = nested.join("x.mp4");
+        fs::write(&keep, b"a").unwrap();
+        fs::write(&sample, b"c").unwrap();
+        let tmp_video = dir.join("wip.tmp.mp4");
+        fs::write(&tmp_video, b"d").unwrap();
+
+        let options = ScanWalkOptions {
+            exclude_patterns: vec![
+                "**/samples/**".to_string(),
+                "*.tmp.mp4".to_string(),
+            ],
+        };
+        let files = scan_directory_with_options(&dir, &options).unwrap();
+        let names: Vec<_> = files
+            .iter()
+            .filter_map(|f| f.path.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert!(names.contains(&"keep.mp4"));
+        assert!(!names.iter().any(|n| *n == "x.mp4"));
+        assert!(!names.iter().any(|n| *n == "wip.tmp.mp4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_scanned_skips_unchanged_unless_force() {
+        let dir = unique_cover_dir("filter_rescan");
+        let db_path = dir.join("t.db");
+        let db = Database::new(db_path.to_str().unwrap()).unwrap();
+        let path = dir.join("a.mp4");
+        fs::write(&path, b"hello").unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        let mtime = fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok());
+        db.upsert_file_with_mtime(path.to_str().unwrap(), size, None, mtime)
+            .unwrap();
+
+        let scanned = vec![ScannedFile {
+            path: path.clone(),
+            size,
+            phash: None,
+            mtime,
+        }];
+        let only_new = filter_scanned_for_rescan_mode(&db, &scanned, false).unwrap();
+        assert!(only_new.is_empty());
+        let forced = filter_scanned_for_rescan_mode(&db, &scanned, true).unwrap();
+        assert_eq!(forced.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

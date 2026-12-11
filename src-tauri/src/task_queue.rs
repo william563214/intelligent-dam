@@ -38,10 +38,14 @@ use crate::database::Database;
 use crate::path_suppression::PathSuppression;
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{self, PhashJob};
+use crate::settings::{
+    clamp_queue_concurrency, clamp_queue_max_attempts, resolve_queue_concurrency,
+    resolve_queue_max_attempts,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -49,18 +53,6 @@ use tauri::{AppHandle, Emitter};
 
 #[allow(non_upper_case_globals)]
 const queue_event_name: &str = "task-queue-progress";
-
-#[allow(non_upper_case_globals)]
-const env_concurrency: &str = "IDAM_QUEUE_CONCURRENCY";
-
-#[allow(non_upper_case_globals)]
-const env_max_attempts: &str = "IDAM_QUEUE_MAX_ATTEMPTS";
-
-#[allow(non_upper_case_globals)]
-const default_concurrency: usize = 2;
-
-#[allow(non_upper_case_globals)]
-const default_max_attempts: u32 = 3;
 
 #[allow(non_upper_case_globals)]
 const error_log_category_queue: &str = "queue";
@@ -260,6 +252,11 @@ impl Scheduler {
 
     pub fn concurrency(&self) -> usize {
         self.concurrency
+    }
+
+    /// Update dispatch concurrency (workers may exceed this and idle) (#96)
+    pub fn set_concurrency(&mut self, concurrency: usize) {
+        self.concurrency = concurrency.max(1);
     }
 
     #[cfg(test)]
@@ -524,26 +521,12 @@ impl Scheduler {
     }
 }
 
-fn concurrency_from_env() -> usize {
-    match std::env::var(env_concurrency) {
-        Ok(v) => v
-            .trim()
-            .parse::<usize>()
-            .unwrap_or(default_concurrency)
-            .max(1),
-        Err(_) => default_concurrency,
-    }
+fn concurrency_from_env_or_default() -> usize {
+    resolve_queue_concurrency(None) as usize
 }
 
-fn max_attempts_from_env() -> u32 {
-    match std::env::var(env_max_attempts) {
-        Ok(v) => v
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(default_max_attempts)
-            .max(1),
-        Err(_) => default_max_attempts,
-    }
+fn max_attempts_from_env_or_default() -> u32 {
+    resolve_queue_max_attempts(None)
 }
 
 struct QueueInner {
@@ -562,8 +545,8 @@ pub struct TaskQueue {
     db: Mutex<Option<Arc<Mutex<Database>>>>,
     /// Startup recovery runs once after DB bind, before workers start
     recovered: AtomicBool,
-    /// Default max_attempts for newly enqueued jobs (per-queue, not process env in tests)
-    max_attempts: u32,
+    /// Default max_attempts for newly enqueued jobs (mutable via settings #96)
+    max_attempts: AtomicU32,
     /// Injected execute failures for tests (`test-support` / arm_fault)
     execute_fault: Arc<AtomicBool>,
     /// Injected scheduler-retry failure after DB write (`test-support`)
@@ -573,15 +556,28 @@ pub struct TaskQueue {
 
 impl TaskQueue {
     pub fn new() -> Self {
-        Self::with_options(concurrency_from_env(), max_attempts_from_env())
+        Self::with_options(
+            concurrency_from_env_or_default(),
+            max_attempts_from_env_or_default(),
+        )
+    }
+
+    /// Build from persisted settings with env override (#96)
+    pub fn from_settings(settings: &crate::settings::AppSettings) -> Self {
+        Self::with_options(
+            settings.effective_queue_concurrency() as usize,
+            settings.effective_queue_max_attempts(),
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_concurrency(concurrency: usize) -> Self {
-        Self::with_options(concurrency, default_max_attempts)
+        Self::with_options(concurrency, 3)
     }
 
     pub fn with_options(concurrency: usize, max_attempts: u32) -> Self {
+        let concurrency = clamp_queue_concurrency(concurrency as u32) as usize;
+        let max_attempts = clamp_queue_max_attempts(max_attempts.max(1));
         Self {
             inner: Arc::new(Mutex::new(QueueInner {
                 scheduler: Scheduler::new(concurrency),
@@ -593,11 +589,85 @@ impl TaskQueue {
             app: Mutex::new(None),
             db: Mutex::new(None),
             recovered: AtomicBool::new(false),
-            max_attempts: max_attempts.max(1),
+            max_attempts: AtomicU32::new(max_attempts),
             execute_fault: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "test-support")]
             retry_apply_fault: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Apply settings-derived concurrency / max attempts (env still wins) (#96)
+    pub fn apply_settings_options(
+        &self,
+        settings: &crate::settings::AppSettings,
+    ) -> Result<(), String> {
+        let concurrency = settings.effective_queue_concurrency() as usize;
+        let max_attempts = settings.effective_queue_max_attempts();
+        self.set_options(concurrency, max_attempts)
+    }
+
+    /// Update concurrency and max attempts; may spawn extra workers when raised (#96)
+    pub fn set_options(&self, concurrency: usize, max_attempts: u32) -> Result<(), String> {
+        let concurrency = clamp_queue_concurrency(concurrency as u32) as usize;
+        let max_attempts = clamp_queue_max_attempts(max_attempts.max(1));
+        self.max_attempts.store(max_attempts, Ordering::SeqCst);
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|e| format!("queue lock: {}", e))?;
+            guard.scheduler.set_concurrency(concurrency);
+        }
+        self.ensure_worker_capacity(concurrency)?;
+        self.wake_workers();
+        Ok(())
+    }
+
+    /// Ensure at least `desired` worker threads exist (no-op when workers not started)
+    fn ensure_worker_capacity(&self, desired: usize) -> Result<(), String> {
+        let mut workers = self
+            .workers
+            .lock()
+            .map_err(|e| format!("queue workers lock: {}", e))?;
+        if workers.is_empty() {
+            // Workers not started yet; bind_and_start / ensure_workers will use scheduler concurrency
+            return Ok(());
+        }
+        let app = self
+            .app
+            .lock()
+            .map_err(|e| format!("queue app lock: {}", e))?
+            .clone();
+        let db = self
+            .db
+            .lock()
+            .map_err(|e| format!("queue db lock: {}", e))?
+            .clone();
+        let (Some(app), Some(db)) = (app, db) else {
+            return Ok(());
+        };
+        while workers.len() < desired {
+            let i = workers.len();
+            let inner = Arc::clone(&self.inner);
+            let wake = Arc::clone(&self.wake);
+            let shutdown = Arc::clone(&self.shutdown);
+            let app = app.clone();
+            let db = Arc::clone(&db);
+            let suppressions = Arc::clone(&self.suppressions);
+            let execute_fault = Arc::clone(&self.execute_fault);
+            let handle = thread::Builder::new()
+                .name(format!("dam-task-queue-{}", i))
+                .spawn(move || {
+                    worker_loop(inner, wake, shutdown, app, db, suppressions, execute_fault);
+                })
+                .map_err(|e| format!("Failed to spawn queue worker: {}", e))?;
+            workers.push(handle);
+        }
+        Ok(())
+    }
+
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts.load(Ordering::SeqCst).max(1)
     }
 
     /// Count jobs currently in `queued` state (memory scheduler)
@@ -932,7 +1002,7 @@ impl TaskQueue {
         kind: JobKind,
         stop_flag: Option<Arc<AtomicBool>>,
     ) -> Result<u64, String> {
-        let max_attempts = self.max_attempts;
+        let max_attempts = self.max_attempts();
         let payload = kind.to_payload_json()?;
         let id = self.with_db(|db| {
             db.insert_job(&crate::database::NewJobRow {
@@ -1955,5 +2025,29 @@ mod tests {
         let snap = s.status_snapshot();
         assert_eq!(snap.succeeded, 20);
         assert_eq!(snap.pending, 0);
+    }
+
+    #[test]
+    fn set_options_updates_concurrency_and_max_attempts() {
+        let q = TaskQueue::with_options(2, 3);
+        q.set_options(4, 5).expect("set");
+        assert_eq!(q.max_attempts(), 5);
+        let status = q.status().expect("status");
+        assert_eq!(status.concurrency, 4);
+        // Clamp extremes
+        q.set_options(99, 0).expect("clamp");
+        assert_eq!(q.status().unwrap().concurrency, 16);
+        assert_eq!(q.max_attempts(), 1);
+    }
+
+    #[test]
+    fn scheduler_set_concurrency_raises_dispatch_cap() {
+        let mut s = Scheduler::new(1);
+        s.enqueue(pipeline_kind(1), None, 3);
+        s.enqueue(pipeline_kind(2), None, 3);
+        assert!(s.dispatch_one().is_some());
+        assert!(s.dispatch_one().is_none(), "capped at 1");
+        s.set_concurrency(2);
+        assert!(s.dispatch_one().is_some(), "raised to 2");
     }
 }

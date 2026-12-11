@@ -498,8 +498,21 @@ fn ingest_worker(
             None => continue,
         };
 
+        let settings = app.as_ref().map(pipeline::load_settings);
+
+        // Scan exclude patterns also apply to watcher ingest (#96)
+        if let Some(ref settings) = settings {
+            if crate::settings::path_matches_scan_exclude(
+                &scanned.path,
+                &settings.scan_exclude_patterns,
+            ) {
+                eprintln!("watcher: skip excluded path {}", scanned.path.display());
+                continue;
+            }
+        }
+
         // Short lock: register only
-        let (imported, jobs) = {
+        let (imported, mut jobs) = {
             let db_guard = match db.lock() {
                 Ok(g) => g,
                 Err(e) => {
@@ -507,8 +520,8 @@ fn ingest_worker(
                     continue;
                 }
             };
-            let max_distance = match app.as_ref() {
-                Some(handle) => pipeline::load_settings(handle).effective_near_phash_max_distance(),
+            let max_distance = match settings.as_ref() {
+                Some(s) => s.effective_near_phash_max_distance(),
                 None => crate::phash::resolve_near_phash_max_distance(None),
             };
             match scanner::import_files_pending_phash(
@@ -533,6 +546,15 @@ fn ingest_worker(
                 }
             }
         };
+
+        // Settings may disable scan-time / watcher phash (#96)
+        if settings
+            .as_ref()
+            .map(|s| !s.scan_compute_phash)
+            .unwrap_or(false)
+        {
+            jobs.clear();
+        }
 
         // Exact phash dedup may have removed the provisional row during import
         let Some(entry) = imported else {
@@ -646,7 +668,7 @@ fn ingest_worker(
             }
             continue;
         };
-        let settings = pipeline::load_settings(app_handle);
+        let settings = settings.unwrap_or_else(|| pipeline::load_settings(app_handle));
         let pipeline_opts = {
             let db_guard = match db.lock() {
                 Ok(g) => g,

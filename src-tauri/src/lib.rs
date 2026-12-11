@@ -237,7 +237,8 @@ pub fn run() {
                 });
             }
 
-            let queue = Arc::new(TaskQueue::new());
+            let queue_settings = settings_store.load().unwrap_or_default();
+            let queue = Arc::new(TaskQueue::from_settings(&queue_settings));
             // #34 recover running→queued once after DB init, then resume if work remains
             match queue.bind_database(Arc::clone(&db)) {
                 Ok(()) => {
@@ -340,6 +341,7 @@ pub fn run() {
             commands::check_ffmpeg_available_command,
             commands::get_settings_command,
             commands::save_settings_command,
+            commands::regenerate_assets_command,
             commands::start_watcher_command,
             commands::stop_watcher_command,
             commands::get_watcher_status_command,

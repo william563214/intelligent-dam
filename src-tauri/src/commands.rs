@@ -12,11 +12,13 @@ use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{
     self, ScanCoverProgressEvent, ScanMediaInfoProgressEvent, ScanPhashProgressEvent,
+    ScanSpriteProgressEvent, ScanWalkOptions,
 };
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::settings::{
-    merge_secret_fields_on_save, public_settings_snapshot, sanitize_error_message,
-    settings_secrets, AppSettings, SettingsStore,
+    merge_secret_fields_on_save, parse_env_queue_concurrency, parse_env_queue_max_attempts,
+    public_settings_snapshot, sanitize_error_message, settings_secrets, AppSettings,
+    SettingsStore,
 };
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
 use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
@@ -154,6 +156,12 @@ fn log_command_error(
     }
 }
 
+fn scan_walk_options_from_settings(settings: &AppSettings) -> ScanWalkOptions {
+    ScanWalkOptions {
+        exclude_patterns: settings.scan_exclude_patterns.clone(),
+    }
+}
+
 /// Scan one directory and ingest into the shared DB (phash best-effort).
 ///
 /// Pass `Some(app)` to emit `scan-phash-progress` events during batched writes.
@@ -164,11 +172,14 @@ pub async fn scan_directory(
     settings: &AppSettings,
     app: Option<&AppHandle>,
 ) -> Result<ScanResult, String> {
+    let walk = scan_walk_options_from_settings(settings);
     // Directory walk off the async runtime; no DB lock held.
-    let scanned = tokio::task::spawn_blocking(move || scanner::scan_directory(path))
-        .await
-        .map_err(|e| format!("Scan task join failed: {}", e))?
-        .map_err(|e| format!("Scan failed: {}", e))?;
+    let scanned = tokio::task::spawn_blocking(move || {
+        scanner::scan_directory_with_options(path, &walk)
+    })
+    .await
+    .map_err(|e| format!("Scan task join failed: {}", e))?
+    .map_err(|e| format!("Scan failed: {}", e))?;
 
     finish_scan_import(db, queue, scanned, settings, app).await
 }
@@ -187,9 +198,12 @@ pub async fn scan_multiple_directories(
         return Err("No directories provided".to_string());
     }
 
-    let scanned = tokio::task::spawn_blocking(move || scanner::scan_directories(&paths))
-        .await
-        .map_err(|e| format!("Scan task join failed: {}", e))?;
+    let walk = scan_walk_options_from_settings(settings);
+    let scanned = tokio::task::spawn_blocking(move || {
+        scanner::scan_directories_with_options(&paths, &walk)
+    })
+    .await
+    .map_err(|e| format!("Scan task join failed: {}", e))?;
 
     finish_scan_import(db, queue, scanned, settings, app).await
 }
@@ -206,14 +220,27 @@ fn emit_scan_cover_progress(app: Option<&AppHandle>, payload: ScanCoverProgressE
     }
 }
 
-fn resolve_cover_output_dir(app: Option<&AppHandle>) -> PathBuf {
+fn emit_scan_sprite_progress(app: Option<&AppHandle>, payload: ScanSpriteProgressEvent) {
+    if let Some(app) = app {
+        let _ = app.emit(scanner::scan_sprite_progress_event, payload);
+    }
+}
+
+fn resolve_app_data_dir(app: Option<&AppHandle>) -> PathBuf {
     if let Some(app) = app {
         if let Ok(dir) = app.path().app_data_dir() {
-            return scanner::cover_output_dir(&dir);
+            return dir;
         }
     }
-    // Tests / no AppHandle: keep under a dedicated covers folder (not system temp root)
-    scanner::cover_output_dir(&std::env::temp_dir().join("intelligent_dam_appdata"))
+    std::env::temp_dir().join("intelligent_dam_appdata")
+}
+
+fn resolve_cover_output_dir(app: Option<&AppHandle>) -> PathBuf {
+    scanner::cover_output_dir(&resolve_app_data_dir(app))
+}
+
+fn resolve_sprite_output_dir(app: Option<&AppHandle>) -> PathBuf {
+    scanner::sprite_output_dir(&resolve_app_data_dir(app))
 }
 
 fn emit_scan_media_info_progress(app: Option<&AppHandle>, payload: ScanMediaInfoProgressEvent) {
@@ -244,14 +271,28 @@ async fn finish_scan_import(
         }
     }
 
+    // Only-new vs force-rescan (#96)
+    let scanned = {
+        let db = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        scanner::filter_scanned_for_rescan_mode(&db, &scanned, settings.scan_force_rescan)
+            .map_err(|e| format!("Scan filter failed: {}", e))?
+    };
+
     // Short lock: insert rows (null phash ok; COALESCE keeps existing).
-    let (imported, jobs) = {
+    let (imported, mut jobs) = {
         let db = db
             .lock()
             .map_err(|e| format!("Database lock error: {}", e))?;
         scanner::import_files_pending_phash(&db, &scanned, supp_ref, max_distance)
             .map_err(|e| format!("Import failed: {}", e))?
     };
+
+    // Settings may disable scan-time phash (#96)
+    if !settings.scan_compute_phash {
+        jobs.clear();
+    }
 
     // ffprobe media info outside the async runtime; failures leave fields empty (#130)
     {
@@ -380,7 +421,7 @@ async fn finish_scan_import(
     };
 
     // Best-effort cover frames in the background; scan returns immediately
-    if !file_ids.is_empty() {
+    if settings.scan_generate_cover && !file_ids.is_empty() {
         let db_for_cover = Arc::clone(db);
         let ids_for_cover = file_ids.clone();
         let app_for_cover = app.cloned();
@@ -468,6 +509,59 @@ async fn finish_scan_import(
                     // Drop emits failed
                 }
             }
+        });
+    }
+
+    // Best-effort sprite sheets in the background when enabled (#96)
+    if settings.scan_generate_sprite && !file_ids.is_empty() {
+        let db_for_sprite = Arc::clone(db);
+        let ids_for_sprite = file_ids.clone();
+        let app_for_sprite = app.cloned();
+        let sprite_dir = resolve_sprite_output_dir(app);
+        let total = ids_for_sprite.len();
+        emit_scan_sprite_progress(
+            app,
+            ScanSpriteProgressEvent {
+                completed: 0,
+                total,
+                file_id: ids_for_sprite.first().copied(),
+                phase: "started".into(),
+            },
+        );
+        tokio::task::spawn_blocking(move || {
+            let outcomes =
+                scanner::ensure_scan_sprites(&db_for_sprite, &ids_for_sprite, &sprite_dir, false);
+            let mut completed = 0usize;
+            for (file_id, outcome) in &outcomes {
+                completed = completed.saturating_add(1);
+                match outcome {
+                    scanner::ScanSpriteOutcome::Written(path) => {
+                        eprintln!("scan sprite written for #{file_id}: {path}");
+                    }
+                    scanner::ScanSpriteOutcome::SkippedExisting => {}
+                    scanner::ScanSpriteOutcome::Failed(msg) => {
+                        eprintln!("warn: scan sprite skipped for #{file_id}: {msg}");
+                    }
+                }
+                emit_scan_sprite_progress(
+                    app_for_sprite.as_ref(),
+                    ScanSpriteProgressEvent {
+                        completed,
+                        total,
+                        file_id: Some(*file_id),
+                        phase: "progress".into(),
+                    },
+                );
+            }
+            emit_scan_sprite_progress(
+                app_for_sprite.as_ref(),
+                ScanSpriteProgressEvent {
+                    completed: total,
+                    total,
+                    file_id: None,
+                    phase: "finished".into(),
+                },
+            );
         });
     }
 
@@ -1758,6 +1852,12 @@ pub struct SettingsResponse {
     /// Present when `IDAM_NEAR_PHASH_MAX_DISTANCE` is set and valid.
     pub near_phash_env_override: Option<u32>,
     pub effective_near_phash_max_distance: u32,
+    /// Present when `IDAM_QUEUE_CONCURRENCY` is set and valid (#96)
+    pub queue_concurrency_env_override: Option<u32>,
+    pub effective_queue_concurrency: u32,
+    /// Present when `IDAM_QUEUE_MAX_ATTEMPTS` is set and valid (#96)
+    pub queue_max_attempts_env_override: Option<u32>,
+    pub effective_queue_max_attempts: u32,
 }
 
 /// Optional secret wipe flags from the Settings UI (#97).
@@ -1779,12 +1879,18 @@ pub fn get_settings_command(
     let effective = settings.effective_near_phash_max_distance();
     let (public, has_stashdb_api_key, has_theporndb_api_token) =
         public_settings_snapshot(&settings);
+    let queue_concurrency_env_override = parse_env_queue_concurrency();
+    let queue_max_attempts_env_override = parse_env_queue_max_attempts();
     Ok(SettingsResponse {
         settings: public,
         has_stashdb_api_key,
         has_theporndb_api_token,
         near_phash_env_override: env_override,
         effective_near_phash_max_distance: effective,
+        queue_concurrency_env_override,
+        effective_queue_concurrency: settings.effective_queue_concurrency(),
+        queue_max_attempts_env_override,
+        effective_queue_max_attempts: settings.effective_queue_max_attempts(),
     })
 }
 
@@ -1806,6 +1912,11 @@ pub async fn save_settings_command(
         secret_opts.clear_theporndb_api_token,
     )?;
 
+    // Apply queue concurrency / max attempts immediately (#96)
+    queue
+        .apply_settings_options(&settings)
+        .map_err(|e| format!("Failed to apply queue options: {e}"))?;
+
     // Running watcher picks up new scan directories; join off the async runtime
     if watcher.is_running() {
         let paths = watcher::resolve_watch_paths(&settings.scan_directories);
@@ -1818,6 +1929,170 @@ pub async fn save_settings_command(
     }
 
     Ok(())
+}
+
+/// Request to regenerate phash / cover / sprite without full scrape (#96)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegenerateAssetsRequest {
+    /// When empty / omitted, use all library file ids
+    #[serde(default)]
+    pub file_ids: Vec<i64>,
+    #[serde(default)]
+    pub compute_phash: bool,
+    #[serde(default)]
+    pub generate_cover: bool,
+    #[serde(default)]
+    pub generate_sprite: bool,
+    /// When true re-run even if asset already present; when false only fill missing
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegenerateAssetsResult {
+    pub phash_attempted: usize,
+    pub phash_written: usize,
+    pub cover_attempted: usize,
+    pub cover_written: usize,
+    pub sprite_attempted: usize,
+    pub sprite_written: usize,
+}
+
+/// Regenerate selected media assets for library files (missing-only or force) (#96)
+pub async fn regenerate_assets(
+    db: &Arc<Mutex<Database>>,
+    queue: &TaskQueue,
+    settings: &AppSettings,
+    request: RegenerateAssetsRequest,
+    app: Option<&AppHandle>,
+) -> Result<RegenerateAssetsResult, String> {
+    if !request.compute_phash && !request.generate_cover && !request.generate_sprite {
+        return Err("至少選擇一項要重跑的產生項目".to_string());
+    }
+
+    let file_ids = if request.file_ids.is_empty() {
+        let guard = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        let files = guard
+            .get_files_with_metadata()
+            .map_err(|e| format!("Failed to list files: {}", e))?;
+        files.into_iter().map(|f| f.file.id).collect::<Vec<_>>()
+    } else {
+        request.file_ids.clone()
+    };
+
+    let mut result = RegenerateAssetsResult {
+        phash_attempted: 0,
+        phash_written: 0,
+        cover_attempted: 0,
+        cover_written: 0,
+        sprite_attempted: 0,
+        sprite_written: 0,
+    };
+
+    if request.compute_phash && !file_ids.is_empty() {
+        let max_distance = settings.effective_near_phash_max_distance();
+        let suppressions = queue.path_suppressions().ok();
+        let jobs = {
+            let guard = db
+                .lock()
+                .map_err(|e| format!("Database lock error: {}", e))?;
+            let mut jobs = Vec::new();
+            for &file_id in &file_ids {
+                let file = match guard.get_file_by_id(file_id) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                let has_phash = file
+                    .phash
+                    .as_ref()
+                    .map(|h| !h.trim().is_empty())
+                    .unwrap_or(false);
+                if has_phash && !request.force {
+                    continue;
+                }
+                jobs.push(scanner::PhashJob {
+                    file_id,
+                    path: PathBuf::from(file.path),
+                });
+            }
+            jobs
+        };
+        result.phash_attempted = jobs.len();
+        if !jobs.is_empty() {
+            let db_for_phash = Arc::clone(db);
+            let suppressions_for_phash = suppressions.clone();
+            let batch_size = scanner::phash_batch_size_from_env();
+            let outcomes = tokio::task::spawn_blocking(move || {
+                scanner::process_phash_jobs_in_batches(
+                    &db_for_phash,
+                    &jobs,
+                    suppressions_for_phash.as_deref(),
+                    max_distance,
+                    batch_size,
+                    |_| {},
+                )
+            })
+            .await
+            .map_err(|e| format!("Phash regenerate join failed: {e}"))?
+            .map_err(|e| format!("Phash regenerate failed: {e}"))?;
+            result.phash_written = outcomes
+                .iter()
+                .filter(|(_, o)| matches!(o, scanner::PhashApplyOutcome::Written))
+                .count();
+        }
+    }
+
+    if request.generate_cover && !file_ids.is_empty() {
+        let db_for_cover = Arc::clone(db);
+        let ids = file_ids.clone();
+        let cover_dir = resolve_cover_output_dir(app);
+        let force = request.force;
+        let outcomes = tokio::task::spawn_blocking(move || {
+            scanner::ensure_scan_covers_with_force(&db_for_cover, &ids, &cover_dir, force)
+        })
+        .await
+        .map_err(|e| format!("Cover regenerate join failed: {e}"))?;
+        result.cover_attempted = outcomes.len();
+        result.cover_written = outcomes
+            .iter()
+            .filter(|(_, o)| matches!(o, scanner::ScanCoverOutcome::Written(_)))
+            .count();
+    }
+
+    if request.generate_sprite && !file_ids.is_empty() {
+        let db_for_sprite = Arc::clone(db);
+        let ids = file_ids.clone();
+        let sprite_dir = resolve_sprite_output_dir(app);
+        let force = request.force;
+        let outcomes = tokio::task::spawn_blocking(move || {
+            scanner::ensure_scan_sprites(&db_for_sprite, &ids, &sprite_dir, force)
+        })
+        .await
+        .map_err(|e| format!("Sprite regenerate join failed: {e}"))?;
+        result.sprite_attempted = outcomes.len();
+        result.sprite_written = outcomes
+            .iter()
+            .filter(|(_, o)| matches!(o, scanner::ScanSpriteOutcome::Written(_)))
+            .count();
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn regenerate_assets_command(
+    request: RegenerateAssetsRequest,
+    db: State<'_, Arc<Mutex<Database>>>,
+    queue: State<'_, Arc<TaskQueue>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+    app: AppHandle,
+) -> Result<RegenerateAssetsResult, String> {
+    let settings = get_settings(&settings_store)?;
+    regenerate_assets(&db, &queue, &settings, request, Some(&app)).await
 }
 
 fn backup_dir_from_store(settings_store: &Mutex<SettingsStore>) -> Result<PathBuf, String> {
