@@ -32,6 +32,10 @@ const base_settings: AppSettings = {
   queueMaxAttempts: 3,
   scanExcludePatterns: [],
   scanForceRescan: false,
+  defaultLibraryView: "grid",
+  defaultPageSize: 40,
+  logLevel: "info",
+  logToFile: false,
 };
 
 describe("scraperSettings", () => {

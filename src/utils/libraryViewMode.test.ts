@@ -3,7 +3,9 @@ import {
   default_library_view_mode,
   library_view_mode_storage_key,
   parse_library_view_mode,
+  peek_library_view_mode,
   read_library_view_mode,
+  resolve_library_view_mode,
   write_library_view_mode,
 } from "./libraryViewMode";
 
@@ -50,6 +52,14 @@ describe("libraryViewMode", () => {
     write_library_view_mode("list", null);
     expect(setItem).not.toHaveBeenCalled();
     expect(read_library_view_mode(null)).toBe(default_library_view_mode);
+  });
+
+  it("peeks null when unset and resolves settings fallback", () => {
+    expect(peek_library_view_mode()).toBeNull();
+    expect(resolve_library_view_mode("wall")).toBe("wall");
+    write_library_view_mode("list");
+    expect(peek_library_view_mode()).toBe("list");
+    expect(resolve_library_view_mode("wall")).toBe("list");
   });
 
   it("falls back when accessing localStorage itself throws SecurityError", () => {

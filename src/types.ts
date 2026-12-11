@@ -314,6 +314,14 @@ export interface ScraperSourceSettings {
 /** Automatic DB backup schedule (#111) — matches settings.json snake_case */
 export type BackupSchedule = "off" | "on_startup" | "daily";
 
+export type LibraryViewSetting = "grid" | "list" | "wall";
+export type AppLogLevelSetting =
+  | "error"
+  | "warn"
+  | "info"
+  | "debug"
+  | "trace";
+
 export interface AppSettings {
   scanDirectories: string[];
   avdcPath: string;
@@ -355,6 +363,14 @@ export interface AppSettings {
   scanExcludePatterns: string[];
   /** When true force-rescan; when false skip unchanged library rows */
   scanForceRescan: boolean;
+  /** Default library layout when localStorage has no override (#98) */
+  defaultLibraryView: LibraryViewSetting;
+  /** Default page size when URL does not specify pageSize (#98) */
+  defaultPageSize: number;
+  /** Application log verbosity (#98) */
+  logLevel: AppLogLevelSetting;
+  /** Write application logs under app data logs/ (#98) */
+  logToFile: boolean;
 }
 
 export interface BackupFileInfo {
@@ -612,5 +628,7 @@ export interface ErrorLogEntry {
   path: string | null;
   message: string;
   detail: string | null;
+  /** Severity: error / warn / info (#98) */
+  level: string;
 }
 

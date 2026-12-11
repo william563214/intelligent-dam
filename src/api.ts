@@ -364,8 +364,14 @@ export async function testConnectivity(): Promise<ConnectivityReport> {
   return await invoke("test_connectivity_command");
 }
 
-export async function getErrorLogs(limit?: number): Promise<ErrorLogEntry[]> {
-  return await invoke("get_error_logs_command", { limit });
+export async function getErrorLogs(
+  limit?: number,
+  level?: string | null
+): Promise<ErrorLogEntry[]> {
+  return await invoke("get_error_logs_command", {
+    limit,
+    level: level || null,
+  });
 }
 
 export async function clearErrorLogs(): Promise<number> {

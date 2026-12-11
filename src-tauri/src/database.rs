@@ -626,6 +626,26 @@ pub struct ErrorLogEntry {
     pub path: Option<String>,
     pub message: String,
     pub detail: Option<String>,
+    /// Severity: error / warn / info (default error) (#98)
+    #[serde(default = "default_error_log_level")]
+    pub level: String,
+}
+
+fn default_error_log_level() -> String {
+    "error".to_string()
+}
+
+/// Normalize ErrorLog level filter / insert values
+pub fn normalize_error_log_level(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "error" => Some("error"),
+        "warn" | "warning" => Some("warn"),
+        "info" => Some("info"),
+        "debug" => Some("debug"),
+        "trace" => Some("trace"),
+        "" => None,
+        _ => None,
+    }
 }
 
 /// Field provenance for scrape merge / manual lock (ADR 0002 / #77)
@@ -821,7 +841,8 @@ pub struct Database {
 /// 12 = #130 Files media info columns (duration / width / codecs / mtime)
 /// 13 = #134 scrape_choice_pending (ThePornDB multi-match awaiting pick)
 /// 14 = #109 Files rating / play_count / last_played_at
-const SCHEMA_USER_VERSION: i32 = 14;
+/// 15 = #98 ErrorLog.level for severity filter
+const SCHEMA_USER_VERSION: i32 = 15;
 
 /// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
 pub fn current_schema_user_version() -> i32 {
@@ -981,6 +1002,10 @@ impl Database {
         // Mid-flight v14 may stamp without rating / play stats columns — repair.
         if version_after >= 14 {
             self.ensure_v14_columns()?;
+        }
+        // Mid-flight v15 may stamp without ErrorLog.level — repair.
+        if version_after >= 15 {
+            self.ensure_v15_columns()?;
         }
         // #61 / #63: idempotent repair of legacy path strings (no schema bump).
         // Trailing seps + Windows prefixes/separators; NFC rewrite only on macOS.
@@ -1415,6 +1440,8 @@ impl Database {
         )?;
 
         // 錯誤日誌 scrape ffmpeg move 等失敗可查
+        // level is added by migration_15; CREATE includes it for brand-new tables
+        // Legacy tables without level still work via insert/list fallbacks below
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS ErrorLog (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1423,7 +1450,8 @@ impl Database {
                 file_id INTEGER,
                 path TEXT,
                 message TEXT NOT NULL,
-                detail TEXT
+                detail TEXT,
+                level TEXT NOT NULL DEFAULT 'error'
             )",
             [],
         )?;
@@ -1509,6 +1537,7 @@ impl Database {
             12 => self.migration_12_media_info_columns(),
             13 => self.migration_13_scrape_choice_pending(),
             14 => self.migration_14_rating_play_stats(),
+            15 => self.migration_15_error_log_level(),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -2045,6 +2074,85 @@ impl Database {
                 Err(e)
             }
         }
+    }
+
+    /// #98 ErrorLog.level for severity filtering
+    fn migration_15_error_log_level(&self) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.ensure_error_log_level_column()?;
+            #[cfg(any(test, feature = "test-support"))]
+            if migration_15_tx_fault::should_fail_after_columns() {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some("injected migration_15 fault after columns".into()),
+                ));
+            }
+            self.set_user_version(15)?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!(
+                        "warn: ROLLBACK failed after ErrorLog.level migration error: {rb}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Idempotent ADD for ErrorLog.level (shared by migration_15 and repair)
+    fn ensure_error_log_level_column(&self) -> SqliteResult<()> {
+        if !self.error_log_column_exists("level")? {
+            self.conn.execute(
+                "ALTER TABLE ErrorLog ADD COLUMN level TEXT NOT NULL DEFAULT 'error'",
+                [],
+            )?;
+        }
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_error_log_level ON ErrorLog(level);",
+        )?;
+        Ok(())
+    }
+
+    /// Repair mid-flight v15 that stamped without ErrorLog.level
+    fn ensure_v15_columns(&self) -> SqliteResult<()> {
+        if self.error_log_column_exists("level")? {
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_error_log_level ON ErrorLog(level);",
+            )?;
+            return Ok(());
+        }
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.ensure_error_log_level_column()?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after ensure_v15_columns error: {rb}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn error_log_column_exists(&self, name: &str) -> SqliteResult<bool> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(ErrorLog)")?;
+        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for c in cols {
+            if c? == name {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn ensure_library_query_indexes(&self) -> SqliteResult<()> {
@@ -5837,11 +5945,34 @@ impl Database {
         message: &str,
         detail: Option<&str>,
     ) -> SqliteResult<i64> {
-        self.conn.execute(
-            "INSERT INTO ErrorLog (category, file_id, path, message, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![category, file_id, path, message, detail],
-        )?;
+        self.insert_error_log_with_level(category, file_id, path, message, detail, "error")
+    }
+
+    /// Persist an ErrorLog row with an explicit severity (#98)
+    pub fn insert_error_log_with_level(
+        &self,
+        category: &str,
+        file_id: Option<i64>,
+        path: Option<&str>,
+        message: &str,
+        detail: Option<&str>,
+        level: &str,
+    ) -> SqliteResult<i64> {
+        let level = normalize_error_log_level(level).unwrap_or("error");
+        // Baseline / pre-v15 DBs may still lack the column during startup cleanup
+        if self.error_log_column_exists("level")? {
+            self.conn.execute(
+                "INSERT INTO ErrorLog (category, file_id, path, message, detail, level)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![category, file_id, path, message, detail, level],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO ErrorLog (category, file_id, path, message, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![category, file_id, path, message, detail],
+            )?;
+        }
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -6037,14 +6168,19 @@ impl Database {
     }
 
     pub fn list_error_logs(&self, limit: i64) -> SqliteResult<Vec<ErrorLogEntry>> {
+        self.list_error_logs_filtered(limit, None)
+    }
+
+    /// List recent ErrorLog rows optionally filtered by severity (#98)
+    pub fn list_error_logs_filtered(
+        &self,
+        limit: i64,
+        level: Option<&str>,
+    ) -> SqliteResult<Vec<ErrorLogEntry>> {
         let limit = limit.clamp(1, 500);
-        let mut stmt = self.conn.prepare(
-            "SELECT id, created_at, category, file_id, path, message, detail
-             FROM ErrorLog
-             ORDER BY id DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit], |row| {
+        let level_filter = level.and_then(normalize_error_log_level);
+        let has_level = self.error_log_column_exists("level")?;
+        let map_row = |row: &rusqlite::Row<'_>| -> SqliteResult<ErrorLogEntry> {
             Ok(ErrorLogEntry {
                 id: row.get(0)?,
                 created_at: row.get(1)?,
@@ -6053,11 +6189,53 @@ impl Database {
                 path: row.get(4)?,
                 message: row.get(5)?,
                 detail: row.get(6)?,
+                level: row.get(7)?,
             })
-        })?;
+        };
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        if has_level {
+            if let Some(level) = level_filter {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, created_at, category, file_id, path, message, detail, level
+                     FROM ErrorLog
+                     WHERE level = ?1
+                     ORDER BY id DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![level, limit], map_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, created_at, category, file_id, path, message, detail, level
+                     FROM ErrorLog
+                     ORDER BY id DESC
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit], map_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+        } else {
+            // Pre-v15 schema: treat every row as error; ignore level filter mismatch
+            let mut stmt = self.conn.prepare(
+                "SELECT id, created_at, category, file_id, path, message, detail, 'error' AS level
+                 FROM ErrorLog
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], map_row)?;
+            for row in rows {
+                let entry = row?;
+                if let Some(want) = level_filter {
+                    if entry.level != want {
+                        continue;
+                    }
+                }
+                out.push(entry);
+            }
         }
         Ok(out)
     }
@@ -8214,6 +8392,38 @@ pub mod migration_14_tx_fault {
     }
 }
 
+/// Test-only fault injection mid v14→v15 migration (after columns before user_version)
+#[cfg(any(test, feature = "test-support"))]
+pub mod migration_15_tx_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static fail_after_columns: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[allow(dead_code)]
+    pub fn arm_fail_after_columns() {
+        fail_after_columns.with(|f| f.set(true));
+    }
+
+    #[allow(dead_code)]
+    pub fn clear() {
+        fail_after_columns.with(|f| f.set(false));
+    }
+
+    pub fn should_fail_after_columns() -> bool {
+        fail_after_columns.with(|f| {
+            if f.get() {
+                f.set(false);
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
 /// Test-only fault injection after overwrite FS success / before COMMIT
 #[cfg(any(test, feature = "test-support"))]
 pub mod path_collision_tx_fault {
@@ -10281,11 +10491,35 @@ mod tests {
         let logs = db.list_error_logs(10).expect("list");
         assert_eq!(logs.len(), 2);
         assert_eq!(logs[0].category, "ffmpeg");
+        assert_eq!(logs[0].level, "error");
         assert_eq!(logs[1].category, "scrape");
         assert_eq!(logs[1].file_id, Some(id));
         let cleared = db.clear_error_logs().expect("clear");
         assert_eq!(cleared, 2);
         assert!(db.list_error_logs(10).expect("list2").is_empty());
+    }
+
+    #[test]
+    fn error_log_filter_by_level() {
+        let db = open_memory_db();
+        db.insert_error_log_with_level("scrape", None, None, "err", None, "error")
+            .expect("e");
+        db.insert_error_log_with_level("scrape", None, None, "warn msg", None, "warn")
+            .expect("w");
+        db.insert_error_log_with_level("scrape", None, None, "info msg", None, "info")
+            .expect("i");
+        let all = db.list_error_logs_filtered(10, None).expect("all");
+        assert_eq!(all.len(), 3);
+        let warns = db
+            .list_error_logs_filtered(10, Some("warn"))
+            .expect("warns");
+        assert_eq!(warns.len(), 1);
+        assert_eq!(warns[0].message, "warn msg");
+        assert_eq!(warns[0].level, "warn");
+        let bogus = db
+            .list_error_logs_filtered(10, Some("nope"))
+            .expect("bogus filter ignored");
+        assert_eq!(bogus.len(), 3);
     }
 
     #[test]
@@ -10793,7 +11027,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 14);
+        assert_eq!(SCHEMA_USER_VERSION, 15);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -11174,10 +11408,10 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_lands_at_schema_v14() {
+    fn fresh_db_lands_at_schema_v15() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 14);
+        assert_eq!(SCHEMA_USER_VERSION, 15);
         assert!(
             db.table_exists("scrape_choice_pending").expect("scp"),
             "fresh DB must have scrape_choice_pending"
@@ -11190,6 +11424,10 @@ mod tests {
         assert!(
             files_has_column(&db, "last_played_at"),
             "fresh DB must have last_played_at"
+        );
+        assert!(
+            error_log_has_column(&db, "level"),
+            "fresh DB must have ErrorLog.level"
         );
         let scrape_ids: i64 = db
             .conn
@@ -11766,7 +12004,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 14);
+        assert_eq!(SCHEMA_USER_VERSION, 15);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -11906,7 +12144,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 14);
+        assert_eq!(SCHEMA_USER_VERSION, 15);
 
         for table in [
             "field_provenance",
@@ -15826,6 +16064,126 @@ mod tests {
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         assert!(files_has_column(&db, "rating"));
         assert!(files_has_column(&db, "last_played_at"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn error_log_has_column(db: &Database, name: &str) -> bool {
+        let mut stmt = db.conn.prepare("PRAGMA table_info(ErrorLog)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|c| c.unwrap())
+            .collect();
+        cols.iter().any(|c| c == name)
+    }
+
+    fn stamp_v14_without_error_log_level(path: &Path) {
+        {
+            let db = Database::new(path.to_str().expect("utf8")).expect("fresh");
+            db.insert_error_log("seed", None, Some("/lib/seed.mp4"), "seed row", None)
+                .expect("seed log");
+            db.conn
+                .execute_batch(
+                    "
+                    DROP INDEX IF EXISTS idx_error_log_level;
+                    ALTER TABLE ErrorLog DROP COLUMN level;
+                    ",
+                )
+                .expect("drop level");
+            db.set_user_version(14).expect("stamp v14");
+        }
+        assert_eq!(raw_user_version(path), 14);
+        {
+            let conn = Connection::open(path).expect("raw");
+            let cols: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(ErrorLog)").unwrap();
+                stmt.query_map([], |row| row.get::<_, String>(1))
+                    .unwrap()
+                    .map(|c| c.unwrap())
+                    .collect()
+            };
+            assert!(
+                !cols.iter().any(|c| c == "level"),
+                "precondition: level must be absent"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_15_upgrades_from_v14_preserves_data_and_is_idempotent() {
+        let path = temp_db_path("v14-to-v15-upgrade");
+        stamp_v14_without_error_log_level(&path);
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(error_log_has_column(&db, "level"));
+        let logs = db.list_error_logs(10).expect("logs");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].message, "seed row");
+        assert_eq!(logs[0].level, "error");
+        drop(db);
+        let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
+        assert_eq!(db2.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(error_log_has_column(&db2, "level"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_15_rolls_back_on_mid_failure() {
+        let path = temp_db_path("v14-mig15-rollback");
+        stamp_v14_without_error_log_level(&path);
+        assert_eq!(raw_user_version(&path), 14);
+
+        migration_15_tx_fault::arm_fail_after_columns();
+        let err = match Database::new(path.to_str().expect("utf8")) {
+            Ok(_) => {
+                migration_15_tx_fault::clear();
+                panic!("faulted open must fail");
+            }
+            Err(e) => e,
+        };
+        migration_15_tx_fault::clear();
+        assert!(
+            err.to_string().contains("injected migration_15 fault"),
+            "unexpected: {err}"
+        );
+        assert_eq!(raw_user_version(&path), 14, "user_version must stay 14");
+        {
+            let conn = Connection::open(&path).expect("raw");
+            let cols: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(ErrorLog)").unwrap();
+                stmt.query_map([], |row| row.get::<_, String>(1))
+                    .unwrap()
+                    .map(|c| c.unwrap())
+                    .collect()
+            };
+            assert!(
+                !cols.iter().any(|c| c == "level"),
+                "DDL must roll back with migration fault"
+            );
+        }
+
+        let db = Database::new(path.to_str().expect("utf8")).expect("retry");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(error_log_has_column(&db, "level"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_15_is_idempotent_when_column_already_present() {
+        let path = temp_db_path("v14-mig15-idempotent");
+        stamp_v14_without_error_log_level(&path);
+        {
+            let conn = Connection::open(&path).expect("raw");
+            conn.execute(
+                "ALTER TABLE ErrorLog ADD COLUMN level TEXT NOT NULL DEFAULT 'error'",
+                [],
+            )
+            .expect("pre-add level");
+            assert_eq!(raw_user_version(&path), 14);
+        }
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(error_log_has_column(&db, "level"));
         let _ = std::fs::remove_file(&path);
     }
 

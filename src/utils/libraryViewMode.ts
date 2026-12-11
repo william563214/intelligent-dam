@@ -59,21 +59,61 @@ function default_storage_set(): Pick<Storage, "setItem"> | null {
   }
 }
 
-/** Read view mode from localStorage with safe fallback */
-export function read_library_view_mode(
+/**
+ * Read a personal view-mode override from localStorage
+ * Returns null when missing so callers can fall back to settings
+ */
+export function peek_library_view_mode(
   storage?: Pick<Storage, "getItem"> | null
-): LibraryViewMode {
+): LibraryViewMode | null {
   try {
     const store = storage !== undefined ? storage : default_storage_get();
     if (!store) {
-      return default_library_view_mode;
+      return null;
     }
-    return parse_library_view_mode(
-      store.getItem(library_view_mode_storage_key)
-    );
+    const raw = store.getItem(library_view_mode_storage_key);
+    if (raw == null || raw === "") {
+      return null;
+    }
+    if (is_library_view_mode(raw)) {
+      return raw;
+    }
+    return null;
   } catch {
-    return default_library_view_mode;
+    return null;
   }
+}
+
+/** Read view mode from localStorage with safe fallback */
+export function read_library_view_mode(
+  storage?: Pick<Storage, "getItem"> | null,
+  fallback: LibraryViewMode = default_library_view_mode
+): LibraryViewMode {
+  try {
+    const peeked = peek_library_view_mode(storage);
+    if (peeked) {
+      return peeked;
+    }
+    return is_library_view_mode(fallback)
+      ? fallback
+      : default_library_view_mode;
+  } catch {
+    return is_library_view_mode(fallback)
+      ? fallback
+      : default_library_view_mode;
+  }
+}
+
+/** Resolve personal override then settings default then grid */
+export function resolve_library_view_mode(
+  settingsDefault?: string | null,
+  storage?: Pick<Storage, "getItem"> | null
+): LibraryViewMode {
+  const peeked = peek_library_view_mode(storage);
+  if (peeked) {
+    return peeked;
+  }
+  return parse_library_view_mode(settingsDefault);
 }
 
 /** Persist view mode ignoring storage failures */

@@ -11,7 +11,8 @@
 use intelligent_dam_lib::test_support::{
     add_file_tag, clear_error_logs, clear_file_tags, current_schema_user_version,
     discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files, get_error_logs,
-    get_file_detail, get_file_tags, get_folder_tree, get_or_create_tag, get_settings,
+    get_error_logs_filtered, get_file_detail, get_file_tags, get_folder_tree, get_or_create_tag,
+    get_settings,
     heal_identity_override, insert_error_log, is_same_file_identity, list_actor_categories,
     list_duplicate_tombstones, list_studio_categories, list_tag_categories,
     move_file_overwrite_via_copy, overwrite_fault, path_collision_tx_fault, preview_output_template,
@@ -60,7 +61,7 @@ fn fresh_temp_db_applies_user_version_migrations() {
     let db = Database::new(path.to_str().expect("utf8")).expect("open");
     let version = db.read_user_version().expect("user_version");
     assert_eq!(version, current_schema_user_version());
-    assert_eq!(current_schema_user_version(), 14);
+    assert_eq!(current_schema_user_version(), 15);
 }
 
 #[test]
@@ -570,11 +571,31 @@ fn error_log_insert_list_clear() {
     let logs = get_error_logs(&fx.db, Some(10)).expect("list");
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].category, "scrape");
+    assert_eq!(logs[0].level, "error");
     assert!(logs[0].message.contains("scrape failed"));
 
     let cleared = clear_error_logs(&fx.db).expect("clear");
     assert_eq!(cleared, 1);
     assert!(get_error_logs(&fx.db, None).expect("list").is_empty());
+}
+
+#[test]
+fn error_log_list_filters_by_level() {
+    let fx = Fixture::new();
+    {
+        let guard = fx.db.lock().unwrap();
+        guard
+            .insert_error_log_with_level("scrape", None, None, "e", None, "error")
+            .expect("e");
+        guard
+            .insert_error_log_with_level("scrape", None, None, "w", None, "warn")
+            .expect("w");
+    }
+    let warns = get_error_logs_filtered(&fx.db, Some(10), Some("warn".into()))
+        .expect("warns");
+    assert_eq!(warns.len(), 1);
+    assert_eq!(warns[0].message, "w");
+    assert_eq!(warns[0].level, "warn");
 }
 
 #[test]

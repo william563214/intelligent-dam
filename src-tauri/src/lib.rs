@@ -1,6 +1,7 @@
 // Pre-existing test style uses Default then field assign clippy all-targets
 #![cfg_attr(test, allow(clippy::field_reassign_with_default))]
 
+mod app_log;
 mod database;
 mod batch_organize;
 mod connectivity;
@@ -139,6 +140,12 @@ pub fn run() {
                 }
             };
             let settings_store = SettingsStore::new(&app_data_dir);
+            // #98: configure stderr / optional file logger before other startup work
+            {
+                let boot_settings = settings_store.load().unwrap_or_default();
+                app_log::configure(&app_data_dir, &boot_settings);
+                app_log::info("intelligent-dam starting");
+            }
 
             // Arc so Watcher ingest worker can share the same mutex
             let db = Arc::new(Mutex::new(db));
@@ -150,7 +157,9 @@ pub fn run() {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!("warn: pending_move_to startup recovery failed: {e:#}");
+                    app_log::warn(&format!(
+                        "pending_move_to startup recovery failed: {e:#}"
+                    ));
                     if let Ok(guard) = db.lock() {
                         if let Err(log_err) = guard.insert_error_log(
                             "move",
@@ -159,7 +168,9 @@ pub fn run() {
                             &format!("pending_move_to startup recovery failed: {e:#}"),
                             None,
                         ) {
-                            eprintln!("warn: ErrorLog after pending recovery failure: {log_err}");
+                            app_log::warn(&format!(
+                                "ErrorLog after pending recovery failure: {log_err}"
+                            ));
                         }
                     }
                 }
