@@ -75,6 +75,16 @@ describe("FolderBrowser", () => {
     );
     await flush();
     expect(again.el.textContent).toContain("tree boom");
+    expect(again.el.textContent).not.toContain("尚無已入庫路徑");
     await again.unmount();
+
+    getFolderTree.mockRejectedValueOnce("tauri string reject");
+    const string_err = await mount(
+      h(FolderBrowser, { library: default_library_filter_draft() })
+    );
+    await flush();
+    expect(string_err.el.textContent).toContain("tauri string reject");
+    expect(string_err.el.textContent).not.toContain("尚無已入庫路徑");
+    await string_err.unmount();
   });
 });

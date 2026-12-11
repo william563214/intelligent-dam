@@ -516,6 +516,7 @@ mod tests {
         assert!(tree2.is_empty());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn nested_unix_scan_root_counts() {
         let files = vec![
@@ -538,6 +539,33 @@ mod tests {
         assert_eq!(movies.total_count, 3);
         let action = &movies.children[0];
         assert_eq!(action.path, "/videos/movies/action");
+        assert_eq!(action.direct_count, 2);
+        assert_eq!(action.total_count, 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nested_windows_scan_root_counts() {
+        let files = vec![
+            r"C:\videos\a.mp4".into(),
+            r"C:\videos\movies\x.mp4".into(),
+            r"C:\videos\movies\action\y.mp4".into(),
+            r"C:\videos\movies\action\z.mp4".into(),
+        ];
+        let tree = build_folder_tree(&files, &[r"C:\videos".into()]);
+        assert_eq!(tree.len(), 1);
+        let root = &tree[0];
+        assert_eq!(root.path, r"C:\videos");
+        assert_eq!(root.name, "videos");
+        assert_eq!(root.direct_count, 1);
+        assert_eq!(root.total_count, 4);
+        assert_eq!(root.children.len(), 1);
+        let movies = &root.children[0];
+        assert_eq!(movies.path, r"C:\videos\movies");
+        assert_eq!(movies.direct_count, 1);
+        assert_eq!(movies.total_count, 3);
+        let action = &movies.children[0];
+        assert_eq!(action.path, r"C:\videos\movies\action");
         assert_eq!(action.direct_count, 2);
         assert_eq!(action.total_count, 2);
     }
@@ -579,11 +607,12 @@ mod tests {
         assert!(path_is_under_prefix(r"C:\movies\a\clip.mp4", r"C:\movies\a"));
         assert!(!path_is_under_prefix(r"C:\movies\ab\clip.mp4", r"C:\movies\a"));
 
+        // Use Windows-style absolute paths so normalize_db_path stays stable on both OSes
         let files = vec![
-            "/movies/a/one.mp4".into(),
-            "/movies/ab/two.mp4".into(),
+            r"C:\movies\a\one.mp4".into(),
+            r"C:\movies\ab\two.mp4".into(),
         ];
-        let tree = build_folder_tree(&files, &["/movies".into()]);
+        let tree = build_folder_tree(&files, &[r"C:\movies".into()]);
         let root = &tree[0];
         assert_eq!(root.children.len(), 2);
         let a = root.children.iter().find(|c| c.name == "a").unwrap();
@@ -592,6 +621,7 @@ mod tests {
         assert_eq!(ab.total_count, 1);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn orphans_land_under_synthetic_other() {
         let files = vec![
@@ -610,15 +640,38 @@ mod tests {
         assert!(!other.children.is_empty());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn orphans_land_under_synthetic_other_windows() {
+        let files = vec![
+            r"C:\videos\in-root.mp4".into(),
+            r"D:\orphan\a.mp4".into(),
+            r"D:\orphan\sub\b.mp4".into(),
+        ];
+        let tree = build_folder_tree(&files, &[r"C:\videos".into()]);
+        assert_eq!(tree.len(), 2);
+        let videos = tree.iter().find(|n| n.path == r"C:\videos").unwrap();
+        assert_eq!(videos.total_count, 1);
+        let other = tree.iter().find(|n| n.synthetic).unwrap();
+        assert_eq!(other.name, "其他");
+        assert_eq!(other.path, "");
+        assert_eq!(other.total_count, 2);
+        assert!(!other.children.is_empty());
+    }
+
     #[test]
     fn no_scan_roots_puts_everything_under_other() {
-        let files = vec!["/data/x.mp4".into(), "/data/y/z.mp4".into()];
+        let files = vec![
+            r"C:\data\x.mp4".into(),
+            r"C:\data\y\z.mp4".into(),
+        ];
         let tree = build_folder_tree(&files, &[]);
         assert_eq!(tree.len(), 1);
         assert!(tree[0].synthetic);
         assert_eq!(tree[0].total_count, 2);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn longest_scan_root_wins_for_nested_roots() {
         let files = vec![
@@ -633,6 +686,28 @@ mod tests {
         assert_eq!(movies_root.total_count, 1);
         assert_eq!(movies_root.direct_count, 1);
         let lib_root = tree.iter().find(|n| n.path == "/lib").unwrap();
+        assert_eq!(lib_root.total_count, 1);
+        assert_eq!(lib_root.children[0].name, "clips");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn longest_scan_root_wins_for_nested_roots_windows() {
+        let files = vec![
+            r"C:\lib\movies\a.mp4".into(),
+            r"C:\lib\clips\b.mp4".into(),
+        ];
+        let tree = build_folder_tree(
+            &files,
+            &[r"C:\lib".into(), r"C:\lib\movies".into()],
+        );
+        let movies_root = tree
+            .iter()
+            .find(|n| n.path == r"C:\lib\movies")
+            .unwrap();
+        assert_eq!(movies_root.total_count, 1);
+        assert_eq!(movies_root.direct_count, 1);
+        let lib_root = tree.iter().find(|n| n.path == r"C:\lib").unwrap();
         assert_eq!(lib_root.total_count, 1);
         assert_eq!(lib_root.children[0].name, "clips");
     }

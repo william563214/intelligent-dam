@@ -136,7 +136,9 @@ export default function FolderBrowser({ library }: FolderBrowserProps) {
       if (request_id !== request_id_ref.current) {
         return;
       }
-      setError(err instanceof Error ? err.message : "載入資料夾樹失敗");
+      setRoots([]);
+      setExpanded(new Set());
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (request_id === request_id_ref.current) {
         setLoading(false);
@@ -266,7 +268,7 @@ export default function FolderBrowser({ library }: FolderBrowserProps) {
 
       {loading ? (
         <div className="text-sm text-gray-500">載入中…</div>
-      ) : emptyMessage ? (
+      ) : error ? null : emptyMessage ? (
         <div className="text-sm text-gray-500 bg-white border border-dashed border-gray-200 rounded px-4 py-8 text-center">
           {emptyMessage}
         </div>
