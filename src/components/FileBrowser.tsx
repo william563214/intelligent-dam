@@ -1056,6 +1056,9 @@ export default function FileBrowser({
               onOpen={
                 onOpenFile ? () => onOpenFile(item.file.id) : undefined
               }
+              onResolveSuspected={handleResolveSuspected}
+              onResolvePathCollision={handleResolvePathCollision}
+              resolveBusy={resolveBusyId === item.file.id}
               scanPhashProgress={scanPhashProgress}
             />
           ))}
@@ -1076,6 +1079,10 @@ export default function FileBrowser({
               onOpen={
                 onOpenFile ? () => onOpenFile(item.file.id) : undefined
               }
+              onResolveSuspected={handleResolveSuspected}
+              onResolvePathCollision={handleResolvePathCollision}
+              resolveBusy={resolveBusyId === item.file.id}
+              scanPhashProgress={scanPhashProgress}
             />
           ))}
         </div>

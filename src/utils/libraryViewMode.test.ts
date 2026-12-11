@@ -51,4 +51,26 @@ describe("libraryViewMode", () => {
     expect(setItem).not.toHaveBeenCalled();
     expect(read_library_view_mode(null)).toBe(default_library_view_mode);
   });
+
+  it("falls back when accessing localStorage itself throws SecurityError", () => {
+    const descriptor = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "localStorage"
+    );
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("blocked", "SecurityError");
+      },
+    });
+    try {
+      expect(read_library_view_mode()).toBe(default_library_view_mode);
+      expect(() => write_library_view_mode("wall")).not.toThrow();
+    } finally {
+      if (descriptor) {
+        Object.defineProperty(globalThis, "localStorage", descriptor);
+      }
+    }
+  });
 });
+

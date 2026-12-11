@@ -199,7 +199,7 @@ describe("FileBrowser view modes", () => {
     await act(async () => {
       (
         list_mount.el.querySelector(
-          "[data-testid=video-list-row]"
+          "[data-testid=video-list-row-open]"
         ) as HTMLElement
       ).click();
     });
@@ -215,11 +215,50 @@ describe("FileBrowser view modes", () => {
     await act(async () => {
       (
         wall_mount.el.querySelector(
-          "[data-testid=video-wall-tile]"
+          "[data-testid=video-wall-tile-open]"
         ) as HTMLElement
       ).click();
     });
     expect(onOpenFile).toHaveBeenCalledWith(1);
+    await wall_mount.unmount();
+  });
+
+  it("wires suspected duplicate resolve actions in list and wall without changing view mode", async () => {
+    localStorage.setItem(library_view_mode_storage_key, "list");
+    const suspected = sample_item(7, "Dup");
+    suspected.file.status = "suspected_duplicate";
+    suspected.suspectedDuplicate = {
+      keeperId: 1,
+      keeperPath: "C:/videos/Alpha.mp4",
+      distance: 3,
+    };
+    queryLibrary.mockResolvedValue({
+      items: [suspected],
+      total: 1,
+      page: 1,
+      pageSize: 40,
+    });
+
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const list_mount = await mount(h(FileBrowser));
+    await settle_browser();
+    expect(
+      list_mount.el.querySelector(
+        "[data-testid=video-list-row-confirm-duplicate]"
+      )
+    ).toBeTruthy();
+    expect(localStorage.getItem(library_view_mode_storage_key)).toBe("list");
+    await list_mount.unmount();
+
+    localStorage.setItem(library_view_mode_storage_key, "wall");
+    const wall_mount = await mount(h(FileBrowser));
+    await settle_browser();
+    expect(
+      wall_mount.el.querySelector(
+        "[data-testid=video-wall-tile-confirm-duplicate]"
+      )
+    ).toBeTruthy();
+    expect(localStorage.getItem(library_view_mode_storage_key)).toBe("wall");
     await wall_mount.unmount();
   });
 

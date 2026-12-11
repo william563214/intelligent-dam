@@ -37,18 +37,40 @@ export function parse_library_view_mode(
   return default_library_view_mode;
 }
 
+function default_storage_get(): Pick<Storage, "getItem"> | null {
+  try {
+    if (typeof localStorage === "undefined") {
+      return null;
+    }
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function default_storage_set(): Pick<Storage, "setItem"> | null {
+  try {
+    if (typeof localStorage === "undefined") {
+      return null;
+    }
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
+
 /** Read view mode from localStorage with safe fallback */
 export function read_library_view_mode(
-  storage: Pick<Storage, "getItem"> | null | undefined = typeof localStorage !==
-  "undefined"
-    ? localStorage
-    : null
+  storage?: Pick<Storage, "getItem"> | null
 ): LibraryViewMode {
-  if (!storage) {
-    return default_library_view_mode;
-  }
   try {
-    return parse_library_view_mode(storage.getItem(library_view_mode_storage_key));
+    const store = storage !== undefined ? storage : default_storage_get();
+    if (!store) {
+      return default_library_view_mode;
+    }
+    return parse_library_view_mode(
+      store.getItem(library_view_mode_storage_key)
+    );
   } catch {
     return default_library_view_mode;
   }
@@ -57,17 +79,18 @@ export function read_library_view_mode(
 /** Persist view mode ignoring storage failures */
 export function write_library_view_mode(
   mode: LibraryViewMode,
-  storage: Pick<Storage, "setItem"> | null | undefined = typeof localStorage !==
-  "undefined"
-    ? localStorage
-    : null
+  storage?: Pick<Storage, "setItem"> | null
 ): void {
-  if (!storage || !is_library_view_mode(mode)) {
+  if (!is_library_view_mode(mode)) {
     return;
   }
   try {
-    storage.setItem(library_view_mode_storage_key, mode);
+    const store = storage !== undefined ? storage : default_storage_set();
+    if (!store) {
+      return;
+    }
+    store.setItem(library_view_mode_storage_key, mode);
   } catch {
-    // Ignore quota / private mode failures
+    // Ignore quota / private mode / SecurityError failures
   }
 }
