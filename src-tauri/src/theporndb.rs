@@ -2,7 +2,7 @@
 //! Concepts only from public API docs / community plugins — no AGPL code copied.
 
 use crate::scraper::{ScrapedMetadata, SourceFailure};
-use crate::settings::{redact_secrets, settings_secrets, AppSettings};
+use crate::settings::{sanitize_error_message, settings_secrets, AppSettings};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -114,7 +114,7 @@ fn base_url(settings: &AppSettings) -> String {
 
 fn redact_msg(settings: &AppSettings, msg: impl AsRef<str>) -> String {
     let secrets = settings_secrets(settings);
-    redact_secrets(msg.as_ref(), &secrets)
+    sanitize_error_message(msg.as_ref(), &secrets)
 }
 
 async fn get_json(

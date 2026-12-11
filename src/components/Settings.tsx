@@ -47,6 +47,13 @@ import {
 } from "../utils/dbBackupSettings";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
+  move_scrape_source,
+  ordered_scrape_source_keys,
+  scrape_source_labels,
+  secret_status_label,
+  type scrape_source_key,
+} from "../utils/scraperSettings";
+import {
   refresh_tombstone_list,
   remove_tombstone_and_refresh,
 } from "../utils/tombstoneSettings";
@@ -144,6 +151,8 @@ export default function Settings() {
     null
   );
   const [connectivityBusy, setConnectivityBusy] = useState(false);
+  const [hasStashdbApiKey, setHasStashdbApiKey] = useState(false);
+  const [hasTheporndbApiToken, setHasTheporndbApiToken] = useState(false);
   const [tombstones, setTombstones] = useState<DuplicateTombstone[]>([]);
   const [tombstoneBusyId, setTombstoneBusyId] = useState<number | null>(null);
   const [tombstoneMessage, setTombstoneMessage] = useState<string | null>(null);
@@ -432,9 +441,17 @@ export default function Settings() {
       setEffectiveNearPhash(
         loaded.effectiveNearPhashMaxDistance ?? loaded.nearPhashMaxDistance
       );
+      setHasStashdbApiKey(Boolean(loaded.hasStashdbApiKey));
+      setHasTheporndbApiToken(Boolean(loaded.hasTheporndbApiToken));
       const base = settings_from_response(loaded);
       const resolved = await migrateLegacySettings(base);
-      const next = { ...default_settings, ...resolved };
+      const next = {
+        ...default_settings,
+        ...resolved,
+        // Backend never returns plaintext keys; drafts start empty (#97)
+        stashdbApiKey: "",
+        theporndbApiToken: "",
+      };
       setSettings(next);
       setNearPhashDraft(String(next.nearPhashMaxDistance));
     } catch (e) {
@@ -469,15 +486,75 @@ export default function Settings() {
     }
     try {
       setSaving(true);
+      // Empty password fields mean keep existing secrets on the backend (#97)
       await saveSettings(settings);
       localStorage.removeItem(legacy_settings_key);
       await refreshWatcherStatus();
+      const reloaded = await getSettings();
+      setHasStashdbApiKey(Boolean(reloaded.hasStashdbApiKey));
+      setHasTheporndbApiToken(Boolean(reloaded.hasTheporndbApiToken));
+      setSettings((prev) => ({
+        ...prev,
+        stashdbApiKey: "",
+        theporndbApiToken: "",
+      }));
       alert("設定已儲存！");
     } catch (e) {
       alert(`儲存失敗: ${e instanceof Error ? e.message : "未知錯誤"}`);
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleClearStashdbApiKey = async () => {
+    if (loadError) {
+      return;
+    }
+    if (!window.confirm("確定清除已儲存的 StashDB API key？")) {
+      return;
+    }
+    try {
+      setSaving(true);
+      await saveSettings(
+        { ...settings, stashdbApiKey: "" },
+        { clearStashdbApiKey: true }
+      );
+      setHasStashdbApiKey(false);
+      setSettings((prev) => ({ ...prev, stashdbApiKey: "" }));
+    } catch (e) {
+      alert(`清除失敗: ${e instanceof Error ? e.message : "未知錯誤"}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleClearTheporndbApiToken = async () => {
+    if (loadError) {
+      return;
+    }
+    if (!window.confirm("確定清除已儲存的 ThePornDB Bearer token？")) {
+      return;
+    }
+    try {
+      setSaving(true);
+      await saveSettings(
+        { ...settings, theporndbApiToken: "" },
+        { clearTheporndbApiToken: true }
+      );
+      setHasTheporndbApiToken(false);
+      setSettings((prev) => ({ ...prev, theporndbApiToken: "" }));
+    } catch (e) {
+      alert(`清除失敗: ${e instanceof Error ? e.message : "未知錯誤"}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleMoveScrapeSource = (
+    key: scrape_source_key,
+    direction: "up" | "down"
+  ) => {
+    setSettings((prev) => move_scrape_source(prev, key, direction));
   };
 
   const checkFFmpeg = async () => {
@@ -667,12 +744,20 @@ export default function Settings() {
   const handleTestConnectivity = async () => {
     try {
       setConnectivityBusy(true);
-      // 先把目前表單寫入 讓測試讀到最新路徑／URL
+      // 先把目前表單寫入 讓測試讀到最新路徑／URL／金鑰（空金鑰欄維持既有）
       if (!loadError) {
         if (!assertOrganizePathsAbsolute()) {
           return;
         }
         await saveSettings(settings);
+        const reloaded = await getSettings();
+        setHasStashdbApiKey(Boolean(reloaded.hasStashdbApiKey));
+        setHasTheporndbApiToken(Boolean(reloaded.hasTheporndbApiToken));
+        setSettings((prev) => ({
+          ...prev,
+          stashdbApiKey: "",
+          theporndbApiToken: "",
+        }));
       }
       const report = await testConnectivity();
       setConnectivity(report);
@@ -1042,13 +1127,51 @@ export default function Settings() {
 
         <div>
           <h3 className="text-lg font-semibold text-gray-900 mb-2">
-            刮削來源
+            刮削來源、金鑰與優先序
           </h3>
           <p className="mb-3 text-xs text-gray-500">
-            可單獨開關 AVDC／StashDB／ThePornDB，調整優先序（數字愈小愈先）與請求間隔。
-            金鑰只存本機 settings.json，不會寫入錯誤日誌；輸入框為密碼型不明文回顯。
-            ThePornDB 使用官方 REST（Bearer）；連線測試會對 /sites 發輕量請求。
+            可單獨開關 AVDC／StashDB／ThePornDB，以上下移動調整優先序，並設定請求間隔。
+            金鑰只存本機 settings.json；後端不會把明文金鑰回傳前端，輸入框為密碼型，
+            留空代表維持現有金鑰，可用「清除金鑰」刪除。429／單一來源失敗會降級下一來源。
+            ThePornDB 僅官方 REST（Bearer）；StashDB 為官方 GraphQL＋ApiKey。
           </p>
+
+          <div className="mb-4 border border-gray-200 rounded-md p-3">
+            <p className="text-sm font-medium text-gray-800 mb-2">
+              優先序（上移／下移）
+            </p>
+            <ol className="space-y-2">
+              {ordered_scrape_source_keys(settings).map((key, index) => (
+                <li
+                  key={key}
+                  className="flex flex-wrap items-center gap-2 text-sm"
+                >
+                  <span className="w-6 text-gray-500">{index + 1}.</span>
+                  <span className="min-w-[7rem] font-medium text-gray-900">
+                    {scrape_source_labels[key]}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleMoveScrapeSource(key, "up")}
+                    disabled={index === 0}
+                    className="px-2 py-1 text-xs bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-40"
+                  >
+                    上移
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleMoveScrapeSource(key, "down")}
+                    disabled={
+                      index === ordered_scrape_source_keys(settings).length - 1
+                    }
+                    className="px-2 py-1 text-xs bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-40"
+                  >
+                    下移
+                  </button>
+                </li>
+              ))}
+            </ol>
+          </div>
 
           <div className="space-y-4 border border-gray-200 rounded-md p-4">
             <div>
@@ -1068,24 +1191,6 @@ export default function Settings() {
                     }
                   />
                   AV_Data_Capture
-                </label>
-                <label className="text-xs text-gray-600">
-                  優先序
-                  <input
-                    type="number"
-                    min={1}
-                    value={settings.avdcSource.priority}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        avdcSource: {
-                          ...settings.avdcSource,
-                          priority: Math.max(1, Number(e.target.value) || 1),
-                        },
-                      })
-                    }
-                    className="ml-1 w-16 px-2 py-1 border border-gray-300 rounded"
-                  />
                 </label>
                 <label className="text-xs text-gray-600">
                   間隔 ms
@@ -1109,6 +1214,14 @@ export default function Settings() {
                     className="ml-1 w-24 px-2 py-1 border border-gray-300 rounded"
                   />
                 </label>
+                <button
+                  type="button"
+                  onClick={() => void handleTestConnectivity()}
+                  disabled={connectivityBusy}
+                  className="px-2 py-1 text-xs bg-teal-50 text-teal-800 rounded hover:bg-teal-100 disabled:opacity-50"
+                >
+                  連線測試
+                </button>
               </div>
               <div className="flex space-x-2">
                 <input
@@ -1130,6 +1243,7 @@ export default function Settings() {
               </div>
               <p className="mt-1 text-xs text-gray-500">
                 AV_Data_Capture Python 腳本完整路徑
+                {connectivity ? ` · ${connectivity.avdc.message}` : ""}
               </p>
             </div>
 
@@ -1150,24 +1264,6 @@ export default function Settings() {
                     }
                   />
                   StashDB
-                </label>
-                <label className="text-xs text-gray-600">
-                  優先序
-                  <input
-                    type="number"
-                    min={1}
-                    value={settings.stashdbSource.priority}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        stashdbSource: {
-                          ...settings.stashdbSource,
-                          priority: Math.max(1, Number(e.target.value) || 1),
-                        },
-                      })
-                    }
-                    className="ml-1 w-16 px-2 py-1 border border-gray-300 rounded"
-                  />
                 </label>
                 <label className="text-xs text-gray-600">
                   間隔 ms
@@ -1191,6 +1287,14 @@ export default function Settings() {
                     className="ml-1 w-24 px-2 py-1 border border-gray-300 rounded"
                   />
                 </label>
+                <button
+                  type="button"
+                  onClick={() => void handleTestConnectivity()}
+                  disabled={connectivityBusy}
+                  className="px-2 py-1 text-xs bg-teal-50 text-teal-800 rounded hover:bg-teal-100 disabled:opacity-50"
+                >
+                  連線測試
+                </button>
               </div>
               <label className="block text-xs text-gray-600 mb-1">
                 GraphQL URL
@@ -1204,9 +1308,20 @@ export default function Settings() {
                 placeholder="https://stashdb.org/graphql"
                 className="w-full px-3 py-2 border border-gray-300 rounded-md mb-2"
               />
-              <label className="block text-xs text-gray-600 mb-1">
-                API key
-              </label>
+              <div className="flex flex-wrap items-center gap-2 mb-1">
+                <label className="block text-xs text-gray-600">API key</label>
+                <span className="text-xs text-gray-500">
+                  {secret_status_label(hasStashdbApiKey)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleClearStashdbApiKey()}
+                  disabled={saving || !hasStashdbApiKey}
+                  className="px-2 py-0.5 text-xs bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-40"
+                >
+                  清除金鑰
+                </button>
+              </div>
               <input
                 type="password"
                 autoComplete="off"
@@ -1214,9 +1329,13 @@ export default function Settings() {
                 onChange={(e) =>
                   setSettings({ ...settings, stashdbApiKey: e.target.value })
                 }
-                placeholder="StashDB GraphQL ApiKey"
+                placeholder="留空則維持現有金鑰"
                 className="w-full px-3 py-2 border border-gray-300 rounded-md"
               />
+              <p className="mt-1 text-xs text-gray-500">
+                官方 GraphQL 以 ApiKey header 認證
+                {connectivity ? ` · ${connectivity.stashdb.message}` : ""}
+              </p>
             </div>
 
             <div className="border-t border-gray-100 pt-4">
@@ -1236,24 +1355,6 @@ export default function Settings() {
                     }
                   />
                   ThePornDB
-                </label>
-                <label className="text-xs text-gray-600">
-                  優先序
-                  <input
-                    type="number"
-                    min={1}
-                    value={settings.theporndbSource.priority}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        theporndbSource: {
-                          ...settings.theporndbSource,
-                          priority: Math.max(1, Number(e.target.value) || 1),
-                        },
-                      })
-                    }
-                    className="ml-1 w-16 px-2 py-1 border border-gray-300 rounded"
-                  />
                 </label>
                 <label className="text-xs text-gray-600">
                   間隔 ms
@@ -1277,6 +1378,14 @@ export default function Settings() {
                     className="ml-1 w-24 px-2 py-1 border border-gray-300 rounded"
                   />
                 </label>
+                <button
+                  type="button"
+                  onClick={() => void handleTestConnectivity()}
+                  disabled={connectivityBusy}
+                  className="px-2 py-1 text-xs bg-teal-50 text-teal-800 rounded hover:bg-teal-100 disabled:opacity-50"
+                >
+                  連線測試
+                </button>
               </div>
               <label className="block text-xs text-gray-600 mb-1">
                 REST URL
@@ -1290,9 +1399,22 @@ export default function Settings() {
                 placeholder="https://api.theporndb.net"
                 className="w-full px-3 py-2 border border-gray-300 rounded-md mb-2"
               />
-              <label className="block text-xs text-gray-600 mb-1">
-                Bearer token
-              </label>
+              <div className="flex flex-wrap items-center gap-2 mb-1">
+                <label className="block text-xs text-gray-600">
+                  Bearer token
+                </label>
+                <span className="text-xs text-gray-500">
+                  {secret_status_label(hasTheporndbApiToken)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleClearTheporndbApiToken()}
+                  disabled={saving || !hasTheporndbApiToken}
+                  className="px-2 py-0.5 text-xs bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-40"
+                >
+                  清除金鑰
+                </button>
+              </div>
               <input
                 type="password"
                 autoComplete="off"
@@ -1303,11 +1425,12 @@ export default function Settings() {
                     theporndbApiToken: e.target.value,
                   })
                 }
-                placeholder="ThePornDB API token"
+                placeholder="留空則維持現有金鑰"
                 className="w-full px-3 py-2 border border-gray-300 rounded-md"
               />
               <p className="mt-1 text-xs text-gray-500">
-                僅官方 REST；本 Issue 不做查詢實作（#103）
+                僅官方 REST（含 /jav）；不做 HTML 抓取
+                {connectivity ? ` · ${connectivity.theporndb.message}` : ""}
               </p>
             </div>
           </div>

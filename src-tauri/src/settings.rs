@@ -127,6 +127,29 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     out
 }
 
+/// Mask Bearer / ApiKey header values that may appear in transport errors.
+pub fn redact_auth_header_values(text: &str) -> String {
+    let mut out = text.to_string();
+    // Bearer tokens
+    if let Ok(re) = regex::Regex::new(r"(?i)(Bearer)\s+\S+") {
+        out = re.replace_all(&out, "$1 [REDACTED]").into_owned();
+    }
+    // ApiKey header style (ApiKey: value / ApiKey=value)
+    if let Ok(re) = regex::Regex::new(r"(?i)(ApiKey)\s*[:=]\s*\S+") {
+        out = re.replace_all(&out, "$1 [REDACTED]").into_owned();
+    }
+    // Authorization: <scheme> <token>
+    if let Ok(re) = regex::Regex::new(r"(?i)(Authorization)\s*[:=]\s*\S+(?:\s+\S+)?") {
+        out = re.replace_all(&out, "$1 [REDACTED]").into_owned();
+    }
+    out
+}
+
+/// Full sanitizer for ErrorLog / UI error strings (#97).
+pub fn sanitize_error_message(text: &str, secrets: &[&str]) -> String {
+    redact_auth_header_values(&redact_secrets(text, secrets))
+}
+
 /// Collect configured API secrets for log redaction.
 pub fn settings_secrets(settings: &AppSettings) -> Vec<&str> {
     let mut secrets = Vec::new();
@@ -137,6 +160,36 @@ pub fn settings_secrets(settings: &AppSettings) -> Vec<&str> {
         secrets.push(settings.theporndb_api_token.as_str());
     }
     secrets
+}
+
+/// Strip secrets for frontend SettingsResponse (#97).
+/// Returns (public_settings, has_stashdb_api_key, has_theporndb_api_token).
+pub fn public_settings_snapshot(settings: &AppSettings) -> (AppSettings, bool, bool) {
+    let has_stashdb_api_key = !settings.stashdb_api_key.trim().is_empty();
+    let has_theporndb_api_token = !settings.theporndb_api_token.trim().is_empty();
+    let mut public = settings.clone();
+    public.stashdb_api_key.clear();
+    public.theporndb_api_token.clear();
+    (public, has_stashdb_api_key, has_theporndb_api_token)
+}
+
+/// Merge secret fields on save: empty keeps existing; clear_* wipes (#97).
+pub fn merge_secret_fields_on_save(
+    incoming: &mut AppSettings,
+    existing: &AppSettings,
+    clear_stashdb_api_key: bool,
+    clear_theporndb_api_token: bool,
+) {
+    if clear_stashdb_api_key {
+        incoming.stashdb_api_key.clear();
+    } else if incoming.stashdb_api_key.trim().is_empty() {
+        incoming.stashdb_api_key = existing.stashdb_api_key.clone();
+    }
+    if clear_theporndb_api_token {
+        incoming.theporndb_api_token.clear();
+    } else if incoming.theporndb_api_token.trim().is_empty() {
+        incoming.theporndb_api_token = existing.theporndb_api_token.clone();
+    }
 }
 
 /// Automatic database backup schedule (#111)
@@ -692,6 +745,59 @@ mod tests {
         assert!(!redacted.contains("tpdb-secret"));
         assert!(!redacted.contains("stash-secret"));
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn sanitize_error_message_masks_auth_headers_without_known_secret() {
+        let text = "upstream said Authorization: Bearer abc.def.ghi ApiKey: xyz-999";
+        let sanitized = sanitize_error_message(text, &[]);
+        assert!(!sanitized.contains("abc.def.ghi"));
+        assert!(!sanitized.contains("xyz-999"));
+        assert!(sanitized.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn public_settings_snapshot_never_exposes_secrets() {
+        let mut settings = AppSettings::default();
+        settings.stashdb_api_key = "stash-plain".to_string();
+        settings.theporndb_api_token = "tpdb-plain".to_string();
+        let (public, has_stash, has_tpdb) = public_settings_snapshot(&settings);
+        assert!(has_stash);
+        assert!(has_tpdb);
+        assert!(public.stashdb_api_key.is_empty());
+        assert!(public.theporndb_api_token.is_empty());
+        let json = serde_json::to_string(&public).unwrap();
+        assert!(!json.contains("stash-plain"));
+        assert!(!json.contains("tpdb-plain"));
+    }
+
+    #[test]
+    fn merge_secret_fields_keeps_empty_and_honors_clear() {
+        let existing = {
+            let mut s = AppSettings::default();
+            s.stashdb_api_key = "keep-stash".to_string();
+            s.theporndb_api_token = "keep-tpdb".to_string();
+            s
+        };
+        let mut incoming = AppSettings::default();
+        incoming.stashdb_api_key.clear();
+        incoming.theporndb_api_token.clear();
+        merge_secret_fields_on_save(&mut incoming, &existing, false, false);
+        assert_eq!(incoming.stashdb_api_key, "keep-stash");
+        assert_eq!(incoming.theporndb_api_token, "keep-tpdb");
+
+        let mut wipe = AppSettings::default();
+        wipe.stashdb_api_key = "ignored".to_string();
+        merge_secret_fields_on_save(&mut wipe, &existing, true, true);
+        assert!(wipe.stashdb_api_key.is_empty());
+        assert!(wipe.theporndb_api_token.is_empty());
+
+        let mut replace = AppSettings::default();
+        replace.stashdb_api_key = "new-stash".to_string();
+        replace.theporndb_api_token = "new-tpdb".to_string();
+        merge_secret_fields_on_save(&mut replace, &existing, false, false);
+        assert_eq!(replace.stashdb_api_key, "new-stash");
+        assert_eq!(replace.theporndb_api_token, "new-tpdb");
     }
 
     #[test]

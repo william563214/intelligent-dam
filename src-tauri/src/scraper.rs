@@ -1,5 +1,5 @@
 use crate::metadata_merge::{origin_from_scrape_source, ScrapeMergeInput};
-use crate::settings::{redact_secrets, settings_secrets, AppSettings};
+use crate::settings::{sanitize_error_message, settings_secrets, AppSettings};
 use crate::theporndb::{
     self, reqwest_json_get_probe, JsonGetProbe, ScrapeCandidate, ThePornDbOutcome,
 };
@@ -536,7 +536,7 @@ async fn stashdb_post(
             "stashdb",
             format!(
                 "StashDB transport error: {}",
-                redact_secrets(&e, &secrets)
+                sanitize_error_message(&e, &secrets)
             ),
             true,
         )
@@ -696,7 +696,7 @@ pub async fn scrape_metadata_with_probes(
                         let secrets = settings_secrets(settings);
                         let msg = format!(
                             "AV_Data_Capture failed: {}",
-                            redact_secrets(&e.to_string(), &secrets)
+                            sanitize_error_message(&e.to_string(), &secrets)
                         );
                         eprintln!("{}", msg);
                         errors.push(msg);
@@ -723,7 +723,7 @@ pub async fn scrape_metadata_with_probes(
                         }
                         Err(fail) => {
                             let secrets = settings_secrets(settings);
-                            let msg = redact_secrets(&fail.log_line(), &secrets);
+                            let msg = sanitize_error_message(&fail.log_line(), &secrets);
                             eprintln!("{}", msg);
                             errors.push(msg);
                             // Always continue to next source on failure / 429
@@ -769,7 +769,7 @@ pub async fn scrape_metadata_with_probes(
                     }
                     Err(fail) => {
                         let secrets = settings_secrets(settings);
-                        let msg = redact_secrets(&fail.log_line(), &secrets);
+                        let msg = sanitize_error_message(&fail.log_line(), &secrets);
                         eprintln!("{}", msg);
                         errors.push(msg);
                         continue;

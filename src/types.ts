@@ -359,8 +359,18 @@ export interface BackupResult {
 
 /** get_settings_command response (flatten AppSettings + env override metadata) */
 export interface SettingsResponse extends AppSettings {
+  /** Backend never returns the raw StashDB ApiKey — only this flag (#97) */
+  hasStashdbApiKey: boolean;
+  /** Backend never returns the raw ThePornDB token — only this flag (#97) */
+  hasTheporndbApiToken: boolean;
   nearPhashEnvOverride: number | null;
   effectiveNearPhashMaxDistance: number;
+}
+
+/** Optional secret wipe flags for save_settings_command (#97) */
+export interface SaveSettingsOptions {
+  clearStashdbApiKey?: boolean;
+  clearTheporndbApiToken?: boolean;
 }
 
 export type ResolveSuspectedOutcome =

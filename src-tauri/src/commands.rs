@@ -14,7 +14,10 @@ use crate::scanner::{
     self, ScanCoverProgressEvent, ScanMediaInfoProgressEvent, ScanPhashProgressEvent,
 };
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
-use crate::settings::{AppSettings, SettingsStore};
+use crate::settings::{
+    merge_secret_fields_on_save, public_settings_snapshot, sanitize_error_message,
+    settings_secrets, AppSettings, SettingsStore,
+};
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
 use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
 use crate::watcher::{self, WatcherManager, WatcherStatus};
@@ -1340,10 +1343,22 @@ fn validate_organize_absolute_paths(settings: &AppSettings) -> Result<(), String
     Ok(())
 }
 
-/// Normalize and persist settings. Returns the stored snapshot.
+/// Normalize and persist settings (no secret wipe). Used by tests / helpers.
+/// Empty API key fields keep the existing secret (#97).
+#[cfg(any(test, feature = "test-support"))]
 pub fn save_settings(
     settings_store: &Mutex<SettingsStore>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    save_settings_with_secret_opts(settings_store, settings, false, false)
+}
+
+/// Persist settings with optional secret clear flags for the Settings UI (#97).
+pub fn save_settings_with_secret_opts(
+    settings_store: &Mutex<SettingsStore>,
     mut settings: AppSettings,
+    clear_stashdb_api_key: bool,
+    clear_theporndb_api_token: bool,
 ) -> Result<AppSettings, String> {
     settings.scan_directories = normalize_scan_directories(&settings.scan_directories);
     if !settings.avdc_path.trim().is_empty() {
@@ -1358,8 +1373,22 @@ pub fn save_settings(
             .map_err(|e| format!("Settings lock error: {}", e))?;
         // Keep server-side last_auto_backup_at_ms so a stale frontend value
         // cannot wipe the scheduler watermark (#111)
+        // Empty key fields mean "keep existing" so the UI can omit secrets (#97)
         if let Ok(existing) = store.load() {
             settings.last_auto_backup_at_ms = existing.last_auto_backup_at_ms;
+            merge_secret_fields_on_save(
+                &mut settings,
+                &existing,
+                clear_stashdb_api_key,
+                clear_theporndb_api_token,
+            );
+        } else {
+            if clear_stashdb_api_key {
+                settings.stashdb_api_key.clear();
+            }
+            if clear_theporndb_api_token {
+                settings.theporndb_api_token.clear();
+            }
         }
         store
             .save(&settings)
@@ -1720,9 +1749,25 @@ pub fn resolve_path_collision_command(
 pub struct SettingsResponse {
     #[serde(flatten)]
     pub settings: AppSettings,
+    /// True when a StashDB ApiKey is stored locally (never return the raw key).
+    #[serde(default)]
+    pub has_stashdb_api_key: bool,
+    /// True when a ThePornDB Bearer token is stored locally.
+    #[serde(default)]
+    pub has_theporndb_api_token: bool,
     /// Present when `IDAM_NEAR_PHASH_MAX_DISTANCE` is set and valid.
     pub near_phash_env_override: Option<u32>,
     pub effective_near_phash_max_distance: u32,
+}
+
+/// Optional secret wipe flags from the Settings UI (#97).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSettingsSecretOpts {
+    #[serde(default)]
+    pub clear_stashdb_api_key: bool,
+    #[serde(default)]
+    pub clear_theporndb_api_token: bool,
 }
 
 #[tauri::command]
@@ -1732,8 +1777,12 @@ pub fn get_settings_command(
     let settings = get_settings(&settings_store)?;
     let env_override = crate::phash::parse_env_near_phash_max_distance();
     let effective = settings.effective_near_phash_max_distance();
+    let (public, has_stashdb_api_key, has_theporndb_api_token) =
+        public_settings_snapshot(&settings);
     Ok(SettingsResponse {
-        settings,
+        settings: public,
+        has_stashdb_api_key,
+        has_theporndb_api_token,
         near_phash_env_override: env_override,
         effective_near_phash_max_distance: effective,
     })
@@ -1742,13 +1791,20 @@ pub fn get_settings_command(
 #[tauri::command]
 pub async fn save_settings_command(
     settings: AppSettings,
+    secret_opts: Option<SaveSettingsSecretOpts>,
     settings_store: State<'_, Mutex<SettingsStore>>,
     watcher: State<'_, WatcherManager>,
     queue: State<'_, Arc<TaskQueue>>,
     app: AppHandle,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let settings = save_settings(&settings_store, settings)?;
+    let secret_opts = secret_opts.unwrap_or_default();
+    let settings = save_settings_with_secret_opts(
+        &settings_store,
+        settings,
+        secret_opts.clear_stashdb_api_key,
+        secret_opts.clear_theporndb_api_token,
+    )?;
 
     // Running watcher picks up new scan directories; join off the async runtime
     if watcher.is_running() {
@@ -2039,7 +2095,9 @@ pub async fn scrape_file_command(
         Err(e) => {
             // AVDC 與 StashDB／ThePornDB 皆失敗時標記 scrape_failed 錯誤不可吞掉
             // Also clear parked multi-match so counts stay consistent (#134 S1)
-            let scrape_error = e.to_string();
+            // Never leak API keys into ErrorLog or UI error strings (#97)
+            let secrets = settings_secrets(&persisted);
+            let scrape_error = sanitize_error_message(&e.to_string(), &secrets);
             {
                 let db = db.lock().map_err(|lock_err| {
                     format!(
@@ -2738,9 +2796,9 @@ mod managed_state_contract_tests {
 mod path_tests {
     use super::{
         canonicalize_user_path, normalize_scan_directories, save_settings,
-        validate_organize_absolute_paths,
+        save_settings_with_secret_opts, validate_organize_absolute_paths,
     };
-    use crate::settings::{AppSettings, SettingsStore};
+    use crate::settings::{public_settings_snapshot, AppSettings, SettingsStore};
     use std::fs;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2810,6 +2868,45 @@ mod path_tests {
         settings.organize_exclude_paths = vec![dir.join("games").to_string_lossy().to_string()];
         let saved = save_settings(&store, settings).expect("absolute ok");
         assert!(!saved.organize_output_root.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_settings_keeps_secrets_when_frontend_sends_empty() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "idam_save_secrets_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Mutex::new(SettingsStore::new(&dir));
+
+        let mut seeded = AppSettings::default();
+        seeded.stashdb_api_key = "seed-stash".to_string();
+        seeded.theporndb_api_token = "seed-tpdb".to_string();
+        save_settings(&store, seeded).expect("seed");
+
+        let mut update = AppSettings::default();
+        update.avdc_path = "/tmp/avdc.py".to_string();
+        update.stashdb_api_key.clear();
+        update.theporndb_api_token.clear();
+        let saved = save_settings(&store, update).expect("keep secrets");
+        assert_eq!(saved.stashdb_api_key, "seed-stash");
+        assert_eq!(saved.theporndb_api_token, "seed-tpdb");
+
+        let cleared = save_settings_with_secret_opts(&store, AppSettings::default(), true, true)
+            .expect("clear secrets");
+        assert!(cleared.stashdb_api_key.is_empty());
+        assert!(cleared.theporndb_api_token.is_empty());
+
+        let (public, has_stash, has_tpdb) = public_settings_snapshot(&cleared);
+        assert!(!has_stash);
+        assert!(!has_tpdb);
+        assert!(public.stashdb_api_key.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
