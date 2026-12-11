@@ -61,7 +61,15 @@ import {
   toggle_tag_id,
   type LibraryFilterDraft,
 } from "../utils/libraryQuery";
+import {
+  library_view_mode_options,
+  read_library_view_mode,
+  write_library_view_mode,
+  type LibraryViewMode,
+} from "../utils/libraryViewMode";
 import VideoCard from "./VideoCard";
+import VideoListRow from "./VideoListRow";
+import VideoWallTile from "./VideoWallTile";
 
 interface FileBrowserProps {
   library?: LibraryFilterDraft;
@@ -108,6 +116,9 @@ export default function FileBrowser({
   );
   const [scanPhashProgress, setScanPhashProgress] =
     useState<ScanPhashProgressEvent | null>(null);
+  const [viewMode, setViewMode] = useState<LibraryViewMode>(() =>
+    read_library_view_mode()
+  );
   const refresh_timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clear_progress_timer = useRef<ReturnType<typeof setTimeout> | null>(
     null
@@ -578,6 +589,11 @@ export default function FileBrowser({
     applyFilterPatch({ pendingKind: kind, page: 1 });
   };
 
+  const setLibraryViewMode = (mode: LibraryViewMode) => {
+    setViewMode(mode);
+    write_library_view_mode(mode);
+  };
+
   const filtersActive = library_filters_active(filter);
   const emptyMessage = library_empty_message(
     total,
@@ -933,6 +949,35 @@ export default function FileBrowser({
           批量整理／搬運
         </button>
         {batchBusy && <span className="text-sm text-gray-500">排程中...</span>}
+        <span className="mx-1 h-4 w-px bg-gray-200" />
+        <span className="text-sm text-gray-600">檢視</span>
+        <div
+          className="inline-flex rounded border border-gray-200 overflow-hidden"
+          role="group"
+          aria-label="片庫檢視模式"
+          data-testid="library-view-mode-switcher"
+        >
+          {library_view_mode_options.map((opt) => {
+            const pressed = viewMode === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setLibraryViewMode(opt.value)}
+                aria-pressed={pressed}
+                aria-label={opt.aria_label}
+                data-testid={`library-view-mode-${opt.value}`}
+                className={`px-3 py-1 text-sm ${
+                  pressed
+                    ? "bg-blue-600 text-white"
+                    : "bg-white text-gray-700 hover:bg-gray-50"
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {batchMessage && (
@@ -965,8 +1010,11 @@ export default function FileBrowser({
         </div>
       )}
 
-      {!loading && !error && files.length > 0 && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
+      {!loading && !error && files.length > 0 && viewMode === "grid" && (
+        <div
+          className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4"
+          data-testid="library-view-grid"
+        >
           {files.map((item) => {
             const checked = selected.has(item.file.id);
             return (
@@ -994,6 +1042,49 @@ export default function FileBrowser({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {!loading && !error && files.length > 0 && viewMode === "list" && (
+        <div className="space-y-2" data-testid="library-view-list">
+          {files.map((item) => (
+            <VideoListRow
+              key={item.file.id}
+              fileWithMetadata={item}
+              selected={selected.has(item.file.id)}
+              onToggleSelect={() => toggleSelect(item.file.id)}
+              onOpen={
+                onOpenFile ? () => onOpenFile(item.file.id) : undefined
+              }
+              onResolveSuspected={handleResolveSuspected}
+              onResolvePathCollision={handleResolvePathCollision}
+              resolveBusy={resolveBusyId === item.file.id}
+              scanPhashProgress={scanPhashProgress}
+            />
+          ))}
+        </div>
+      )}
+
+      {!loading && !error && files.length > 0 && viewMode === "wall" && (
+        <div
+          className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 gap-1.5"
+          data-testid="library-view-wall"
+        >
+          {files.map((item) => (
+            <VideoWallTile
+              key={item.file.id}
+              fileWithMetadata={item}
+              selected={selected.has(item.file.id)}
+              onToggleSelect={() => toggleSelect(item.file.id)}
+              onOpen={
+                onOpenFile ? () => onOpenFile(item.file.id) : undefined
+              }
+              onResolveSuspected={handleResolveSuspected}
+              onResolvePathCollision={handleResolvePathCollision}
+              resolveBusy={resolveBusyId === item.file.id}
+              scanPhashProgress={scanPhashProgress}
+            />
+          ))}
         </div>
       )}
     </div>
