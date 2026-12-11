@@ -70,6 +70,16 @@ export async function getFileDetail(
   return await invoke("get_file_detail_command", { fileId });
 }
 
+/** #133 open library file with OS default player (Rust validates path) */
+export async function openWithDefaultPlayer(fileId: number): Promise<void> {
+  return await invoke("open_with_default_player_command", { fileId });
+}
+
+/** #133 reveal library file in system file explorer (Rust validates path) */
+export async function revealInExplorer(fileId: number): Promise<void> {
+  return await invoke("reveal_in_explorer_command", { fileId });
+}
+
 /** #99 / #101 foundation: list tags for filter toolbar */
 export async function listTags(category?: string | null): Promise<Tag[]> {
   return await invoke("list_tags_command", {

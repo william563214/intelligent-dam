@@ -64,10 +64,12 @@ export function organize_batch_label(
   return `#${batchId}`;
 }
 
-/** Placeholder copy for #133 external open actions */
-export const external_player_placeholder =
-  "用預設播放器開啟（將於 #133 提供）";
-export const reveal_in_explorer_placeholder =
-  "在檔案總管中顯示（將於 #133 提供）";
 export const builtin_player_placeholder =
   "內建播放器將於後續階段提供；目前顯示封面預覽";
+
+export const open_with_default_player_label = "用預設播放器開啟";
+export const reveal_in_explorer_label = "在檔案總管中顯示";
+export const open_with_default_player_title =
+  "以系統預設程式開啟此影片檔";
+export const reveal_in_explorer_title =
+  "在檔案總管開啟所在資料夾並選取此檔";
