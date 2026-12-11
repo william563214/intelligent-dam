@@ -44,12 +44,16 @@ import {
 } from "../utils/batchOrganizeConfirm";
 import { library_selection_scope_key } from "../utils/batchEditConfirm";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
-import { serialize_library_draft } from "../utils/appRoute";
+import {
+  library_filter_storage_key,
+  serialize_library_draft,
+} from "../utils/appRoute";
 import {
   default_library_filter_draft,
   draft_to_library_query,
   draft_to_pending_counts_query,
   empty_library_pending_counts,
+  library_default_page_size,
   library_empty_message,
   library_filters_active,
   library_metadata_options,
@@ -68,10 +72,15 @@ import {
 } from "../utils/libraryQuery";
 import {
   library_view_mode_options,
-  read_library_view_mode,
+  peek_library_view_mode,
+  resolve_library_view_mode,
   write_library_view_mode,
   type LibraryViewMode,
 } from "../utils/libraryViewMode";
+import {
+  clamp_default_page_size,
+  library_page_size_options,
+} from "../utils/uiSettingsDefaults";
 import BatchMetadataEditDialog from "./BatchMetadataEditDialog";
 import VideoCard from "./VideoCard";
 import VideoListRow from "./VideoListRow";
@@ -129,7 +138,11 @@ export default function FileBrowser({
   const [scanPhashProgress, setScanPhashProgress] =
     useState<ScanPhashProgressEvent | null>(null);
   const [viewMode, setViewMode] = useState<LibraryViewMode>(() =>
-    read_library_view_mode()
+    resolve_library_view_mode()
+  );
+  const applied_settings_defaults_ref = useRef(false);
+  const loadFiles_ref = useRef<(draft: LibraryFilterDraft) => Promise<void>>(
+    async () => {}
   );
   const refresh_timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clear_progress_timer = useRef<ReturnType<typeof setTimeout> | null>(
@@ -180,10 +193,50 @@ export default function FileBrowser({
       setAvailableTags(tags);
       setAvailableStudios(studios);
       setScanRoots(settings.scanDirectories || []);
+
+      // #98: apply settings defaults when the user has no personal override
+      if (!applied_settings_defaults_ref.current) {
+        applied_settings_defaults_ref.current = true;
+        if (peek_library_view_mode() === null) {
+          setViewMode(
+            resolve_library_view_mode(settings.defaultLibraryView ?? "grid")
+          );
+        }
+        const hash = window.location.hash || "";
+        const query = hash.includes("?")
+          ? hash.slice(hash.indexOf("?") + 1)
+          : "";
+        const url_has_page_size = new URLSearchParams(query).has("pageSize");
+        let session_has_page_size = false;
+        try {
+          const raw = sessionStorage.getItem(library_filter_storage_key);
+          session_has_page_size =
+            !!raw && new URLSearchParams(raw).has("pageSize");
+        } catch {
+          session_has_page_size = false;
+        }
+        if (!url_has_page_size && !session_has_page_size) {
+          const wanted = clamp_default_page_size(
+            settings.defaultPageSize,
+            library_default_page_size
+          );
+          const current = filter_ref.current;
+          if (wanted !== current.pageSize) {
+            const next = { ...current, pageSize: wanted, page: 1 };
+            setFilter(next);
+            last_external_library_ref.current = serialize_library_draft(next);
+            onLibraryChange?.(next);
+            // loadFiles is declared below; schedule after paint via ref tick
+            queueMicrotask(() => {
+              void loadFiles_ref.current(next);
+            });
+          }
+        }
+      }
     } catch (err) {
       console.error("Failed to load library filter options:", err);
     }
-  }, []);
+  }, [onLibraryChange]);
 
   const loadPendingCounts = useCallback(
     async (draft: LibraryFilterDraft, request_id: number) => {
@@ -236,6 +289,7 @@ export default function FileBrowser({
     },
     [applyLibraryResult, loadPendingCounts]
   );
+  loadFiles_ref.current = loadFiles;
 
   useEffect(() => {
     void loadFiles(filter_ref.current);
@@ -963,11 +1017,14 @@ export default function FileBrowser({
               }
               className="rounded border border-gray-300 px-2 py-1 text-sm"
             >
-              {[20, 40, 80, 120].map((size) => (
+              {library_page_size_options.map((size) => (
                 <option key={size} value={size}>
                   每頁 {size}
                 </option>
               ))}
+              {!library_page_size_options.includes(filter.pageSize) && (
+                <option value={filter.pageSize}>每頁 {filter.pageSize}</option>
+              )}
             </select>
           </div>
         </div>

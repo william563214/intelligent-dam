@@ -1508,7 +1508,7 @@ pub fn save_settings_with_secret_opts(
     settings.normalize_for_save();
     validate_organize_absolute_paths(&settings)?;
 
-    {
+    let app_data_dir = {
         let store = settings_store
             .lock()
             .map_err(|e| format!("Settings lock error: {}", e))?;
@@ -1534,7 +1534,10 @@ pub fn save_settings_with_secret_opts(
         store
             .save(&settings)
             .map_err(|e| format!("Failed to save settings: {}", e))?;
-    }
+        store.app_data_dir().to_path_buf()
+    };
+    // #98: apply log level / file sink immediately after persist
+    crate::app_log::configure(&app_data_dir, &settings);
 
     Ok(settings)
 }
@@ -1614,6 +1617,20 @@ pub fn get_error_logs(
         .lock()
         .map_err(|e| format!("Database lock error: {}", e))?;
     db.list_error_logs(limit.unwrap_or(100))
+        .map_err(|e| format!("Failed to list error logs: {}", e))
+}
+
+/// List recent error log entries with optional severity filter (#98)
+pub fn get_error_logs_filtered(
+    db: &Arc<Mutex<Database>>,
+    limit: Option<i64>,
+    level: Option<String>,
+) -> Result<Vec<ErrorLogEntry>, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    let level_ref = level.as_deref();
+    db.list_error_logs_filtered(limit.unwrap_or(100), level_ref)
         .map_err(|e| format!("Failed to list error logs: {}", e))
 }
 
@@ -2829,9 +2846,18 @@ pub fn canonicalize_path_command(path: String) -> String {
 #[tauri::command]
 pub fn get_error_logs_command(
     limit: Option<i64>,
+    level: Option<String>,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<ErrorLogEntry>, String> {
-    get_error_logs(&db, limit)
+    let trimmed = level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    match trimmed {
+        Some(level) => get_error_logs_filtered(&db, limit, Some(level)),
+        None => get_error_logs(&db, limit),
+    }
 }
 
 #[tauri::command]

@@ -98,6 +98,31 @@ fn default_backup_schedule() -> BackupSchedule {
     BackupSchedule::Off
 }
 
+fn default_library_view() -> LibraryViewMode {
+    LibraryViewMode::Grid
+}
+
+#[allow(non_upper_case_globals)]
+const default_page_size_value: u32 = 40;
+
+#[allow(non_upper_case_globals)]
+const min_page_size_value: u32 = 10;
+
+#[allow(non_upper_case_globals)]
+const max_page_size_value: u32 = 200;
+
+fn default_page_size() -> u32 {
+    default_page_size_value
+}
+
+fn default_log_level() -> LogLevel {
+    LogLevel::Info
+}
+
+fn default_log_to_file() -> bool {
+    false
+}
+
 fn default_request_interval_ms() -> u64 {
     default_request_interval_ms_value
 }
@@ -430,6 +455,38 @@ pub fn path_matches_scan_exclude_under_root(
     path_matches_compiled_scan_exclude(path, Some(scan_root), &compiled)
 }
 
+/// Library browser layout modes (#98 / #102)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryViewMode {
+    #[default]
+    Grid,
+    List,
+    Wall,
+}
+
+/// Application / ErrorLog severity (#98)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+/// Clamp default page size to a sane library range (10..=200)
+pub fn clamp_default_page_size(value: u32) -> u32 {
+    value.clamp(min_page_size_value, max_page_size_value)
+}
+
+/// Identity clamp kept for symmetry with other settings helpers
+pub fn clamp_log_level(value: LogLevel) -> LogLevel {
+    value
+}
+
 /// Per-source enable / priority / throttle (#97).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -519,6 +576,18 @@ pub struct AppSettings {
     /// When true force-rescan all files; when false skip unchanged library rows (#96)
     #[serde(default = "default_false")]
     pub scan_force_rescan: bool,
+    /// Default library layout when the user has no localStorage override (#98)
+    #[serde(default = "default_library_view")]
+    pub default_library_view: LibraryViewMode,
+    /// Default library page size when URL does not specify pageSize (#98)
+    #[serde(default = "default_page_size")]
+    pub default_page_size: u32,
+    /// Application log verbosity (#98)
+    #[serde(default = "default_log_level")]
+    pub log_level: LogLevel,
+    /// Write application logs under app_data/logs/ (#98)
+    #[serde(default = "default_log_to_file")]
+    pub log_to_file: bool,
 }
 
 impl Default for AppSettings {
@@ -548,6 +617,10 @@ impl Default for AppSettings {
             queue_max_attempts: default_queue_max_attempts_value,
             scan_exclude_patterns: Vec::new(),
             scan_force_rescan: false,
+            default_library_view: LibraryViewMode::Grid,
+            default_page_size: default_page_size_value,
+            log_level: LogLevel::Info,
+            log_to_file: false,
         }
     }
 }
@@ -618,6 +691,8 @@ impl AppSettings {
             .collect();
         self.scan_exclude_patterns.sort();
         self.scan_exclude_patterns.dedup();
+        self.default_page_size = clamp_default_page_size(self.default_page_size);
+        self.log_level = clamp_log_level(self.log_level);
     }
 
     /// Base directory for relative `output_template` rendering (#124)
@@ -1069,6 +1144,65 @@ mod tests {
         merge_secret_fields_on_save(&mut replace, &existing, false, false);
         assert_eq!(replace.stashdb_api_key, "new-stash");
         assert_eq!(replace.theporndb_api_token, "new-tpdb");
+    }
+
+    #[test]
+    fn ui_and_log_defaults_roundtrip_and_clamp() {
+        let dir = unique_temp_dir("ui_log_defaults");
+        let store = SettingsStore::new(&dir);
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.default_library_view, LibraryViewMode::Grid);
+        assert_eq!(settings.default_page_size, default_page_size_value);
+        assert_eq!(settings.log_level, LogLevel::Info);
+        assert!(!settings.log_to_file);
+
+        settings.default_library_view = LibraryViewMode::Wall;
+        settings.default_page_size = 999;
+        settings.log_level = LogLevel::Debug;
+        settings.log_to_file = true;
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.default_library_view, LibraryViewMode::Wall);
+        assert_eq!(loaded.default_page_size, max_page_size_value);
+        assert_eq!(loaded.log_level, LogLevel::Debug);
+        assert!(loaded.log_to_file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_json_missing_ui_log_fields_uses_defaults() {
+        let dir = unique_temp_dir("legacy_ui_log");
+        let store = SettingsStore::new(&dir);
+        fs::write(
+            dir.join(settings_filename),
+            r#"{"scanDirectories":[],"avdcPath":"","stashdbUrl":"https://stashdb.org/graphql","outputTemplate":"{{ext}}"}"#,
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.default_library_view, LibraryViewMode::Grid);
+        assert_eq!(loaded.default_page_size, default_page_size_value);
+        assert_eq!(loaded.log_level, LogLevel::Info);
+        assert!(!loaded.log_to_file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamp_default_page_size_bounds() {
+        assert_eq!(clamp_default_page_size(5), min_page_size_value);
+        assert_eq!(clamp_default_page_size(40), 40);
+        assert_eq!(clamp_default_page_size(999), max_page_size_value);
+    }
+
+    #[test]
+    fn library_view_and_log_level_serde_roundtrip() {
+        let view = serde_json::to_string(&LibraryViewMode::Wall).unwrap();
+        assert_eq!(view, "\"wall\"");
+        let parsed: LibraryViewMode = serde_json::from_str("\"list\"").unwrap();
+        assert_eq!(parsed, LibraryViewMode::List);
+        assert!(serde_json::from_str::<LibraryViewMode>("\"nope\"").is_err());
+        let level: LogLevel = serde_json::from_str("\"trace\"").unwrap();
+        assert_eq!(level, LogLevel::Trace);
+        assert!(serde_json::from_str::<LogLevel>("\"nope\"").is_err());
     }
 
     #[test]

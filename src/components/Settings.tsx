@@ -21,11 +21,13 @@ import {
   regenerateAssets,
 } from "../api";
 import type {
+  AppLogLevelSetting,
   AppSettings,
   BackupFileInfo,
   BackupSchedule,
   ConnectivityReport,
   DuplicateTombstone,
+  LibraryViewSetting,
   PipelineProgressEvent,
   ScanPhashProgressEvent,
   TaskQueueProgressEvent,
@@ -66,6 +68,14 @@ import {
   refresh_tombstone_list,
   remove_tombstone_and_refresh,
 } from "../utils/tombstoneSettings";
+import {
+  app_log_level_options,
+  clamp_default_page_size,
+  library_page_size_options,
+  library_view_setting_options,
+  parse_app_log_level,
+  parse_default_library_view,
+} from "../utils/uiSettingsDefaults";
 
 const default_source = {
   enabled: true,
@@ -98,6 +108,10 @@ const default_settings: AppSettings = {
   queueMaxAttempts: default_queue_max_attempts,
   scanExcludePatterns: [],
   scanForceRescan: false,
+  defaultLibraryView: "grid",
+  defaultPageSize: 40,
+  logLevel: "info",
+  logToFile: false,
 };
 
 const legacy_settings_key = "intelligent_dam_settings";
@@ -146,6 +160,15 @@ function settings_from_response(loaded: AppSettings): AppSettings {
     scanExcludePatterns: loaded.scanExcludePatterns ?? [],
     scanForceRescan:
       loaded.scanForceRescan ?? default_settings.scanForceRescan,
+    defaultLibraryView: parse_default_library_view(
+      loaded.defaultLibraryView
+    ) as LibraryViewSetting,
+    defaultPageSize: clamp_default_page_size(
+      loaded.defaultPageSize,
+      default_settings.defaultPageSize
+    ),
+    logLevel: parse_app_log_level(loaded.logLevel) as AppLogLevelSetting,
+    logToFile: Boolean(loaded.logToFile),
   };
 }
 
@@ -1915,6 +1938,125 @@ export default function Settings() {
           {templatePreviewError && (
             <p className="mt-2 text-sm text-red-600">{templatePreviewError}</p>
           )}
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">
+            介面預設（片庫）
+          </label>
+          <p className="mb-3 text-xs text-gray-500">
+            當使用者尚未在瀏覽器覆寫檢視模式（localStorage），或網址未指定
+            pageSize 時，套用以下預設值。
+          </p>
+          <div className="flex flex-wrap items-end gap-4">
+            <div>
+              <label className="block text-xs text-gray-600 mb-1">
+                預設檢視
+              </label>
+              <select
+                value={settings.defaultLibraryView}
+                onChange={(e) =>
+                  setSettings((prev) => ({
+                    ...prev,
+                    defaultLibraryView: parse_default_library_view(
+                      e.target.value
+                    ) as LibraryViewSetting,
+                  }))
+                }
+                className="px-3 py-2 border border-gray-300 rounded-md text-sm"
+              >
+                {library_view_setting_options.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-gray-600 mb-1">
+                預設每頁筆數
+              </label>
+              <select
+                value={
+                  library_page_size_options.includes(settings.defaultPageSize)
+                    ? settings.defaultPageSize
+                    : settings.defaultPageSize
+                }
+                onChange={(e) =>
+                  setSettings((prev) => ({
+                    ...prev,
+                    defaultPageSize: clamp_default_page_size(
+                      Number(e.target.value),
+                      default_settings.defaultPageSize
+                    ),
+                  }))
+                }
+                className="px-3 py-2 border border-gray-300 rounded-md text-sm"
+              >
+                {library_page_size_options.map((size) => (
+                  <option key={size} value={size}>
+                    {size}
+                  </option>
+                ))}
+                {!library_page_size_options.includes(
+                  settings.defaultPageSize
+                ) && (
+                  <option value={settings.defaultPageSize}>
+                    {settings.defaultPageSize}（自訂）
+                  </option>
+                )}
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">
+            日誌
+          </label>
+          <p className="mb-3 text-xs text-gray-500">
+            控制應用程式日誌等級；啟用寫檔時會寫入應用資料目錄下的
+            logs/intelligent-dam.log（超過約 5MB 會輪替），不會寫入 API
+            key 等敏感資訊。
+          </p>
+          <div className="flex flex-wrap items-end gap-4">
+            <div>
+              <label className="block text-xs text-gray-600 mb-1">
+                日誌等級
+              </label>
+              <select
+                value={settings.logLevel}
+                onChange={(e) =>
+                  setSettings((prev) => ({
+                    ...prev,
+                    logLevel: parse_app_log_level(
+                      e.target.value
+                    ) as AppLogLevelSetting,
+                  }))
+                }
+                className="px-3 py-2 border border-gray-300 rounded-md text-sm"
+              >
+                {app_log_level_options.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <label className="flex items-center gap-2 text-sm text-gray-700 pb-2">
+              <input
+                type="checkbox"
+                checked={settings.logToFile}
+                onChange={(e) =>
+                  setSettings((prev) => ({
+                    ...prev,
+                    logToFile: e.target.checked,
+                  }))
+                }
+              />
+              將日誌寫入檔案
+            </label>
+          </div>
         </div>
 
         <div>
