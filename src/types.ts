@@ -19,6 +19,12 @@ export interface FileRecord {
   mtime?: number | null;
   /** FS mtime stamped on last ffprobe attempt (success or failure) */
   media_probed_mtime?: number | null;
+  /** User star rating 1..=5 (#109); null/undefined = unset */
+  rating?: number | null;
+  /** Times opened with OS default player from DAM (#109) */
+  play_count?: number;
+  /** Last successful default-player open (#109); SQLite DATETIME text */
+  last_played_at?: string | null;
 }
 
 /** #130 scan-time media probe progress */
@@ -95,8 +101,15 @@ export interface FileWithMetadata {
   scrapeChoicePending?: boolean;
 }
 
-/** #99 library sort field */
-export type LibrarySortField = "createdAt" | "title" | "path" | "size";
+/** #99 / #109 library sort field */
+export type LibrarySortField =
+  | "createdAt"
+  | "title"
+  | "path"
+  | "size"
+  | "rating"
+  | "playCount"
+  | "lastPlayedAt";
 
 /** #99 library sort direction */
 export type LibrarySortDir = "asc" | "desc";

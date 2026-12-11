@@ -287,6 +287,7 @@ pub fn run() {
             commands::get_file_detail_command,
             commands::open_with_default_player_command,
             commands::reveal_in_explorer_command,
+            commands::set_file_rating_command,
             commands::list_tags_command,
             commands::list_studios_command,
             commands::scrape_file_command,

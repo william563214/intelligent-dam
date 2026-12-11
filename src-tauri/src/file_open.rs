@@ -55,18 +55,24 @@ impl PathOpener for SystemPathOpener {
     }
 }
 
-/// Resolve library path then open with the system default application.
-pub fn open_library_file_with_default_player<O: PathOpener>(
+/// Test helper: resolve + open + record play in one call (#109).
+/// Production commands split the DB mutex around the opener instead.
+#[cfg(test)]
+fn open_library_file_with_default_player<O: PathOpener>(
     db: &Database,
     file_id: i64,
     opener: &O,
 ) -> Result<(), String> {
     let path = resolve_existing_library_path(db, file_id)?;
-    opener.open_with_default_player(&path)
+    opener.open_with_default_player(&path)?;
+    db.record_file_play(file_id)
+        .map_err(|e| format!("更新播放紀錄失敗：{e}"))?;
+    Ok(())
 }
 
-/// Resolve library path then reveal / select it in the file explorer.
-pub fn reveal_library_file_in_explorer<O: PathOpener>(
+/// Test helper: resolve + reveal without touching play stats (#109).
+#[cfg(test)]
+fn reveal_library_file_in_explorer<O: PathOpener>(
     db: &Database,
     file_id: i64,
     opener: &O,
@@ -224,6 +230,9 @@ mod tests {
         let opened = opener.opened.lock().expect("lock");
         assert_eq!(opened.as_slice(), &[path.clone()]);
         assert!(opener.revealed.lock().expect("lock").is_empty());
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.play_count, 1);
+        assert!(row.last_played_at.is_some());
         let _ = fs::remove_file(&path);
     }
 
@@ -239,6 +248,43 @@ mod tests {
         let err = open_library_file_with_default_player(&db, id, &opener).expect_err("missing");
         assert!(err.contains("不存在或已失效"), "{err}");
         assert!(opener.opened.lock().expect("lock").is_empty());
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.play_count, 0);
+        assert!(row.last_played_at.is_none());
+    }
+
+    #[test]
+    fn open_does_not_record_play_when_opener_fails() {
+        let db = open_memory_db();
+        let path = unique_temp_file("open-fail");
+        fs::write(&path, b"z").expect("write");
+        let id = db
+            .insert_file(path.to_str().unwrap(), 1, None)
+            .expect("insert");
+        let mut opener = RecordingOpener::new();
+        opener.fail_open = true;
+        let err = open_library_file_with_default_player(&db, id, &opener).expect_err("fail");
+        assert!(err.contains("simulated open failure"), "{err}");
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.play_count, 0);
+        assert!(row.last_played_at.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reveal_does_not_increment_play_count() {
+        let db = open_memory_db();
+        let path = unique_temp_file("reveal-no-play");
+        fs::write(&path, b"y").expect("write");
+        let id = db
+            .insert_file(path.to_str().unwrap(), 1, None)
+            .expect("insert");
+        let opener = RecordingOpener::new();
+        reveal_library_file_in_explorer(&db, id, &opener).expect("reveal");
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.play_count, 0);
+        assert!(row.last_played_at.is_none());
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

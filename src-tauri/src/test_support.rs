@@ -13,9 +13,9 @@ pub use crate::commands::{
     insert_error_log, list_duplicate_tombstones, list_studios, list_tags, preview_batch_organize,
     preview_output_template, query_codec_distribution, query_library, query_library_pending_counts,
     remove_duplicate_tombstone, resolve_path_collision, resolve_suspected_duplicate_with_enqueue,
-    save_settings, scan_directory, scan_multiple_directories, undo_last_organize_batch,
-    EnqueueResult, PipelineOptionsInput, PreviewTemplateResult, ResolvePathCollisionOutcome,
-    ResolveSuspectedOutcome, ScanResult,
+    save_settings, scan_directory, scan_multiple_directories, set_file_rating,
+    undo_last_organize_batch, EnqueueResult, PipelineOptionsInput, PreviewTemplateResult,
+    ResolvePathCollisionOutcome, ResolveSuspectedOutcome, ScanResult,
 };
 
 /// Convenience wrapper without pipeline enqueue (integration tests).

@@ -76,3 +76,18 @@ export const open_with_default_player_title =
   "以系統預設程式開啟此影片檔";
 export const reveal_in_explorer_title =
   "在檔案總管開啟所在資料夾並選取此檔";
+
+export const rating_clear_label = "清除評分";
+export const rating_stars = [1, 2, 3, 4, 5] as const;
+
+export function format_play_count(count: number | null | undefined): string {
+  const n = typeof count === "number" && Number.isFinite(count) ? count : 0;
+  return String(Math.max(0, Math.trunc(n)));
+}
+
+export function format_last_played_at(
+  value: string | null | undefined
+): string {
+  if (!value || !value.trim()) return "尚未觀看";
+  return value.trim();
+}
