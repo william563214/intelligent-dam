@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 use walkdir::WalkDir;
 
-#[cfg(target_os = "macos")]
 use unicode_normalization::UnicodeNormalization;
 
 #[allow(non_upper_case_globals)]
@@ -540,7 +539,7 @@ pub fn render_output_path(
     Ok(dest)
 }
 
-/// Normalize a path string for DB storage and string equality lookups.
+/// Normalize a path string for DB **storage** (`Files.path`) and FS-oriented compares.
 ///
 /// Chosen rules (#63) documented for callers and the PR:
 ///
@@ -548,19 +547,18 @@ pub fn render_output_path(
 ///    stored string matches what macOS APIs typically return after normalization.
 ///    Linux (ext4) and Windows (NTFS) compare bytes: keep original codepoints so an
 ///    on-disk NFD name is not rewritten to a non-existent path. Cross-platform NFC
-///    matching needs a separate lookup-key column — deferred to
-///    https://github.com/william563214/intelligent-dam/issues/72
-///    (not bundled into #66 `pending_move_to` — different concern, full-table backfill,
-///    query changes).
+///    matching uses [`path_lookup_key`] / `Files.path_lookup_key` (#72) — never rewrite
+///    `Files.path` for that purpose.
 /// 2. **Trailing separators** — strip trailing `/` or `\` except roots (`/`, `C:\`,
 ///    volume root `\\?\Volume{…}\`). UNC share roots may drop the trailing sep.
 /// 3. **Case** — do **not** ASCII-fold path components for storage. `Files.path` UNIQUE
-///    is case-sensitive; Win/macOS occupancy uses `COLLATE NOCASE` (ASCII A–Z only).
-///    Drive letters are still uppercased on Windows (`c:\` → `C:\`).
+///    is case-sensitive; Win/macOS occupancy uses `COLLATE NOCASE` (ASCII A–Z only) on
+///    the lookup key. Drive letters are still uppercased on Windows (`c:\` → `C:\`).
 /// 4. **Windows prefixes** — see [`normalize_windows_extended_prefix`].
 /// 5. **Windows separators** — `/` → `\`, collapse repeated `\`, keep UNC `\\` prefix.
 ///
-/// This is the single entry point for DB path writes and string lookups.
+/// This is the single entry point for DB path **writes** (`Files.path`). Occupant /
+/// collision / duplicate-path **queries** must use [`path_lookup_key`].
 pub fn normalize_db_path(path: &str) -> String {
     if path.is_empty() {
         return String::new();
@@ -575,9 +573,26 @@ pub fn normalize_db_path(path: &str) -> String {
     }
 }
 
+/// Cross-platform DB lookup key for occupant / collision / path identity (#72).
+///
+/// Runs [`normalize_db_path`] (separators trailing seps Windows prefixes drive letter
+/// macOS storage NFC) then **always** applies Unicode NFC on every OS so NFC and NFD
+/// spellings of the same path match in SQLite. ASCII case folding for Win/macOS stays
+/// in SQL via `COLLATE NOCASE` on this column — same as the former `Files.path` queries.
+///
+/// **Never** pass this string to filesystem open rename or delete APIs use `Files.path`.
+pub fn path_lookup_key(path: &str) -> String {
+    apply_nfc_all_platforms(&normalize_db_path(path))
+}
+
+/// NFC for lookup keys on every platform (#72)
+fn apply_nfc_all_platforms(s: &str) -> String {
+    s.nfc().collect()
+}
+
 #[cfg(target_os = "macos")]
 fn apply_nfc(s: &str) -> String {
-    s.nfc().collect()
+    apply_nfc_all_platforms(s)
 }
 
 #[cfg(not(windows))]
@@ -2359,6 +2374,57 @@ mod tests {
             assert_eq!(out, normalize_db_path(&out));
             // nfc only used on macOS branch; keep binding for assert_ne precondition
             let _ = nfc;
+        }
+    }
+
+    /// #72: lookup key is NFC on every OS; Files.path storage rules unchanged
+    #[test]
+    fn path_lookup_key_nfc_equates_nfd_on_all_platforms() {
+        // Japanese voiced ka: precomposed ガ vs カ + combining dakuten
+        let nfc_ga = "\u{30ac}";
+        let nfd_ga = "\u{30ab}\u{3099}";
+        assert_ne!(nfc_ga, nfd_ga, "precondition: NFC != NFD");
+        #[cfg(windows)]
+        let (nfc_path, nfd_path) = (
+            format!(r"C:\lib\{nfc_ga}\x.mp4"),
+            format!(r"C:\lib\{nfd_ga}\x.mp4"),
+        );
+        #[cfg(not(windows))]
+        let (nfc_path, nfd_path) = (
+            format!("/lib/{nfc_ga}/x.mp4"),
+            format!("/lib/{nfd_ga}/x.mp4"),
+        );
+        let key_nfc = path_lookup_key(&nfc_path);
+        let key_nfd = path_lookup_key(&nfd_path);
+        assert_eq!(key_nfc, key_nfd, "lookup keys must match across NFC/NFD");
+        assert!(
+            key_nfc.contains(nfc_ga),
+            "lookup key must be NFC form got {key_nfc}"
+        );
+        assert!(
+            !key_nfc.contains(nfd_ga),
+            "lookup key must not retain NFD sequence"
+        );
+        // Storage path on non-macOS keeps NFD codepoints
+        #[cfg(not(target_os = "macos"))]
+        {
+            let stored = normalize_db_path(&nfd_path);
+            assert!(
+                stored.contains(nfd_ga),
+                "Files.path must keep NFD on non-macOS got {stored}"
+            );
+            assert_ne!(stored, key_nfd, "lookup key must differ from NFD storage path");
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                key_nfc.starts_with(r"C:\"),
+                "Windows lookup key keeps drive letter fold from normalize_db_path"
+            );
+            assert!(
+                !key_nfc.contains('/'),
+                "Windows lookup key must use backslash separators"
+            );
         }
     }
 
