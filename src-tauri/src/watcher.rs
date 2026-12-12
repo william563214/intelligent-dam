@@ -4,11 +4,16 @@
 //! - **Created** (`EventKind::Create`): new file appears under a watched tree
 //! - **Moved / renamed in** (`EventKind::Modify(Name(To|Both|Any))`): file
 //!   lands in a watched tree via rename or move
+//! - **Data / Any modified** (`EventKind::Modify(Data|Any)`): after a
+//!   held-degrade partial ingest (#54), resumed writes must re-enter the
+//!   stability gate so the same path upserts final size / phash. Windows
+//!   `ReadDirectoryChangesW` maps size changes to `ModifyKind::Any` (not
+//!   `Data`), so both are accepted; the ingest worker still requires the path
+//!   to already exist in DB with a smaller size.
 //!
 //! # Events ignored (by design for this issue)
 //! - `Remove` / rename-from: left for later missing reconciliation
-//! - `Modify(Data)` / `Access`: size growth is handled by the stability gate
-//!   after Create/Moved, not as a separate ingest trigger
+//! - `Access` / metadata-only modify: not ingest triggers
 //! - Non-video extensions: filtered before ingest
 //!
 //! New video paths are enqueued on an internal channel. The worker waits for
@@ -19,8 +24,11 @@
 //! already-scraped library rows skip scrape on any residual events.
 //! Path UNIQUE upsert + phash near-dedup (issue #11) prevent duplicate Files rows.
 
+use crate::app_log;
 use crate::database::Database;
-use crate::file_stability::{self, StabilityError, StabilityOptions};
+use crate::file_stability::{
+    self, stability_error_category, StabilityError, StabilityOptions, StableOutcome,
+};
 use crate::path_suppression::PathSuppression;
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{self, ScannedFile};
@@ -30,6 +38,7 @@ use notify::event::{CreateKind, Event, EventKind, ModifyKind, RenameMode};
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -154,7 +163,12 @@ pub fn classify_event_kind(kind: &EventKind) -> Option<&'static str> {
         EventKind::Modify(ModifyKind::Name(RenameMode::To))
         | EventKind::Modify(ModifyKind::Name(RenameMode::Both))
         | EventKind::Modify(ModifyKind::Name(RenameMode::Any)) => Some("moved"),
-        // Rename from / other modify kinds are not ingest triggers here
+        // Size growth after held-degrade partial ingest (#54).
+        // Windows reports FILE_ACTION_MODIFIED as ModifyKind::Any (not Data).
+        EventKind::Modify(ModifyKind::Data(_)) | EventKind::Modify(ModifyKind::Any) => {
+            Some("modified")
+        }
+        // Rename from / Access / metadata-only are not ingest triggers here
         _ => None,
     }
 }
@@ -378,6 +392,8 @@ impl WatcherManager {
                 .map_err(|e| anyhow::anyhow!("Failed to bind task queue: {}", e))?;
         }
 
+        persist_stability_warns(&db, &options.stability);
+
         let worker_suppressions = Arc::clone(&suppressions);
         let worker_queue = Arc::clone(&queue);
         let worker = thread::Builder::new()
@@ -457,13 +473,36 @@ fn ingest_worker(
             continue;
         }
 
+        // Modify(Data): only refresh rows that grew after a prior ingest
+        // (held-degrade partial). Skip unknown paths (Create owns first ingest)
+        // and skip when disk size has not grown past the DB size (#54).
+        if detected.kind == "modified" {
+            let disk_size = match fs::metadata(&detected.path) {
+                Ok(meta) if meta.is_file() => meta.len(),
+                _ => continue,
+            };
+            let existing_size = match db.lock() {
+                Ok(guard) => match guard.get_file_by_path(&path_key) {
+                    Ok(Some(row)) => row.size,
+                    Ok(None) => continue,
+                    Err(_) => continue,
+                },
+                Err(_) => continue,
+            };
+            if existing_size >= disk_size {
+                continue;
+            }
+        }
+
         // I/O outside DB lock: wait for write stability then confirm size
         let stop_for_wait = Arc::clone(&stop_flag);
         let stability = options.stability.clone();
-        let scanned = match prepare_scanned_file(&detected.path, &stability, move || {
-            stop_for_wait.load(Ordering::SeqCst)
-        }) {
-            Ok(Some(s)) => s,
+        let (scanned, held_degraded) = match prepare_scanned_file(
+            &detected.path,
+            &stability,
+            move || stop_for_wait.load(Ordering::SeqCst),
+        ) {
+            Ok(Some(prepared)) => prepared,
             Ok(None) => continue,
             Err(e) => {
                 eprintln!(
@@ -483,6 +522,14 @@ fn ingest_worker(
                 continue;
             }
         };
+
+        if held_degraded {
+            let message = format!(
+                "stability: held degrade accepted partial/stable size for {}",
+                scanned.path.display()
+            );
+            persist_stability_error_log(&db, Some(&scanned.path), &message);
+        }
 
         // Re-check after stability wait (move may have suppressed meanwhile)
         if suppressions.is_suppressed(&scanned.path) {
@@ -746,7 +793,7 @@ fn prepare_scanned_file<F>(
     path: &Path,
     stability: &StabilityOptions,
     should_abort: F,
-) -> Result<Option<ScannedFile>>
+) -> Result<Option<(ScannedFile, bool)>>
 where
     F: FnMut() -> bool,
 {
@@ -754,8 +801,11 @@ where
         return Ok(None);
     }
 
-    let size = match file_stability::wait_until_stable(path, stability, should_abort) {
-        Ok(size) => size,
+    let StableOutcome {
+        size,
+        held_degraded,
+    } = match file_stability::wait_until_stable(path, stability, should_abort) {
+        Ok(outcome) => outcome,
         Err(StabilityError::Aborted { .. }) => return Ok(None),
         Err(StabilityError::Missing { .. }) => return Ok(None),
         Err(e) => {
@@ -770,12 +820,58 @@ where
 
     let mtime = crate::ffmpeg::file_mtime_unix(path);
 
-    Ok(Some(ScannedFile {
-        path: path.to_path_buf(),
-        size,
-        phash: None,
-        mtime,
-    }))
+    Ok(Some((
+        ScannedFile {
+            path: path.to_path_buf(),
+            size,
+            phash: None,
+            mtime,
+        },
+        held_degraded,
+    )))
+}
+
+/// Persist stability config / held-degrade warns to app_log + ErrorLog (#54)
+fn persist_stability_warns(db: &Arc<Mutex<Database>>, stability: &StabilityOptions) {
+    let mut messages: Vec<String> = StabilityOptions::env_startup_warnings().to_vec();
+    for message in stability.ineffective_held_degrade_warnings() {
+        if !messages.iter().any(|existing| existing == &message) {
+            app_log::warn(&message);
+            messages.push(message);
+        }
+    }
+    for message in messages {
+        persist_stability_error_log(db, None, &message);
+    }
+}
+
+fn persist_stability_error_log(db: &Arc<Mutex<Database>>, path: Option<&Path>, message: &str) {
+    let path_str = path.map(|p| p.to_string_lossy().to_string());
+    let Ok(guard) = db.lock() else {
+        return;
+    };
+    match guard.has_error_log_entry(
+        stability_error_category,
+        path_str.as_deref(),
+        message,
+    ) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("watcher: ErrorLog dedupe check failed: {e}");
+            return;
+        }
+    }
+    if let Err(e) = guard.insert_error_log_with_level(
+        stability_error_category,
+        None,
+        path_str.as_deref(),
+        message,
+        None,
+        "warn",
+    ) {
+        eprintln!("watcher: failed to write ErrorLog: {e}");
+    }
 }
 
 fn is_duplicate(
@@ -879,7 +975,12 @@ mod tests {
             classify_event_kind(&EventKind::Modify(ModifyKind::Data(
                 notify::event::DataChange::Any
             ))),
-            None
+            Some("modified")
+        );
+        assert_eq!(
+            classify_event_kind(&EventKind::Modify(ModifyKind::Any)),
+            Some("modified"),
+            "Windows FILE_ACTION_MODIFIED arrives as ModifyKind::Any"
         );
     }
 

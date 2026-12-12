@@ -3755,13 +3755,19 @@ impl Database {
         let lookup = path_lookup_key(&path);
         let existed = self.get_file_by_path(&path)?.is_some();
         // 掃描再次找到檔案時 若先前為 missing 則恢復 ready
+        // Size change without a new phash clears the stale hash so Watcher /
+        // scan re-queue hashing after held-degrade partial ingest (#54)
         self.conn.execute(
             "INSERT INTO Files (path, path_lookup_key, size, phash, status, mtime)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(path) DO UPDATE SET
                path_lookup_key = excluded.path_lookup_key,
                size = excluded.size,
-               phash = COALESCE(excluded.phash, Files.phash),
+               phash = CASE
+                 WHEN excluded.phash IS NOT NULL THEN excluded.phash
+                 WHEN excluded.size != Files.size THEN NULL
+                 ELSE Files.phash
+               END,
                mtime = COALESCE(excluded.mtime, Files.mtime),
                status = CASE
                  WHEN Files.status = ?7 THEN ?5
@@ -11363,18 +11369,34 @@ mod tests {
     }
 
     #[test]
-    fn insert_file_coalesce_keeps_existing_phash_on_null() {
+    fn insert_file_same_size_keeps_existing_phash_on_null() {
         let db = open_memory_db();
         db.insert_file("/tmp/keep-phash.mp4", 10, Some("aabbccddeeff0011".into()))
             .expect("insert");
-        db.insert_file("/tmp/keep-phash.mp4", 20, None)
+        db.insert_file("/tmp/keep-phash.mp4", 10, None)
             .expect("reinsert without phash");
         let file = db
             .get_file_by_path("/tmp/keep-phash.mp4")
             .expect("query")
             .expect("exists");
-        assert_eq!(file.size, 20);
+        assert_eq!(file.size, 10);
         assert_eq!(file.phash.as_deref(), Some("aabbccddeeff0011"));
+    }
+
+    #[test]
+    fn insert_file_size_change_clears_stale_phash_on_null() {
+        // #54: partial ingest then final size must drop the mid-write hash
+        let db = open_memory_db();
+        db.insert_file("/tmp/grow-phash.mp4", 10, Some("aabbccddeeff0011".into()))
+            .expect("insert");
+        db.insert_file("/tmp/grow-phash.mp4", 20, None)
+            .expect("reinsert larger without phash");
+        let file = db
+            .get_file_by_path("/tmp/grow-phash.mp4")
+            .expect("query")
+            .expect("exists");
+        assert_eq!(file.size, 20);
+        assert!(file.phash.is_none(), "size change must clear stale phash");
     }
 
     #[test]

@@ -2708,6 +2708,95 @@ mod tests {
     }
 
     #[test]
+    fn import_partial_then_final_updates_same_row_size_and_phash() {
+        // #54: mid-write partial ingest then final size/phash must update one row
+        let db = open_memory_db();
+        let path = PathBuf::from("/tmp/partial-then-final.mp4");
+        let (first, jobs1) = import_files_pending_phash(
+            &db,
+            &[ScannedFile {
+                path: path.clone(),
+                size: 512,
+                phash: Some("aaaaaaaaaaaaaaaa".into()),
+                mtime: Some(1),
+            }],
+            None,
+            test_near_phash_max_distance,
+            true,
+        )
+        .expect("partial import");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].is_new);
+        assert!(jobs1.is_empty(), "precomputed phash needs no job");
+        let file_id = first[0].file_id;
+        let partial = db.get_file_by_id(file_id).expect("partial row");
+        assert_eq!(partial.size, 512);
+        assert_eq!(partial.phash.as_deref(), Some("aaaaaaaaaaaaaaaa"));
+
+        let (second, jobs2) = import_files_pending_phash(
+            &db,
+            &[ScannedFile {
+                path,
+                size: 1024,
+                phash: Some("bbbbbbbbbbbbbbbb".into()),
+                mtime: Some(2),
+            }],
+            None,
+            test_near_phash_max_distance,
+            true,
+        )
+        .expect("final import");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].file_id, file_id);
+        assert!(!second[0].is_new);
+        assert!(jobs2.is_empty());
+        assert_eq!(db.count_files().expect("count"), 1);
+        let final_row = db.get_file_by_id(file_id).expect("final row");
+        assert_eq!(final_row.size, 1024);
+        assert_eq!(final_row.phash.as_deref(), Some("bbbbbbbbbbbbbbbb"));
+    }
+
+    #[test]
+    fn import_size_growth_without_phash_clears_stale_hash_and_requeues() {
+        let db = open_memory_db();
+        let path = PathBuf::from("/tmp/grow-clear-phash.mp4");
+        let (first, _) = import_files_pending_phash(
+            &db,
+            &[ScannedFile {
+                path: path.clone(),
+                size: 100,
+                phash: Some("cccccccccccccccc".into()),
+                mtime: Some(1),
+            }],
+            None,
+            test_near_phash_max_distance,
+            true,
+        )
+        .expect("first");
+        let file_id = first[0].file_id;
+
+        let (second, jobs) = import_files_pending_phash(
+            &db,
+            &[ScannedFile {
+                path,
+                size: 200,
+                phash: None,
+                mtime: Some(2),
+            }],
+            None,
+            test_near_phash_max_distance,
+            true,
+        )
+        .expect("grown");
+        assert_eq!(second[0].file_id, file_id);
+        let row = db.get_file_by_id(file_id).expect("row");
+        assert_eq!(row.size, 200);
+        assert!(row.phash.is_none(), "stale phash cleared on size change");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].file_id, file_id);
+    }
+
+    #[test]
     fn import_skips_precomputed_exact_phash_duplicate() {
         let db = open_memory_db();
         let keeper = db
@@ -3158,9 +3247,10 @@ mod tests {
         db.insert_file("/tmp/already.mp4", 10, Some("1122334455667788".into()))
             .expect("seed");
 
+        // Same size: COALESCE keeps the stored hash and no new phash job
         let scanned = vec![ScannedFile {
             path: PathBuf::from("/tmp/already.mp4"),
-            size: 11,
+            size: 10,
             phash: None,
             mtime: None,
         }];
