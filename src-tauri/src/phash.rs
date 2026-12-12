@@ -512,20 +512,204 @@ mod tests {
 
     #[test]
     fn identical_reencoded_different_clip_synthetic_hashes() {
-        // identical
+        // Pure classify smoke (no ffmpeg). Real fixture distances live in
+        // near_phash_threshold_validated_with_ffmpeg_fixtures (issue #56).
         assert_eq!(
             classify_phash_distance(0, default_near_phash_max_distance),
             PhashMatchKind::Exact
         );
-        // re-encoded style: small hamming (2)
         assert_eq!(
             classify_phash_distance(2, default_near_phash_max_distance),
             PhashMatchKind::Suspected
         );
-        // different clip: high hamming
         assert_eq!(
             classify_phash_distance(12, default_near_phash_max_distance),
             PhashMatchKind::Distinct
+        );
+    }
+
+    /// Issue #56: generate real lavfi fixtures at runtime and measure Hamming
+    /// distances through `calculate_video_phash` + `classify_phash_distance`.
+    ///
+    /// Measured distances (Ubuntu ffmpeg 6.1.1 libx264, 2026-12-12):
+    /// - remux (mp4→mkv stream copy): 0 → Exact
+    /// - re-encode (CRF 18→28): 2 → Suspected
+    /// - scaled (1280x720→640x360): 0 → Exact
+    /// - distinct source (testsrc vs smptebars): 38 → Distinct
+    ///
+    /// Default threshold 4 remains reasonable: same-content remux/scale stay
+    /// Exact, CRF re-encode lands as Suspected (2 ≤ 4), and a different lavfi
+    /// source is Distinct (38 > 4). No media files are committed; fixtures live
+    /// only under a TempDir (auto-cleaned). Skip only when ffmpeg is missing.
+    #[test]
+    fn near_phash_threshold_validated_with_ffmpeg_fixtures() {
+        if !ffmpeg::check_ffmpeg_available() {
+            eprintln!("skip: ffmpeg unavailable (issue #56 fixture test)");
+            return;
+        }
+
+        let dir = tempfile::TempDir::new().expect("create near-phash fixture temp dir");
+        let reference = dir.path().join("reference.mp4");
+        let remuxed = dir.path().join("remuxed.mkv");
+        let reencoded = dir.path().join("reencoded.mp4");
+        let scaled = dir.path().join("scaled.mp4");
+        let distinct = dir.path().join("distinct.mp4");
+
+        generate_near_phash_fixtures(
+            &reference,
+            &remuxed,
+            &reencoded,
+            &scaled,
+            &distinct,
+        );
+
+        let hash_reference =
+            calculate_video_phash(&reference).expect("phash reference");
+        let hash_remuxed = calculate_video_phash(&remuxed).expect("phash remuxed");
+        let hash_reencoded = calculate_video_phash(&reencoded).expect("phash reencoded");
+        let hash_scaled = calculate_video_phash(&scaled).expect("phash scaled");
+        let hash_distinct = calculate_video_phash(&distinct).expect("phash distinct");
+
+        let dist_remux = hex_hamming_distance(&hash_reference, &hash_remuxed)
+            .expect("parse remux hashes");
+        let dist_reencode = hex_hamming_distance(&hash_reference, &hash_reencoded)
+            .expect("parse reencode hashes");
+        let dist_scaled = hex_hamming_distance(&hash_reference, &hash_scaled)
+            .expect("parse scaled hashes");
+        let dist_distinct = hex_hamming_distance(&hash_reference, &hash_distinct)
+            .expect("parse distinct hashes");
+
+        eprintln!(
+            "issue #56 measured phash distances: remux={dist_remux} reencode={dist_reencode} scaled={dist_scaled} distinct={dist_distinct} (threshold={default_near_phash_max_distance})"
+        );
+        eprintln!(
+            "issue #56 hashes: ref={hash_reference} remux={hash_remuxed} reencode={hash_reencoded} scaled={hash_scaled} distinct={hash_distinct}"
+        );
+
+        let threshold = default_near_phash_max_distance;
+
+        // Same content after remux / CRF change / scale should stay within threshold.
+        // Empirically remux/scale land Exact (0); CRF re-encode may be Suspected.
+        assert!(
+            dist_remux <= threshold,
+            "remux distance {dist_remux} exceeds threshold {threshold}"
+        );
+        assert!(
+            dist_reencode <= threshold,
+            "re-encode distance {dist_reencode} exceeds threshold {threshold}"
+        );
+        assert!(
+            dist_scaled <= threshold,
+            "scaled distance {dist_scaled} exceeds threshold {threshold}"
+        );
+
+        // Different lavfi source must fall outside the default near-phash band.
+        assert!(
+            dist_distinct > threshold,
+            "distinct distance {dist_distinct} should exceed threshold {threshold}"
+        );
+        assert_eq!(
+            classify_phash_distance(dist_distinct, threshold),
+            PhashMatchKind::Distinct
+        );
+    }
+
+    /// Build reference / remux / re-encode / scaled / distinct clips.
+    /// Panics with a clear reason when any ffmpeg step fails (caller already
+    /// confirmed ffmpeg is on PATH).
+    fn generate_near_phash_fixtures(
+        reference: &Path,
+        remuxed: &Path,
+        reencoded: &Path,
+        scaled: &Path,
+        distinct: &Path,
+    ) {
+        // Reference: 1280x720 testsrc, CRF 18, short clip for 25-frame sampling.
+        run_ffmpeg_fixture(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=1280x720:rate=10",
+                "-t",
+                "3",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ],
+            None,
+            reference,
+        );
+
+        // Remux: container change only (mp4 → mkv stream copy).
+        run_ffmpeg_fixture(&["-c", "copy", "-y"], Some(reference), remuxed);
+
+        // Re-encode: same pixels timeline, higher CRF.
+        run_ffmpeg_fixture(
+            &["-c:v", "libx264", "-crf", "28", "-pix_fmt", "yuv420p", "-y"],
+            Some(reference),
+            reencoded,
+        );
+
+        // Scaled: half resolution re-encode.
+        run_ffmpeg_fixture(
+            &[
+                "-vf",
+                "scale=640:360",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ],
+            Some(reference),
+            scaled,
+        );
+
+        // Distinct source: different lavfi pattern (smptebars).
+        run_ffmpeg_fixture(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "smptebars=size=1280x720:rate=10",
+                "-t",
+                "3",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ],
+            None,
+            distinct,
+        );
+    }
+
+    /// Run ffmpeg with optional `-i input` Path args and Path output.
+    /// Uses `cmd.arg(path)` so non-UTF-8 temp paths do not panic on Windows.
+    fn run_ffmpeg_fixture(args: &[&str], input: Option<&Path>, output: &Path) {
+        let mut cmd = ffmpeg_command();
+        if let Some(path) = input {
+            cmd.arg("-i").arg(path);
+        }
+        cmd.args(args).arg(output);
+        let status = cmd.status().unwrap_or_else(|e| {
+            panic!("ffmpeg spawn failed for {:?}: {e}", output);
+        });
+        assert!(
+            status.success(),
+            "ffmpeg fixture failed for {:?}: exit {:?}",
+            output,
+            status.code()
         );
     }
 }
