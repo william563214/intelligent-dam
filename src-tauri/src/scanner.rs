@@ -1,8 +1,10 @@
 use crate::database::{Database, FileMediaInfoUpdate};
+use crate::disk_space::{self, disk_space_error_category};
 use crate::ffmpeg::{self, MediaInfo};
 use crate::file_status;
 use crate::path_suppression::PathSuppression;
 use crate::phash;
+use crate::settings::MediaGenOptions;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -1318,20 +1320,30 @@ pub fn ensure_scan_covers(
     db: &std::sync::Arc<std::sync::Mutex<Database>>,
     file_ids: &[i64],
     cover_dir: &Path,
+    options: MediaGenOptions,
 ) -> Vec<(i64, ScanCoverOutcome)> {
+    ensure_scan_covers_with_probe(
+        db,
+        file_ids,
+        cover_dir,
+        options,
+        disk_space::available_disk_bytes,
+    )
+}
+
+/// Injectable free-space probe for tests (#75)
+pub fn ensure_scan_covers_with_probe<F>(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    file_ids: &[i64],
+    cover_dir: &Path,
+    options: MediaGenOptions,
+    probe: F,
+) -> Vec<(i64, ScanCoverOutcome)>
+where
+    F: Fn(&Path) -> std::io::Result<u64>,
+{
     if file_ids.is_empty() {
         return Vec::new();
-    }
-
-    if !crate::ffmpeg::check_ffmpeg_available() {
-        let msg = "ffmpeg not available; scan cover batch skipped".to_string();
-        if let Ok(guard) = db.lock() {
-            let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
-        }
-        return file_ids
-            .iter()
-            .map(|id| (*id, ScanCoverOutcome::Failed(msg.clone())))
-            .collect();
     }
 
     let jobs = {
@@ -1370,6 +1382,43 @@ pub fn ensure_scan_covers(
 
     if let Err(e) = std::fs::create_dir_all(cover_dir) {
         let msg = format!("cover output dir: {e}");
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
+        }
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanCoverOutcome::Failed(msg.clone())))
+            .collect();
+    }
+
+    // Disk gate runs before ffmpeg so space-skip tests need no ffmpeg binary (#75)
+    if let Err(msg) =
+        disk_space::ensure_min_free_disk_with(cover_dir, options.min_free_disk_mb, &probe)
+    {
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log_with_level(
+                disk_space_error_category,
+                None,
+                Some(&cover_dir.to_string_lossy()),
+                &msg,
+                None,
+                "warn",
+            );
+        }
+        for job in &jobs {
+            attempted.insert(job.file_id);
+            outcomes.push((job.file_id, ScanCoverOutcome::Failed(msg.clone())));
+        }
+        for &file_id in file_ids {
+            if !attempted.contains(&file_id) && !outcomes.iter().any(|(id, _)| *id == file_id) {
+                outcomes.push((file_id, ScanCoverOutcome::SkippedExisting));
+            }
+        }
+        return outcomes;
+    }
+
+    if !crate::ffmpeg::check_ffmpeg_available() {
+        let msg = "ffmpeg not available; scan cover batch skipped".to_string();
         if let Ok(guard) = db.lock() {
             let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
         }
@@ -1507,20 +1556,32 @@ pub fn ensure_scan_sprites(
     file_ids: &[i64],
     sprite_dir: &Path,
     force: bool,
+    options: MediaGenOptions,
 ) -> Vec<(i64, ScanSpriteOutcome)> {
+    ensure_scan_sprites_with_probe(
+        db,
+        file_ids,
+        sprite_dir,
+        force,
+        options,
+        disk_space::available_disk_bytes,
+    )
+}
+
+/// Injectable free-space probe for tests (#75)
+pub fn ensure_scan_sprites_with_probe<F>(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    file_ids: &[i64],
+    sprite_dir: &Path,
+    force: bool,
+    options: MediaGenOptions,
+    probe: F,
+) -> Vec<(i64, ScanSpriteOutcome)>
+where
+    F: Fn(&Path) -> std::io::Result<u64>,
+{
     if file_ids.is_empty() {
         return Vec::new();
-    }
-
-    if !crate::ffmpeg::check_ffmpeg_available() {
-        let msg = "ffmpeg not available; scan sprite batch skipped".to_string();
-        if let Ok(guard) = db.lock() {
-            let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
-        }
-        return file_ids
-            .iter()
-            .map(|id| (*id, ScanSpriteOutcome::Failed(msg.clone())))
-            .collect();
     }
 
     let jobs = {
@@ -1568,13 +1629,51 @@ pub fn ensure_scan_sprites(
             .collect();
     }
 
+    // Disk gate runs before ffmpeg so space-skip tests need no ffmpeg binary (#75)
+    if let Err(msg) =
+        disk_space::ensure_min_free_disk_with(sprite_dir, options.min_free_disk_mb, &probe)
+    {
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log_with_level(
+                disk_space_error_category,
+                None,
+                Some(&sprite_dir.to_string_lossy()),
+                &msg,
+                None,
+                "warn",
+            );
+        }
+        for job in &jobs {
+            attempted.insert(job.file_id);
+            outcomes.push((job.file_id, ScanSpriteOutcome::Failed(msg.clone())));
+        }
+        for &file_id in file_ids {
+            if !attempted.contains(&file_id) && !outcomes.iter().any(|(id, _)| *id == file_id) {
+                outcomes.push((file_id, ScanSpriteOutcome::SkippedExisting));
+            }
+        }
+        return outcomes;
+    }
+
+    if !crate::ffmpeg::check_ffmpeg_available() {
+        let msg = "ffmpeg not available; scan sprite batch skipped".to_string();
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log("ffmpeg", None, None, &msg, None);
+        }
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanSpriteOutcome::Failed(msg.clone())))
+            .collect();
+    }
+
+    let grid = crate::ffmpeg::sprite_grid_from_density(options.thumbnail_density);
     for job in jobs {
         attempted.insert(job.file_id);
         let staging_path = unique_sprite_staging_path(sprite_dir, job.file_id);
         match crate::ffmpeg::generate_sprite_sheet_blocking(
             &job.video_path,
             &staging_path,
-            (crate::ffmpeg::sprite_grid_cols, crate::ffmpeg::sprite_grid_rows),
+            grid,
         ) {
             Ok(vtt_path) => {
                 let write_outcome = match db.lock() {
@@ -1623,6 +1722,7 @@ pub fn ensure_scan_sprites(
             }
             Err(e) => {
                 remove_path_quiet(&staging_path);
+                remove_path_quiet(&staging_path.with_extension("vtt"));
                 let msg = format!("scan sprite generate failed: {e:#}");
                 if let Ok(guard) = db.lock() {
                     let _ = guard.insert_error_log(
@@ -1676,19 +1776,32 @@ pub fn ensure_scan_covers_with_force(
     file_ids: &[i64],
     cover_dir: &Path,
     force: bool,
+    options: MediaGenOptions,
 ) -> Vec<(i64, ScanCoverOutcome)> {
     if !force {
-        return ensure_scan_covers(db, file_ids, cover_dir);
+        return ensure_scan_covers(db, file_ids, cover_dir, options);
     }
+    ensure_scan_covers_with_force_probe(
+        db,
+        file_ids,
+        cover_dir,
+        options,
+        disk_space::available_disk_bytes,
+    )
+}
+
+fn ensure_scan_covers_with_force_probe<F>(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    file_ids: &[i64],
+    cover_dir: &Path,
+    options: MediaGenOptions,
+    probe: F,
+) -> Vec<(i64, ScanCoverOutcome)>
+where
+    F: Fn(&Path) -> std::io::Result<u64>,
+{
     if file_ids.is_empty() {
         return Vec::new();
-    }
-    if !crate::ffmpeg::check_ffmpeg_available() {
-        let msg = "ffmpeg not available; cover regenerate skipped".to_string();
-        return file_ids
-            .iter()
-            .map(|id| (*id, ScanCoverOutcome::Failed(msg.clone())))
-            .collect();
     }
     let jobs = {
         let guard = match db.lock() {
@@ -1721,6 +1834,31 @@ pub fn ensure_scan_covers_with_force(
         }
     };
     let _ = std::fs::create_dir_all(cover_dir);
+    if let Err(msg) =
+        disk_space::ensure_min_free_disk_with(cover_dir, options.min_free_disk_mb, &probe)
+    {
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_error_log_with_level(
+                disk_space_error_category,
+                None,
+                Some(&cover_dir.to_string_lossy()),
+                &msg,
+                None,
+                "warn",
+            );
+        }
+        return jobs
+            .into_iter()
+            .map(|job| (job.file_id, ScanCoverOutcome::Failed(msg.clone())))
+            .collect();
+    }
+    if !crate::ffmpeg::check_ffmpeg_available() {
+        let msg = "ffmpeg not available; cover regenerate skipped".to_string();
+        return file_ids
+            .iter()
+            .map(|id| (*id, ScanCoverOutcome::Failed(msg.clone())))
+            .collect();
+    }
     let mut outcomes = Vec::new();
     for job in jobs {
         let staging_path = unique_cover_staging_path(cover_dir, job.file_id);
@@ -2245,11 +2383,118 @@ mod tests {
                 .expect("insert")
         };
         let batch_dir = unique_cover_dir("batch-fail");
-        let batch = ensure_scan_covers(&shared, &[batch_id], &batch_dir);
+        let batch = ensure_scan_covers(
+            &shared,
+            &[batch_id],
+            &batch_dir,
+            MediaGenOptions::default(),
+        );
         assert_eq!(batch.len(), 1);
         assert!(matches!(batch[0].1, ScanCoverOutcome::Failed(_)));
         let _ = fs::remove_dir_all(&cover_dir);
         let _ = fs::remove_dir_all(&batch_dir);
+    }
+
+    #[test]
+    fn ensure_scan_covers_skips_when_disk_space_insufficient() {
+        let shared = Arc::new(Mutex::new(open_memory_db()));
+        let dir = unique_cover_dir("disk-skip");
+        let video = dir.join("clip.mp4");
+        fs::write(&video, b"fake-video").unwrap();
+        let file_id = {
+            let guard = shared.lock().unwrap();
+            guard
+                .insert_file(video.to_str().unwrap(), 1, None)
+                .expect("insert")
+        };
+        let cover_dir = dir.join("covers");
+        let options = MediaGenOptions {
+            min_free_disk_mb: 500,
+            thumbnail_density: crate::settings::ThumbnailDensity::Medium,
+        };
+        let outcomes = ensure_scan_covers_with_probe(
+            &shared,
+            &[file_id],
+            &cover_dir,
+            options,
+            |_| Ok(10 * disk_space::bytes_per_mib),
+        );
+        assert_eq!(outcomes.len(), 1);
+        match &outcomes[0].1 {
+            ScanCoverOutcome::Failed(msg) => {
+                assert!(msg.contains("磁碟剩餘空間不足"), "got {msg}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(
+            !cover_dir.exists() || fs::read_dir(&cover_dir).unwrap().next().is_none(),
+            "must not leave cover staging files"
+        );
+        let logs = {
+            let guard = shared.lock().unwrap();
+            guard
+                .list_error_logs_filtered(10, Some("warn"))
+                .expect("logs")
+        };
+        assert!(
+            logs.iter().any(|e| e.category == disk_space_error_category
+                && e.message.contains("磁碟剩餘空間不足")),
+            "expected disk warn ErrorLog got {logs:?}"
+        );
+        let meta = {
+            let guard = shared.lock().unwrap();
+            guard.get_metadata(file_id).expect("meta")
+        };
+        assert!(
+            meta.and_then(|m| m.cover_image).is_none(),
+            "cover must stay empty when skipped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_scan_sprites_skips_when_disk_space_insufficient() {
+        let shared = Arc::new(Mutex::new(open_memory_db()));
+        let dir = unique_cover_dir("sprite-disk-skip");
+        let video = dir.join("clip.mp4");
+        fs::write(&video, b"fake-video").unwrap();
+        let file_id = {
+            let guard = shared.lock().unwrap();
+            guard
+                .insert_file(video.to_str().unwrap(), 1, None)
+                .expect("insert")
+        };
+        let sprite_dir = dir.join("sprites");
+        let options = MediaGenOptions {
+            min_free_disk_mb: 500,
+            thumbnail_density: crate::settings::ThumbnailDensity::Low,
+        };
+        let outcomes = ensure_scan_sprites_with_probe(
+            &shared,
+            &[file_id],
+            &sprite_dir,
+            false,
+            options,
+            |_| Ok(0),
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].1, ScanSpriteOutcome::Failed(_)));
+        assert!(
+            !sprite_dir.exists() || fs::read_dir(&sprite_dir).unwrap().next().is_none(),
+            "must not leave sprite / vtt half-files"
+        );
+        let logs = {
+            let guard = shared.lock().unwrap();
+            guard
+                .list_error_logs_filtered(10, Some("warn"))
+                .expect("logs")
+        };
+        assert!(
+            logs.iter()
+                .any(|e| e.category == disk_space_error_category && e.level == "warn"),
+            "expected disk warn ErrorLog got {logs:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

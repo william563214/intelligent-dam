@@ -28,6 +28,8 @@ const base_settings: AppSettings = {
   scanComputePhash: true,
   scanGenerateCover: true,
   scanGenerateSprite: true,
+  thumbnailDensity: "medium",
+  minFreeDiskMb: 500,
   queueConcurrency: 2,
   queueMaxAttempts: 3,
   scanExcludePatterns: [],

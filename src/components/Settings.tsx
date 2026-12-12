@@ -32,6 +32,7 @@ import type {
   ScanPhashProgressEvent,
   TaskQueueProgressEvent,
   TaskQueueStatus,
+  ThumbnailDensitySetting,
   WatcherFileEvent,
   WatcherStatus,
 } from "../types";
@@ -69,6 +70,13 @@ import {
   remove_tombstone_and_refresh,
 } from "../utils/tombstoneSettings";
 import {
+  clamp_min_free_disk_mb,
+  default_min_free_disk_mb,
+  default_thumbnail_density,
+  parse_thumbnail_density,
+  thumbnail_density_options,
+} from "../utils/thumbnailMediaSettings";
+import {
   app_log_level_options,
   clamp_default_page_size,
   library_page_size_options,
@@ -104,6 +112,8 @@ const default_settings: AppSettings = {
   scanComputePhash: true,
   scanGenerateCover: true,
   scanGenerateSprite: true,
+  thumbnailDensity: default_thumbnail_density,
+  minFreeDiskMb: default_min_free_disk_mb,
   queueConcurrency: default_queue_concurrency,
   queueMaxAttempts: default_queue_max_attempts,
   scanExcludePatterns: [],
@@ -151,6 +161,12 @@ function settings_from_response(loaded: AppSettings): AppSettings {
       loaded.scanGenerateCover ?? default_settings.scanGenerateCover,
     scanGenerateSprite:
       loaded.scanGenerateSprite ?? default_settings.scanGenerateSprite,
+    thumbnailDensity: parse_thumbnail_density(
+      loaded.thumbnailDensity
+    ) as ThumbnailDensitySetting,
+    minFreeDiskMb: clamp_min_free_disk_mb(
+      loaded.minFreeDiskMb ?? default_settings.minFreeDiskMb
+    ),
     queueConcurrency: clamp_queue_concurrency(
       loaded.queueConcurrency ?? default_settings.queueConcurrency
     ),
@@ -572,6 +588,10 @@ export default function Settings() {
     scanExcludePatterns: parse_exclude_patterns_text(excludePatternsText),
     queueConcurrency: clamp_queue_concurrency(settings.queueConcurrency),
     queueMaxAttempts: clamp_queue_max_attempts(settings.queueMaxAttempts),
+    thumbnailDensity: parse_thumbnail_density(
+      settings.thumbnailDensity
+    ) as ThumbnailDensitySetting,
+    minFreeDiskMb: clamp_min_free_disk_mb(settings.minFreeDiskMb),
   });
 
   const handleSaveSettings = async () => {
@@ -1209,6 +1229,51 @@ export default function Settings() {
                 />
                 掃描／流水線產生 sprite
               </label>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 text-sm">
+              <div>
+                <label className="block text-xs text-gray-600 mb-1">
+                  抽幀密度檔位
+                </label>
+                <select
+                  value={settings.thumbnailDensity}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      thumbnailDensity: parse_thumbnail_density(
+                        e.target.value
+                      ) as ThumbnailDensitySetting,
+                    })
+                  }
+                  className="w-full px-3 py-2 border border-gray-300 rounded-md"
+                >
+                  {thumbnail_density_options.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label} · {opt.description}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-gray-600 mb-1">
+                  最小剩餘磁碟空間（MB，0＝停用）
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={1048576}
+                  value={settings.minFreeDiskMb}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      minFreeDiskMb: clamp_min_free_disk_mb(
+                        Number(e.target.value)
+                      ),
+                    })
+                  }
+                  className="w-full px-3 py-2 border border-gray-300 rounded-md"
+                />
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-4 text-sm">
               <label className="inline-flex items-center gap-2">

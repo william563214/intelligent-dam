@@ -123,6 +123,20 @@ fn default_log_to_file() -> bool {
     false
 }
 
+#[allow(non_upper_case_globals)]
+const default_min_free_disk_mb_value: u64 = 500;
+
+#[allow(non_upper_case_globals)]
+const max_min_free_disk_mb: u64 = 1_048_576;
+
+fn default_min_free_disk_mb() -> u64 {
+    default_min_free_disk_mb_value
+}
+
+fn default_thumbnail_density() -> ThumbnailDensity {
+    ThumbnailDensity::Medium
+}
+
 fn default_request_interval_ms() -> u64 {
     default_request_interval_ms_value
 }
@@ -487,6 +501,95 @@ pub fn clamp_log_level(value: LogLevel) -> LogLevel {
     value
 }
 
+/// Clamp min free disk MB: 0 disables the gate; upper bound keeps settings sane
+pub fn clamp_min_free_disk_mb(value: u64) -> u64 {
+    value.min(max_min_free_disk_mb)
+}
+
+/// Sprite / VTT frame density presets (#75)
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailDensity {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+/// Cover / sprite / VTT generation options derived from settings (#75)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaGenOptions {
+    pub min_free_disk_mb: u64,
+    pub thumbnail_density: ThumbnailDensity,
+}
+
+impl Default for MediaGenOptions {
+    fn default() -> Self {
+        Self {
+            min_free_disk_mb: default_min_free_disk_mb_value,
+            thumbnail_density: ThumbnailDensity::Medium,
+        }
+    }
+}
+
+impl From<&AppSettings> for MediaGenOptions {
+    fn from(settings: &AppSettings) -> Self {
+        Self {
+            min_free_disk_mb: settings.min_free_disk_mb,
+            thumbnail_density: settings.thumbnail_density,
+        }
+    }
+}
+
+impl ThumbnailDensity {
+    /// Lenient parse so unknown strings become Medium without failing settings load
+    pub fn parse_lenient(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Self::Low,
+            "high" => Self::High,
+            "medium" => Self::Medium,
+            _ => Self::Medium,
+        }
+    }
+
+    /// Sprite sheet grid (cols, rows) for this density
+    pub fn sprite_grid(self) -> (u32, u32) {
+        // Keep in sync with ffmpeg::sprite_grid_from_density
+        match self {
+            Self::Low => (5, 5),
+            Self::Medium => (10, 10),
+            Self::High => (10, 15),
+        }
+    }
+
+    /// Total sprite frames (= VTT cue count)
+    pub fn target_frame_count(self) -> u32 {
+        let (cols, rows) = self.sprite_grid();
+        cols.saturating_mul(rows)
+    }
+
+    /// VTT cue interval in seconds for a given media duration
+    pub fn vtt_interval_secs(self, duration_secs: f64) -> f64 {
+        let frames = self.target_frame_count() as f64;
+        if !duration_secs.is_finite() || duration_secs <= 0.0 || frames <= 0.0 {
+            return 0.0;
+        }
+        duration_secs / frames
+    }
+}
+
+fn deserialize_thumbnail_density<'de, D>(deserializer: D) -> Result<ThumbnailDensity, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(s) => ThumbnailDensity::parse_lenient(&s),
+        serde_json::Value::Null => ThumbnailDensity::Medium,
+        _ => ThumbnailDensity::Medium,
+    })
+}
+
 /// Per-source enable / priority / throttle (#97).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -564,6 +667,15 @@ pub struct AppSettings {
     /// Scan / pipeline preview: generate sprite sheet (default true) (#96)
     #[serde(default = "default_true")]
     pub scan_generate_sprite: bool,
+    /// Sprite / VTT frame density: low / medium / high (default medium) (#75)
+    #[serde(
+        default = "default_thumbnail_density",
+        deserialize_with = "deserialize_thumbnail_density"
+    )]
+    pub thumbnail_density: ThumbnailDensity,
+    /// Skip cover / sprite / VTT when free disk MB is below this (0 disables) (#75)
+    #[serde(default = "default_min_free_disk_mb")]
+    pub min_free_disk_mb: u64,
     /// Task queue worker concurrency persisted in settings (env may override)
     #[serde(default = "default_queue_concurrency")]
     pub queue_concurrency: u32,
@@ -613,6 +725,8 @@ impl Default for AppSettings {
             scan_compute_phash: true,
             scan_generate_cover: true,
             scan_generate_sprite: true,
+            thumbnail_density: ThumbnailDensity::Medium,
+            min_free_disk_mb: default_min_free_disk_mb_value,
             queue_concurrency: default_queue_concurrency_value,
             queue_max_attempts: default_queue_max_attempts_value,
             scan_exclude_patterns: Vec::new(),
@@ -693,6 +807,7 @@ impl AppSettings {
         self.scan_exclude_patterns.dedup();
         self.default_page_size = clamp_default_page_size(self.default_page_size);
         self.log_level = clamp_log_level(self.log_level);
+        self.min_free_disk_mb = clamp_min_free_disk_mb(self.min_free_disk_mb);
     }
 
     /// Base directory for relative `output_template` rendering (#124)
@@ -1351,5 +1466,86 @@ mod tests {
         expected.normalize_for_save();
         assert_eq!(loaded, expected);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_density_and_min_free_disk_defaults() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.thumbnail_density, ThumbnailDensity::Medium);
+        assert_eq!(settings.min_free_disk_mb, default_min_free_disk_mb_value);
+        assert_eq!(ThumbnailDensity::Low.sprite_grid(), (5, 5));
+        assert_eq!(ThumbnailDensity::Medium.sprite_grid(), (10, 10));
+        assert_eq!(ThumbnailDensity::High.sprite_grid(), (10, 15));
+        assert_eq!(ThumbnailDensity::Low.target_frame_count(), 25);
+        assert_eq!(ThumbnailDensity::Medium.target_frame_count(), 100);
+        assert_eq!(ThumbnailDensity::High.target_frame_count(), 150);
+        assert!((ThumbnailDensity::Medium.vtt_interval_secs(100.0) - 1.0).abs() < f64::EPSILON);
+        assert!((ThumbnailDensity::Low.vtt_interval_secs(100.0) - 4.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn thumbnail_density_unknown_string_falls_back_without_failing_load() {
+        let dir = unique_temp_dir("density_unknown");
+        let store = SettingsStore::new(&dir);
+        fs::write(
+            dir.join(settings_filename),
+            r#"{"scanDirectories":[],"avdcPath":"","stashdbUrl":"https://stashdb.org/graphql","outputTemplate":"{{ext}}","thumbnailDensity":"ultra","minFreeDiskMb":250}"#,
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.thumbnail_density, ThumbnailDensity::Medium);
+        assert_eq!(loaded.min_free_disk_mb, 250);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_json_missing_density_and_disk_uses_defaults() {
+        let dir = unique_temp_dir("legacy_density_disk");
+        let store = SettingsStore::new(&dir);
+        fs::write(
+            dir.join(settings_filename),
+            r#"{"scanDirectories":[],"avdcPath":"","stashdbUrl":"https://stashdb.org/graphql","outputTemplate":"{{ext}}"}"#,
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.thumbnail_density, ThumbnailDensity::Medium);
+        assert_eq!(loaded.min_free_disk_mb, default_min_free_disk_mb_value);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_clamps_min_free_disk_mb_and_roundtrips_density() {
+        let dir = unique_temp_dir("clamp_disk_density");
+        let store = SettingsStore::new(&dir);
+        let mut settings = AppSettings::default();
+        settings.min_free_disk_mb = u64::MAX;
+        settings.thumbnail_density = ThumbnailDensity::High;
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.min_free_disk_mb, max_min_free_disk_mb);
+        assert_eq!(loaded.thumbnail_density, ThumbnailDensity::High);
+        settings.min_free_disk_mb = 0;
+        settings.thumbnail_density = ThumbnailDensity::Low;
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.min_free_disk_mb, 0);
+        assert_eq!(loaded.thumbnail_density, ThumbnailDensity::Low);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_density_serde_roundtrip_and_lenient_parse() {
+        assert_eq!(
+            serde_json::to_string(&ThumbnailDensity::Low).unwrap(),
+            "\"low\""
+        );
+        assert_eq!(ThumbnailDensity::parse_lenient("HIGH"), ThumbnailDensity::High);
+        assert_eq!(
+            ThumbnailDensity::parse_lenient("nope"),
+            ThumbnailDensity::Medium
+        );
+        assert_eq!(clamp_min_free_disk_mb(0), 0);
+        assert_eq!(clamp_min_free_disk_mb(500), 500);
+        assert_eq!(clamp_min_free_disk_mb(u64::MAX), max_min_free_disk_mb);
     }
 }
