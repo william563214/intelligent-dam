@@ -23,20 +23,24 @@ pub fn format_insufficient_disk_message(
     )
 }
 
+/// Walk up from `path` to the nearest existing ancestor (inclusive)
+pub fn nearest_existing_ancestor(path: &Path) -> std::path::PathBuf {
+    let mut current = path.to_path_buf();
+    loop {
+        if current.exists() {
+            return current;
+        }
+        match current.parent() {
+            Some(parent) if parent != current => current = parent.to_path_buf(),
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// Probe free space for the filesystem containing `path` (cross-platform via fs2)
 pub fn available_disk_bytes(path: &Path) -> std::io::Result<u64> {
-    // Prefer an existing directory so the probe resolves to a real mount
-    let probe = if path.exists() {
-        path.to_path_buf()
-    } else if let Some(parent) = path.parent() {
-        if parent.as_os_str().is_empty() {
-            path.to_path_buf()
-        } else {
-            parent.to_path_buf()
-        }
-    } else {
-        path.to_path_buf()
-    };
+    // Prefer the nearest existing ancestor so missing cache subdirs still resolve
+    let probe = nearest_existing_ancestor(path);
     fs2::available_space(&probe)
 }
 
@@ -187,5 +191,40 @@ mod tests {
         .expect_err("probe error");
         assert!(err.contains("無法檢查磁碟剩餘空間"));
         assert!(err.contains("boom"));
+    }
+
+    #[test]
+    fn nearest_existing_ancestor_walks_up_missing_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "intelligent_dam_disk_ancestor_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).expect("create base");
+        let missing = base.join("covers").join("nested").join("missing");
+        assert!(!missing.exists());
+        let ancestor = nearest_existing_ancestor(&missing);
+        assert_eq!(ancestor, base);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn available_disk_bytes_works_for_missing_subdirectory() {
+        let base = std::env::temp_dir().join(format!(
+            "intelligent_dam_disk_probe_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).expect("create base");
+        let missing_child = base.join("sprites").join("not-created-yet");
+        let bytes = available_disk_bytes(&missing_child).expect("probe missing child");
+        assert!(bytes > 0, "expected positive free space got {bytes}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

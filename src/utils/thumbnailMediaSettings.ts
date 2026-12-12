@@ -85,3 +85,12 @@ export function clamp_min_free_disk_mb(value: unknown): number {
   }
   return truncated;
 }
+
+/** Parse Settings number input; empty string keeps default (not 0 / disable) */
+export function parse_min_free_disk_mb_input(raw: string): number {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return default_min_free_disk_mb;
+  }
+  return clamp_min_free_disk_mb(Number(trimmed));
+}

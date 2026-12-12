@@ -554,7 +554,6 @@ impl ThumbnailDensity {
 
     /// Sprite sheet grid (cols, rows) for this density
     pub fn sprite_grid(self) -> (u32, u32) {
-        // Keep in sync with ffmpeg::sprite_grid_from_density
         match self {
             Self::Low => (5, 5),
             Self::Medium => (10, 10),
@@ -563,12 +562,14 @@ impl ThumbnailDensity {
     }
 
     /// Total sprite frames (= VTT cue count)
+    #[cfg(test)]
     pub fn target_frame_count(self) -> u32 {
         let (cols, rows) = self.sprite_grid();
         cols.saturating_mul(rows)
     }
 
     /// VTT cue interval in seconds for a given media duration
+    #[cfg(test)]
     pub fn vtt_interval_secs(self, duration_secs: f64) -> f64 {
         let frames = self.target_frame_count() as f64;
         if !duration_secs.is_finite() || duration_secs <= 0.0 || frames <= 0.0 {

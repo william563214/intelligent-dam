@@ -4,6 +4,7 @@ import {
   default_min_free_disk_mb,
   default_thumbnail_density,
   max_min_free_disk_mb,
+  parse_min_free_disk_mb_input,
   parse_thumbnail_density,
   thumbnail_density_frame_count,
   thumbnail_density_sprite_grid,
@@ -46,5 +47,12 @@ describe("thumbnailMediaSettings", () => {
     expect(clamp_min_free_disk_mb(-3)).toBe(0);
     expect(clamp_min_free_disk_mb(Number.NaN)).toBe(default_min_free_disk_mb);
     expect(clamp_min_free_disk_mb(9_999_999)).toBe(max_min_free_disk_mb);
+  });
+
+  it("parses empty disk mb input as default not zero", () => {
+    expect(parse_min_free_disk_mb_input("")).toBe(default_min_free_disk_mb);
+    expect(parse_min_free_disk_mb_input("   ")).toBe(default_min_free_disk_mb);
+    expect(parse_min_free_disk_mb_input("0")).toBe(0);
+    expect(parse_min_free_disk_mb_input("250")).toBe(250);
   });
 });

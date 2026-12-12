@@ -65,13 +65,15 @@ pub const sprite_grid_cols: u32 = 10;
 #[allow(non_upper_case_globals)]
 pub const sprite_grid_rows: u32 = 10;
 
-/// Resolve sprite grid from settings density; medium stays aligned with constants (#75)
+/// Resolve sprite grid from settings density; single source is `ThumbnailDensity::sprite_grid` (#75)
 pub fn sprite_grid_from_density(density: crate::settings::ThumbnailDensity) -> (u32, u32) {
-    match density {
-        crate::settings::ThumbnailDensity::Low => (5, 5),
-        crate::settings::ThumbnailDensity::Medium => (sprite_grid_cols, sprite_grid_rows),
-        crate::settings::ThumbnailDensity::High => (10, 15),
+    let grid = density.sprite_grid();
+    // Keep exported medium constants aligned with ThumbnailDensity::Medium
+    if density == crate::settings::ThumbnailDensity::Medium {
+        debug_assert_eq!(grid, (sprite_grid_cols, sprite_grid_rows));
+        return (sprite_grid_cols, sprite_grid_rows);
     }
+    grid
 }
 #[allow(non_upper_case_globals)]
 pub const sprite_cell_width: u32 = 160;

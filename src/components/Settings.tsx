@@ -73,6 +73,7 @@ import {
   clamp_min_free_disk_mb,
   default_min_free_disk_mb,
   default_thumbnail_density,
+  parse_min_free_disk_mb_input,
   parse_thumbnail_density,
   thumbnail_density_options,
 } from "../utils/thumbnailMediaSettings";
@@ -1266,8 +1267,8 @@ export default function Settings() {
                   onChange={(e) =>
                     setSettings({
                       ...settings,
-                      minFreeDiskMb: clamp_min_free_disk_mb(
-                        Number(e.target.value)
+                      minFreeDiskMb: parse_min_free_disk_mb_input(
+                        e.target.value
                       ),
                     })
                   }
