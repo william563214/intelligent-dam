@@ -186,6 +186,36 @@ fn escape_like_pattern(raw: &str) -> String {
     out
 }
 
+/// Split free-text needle on Unicode whitespace (empty tokens dropped)
+fn library_search_tokens(needle: &str) -> Vec<&str> {
+    needle
+        .split_whitespace()
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// True when every token is long enough for FTS5 trigram MATCH (#76)
+fn library_search_use_fts(tokens: &[&str]) -> bool {
+    !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|token| token.chars().count() >= library_fts_min_token_chars)
+}
+
+/// Quote and escape one FTS5 query token so operators / punctuation are literal
+fn escape_fts5_token(token: &str) -> String {
+    format!("\"{}\"", token.replace('"', "\"\""))
+}
+
+/// Build a safe FTS5 MATCH query (AND of quoted tokens)
+fn build_fts5_match_query(tokens: &[&str]) -> String {
+    tokens
+        .iter()
+        .map(|token| escape_fts5_token(token))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// ORDER BY clause for category list queries (#101)
 fn category_list_order_sql(
     sort_by: CategorySortBy,
@@ -368,7 +398,8 @@ pub struct LibraryQuery {
     /// true = has Metadata row false = no Metadata row
     #[serde(default)]
     pub has_metadata: Option<bool>,
-    /// Simple title / path contains (not FTS5 #76)
+    /// Free-text search across title / path / studio / actors / tags (#76)
+    /// Routes to FTS5 trigram when every token is >= 3 Unicode chars else LIKE
     #[serde(default)]
     pub title_contains: Option<String>,
     /// Pending-attention filter (#134); combines with other filters via AND
@@ -842,7 +873,8 @@ pub struct Database {
 /// 13 = #134 scrape_choice_pending (ThePornDB multi-match awaiting pick)
 /// 14 = #109 Files rating / play_count / last_played_at
 /// 15 = #98 ErrorLog.level for severity filter
-const SCHEMA_USER_VERSION: i32 = 15;
+/// 16 = #76 library_fts FTS5 trigram full-text search
+const SCHEMA_USER_VERSION: i32 = 16;
 
 /// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
 pub fn current_schema_user_version() -> i32 {
@@ -861,6 +893,14 @@ const library_default_page_size: u32 = 40;
 const library_max_page_size: u32 = 200;
 #[allow(non_upper_case_globals)]
 const library_temp_tag_table: &str = "_lib_query_tags";
+
+/// FTS5 trigram virtual table for library free-text search (#76)
+#[allow(non_upper_case_globals)]
+const library_fts_table: &str = "library_fts";
+
+/// Minimum Unicode scalar length for FTS5 trigram tokens (#76)
+#[allow(non_upper_case_globals)]
+const library_fts_min_token_chars: usize = 3;
 
 impl Database {
     pub fn new(db_path: &str) -> SqliteResult<Self> {
@@ -1006,6 +1046,10 @@ impl Database {
         // Mid-flight v15 may stamp without ErrorLog.level — repair.
         if version_after >= 15 {
             self.ensure_v15_columns()?;
+        }
+        // Mid-flight v16 may stamp without library_fts — repair.
+        if version_after >= 16 {
+            self.ensure_v16_library_fts()?;
         }
         // #61 / #63: idempotent repair of legacy path strings (no schema bump).
         // Trailing seps + Windows prefixes/separators; NFC rewrite only on macOS.
@@ -1538,6 +1582,7 @@ impl Database {
             13 => self.migration_13_scrape_choice_pending(),
             14 => self.migration_14_rating_play_stats(),
             15 => self.migration_15_error_log_level(),
+            16 => self.migration_16_library_fts(),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -2153,6 +2198,245 @@ impl Database {
             }
         }
         Ok(false)
+    }
+
+    /// #76 FTS5 trigram virtual table for library free-text search
+    fn migration_16_library_fts(&self) -> SqliteResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.install_library_fts_schema()?;
+            #[cfg(any(test, feature = "test-support"))]
+            if migration_16_tx_fault::should_fail_after_install() {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some("injected migration_16 fault after install".into()),
+                ));
+            }
+            self.set_user_version(16)?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!(
+                        "warn: ROLLBACK failed after library_fts migration error: {rb}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Repair mid-flight v16 that stamped without library_fts / triggers
+    fn ensure_v16_library_fts(&self) -> SqliteResult<()> {
+        if self.library_fts_ready()? {
+            return Ok(());
+        }
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_result = (|| -> SqliteResult<()> {
+            self.install_library_fts_schema()?;
+            self.conn.execute("COMMIT", [])?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
+                    eprintln!("warn: ROLLBACK failed after ensure_v16_library_fts error: {rb}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn library_fts_ready(&self) -> SqliteResult<bool> {
+        if !self.table_exists(library_fts_table)? {
+            return Ok(false);
+        }
+        // ad_files covers Files sync; au_tags is dropped with Tags during legacy
+        // Tags UNIQUE migration and must be recreated (#76)
+        for name in ["library_fts_ad_files", "library_fts_au_tags"] {
+            let found: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if found.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn library_fts_rebuild_select_sql(&self) -> &'static str {
+        "
+            SELECT
+                f.id,
+                IFNULL(m.title, ''),
+                f.path,
+                IFNULL(m.studio, ''),
+                IFNULL((
+                    SELECT group_concat(t.name, ' ')
+                    FROM FileTags ft
+                    INNER JOIN Tags t ON t.id = ft.tag_id
+                    WHERE ft.file_id = f.id AND t.category = 'Actor'
+                ), ''),
+                IFNULL((
+                    SELECT group_concat(t.name, ' ')
+                    FROM FileTags ft
+                    INNER JOIN Tags t ON t.id = ft.tag_id
+                    WHERE ft.file_id = f.id AND IFNULL(t.category, '') != 'Actor'
+                ), '')
+            FROM Files f
+            LEFT JOIN Metadata m ON m.file_id = f.id
+        "
+    }
+
+    fn drop_library_fts_triggers(&self) -> SqliteResult<()> {
+        self.conn.execute_batch(
+            "
+            DROP TRIGGER IF EXISTS library_fts_ai_files;
+            DROP TRIGGER IF EXISTS library_fts_au_files;
+            DROP TRIGGER IF EXISTS library_fts_ad_files;
+            DROP TRIGGER IF EXISTS library_fts_ai_metadata;
+            DROP TRIGGER IF EXISTS library_fts_au_metadata;
+            DROP TRIGGER IF EXISTS library_fts_ad_metadata;
+            DROP TRIGGER IF EXISTS library_fts_ai_filetags;
+            DROP TRIGGER IF EXISTS library_fts_ad_filetags;
+            DROP TRIGGER IF EXISTS library_fts_au_tags;
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Create sync triggers. Callers must ensure library_fts + Tags exist.
+    /// Triggers that join Tags must be dropped before Tags ALTER RENAME (#76).
+    fn create_library_fts_triggers(&self) -> SqliteResult<()> {
+        // Column is tag_names not tags: SQLite ALTER RENAME is case-insensitive and would
+        // rewrite a `tags` column when the Tags table is swapped (#76 / Tags migration).
+        let rebuild_select = self.library_fts_rebuild_select_sql();
+        self.conn.execute_batch(&format!(
+            "
+            CREATE TRIGGER library_fts_ai_files AFTER INSERT ON Files BEGIN
+                INSERT INTO library_fts(rowid, title, path, studio, actors, tag_names)
+                {rebuild_select}
+                WHERE f.id = NEW.id;
+            END;
+
+            CREATE TRIGGER library_fts_au_files AFTER UPDATE OF path ON Files BEGIN
+                DELETE FROM library_fts WHERE rowid = OLD.id;
+                INSERT INTO library_fts(rowid, title, path, studio, actors, tag_names)
+                {rebuild_select}
+                WHERE f.id = NEW.id;
+            END;
+
+            CREATE TRIGGER library_fts_ad_files AFTER DELETE ON Files BEGIN
+                DELETE FROM library_fts WHERE rowid = OLD.id;
+            END;
+
+            CREATE TRIGGER library_fts_ai_metadata AFTER INSERT ON Metadata BEGIN
+                DELETE FROM library_fts WHERE rowid = NEW.file_id;
+                INSERT INTO library_fts(rowid, title, path, studio, actors, tag_names)
+                {rebuild_select}
+                WHERE f.id = NEW.file_id;
+            END;
+
+            CREATE TRIGGER library_fts_au_metadata AFTER UPDATE OF title, studio ON Metadata BEGIN
+                DELETE FROM library_fts WHERE rowid = NEW.file_id;
+                INSERT INTO library_fts(rowid, title, path, studio, actors, tag_names)
+                {rebuild_select}
+                WHERE f.id = NEW.file_id;
+            END;
+
+            CREATE TRIGGER library_fts_ad_metadata AFTER DELETE ON Metadata BEGIN
+                DELETE FROM library_fts WHERE rowid = OLD.file_id;
+                INSERT INTO library_fts(rowid, title, path, studio, actors, tag_names)
+                {rebuild_select}
+                WHERE f.id = OLD.file_id;
+            END;
+
+            CREATE TRIGGER library_fts_ai_filetags AFTER INSERT ON FileTags BEGIN
+                DELETE FROM library_fts WHERE rowid = NEW.file_id;
+                INSERT INTO library_fts(rowid, title, path, studio, actors, tag_names)
+                {rebuild_select}
+                WHERE f.id = NEW.file_id;
+            END;
+
+            CREATE TRIGGER library_fts_ad_filetags AFTER DELETE ON FileTags BEGIN
+                DELETE FROM library_fts WHERE rowid = OLD.file_id;
+                INSERT INTO library_fts(rowid, title, path, studio, actors, tag_names)
+                {rebuild_select}
+                WHERE f.id = OLD.file_id;
+            END;
+
+            CREATE TRIGGER library_fts_au_tags AFTER UPDATE OF name, category ON Tags BEGIN
+                DELETE FROM library_fts
+                WHERE rowid IN (SELECT file_id FROM FileTags WHERE tag_id = NEW.id);
+                INSERT INTO library_fts(rowid, title, path, studio, actors, tag_names)
+                {rebuild_select}
+                WHERE f.id IN (SELECT file_id FROM FileTags WHERE tag_id = NEW.id);
+            END;
+            "
+        ))?;
+        Ok(())
+    }
+
+    /// Drop/recreate FTS5 table + sync triggers then backfill from live rows
+    fn install_library_fts_schema(&self) -> SqliteResult<()> {
+        self.drop_library_fts_triggers()?;
+        self.conn.execute_batch("DROP TABLE IF EXISTS library_fts;")?;
+
+        self.conn.execute_batch(
+            "
+            CREATE VIRTUAL TABLE library_fts USING fts5(
+                title,
+                path,
+                studio,
+                actors,
+                tag_names,
+                tokenize = 'trigram'
+            );
+            ",
+        )?;
+
+        self.create_library_fts_triggers()?;
+        self.backfill_library_fts()?;
+        Ok(())
+    }
+
+    fn backfill_library_fts(&self) -> SqliteResult<()> {
+        self.conn.execute("DELETE FROM library_fts", [])?;
+        self.conn.execute(
+            "
+            INSERT INTO library_fts(rowid, title, path, studio, actors, tag_names)
+            SELECT
+                f.id,
+                IFNULL(m.title, ''),
+                f.path,
+                IFNULL(m.studio, ''),
+                IFNULL((
+                    SELECT group_concat(t.name, ' ')
+                    FROM FileTags ft
+                    INNER JOIN Tags t ON t.id = ft.tag_id
+                    WHERE ft.file_id = f.id AND t.category = 'Actor'
+                ), ''),
+                IFNULL((
+                    SELECT group_concat(t.name, ' ')
+                    FROM FileTags ft
+                    INNER JOIN Tags t ON t.id = ft.tag_id
+                    WHERE ft.file_id = f.id AND IFNULL(t.category, '') != 'Actor'
+                ), '')
+            FROM Files f
+            LEFT JOIN Metadata m ON m.file_id = f.id
+            ",
+            [],
+        )?;
+        Ok(())
     }
 
     fn ensure_library_query_indexes(&self) -> SqliteResult<()> {
@@ -3182,7 +3466,16 @@ impl Database {
 
         let migrate_result = self.run_tags_unique_migration_tx();
         match migrate_result {
-            Ok(()) => self.restore_foreign_keys_state(foreign_keys_on),
+            Ok(()) => {
+                // Triggers were dropped inside the tx before Tags RENAME; restore them
+                if self.table_exists(library_fts_table)? {
+                    if let Err(e) = self.create_library_fts_triggers() {
+                        let _ = self.restore_foreign_keys_state(foreign_keys_on);
+                        return Err(e);
+                    }
+                }
+                self.restore_foreign_keys_state(foreign_keys_on)
+            }
             Err(e) => {
                 // 保留遷移主錯誤 仍嘗試恢復 FK
                 if let Err(restore) = self.restore_foreign_keys_state(foreign_keys_on) {
@@ -3226,6 +3519,9 @@ impl Database {
                 ));
             }
 
+            // Drop FTS triggers before Tags DROP/RENAME. SQLite ALTER RENAME
+            // rewrites trigger text and breaks bodies that JOIN Tags (#76).
+            self.drop_library_fts_triggers()?;
             self.conn.execute("DROP TABLE Tags", [])?;
             self.conn
                 .execute("ALTER TABLE Tags_mig RENAME TO Tags", [])?;
@@ -5360,12 +5656,34 @@ impl Database {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            let like_pat = format!("%{}%", escape_like_pattern(&needle));
-            where_parts.push(
-                "(IFNULL(m.title, '') LIKE ? ESCAPE '\\' OR f.path LIKE ? ESCAPE '\\')".into(),
-            );
-            bind_values.push(Value::Text(like_pat.clone()));
-            bind_values.push(Value::Text(like_pat));
+            let tokens = library_search_tokens(&needle);
+            if library_search_use_fts(&tokens) {
+                let match_query = build_fts5_match_query(&tokens);
+                where_parts.push(format!(
+                    "f.id IN (SELECT rowid FROM {library_fts_table} WHERE {library_fts_table} MATCH ?)"
+                ));
+                bind_values.push(Value::Text(match_query));
+            } else {
+                // Short tokens cannot use trigram MATCH — LIKE across the same fields
+                for token in tokens {
+                    let like_pat = format!("%{}%", escape_like_pattern(token));
+                    where_parts.push(
+                        "(IFNULL(m.title, '') LIKE ? ESCAPE '\\' \
+                          OR f.path LIKE ? ESCAPE '\\' \
+                          OR IFNULL(m.studio, '') LIKE ? ESCAPE '\\' \
+                          OR EXISTS ( \
+                              SELECT 1 FROM FileTags ft \
+                              INNER JOIN Tags t ON t.id = ft.tag_id \
+                              WHERE ft.file_id = f.id AND t.name LIKE ? ESCAPE '\\' \
+                          ))"
+                            .into(),
+                    );
+                    bind_values.push(Value::Text(like_pat.clone()));
+                    bind_values.push(Value::Text(like_pat.clone()));
+                    bind_values.push(Value::Text(like_pat.clone()));
+                    bind_values.push(Value::Text(like_pat));
+                }
+            }
         }
 
         if !tag_ids.is_empty() {
@@ -8424,6 +8742,38 @@ pub mod migration_15_tx_fault {
     }
 }
 
+/// Test-only fault injection mid v15→v16 migration (after install before user_version)
+#[cfg(any(test, feature = "test-support"))]
+pub mod migration_16_tx_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static fail_after_install: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[allow(dead_code)]
+    pub fn arm_fail_after_install() {
+        fail_after_install.with(|f| f.set(true));
+    }
+
+    #[allow(dead_code)]
+    pub fn clear() {
+        fail_after_install.with(|f| f.set(false));
+    }
+
+    pub fn should_fail_after_install() -> bool {
+        fail_after_install.with(|f| {
+            if f.get() {
+                f.set(false);
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
 /// Test-only fault injection after overwrite FS success / before COMMIT
 #[cfg(any(test, feature = "test-support"))]
 pub mod path_collision_tx_fault {
@@ -11027,7 +11377,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 15);
+        assert_eq!(SCHEMA_USER_VERSION, 16);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -11408,10 +11758,10 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_lands_at_schema_v15() {
+    fn fresh_db_lands_at_schema_v16() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 15);
+        assert_eq!(SCHEMA_USER_VERSION, 16);
         assert!(
             db.table_exists("scrape_choice_pending").expect("scp"),
             "fresh DB must have scrape_choice_pending"
@@ -11428,6 +11778,10 @@ mod tests {
         assert!(
             error_log_has_column(&db, "level"),
             "fresh DB must have ErrorLog.level"
+        );
+        assert!(
+            db.library_fts_ready().expect("fts ready"),
+            "fresh DB must have library_fts + triggers"
         );
         let scrape_ids: i64 = db
             .conn
@@ -12004,7 +12358,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 15);
+        assert_eq!(SCHEMA_USER_VERSION, 16);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -12144,7 +12498,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 15);
+        assert_eq!(SCHEMA_USER_VERSION, 16);
 
         for table in [
             "field_provenance",
@@ -16185,6 +16539,390 @@ mod tests {
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         assert!(error_log_has_column(&db, "level"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn stamp_v15_without_library_fts(path: &Path) {
+        {
+            let db = Database::new(path.to_str().expect("utf8")).expect("fresh");
+            let file_id = db
+                .insert_file("/lib/fts-seed-ABC-123.mp4", 100, None)
+                .expect("seed file");
+            db.update_metadata(&Metadata {
+                file_id,
+                title: Some("美しい日本語タイトル".into()),
+                studio: Some("Studioさくら".into()),
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                sprite_sheet_path: None,
+                source_type: None,
+            })
+            .expect("seed meta");
+            let tag_id = db
+                .get_or_create_tag("温泉プレイ", Some("Tag".into()))
+                .expect("tag");
+            let actor_id = db
+                .get_or_create_tag("山田花子", Some("Actor".into()))
+                .expect("actor");
+            db.add_file_tag(file_id, tag_id, 1.0).expect("link tag");
+            db.add_file_tag(file_id, actor_id, 1.0).expect("link actor");
+            db.conn
+                .execute_batch(
+                    "
+                    DROP TRIGGER IF EXISTS library_fts_ai_files;
+                    DROP TRIGGER IF EXISTS library_fts_au_files;
+                    DROP TRIGGER IF EXISTS library_fts_ad_files;
+                    DROP TRIGGER IF EXISTS library_fts_ai_metadata;
+                    DROP TRIGGER IF EXISTS library_fts_au_metadata;
+                    DROP TRIGGER IF EXISTS library_fts_ad_metadata;
+                    DROP TRIGGER IF EXISTS library_fts_ai_filetags;
+                    DROP TRIGGER IF EXISTS library_fts_ad_filetags;
+                    DROP TRIGGER IF EXISTS library_fts_au_tags;
+                    DROP TABLE IF EXISTS library_fts;
+                    ",
+                )
+                .expect("drop fts");
+            db.set_user_version(15).expect("stamp v15");
+        }
+        assert_eq!(raw_user_version(path), 15);
+        {
+            let conn = Connection::open(path).expect("raw");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'library_fts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(n, 0, "precondition: library_fts must be absent");
+        }
+    }
+
+    fn fts_row_count(db: &Database) -> i64 {
+        db.conn
+            .query_row("SELECT COUNT(*) FROM library_fts", [], |row| row.get(0))
+            .expect("fts count")
+    }
+
+    fn query_ids(db: &Database, needle: &str) -> Vec<i64> {
+        let result = db
+            .query_library(&LibraryQuery {
+                title_contains: Some(needle.into()),
+                page: Some(1),
+                page_size: Some(50),
+                ..LibraryQuery::default()
+            })
+            .expect("query");
+        result.items.iter().map(|i| i.file.id).collect()
+    }
+
+    #[test]
+    fn migration_16_upgrades_from_v15_backfills_and_is_idempotent() {
+        let path = temp_db_path("v15-to-v16-upgrade");
+        stamp_v15_without_library_fts(&path);
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(db.library_fts_ready().expect("ready"));
+        assert_eq!(fts_row_count(&db), 1);
+        let ids = query_ids(&db, "日本語タ");
+        assert_eq!(ids.len(), 1, "backfilled title must be searchable via FTS");
+        drop(db);
+        let db2 = Database::new(path.to_str().expect("utf8")).expect("reopen");
+        assert_eq!(db2.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(db2.library_fts_ready().expect("ready"));
+        assert_eq!(fts_row_count(&db2), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_16_rolls_back_on_mid_failure() {
+        let path = temp_db_path("v15-mig16-rollback");
+        stamp_v15_without_library_fts(&path);
+        assert_eq!(raw_user_version(&path), 15);
+
+        migration_16_tx_fault::arm_fail_after_install();
+        let err = match Database::new(path.to_str().expect("utf8")) {
+            Ok(_) => {
+                migration_16_tx_fault::clear();
+                panic!("faulted open must fail");
+            }
+            Err(e) => e,
+        };
+        migration_16_tx_fault::clear();
+        assert!(
+            err.to_string().contains("injected migration_16 fault"),
+            "unexpected: {err}"
+        );
+        assert_eq!(raw_user_version(&path), 15, "user_version must stay 15");
+
+        let db = Database::new(path.to_str().expect("utf8")).expect("retry");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(db.library_fts_ready().expect("ready"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ensure_v16_repairs_missing_library_fts_when_version_already_16() {
+        let path = temp_db_path("v16-repair-fts");
+        {
+            let db = Database::new(path.to_str().expect("utf8")).expect("fresh");
+            db.insert_file("/lib/repair.mp4", 1, None).expect("file");
+            db.conn
+                .execute_batch(
+                    "
+                    DROP TRIGGER IF EXISTS library_fts_ai_files;
+                    DROP TRIGGER IF EXISTS library_fts_au_files;
+                    DROP TRIGGER IF EXISTS library_fts_ad_files;
+                    DROP TRIGGER IF EXISTS library_fts_ai_metadata;
+                    DROP TRIGGER IF EXISTS library_fts_au_metadata;
+                    DROP TRIGGER IF EXISTS library_fts_ad_metadata;
+                    DROP TRIGGER IF EXISTS library_fts_ai_filetags;
+                    DROP TRIGGER IF EXISTS library_fts_ad_filetags;
+                    DROP TRIGGER IF EXISTS library_fts_au_tags;
+                    DROP TABLE IF EXISTS library_fts;
+                    ",
+                )
+                .expect("drop fts");
+            assert_eq!(db.get_user_version().expect("uv"), 16);
+        }
+        let db = Database::new(path.to_str().expect("utf8")).expect("repair");
+        assert!(db.library_fts_ready().expect("ready"));
+        assert_eq!(fts_row_count(&db), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn library_fts_trigram_search_covers_title_path_studio_actor_tag() {
+        let db = open_memory_db();
+        let title_id = db
+            .insert_file("/videos/plain.mp4", 10, None)
+            .expect("title file");
+        db.update_metadata(&Metadata {
+            file_id: title_id,
+            title: Some("美しい日本語タイトル".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("title meta");
+
+        let path_id = db
+            .insert_file("/videos/ABC-456-special.mp4", 10, None)
+            .expect("path file");
+
+        let studio_id = db
+            .insert_file("/videos/studio-only.mp4", 10, None)
+            .expect("studio file");
+        db.update_metadata(&Metadata {
+            file_id: studio_id,
+            title: None,
+            studio: Some("ムーディーズ制作".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("studio meta");
+
+        let actor_id = db
+            .insert_file("/videos/actor-only.mp4", 10, None)
+            .expect("actor file");
+        let actor_tag = db
+            .get_or_create_tag("佐藤美咲", Some("Actor".into()))
+            .expect("actor");
+        db.add_file_tag(actor_id, actor_tag, 1.0).expect("link actor");
+
+        let tag_id = db
+            .insert_file("/videos/tag-only.mp4", 10, None)
+            .expect("tag file");
+        let genre = db
+            .get_or_create_tag("人妻もの", Some("Tag".into()))
+            .expect("tag");
+        db.add_file_tag(tag_id, genre, 1.0).expect("link tag");
+
+        assert_eq!(query_ids(&db, "日本語タ"), vec![title_id]);
+        assert_eq!(query_ids(&db, "ABC-456"), vec![path_id]);
+        assert_eq!(query_ids(&db, "ディーズ"), vec![studio_id]);
+        assert_eq!(query_ids(&db, "藤美咲"), vec![actor_id]);
+        assert_eq!(query_ids(&db, "人妻も"), vec![tag_id]);
+    }
+
+    #[test]
+    fn library_short_query_falls_back_to_like_across_same_fields() {
+        let db = open_memory_db();
+        let id = db
+            .insert_file("/videos/short-hit.mp4", 10, None)
+            .expect("file");
+        db.update_metadata(&Metadata {
+            file_id: id,
+            title: Some("あX".into()),
+            studio: Some("乙".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta");
+        let actor = db
+            .get_or_create_tag("花", Some("Actor".into()))
+            .expect("actor");
+        let tag = db.get_or_create_tag("海", Some("Tag".into())).expect("tag");
+        db.add_file_tag(id, actor, 1.0).expect("actor");
+        db.add_file_tag(id, tag, 1.0).expect("tag");
+
+        // 1-2 Unicode chars must use LIKE (trigram cannot match)
+        assert_eq!(query_ids(&db, "あ"), vec![id]);
+        assert_eq!(query_ids(&db, "乙"), vec![id]);
+        assert_eq!(query_ids(&db, "花"), vec![id]);
+        assert_eq!(query_ids(&db, "海"), vec![id]);
+        assert_eq!(query_ids(&db, "ab"), Vec::<i64>::new());
+        let en = db.insert_file("/videos/xy-file.mp4", 1, None).expect("en");
+        assert_eq!(query_ids(&db, "xy"), vec![en]);
+    }
+
+    #[test]
+    fn library_fts_special_chars_do_not_error() {
+        let db = open_memory_db();
+        let id = db
+            .insert_file("/videos/code-SSIS-001.mp4", 10, None)
+            .expect("file");
+        db.update_metadata(&Metadata {
+            file_id: id,
+            title: Some("Quote \"star*\" and (paren) NEAR OR AND".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta");
+
+        for needle in [
+            "SSIS-001",
+            "star*",
+            "\"star\"",
+            "(paren)",
+            "NEAR",
+            "OR AND",
+            "a b",
+        ] {
+            let result = db.query_library(&LibraryQuery {
+                title_contains: Some(needle.into()),
+                ..LibraryQuery::default()
+            });
+            assert!(
+                result.is_ok(),
+                "needle {needle:?} must not raise FTS syntax error: {result:?}"
+            );
+        }
+        assert!(query_ids(&db, "SSIS-001").contains(&id));
+    }
+
+    #[test]
+    fn library_fts_stays_in_sync_on_metadata_tags_path_and_delete() {
+        let db = open_memory_db();
+        let id = db
+            .insert_file("/videos/sync-old.mp4", 10, None)
+            .expect("file");
+        assert_eq!(fts_row_count(&db), 1);
+
+        db.update_metadata(&Metadata {
+            file_id: id,
+            title: Some("初期タイトル".into()),
+            studio: Some("旧片商".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta");
+        assert!(query_ids(&db, "初期タイ").contains(&id));
+        assert!(query_ids(&db, "旧片商").contains(&id));
+
+        db.update_metadata(&Metadata {
+            file_id: id,
+            title: Some("更新後タイトル".into()),
+            studio: Some("新片商名".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta update");
+        assert!(query_ids(&db, "更新後タ").contains(&id));
+        assert!(query_ids(&db, "新片商名").contains(&id));
+        assert!(query_ids(&db, "初期タイ").is_empty());
+
+        let actor = db
+            .get_or_create_tag("鈴木一郎", Some("Actor".into()))
+            .expect("actor");
+        let tag = db
+            .get_or_create_tag("制服もの", Some("Tag".into()))
+            .expect("tag");
+        db.add_file_tag(id, actor, 1.0).expect("actor");
+        db.add_file_tag(id, tag, 1.0).expect("tag");
+        assert!(query_ids(&db, "鈴木一郎").contains(&id));
+        assert!(query_ids(&db, "制服もの").contains(&id));
+
+        db.conn
+            .execute("UPDATE Tags SET name = ?1 WHERE id = ?2", params!["鈴木改名", actor])
+            .expect("rename actor");
+        assert!(query_ids(&db, "鈴木改名").contains(&id));
+        assert!(query_ids(&db, "鈴木一郎").is_empty());
+
+        db.clear_file_tags(id).expect("clear tags");
+        assert!(query_ids(&db, "鈴木改名").is_empty());
+        assert!(query_ids(&db, "制服もの").is_empty());
+
+        db.update_file_path(id, "/videos/sync-new-path.mp4")
+            .expect("path");
+        assert!(query_ids(&db, "sync-new").contains(&id));
+        assert!(query_ids(&db, "sync-old").is_empty());
+
+        db.delete_file_record(id).expect("delete");
+        assert_eq!(fts_row_count(&db), 0);
+        assert!(query_ids(&db, "更新後タ").is_empty());
+    }
+
+    #[test]
+    fn escape_fts5_and_routing_helpers() {
+        assert!(library_search_use_fts(&["abc"]));
+        assert!(library_search_use_fts(&["日本語"]));
+        assert!(!library_search_use_fts(&["ab"]));
+        assert!(!library_search_use_fts(&["日"]));
+        assert!(!library_search_use_fts(&["abc", "日"]));
+        assert_eq!(escape_fts5_token("a\"b"), "\"a\"\"b\"");
+        assert_eq!(build_fts5_match_query(&["foo", "bar-baz"]), "\"foo\" \"bar-baz\"");
+        assert_eq!(library_search_tokens("  a  bb\tccc "), vec!["a", "bb", "ccc"]);
+    }
+
+    #[test]
+    fn bundled_sqlite_supports_fts5_trigram() {
+        let db = open_memory_db();
+        let enabled: i64 = db
+            .conn
+            .query_row(
+                "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("compileoption");
+        assert_eq!(enabled, 1, "bundled SQLite must enable FTS5");
+        db.conn
+            .execute_batch(
+                "CREATE VIRTUAL TABLE _fts5_probe USING fts5(x, tokenize='trigram');
+                 INSERT INTO _fts5_probe(x) VALUES ('漢字テスト');
+                 DROP TABLE _fts5_probe;",
+            )
+            .expect("trigram probe");
     }
 
     #[test]
