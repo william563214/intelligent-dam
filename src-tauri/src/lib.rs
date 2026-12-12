@@ -6,6 +6,7 @@ mod database;
 mod batch_organize;
 mod connectivity;
 mod db_backup;
+mod disk_space;
 mod file_open;
 mod file_stability;
 mod file_status;

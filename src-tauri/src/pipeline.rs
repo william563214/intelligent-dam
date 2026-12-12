@@ -5,6 +5,7 @@
 //! preserved across transient preview work)
 
 use crate::database::{Database, FileRecord, Metadata};
+use crate::disk_space::{self, disk_space_error_category};
 use crate::ffmpeg;
 use crate::file_status;
 use crate::path_suppression::PathSuppression;
@@ -12,7 +13,7 @@ use crate::path_template::{
     self, destination_collides, move_file, render_output_path, rollback_move, TemplateContext,
 };
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
-use crate::settings::{AppSettings, SettingsStore};
+use crate::settings::{AppSettings, MediaGenOptions, SettingsStore};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -123,13 +124,25 @@ fn persist_step_error(
     path: &str,
     message: &str,
 ) {
+    persist_step_error_with_level(db, category, file_id, path, message, "error");
+}
+
+fn persist_step_error_with_level(
+    db: &Arc<Mutex<Database>>,
+    category: &str,
+    file_id: i64,
+    path: &str,
+    message: &str,
+    level: &str,
+) {
     if let Ok(guard) = db.lock() {
-        if let Err(e) = guard.insert_error_log(
+        if let Err(e) = guard.insert_error_log_with_level(
             category,
             Some(file_id),
             if path.is_empty() { None } else { Some(path) },
             message,
             None,
+            level,
         ) {
             eprintln!("pipeline: failed to write ErrorLog: {}", e);
         }
@@ -572,7 +585,7 @@ pub fn run_for_file(
                 new_path: None,
             },
         );
-        match step_preview(db, file_id) {
+        match step_preview(db, file_id, &settings) {
             Ok(vtt) => {
                 result.preview_path = Some(vtt.clone());
                 emit_progress(
@@ -590,7 +603,19 @@ pub fn run_for_file(
             Err(e) => {
                 let msg = format!("preview: {:#}", e);
                 result.errors.push(msg.clone());
-                persist_step_error(db, "ffmpeg", file_id, &path_now, &msg);
+                let is_disk = msg.contains("磁碟剩餘空間不足");
+                if is_disk {
+                    persist_step_error_with_level(
+                        db,
+                        disk_space_error_category,
+                        file_id,
+                        &path_now,
+                        &msg,
+                        "warn",
+                    );
+                } else {
+                    persist_step_error(db, "ffmpeg", file_id, &path_now, &msg);
+                }
                 emit_progress(
                     app,
                     PipelineProgressEvent {
@@ -1578,7 +1603,8 @@ fn finalize_move_inner(
     Ok(())
 }
 
-fn step_preview(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<String> {
+fn step_preview(db: &Arc<Mutex<Database>>, file_id: i64, settings: &AppSettings) -> Result<String> {
+    let media_options = MediaGenOptions::from(settings);
     let (file_path, previous_status) = {
         let guard = db
             .lock()
@@ -1604,13 +1630,23 @@ fn step_preview(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<String> {
     fs_create_dir_all(&output_dir)?;
     let sprite_path = output_dir.join(format!("sprite_{}.jpg", file_id));
 
+    if let Err(msg) = disk_space::ensure_min_free_disk(&output_dir, media_options.min_free_disk_mb)
+    {
+        if let Ok(guard) = db.lock() {
+            let _ = guard.update_file_status(file_id, &previous_status);
+        }
+        anyhow::bail!("{msg}");
+    }
+
     let vtt_path_str = match ffmpeg::generate_sprite_sheet_blocking(
         &file_path,
         &sprite_path,
-        (ffmpeg::sprite_grid_cols, ffmpeg::sprite_grid_rows),
+        ffmpeg::sprite_grid_from_density(media_options.thumbnail_density),
     ) {
         Ok(path) => path,
         Err(e) => {
+            let _ = std::fs::remove_file(&sprite_path);
+            let _ = std::fs::remove_file(sprite_path.with_extension("vtt"));
             let guard = db.lock().map_err(|lock_err| {
                 anyhow::anyhow!("preview failed ({}); lock: {}", e, lock_err)
             })?;

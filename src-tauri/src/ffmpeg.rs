@@ -59,11 +59,22 @@ impl ProbeError {
     }
 }
 
-/// Default sprite sheet grid (shared concept with frontend idle first-cell)
+/// Default sprite sheet grid (medium density / frontend idle first-cell)
 #[allow(non_upper_case_globals)]
 pub const sprite_grid_cols: u32 = 10;
 #[allow(non_upper_case_globals)]
 pub const sprite_grid_rows: u32 = 10;
+
+/// Resolve sprite grid from settings density; single source is `ThumbnailDensity::sprite_grid` (#75)
+pub fn sprite_grid_from_density(density: crate::settings::ThumbnailDensity) -> (u32, u32) {
+    let grid = density.sprite_grid();
+    // Keep exported medium constants aligned with ThumbnailDensity::Medium
+    if density == crate::settings::ThumbnailDensity::Medium {
+        debug_assert_eq!(grid, (sprite_grid_cols, sprite_grid_rows));
+        return (sprite_grid_cols, sprite_grid_rows);
+    }
+    grid
+}
 #[allow(non_upper_case_globals)]
 pub const sprite_cell_width: u32 = 160;
 #[allow(non_upper_case_globals)]
@@ -280,7 +291,11 @@ pub fn generate_sprite_sheet_blocking(
     }
 
     let vtt_path = output_path.with_extension("vtt");
-    generate_vtt_file(&vtt_path, output_path, grid_size, duration)?;
+    if let Err(e) = generate_vtt_file(&vtt_path, output_path, grid_size, duration) {
+        let _ = std::fs::remove_file(output_path);
+        let _ = std::fs::remove_file(&vtt_path);
+        return Err(e);
+    }
 
     path_to_utf8_string(&vtt_path)
 }

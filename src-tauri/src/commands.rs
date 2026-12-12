@@ -15,10 +15,11 @@ use crate::scanner::{
     ScanSpriteProgressEvent, ScanWalkOptions,
 };
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
+use crate::disk_space::{self, disk_space_error_category};
 use crate::settings::{
     merge_secret_fields_on_save, parse_env_queue_concurrency, parse_env_queue_max_attempts,
     public_settings_snapshot, sanitize_error_message, settings_secrets, AppSettings,
-    SettingsStore,
+    MediaGenOptions, SettingsStore,
 };
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
 use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
@@ -428,6 +429,7 @@ async fn finish_scan_import(
         let ids_for_cover = file_ids.clone();
         let app_for_cover = app.cloned();
         let cover_dir = resolve_cover_output_dir(app);
+        let media_options = MediaGenOptions::from(settings);
         let total = ids_for_cover.len();
         emit_scan_cover_progress(
             app,
@@ -468,7 +470,12 @@ async fn finish_scan_import(
             };
 
             let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                scanner::ensure_scan_covers(&db_for_cover, &ids_for_cover, &cover_dir)
+                scanner::ensure_scan_covers(
+                    &db_for_cover,
+                    &ids_for_cover,
+                    &cover_dir,
+                    media_options,
+                )
             }));
 
             match panic_result {
@@ -2115,8 +2122,15 @@ pub async fn regenerate_assets(
         let ids = file_ids.clone();
         let cover_dir = resolve_cover_output_dir(app);
         let force = request.force;
+        let media_options = MediaGenOptions::from(settings);
         let outcomes = tokio::task::spawn_blocking(move || {
-            scanner::ensure_scan_covers_with_force(&db_for_cover, &ids, &cover_dir, force)
+            scanner::ensure_scan_covers_with_force(
+                &db_for_cover,
+                &ids,
+                &cover_dir,
+                force,
+                media_options,
+            )
         })
         .await
         .map_err(|e| format!("Cover regenerate join failed: {e}"))?;
@@ -2132,8 +2146,15 @@ pub async fn regenerate_assets(
         let ids = file_ids.clone();
         let sprite_dir = resolve_sprite_output_dir(app);
         let force = request.force;
+        let media_options = MediaGenOptions::from(settings);
         let outcomes = tokio::task::spawn_blocking(move || {
-            scanner::ensure_scan_sprites(&db_for_sprite, &ids, &sprite_dir, force)
+            scanner::ensure_scan_sprites(
+                &db_for_sprite,
+                &ids,
+                &sprite_dir,
+                force,
+                media_options,
+            )
         })
         .await
         .map_err(|e| format!("Sprite regenerate join failed: {e}"))?;
@@ -2687,7 +2708,9 @@ pub async fn undo_metadata_change_batch_for_file_command(
 pub async fn generate_preview_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<String, String> {
+    let media_options = MediaGenOptions::from(&get_settings(&settings_store)?);
     // 獲取檔案資訊並標為 processing（在 await 之前完成）
     let (file_path, previous_status) = {
         let db = db
@@ -2714,16 +2737,37 @@ pub async fn generate_preview_command(
 
     let sprite_path = output_dir.join(format!("sprite_{}.jpg", file_id));
 
+    if let Err(msg) = disk_space::ensure_min_free_disk(&output_dir, media_options.min_free_disk_mb)
+    {
+        {
+            let db = db
+                .lock()
+                .map_err(|e| format!("Database lock error: {}", e))?;
+            let _ = db.update_file_status(file_id, &previous_status);
+            let _ = db.insert_error_log_with_level(
+                disk_space_error_category,
+                Some(file_id),
+                Some(&file_path.to_string_lossy()),
+                &msg,
+                None,
+                "warn",
+            );
+        }
+        return Err(msg);
+    }
+
     // 生成 Sprite Sheet（不需要持有鎖）
     let vtt_path_str = match ffmpeg::generate_sprite_sheet(
         &file_path,
         &sprite_path,
-        (ffmpeg::sprite_grid_cols, ffmpeg::sprite_grid_rows),
+        ffmpeg::sprite_grid_from_density(media_options.thumbnail_density),
     )
     .await
     {
         Ok(path) => path,
         Err(e) => {
+            let _ = std::fs::remove_file(&sprite_path);
+            let _ = std::fs::remove_file(sprite_path.with_extension("vtt"));
             let err_msg = format!("Failed to generate sprite sheet: {}", e);
             {
                 let db = db.lock().map_err(|lock_err| {
@@ -2791,7 +2835,9 @@ pub async fn generate_thumbnail_command(
     file_id: i64,
     timestamp: Option<f64>,
     db: State<'_, Arc<Mutex<Database>>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<String, String> {
+    let media_options = MediaGenOptions::from(&get_settings(&settings_store)?);
     // 獲取檔案資訊（在 await 之前完成）
     let file_path = {
         let db = db
@@ -2810,10 +2856,27 @@ pub async fn generate_thumbnail_command(
 
     let thumbnail_path = output_dir.join(format!("thumb_{}.jpg", file_id));
 
+    if let Err(msg) = disk_space::ensure_min_free_disk(&output_dir, media_options.min_free_disk_mb)
+    {
+        let db = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        let _ = db.insert_error_log_with_level(
+            disk_space_error_category,
+            Some(file_id),
+            Some(&file_path.to_string_lossy()),
+            &msg,
+            None,
+            "warn",
+        );
+        return Err(msg);
+    }
+
     // 生成縮圖（不需要持有鎖）
-    ffmpeg::generate_thumbnail(&file_path, &thumbnail_path, timestamp)
-        .await
-        .map_err(|e| format!("Failed to generate thumbnail: {}", e))?;
+    if let Err(e) = ffmpeg::generate_thumbnail(&file_path, &thumbnail_path, timestamp).await {
+        let _ = std::fs::remove_file(&thumbnail_path);
+        return Err(format!("Failed to generate thumbnail: {}", e));
+    }
 
     Ok(thumbnail_path.to_str().unwrap().to_string())
 }

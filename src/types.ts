@@ -321,6 +321,8 @@ export type AppLogLevelSetting =
   | "info"
   | "debug"
   | "trace";
+/** Sprite / VTT frame density (#75) */
+export type ThumbnailDensitySetting = "low" | "medium" | "high";
 
 export interface AppSettings {
   scanDirectories: string[];
@@ -355,6 +357,10 @@ export interface AppSettings {
   scanGenerateCover: boolean;
   /** Scan / pipeline preview: generate sprite (default true) */
   scanGenerateSprite: boolean;
+  /** Sprite / VTT frame density low/medium/high (default medium) (#75) */
+  thumbnailDensity: ThumbnailDensitySetting;
+  /** Skip cover/sprite when free disk MB is below this (0 disables) (#75) */
+  minFreeDiskMb: number;
   /** Task queue worker concurrency (1..=16, default 2) */
   queueConcurrency: number;
   /** Max attempts per queue job (1..=10, default 3) */
