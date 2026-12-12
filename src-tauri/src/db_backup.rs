@@ -376,6 +376,9 @@ pub fn validate_backup_file(path: &Path) -> Result<()> {
         );
     }
 
+    // Read-only open is enough for header / user_version. FTS5 integrity_check
+    // may need short-lived writes to validate the inverted index so run that on
+    // a disposable temp copy and leave the real backup untouched (#76).
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
     let conn = Connection::open_with_flags(path, flags).map_err(|e| {
         anyhow!(
@@ -384,35 +387,11 @@ pub fn validate_backup_file(path: &Path) -> Result<()> {
         )
     })?;
 
-    // integrity_check may return multiple rows when corrupted use first row
-    let integrity: String = {
-        let mut stmt = conn
-            .prepare("PRAGMA integrity_check")
-            .map_err(|e| anyhow!("integrity_check prepare {}: {e}", path.display()))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| anyhow!("integrity_check query {}: {e}", path.display()))?;
-        match rows.next() {
-            Ok(Some(row)) => row.get::<_, String>(0).unwrap_or_default(),
-            Ok(None) => String::new(),
-            Err(e) => {
-                bail!(
-                    "備份檔完整性檢查失敗（無法讀取）: {} ({e})",
-                    path.display()
-                );
-            }
-        }
-    };
-    if integrity != "ok" {
-        bail!(
-            "備份檔完整性檢查失敗 (integrity_check={integrity}): {}",
-            path.display()
-        );
-    }
-
     let user_version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| anyhow!("讀取 user_version 失敗 {}: {e}", path.display()))?;
+    drop(conn);
+
     let max_version = current_schema_user_version();
     if user_version < 1 {
         bail!(
@@ -423,6 +402,64 @@ pub fn validate_backup_file(path: &Path) -> Result<()> {
     if user_version > max_version {
         bail!(
             "備份檔 schema 版本過新 (user_version={user_version} > {max_version}) 請先升級應用程式: {}",
+            path.display()
+        );
+    }
+
+    let parent = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let integrity_tmp = parent.join(format!(
+        ".integrity-check-{}-{}.db",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("backup"),
+        nanos
+    ));
+    if integrity_tmp.exists() {
+        let _ = fs::remove_file(&integrity_tmp);
+    }
+    fs::copy(path, &integrity_tmp).with_context(|| {
+        format!(
+            "copy backup for integrity_check {} → {}",
+            path.display(),
+            integrity_tmp.display()
+        )
+    })?;
+
+    let integrity_result = (|| -> Result<String> {
+        let conn = Connection::open(&integrity_tmp).map_err(|e| {
+            anyhow!(
+                "無法開啟 integrity_check 暫存檔 {}: {e}",
+                integrity_tmp.display()
+            )
+        })?;
+        // integrity_check may return multiple rows when corrupted use first row
+        let mut stmt = conn
+            .prepare("PRAGMA integrity_check")
+            .map_err(|e| anyhow!("integrity_check prepare {}: {e}", path.display()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| anyhow!("integrity_check query {}: {e}", path.display()))?;
+        match rows.next() {
+            Ok(Some(row)) => Ok(row.get::<_, String>(0).unwrap_or_default()),
+            Ok(None) => Ok(String::new()),
+            Err(e) => bail!(
+                "備份檔完整性檢查失敗（無法讀取）: {} ({e})",
+                path.display()
+            ),
+        }
+    })();
+    let _ = fs::remove_file(&integrity_tmp);
+    let integrity = integrity_result?;
+    if integrity != "ok" {
+        bail!(
+            "備份檔完整性檢查失敗 (integrity_check={integrity}): {}",
             path.display()
         );
     }
