@@ -1012,11 +1012,29 @@ mod tests {
         assert_eq!(opts.timeout, Duration::from_secs(10));
         assert_eq!(opts.held_degrade_after, Duration::from_millis(10_000));
         assert!(
-            !opts.ineffective_held_degrade_warnings().is_empty()
-                || warns.iter().any(|w| w.contains(env_held_degrade_ms)),
+            warns.iter().any(|w| w.contains("never run")),
             "expected held_degrade>=timeout warn, got {warns:?}"
         );
-        assert!(warns.iter().any(|w| w.contains("never run")));
+        assert_eq!(opts.ineffective_held_degrade_warnings().len(), 1);
+    }
+
+    #[test]
+    fn held_degrade_zero_does_not_warn_as_ineffective() {
+        let map: HashMap<&str, &str> = HashMap::from([
+            (env_timeout_secs, "10"),
+            (env_held_degrade_ms, "0"),
+        ]);
+        let (opts, warns) =
+            StabilityOptions::from_lookup_collecting(|k| map.get(k).map(|s| (*s).to_string()));
+        assert_eq!(opts.held_degrade_after, Duration::ZERO);
+        assert!(
+            opts.ineffective_held_degrade_warnings().is_empty(),
+            "0 disables degrade and must not warn"
+        );
+        assert!(
+            warns.iter().all(|w| !w.contains("never run")),
+            "unexpected ineffective-degrade warn: {warns:?}"
+        );
     }
 
     #[cfg(windows)]

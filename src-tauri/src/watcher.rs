@@ -4,9 +4,12 @@
 //! - **Created** (`EventKind::Create`): new file appears under a watched tree
 //! - **Moved / renamed in** (`EventKind::Modify(Name(To|Both|Any))`): file
 //!   lands in a watched tree via rename or move
-//! - **Data modified** (`EventKind::Modify(Data(_))`): after a held-degrade
-//!   partial ingest (#54), resumed writes must re-enter the stability gate so
-//!   the same path upserts final size / phash
+//! - **Data / Any modified** (`EventKind::Modify(Data|Any)`): after a
+//!   held-degrade partial ingest (#54), resumed writes must re-enter the
+//!   stability gate so the same path upserts final size / phash. Windows
+//!   `ReadDirectoryChangesW` maps size changes to `ModifyKind::Any` (not
+//!   `Data`), so both are accepted; the ingest worker still requires the path
+//!   to already exist in DB with a smaller size.
 //!
 //! # Events ignored (by design for this issue)
 //! - `Remove` / rename-from: left for later missing reconciliation
@@ -160,8 +163,11 @@ pub fn classify_event_kind(kind: &EventKind) -> Option<&'static str> {
         EventKind::Modify(ModifyKind::Name(RenameMode::To))
         | EventKind::Modify(ModifyKind::Name(RenameMode::Both))
         | EventKind::Modify(ModifyKind::Name(RenameMode::Any)) => Some("moved"),
-        // Data growth after held-degrade partial ingest (#54)
-        EventKind::Modify(ModifyKind::Data(_)) => Some("modified"),
+        // Size growth after held-degrade partial ingest (#54).
+        // Windows reports FILE_ACTION_MODIFIED as ModifyKind::Any (not Data).
+        EventKind::Modify(ModifyKind::Data(_)) | EventKind::Modify(ModifyKind::Any) => {
+            Some("modified")
+        }
         // Rename from / Access / metadata-only are not ingest triggers here
         _ => None,
     }
@@ -970,6 +976,11 @@ mod tests {
                 notify::event::DataChange::Any
             ))),
             Some("modified")
+        );
+        assert_eq!(
+            classify_event_kind(&EventKind::Modify(ModifyKind::Any)),
+            Some("modified"),
+            "Windows FILE_ACTION_MODIFIED arrives as ModifyKind::Any"
         );
     }
 
