@@ -601,6 +601,32 @@ pub fn import_files_pending_phash(
             .clone()
             .filter(|h| !h.trim().is_empty());
 
+        // #74: moved missing file with known phash → reattach before creating a new row
+        if db.get_file_by_path(path_str).ok().flatten().is_none() {
+            if let Some(ref hash) = insert_phash {
+                match db.reattach_missing_by_identity(path_str, file.size, hash, file.mtime) {
+                    Ok(Some(file_id)) => {
+                        eprintln!(
+                            "import: reattached missing file_id {} at new path {}",
+                            file_id, path_str
+                        );
+                        imported.push(ImportedFile {
+                            file_id,
+                            is_new: false,
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "import: reattach attempt failed for {}: {}",
+                            path_str, e
+                        );
+                    }
+                }
+            }
+        }
+
         let (file_id, is_new) =
             match db.upsert_file_with_mtime(path_str, file.size, insert_phash, file.mtime) {
                 Ok(v) => v,
@@ -1937,12 +1963,36 @@ pub fn write_phashes(
                 .map(|h| !h.trim().is_empty())
                 .unwrap_or(false);
             if already_hashed {
-                // Rescan of an existing hashed row: no auto delete/flag
+                // Rescan of an existing hashed row: no auto delete/flag/absorb (#74 B1)
                 if let Err(e) = db.update_file_phash(*file_id, hash) {
                     eprintln!("Failed to write phash for file_id {}: {}", file_id, e);
                 }
                 outcomes.push((*file_id, PhashApplyOutcome::Written));
             } else {
+                // Write phash first so missing reattach can match size+phash (#74 B2)
+                if let Err(e) = db.update_file_phash(*file_id, hash) {
+                    eprintln!("Failed to write phash for file_id {}: {}", file_id, e);
+                }
+
+                // Reattach before near-phash dedup so missing keepers are not deleted/suppressed
+                match db.absorb_provisional_into_missing(*file_id) {
+                    Ok(Some(survivor_id)) => {
+                        eprintln!(
+                            "phash: absorbed provisional file_id {} into missing file_id {}",
+                            file_id, survivor_id
+                        );
+                        outcomes.push((*file_id, PhashApplyOutcome::Written));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "phash: absorb into missing failed for file_id {}: {}",
+                            file_id, e
+                        );
+                    }
+                }
+
                 let allow_tombstone = !db.has_metadata_row(*file_id).unwrap_or(true);
                 match apply_near_phash_policy(
                     db,
@@ -1950,7 +2000,7 @@ pub fn write_phashes(
                     hash,
                     suppressions,
                     max_distance,
-                    true,
+                    false,
                     allow_tombstone,
                 ) {
                     Ok(Some(NearPhashDecision::Exact {
@@ -1994,14 +2044,10 @@ pub fn write_phashes(
                         ));
                         continue;
                     }
-                    // No auto-action (or Distinct): write phash + clear processing
                     Ok(Some(NearPhashDecision::Exact { .. }))
                     | Ok(Some(NearPhashDecision::Suspected { .. }))
                     | Ok(Some(NearPhashDecision::Tombstoned { .. }))
                     | Ok(None) => {
-                        if let Err(e) = db.update_file_phash(*file_id, hash) {
-                            eprintln!("Failed to write phash for file_id {}: {}", file_id, e);
-                        }
                         outcomes.push((*file_id, PhashApplyOutcome::Written));
                     }
                     Err(e) => {
@@ -2009,12 +2055,6 @@ pub fn write_phashes(
                             "phash dedup failed for file_id {}: {:#} (batch continues)",
                             file_id, e
                         );
-                        if let Err(pe) = db.update_file_phash(*file_id, hash) {
-                            eprintln!(
-                                "Failed to write phash for file_id {} after dedup err: {}",
-                                file_id, pe
-                            );
-                        }
                         outcomes.push((*file_id, PhashApplyOutcome::Written));
                     }
                 }

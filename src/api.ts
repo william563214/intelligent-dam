@@ -5,6 +5,9 @@ import type {
   RegenerateAssetsResult,
   BackupFileInfo,
   BackupResult,
+  MissingCleanupOptions,
+  MissingCleanupResult,
+  MissingReconcileReport,
   BatchEditFilesMetadataRequest,
   BatchEditFilesMetadataResult,
   CategoryListItem,
@@ -439,4 +442,16 @@ export async function restoreDatabaseBackup(
   path: string
 ): Promise<BackupResult> {
   return await invoke("restore_database_backup_command", { path });
+}
+
+/** #74: read-only missing-file / orphan-cache check */
+export async function checkMissingFiles(): Promise<MissingReconcileReport> {
+  return await invoke("check_missing_files_command");
+}
+
+/** #74: confirmed cleanup after check */
+export async function cleanupMissingFiles(
+  options: MissingCleanupOptions
+): Promise<MissingCleanupResult> {
+  return await invoke("cleanup_missing_files_command", { options });
 }

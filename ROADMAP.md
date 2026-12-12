@@ -136,7 +136,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 > **參考來源與授權限制**：v0.2 新增項（#73–#77）與 Phase 4 各項借鏡 [peach-mitao/peach](https://github.com/peach-mitao/peach)（AGPL-3.0）。**只參考概念，不得複製其程式碼，以 Rust 自行重寫**；PR 審查時需確認無 AGPL 程式碼混入。
 
 - [ ] **73. 整批整理預覽／確認／一鍵還原** — Issue [#73](https://github.com/william563214/intelligent-dam/issues/73)：schema v8 批次 log，基於 #69 `pending_move_to`
-- [ ] **74. 消失檔案兩段式對帳** — Issue [#74](https://github.com/william563214/intelligent-dam/issues/74)：唯讀檢查→確認後清理；清孤兒 sprite／VTT；有個人資料的列標「已消失」保留，再出現自動接回；可一併處理 [#72](https://github.com/william563214/intelligent-dam/issues/72)
+- [x] **74. 消失檔案兩段式對帳** — Issue [#74](https://github.com/william563214/intelligent-dam/issues/74)：唯讀檢查→確認後清理；清孤兒 sprite／VTT；有個人資料的列標「已消失」保留，再出現自動接回（#72 NFC lookup 另案）
 - [ ] **75. 縮圖前檢查磁碟空間＋抽幀密度檔位** — Issue [#75](https://github.com/william563214/intelligent-dam/issues/75)
 - [ ] **76. FTS5 trigram 全文搜尋** — Issue [#76](https://github.com/william563214/intelligent-dam/issues/76)：短查詢（<3 字元）退回 `LIKE`
 - [ ] **77. NFO 只補空欄位＋接手已有收藏** — Issue [#77](https://github.com/william563214/intelligent-dam/issues/77)：覆蓋既有值需複核、手動欄位不被覆蓋；先寫 ADR
