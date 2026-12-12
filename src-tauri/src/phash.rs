@@ -540,7 +540,7 @@ mod tests {
     /// Default threshold 4 remains reasonable: same-content remux/scale stay
     /// Exact, CRF re-encode lands as Suspected (2 ≤ 4), and a different lavfi
     /// source is Distinct (38 > 4). No media files are committed; fixtures live
-    /// only under temp_dir.
+    /// only under a TempDir (auto-cleaned). Skip only when ffmpeg is missing.
     #[test]
     fn near_phash_threshold_validated_with_ffmpeg_fixtures() {
         if !ffmpeg::check_ffmpeg_available() {
@@ -548,44 +548,23 @@ mod tests {
             return;
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "idam-near-phash-fixtures-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        if let Err(e) = fs::create_dir_all(&dir) {
-            eprintln!("skip: cannot create fixture dir {:?}: {e}", dir);
-            return;
-        }
+        let dir = tempfile::TempDir::new().expect("create near-phash fixture temp dir");
+        let reference = dir.path().join("reference.mp4");
+        let remuxed = dir.path().join("remuxed.mkv");
+        let reencoded = dir.path().join("reencoded.mp4");
+        let scaled = dir.path().join("scaled.mp4");
+        let distinct = dir.path().join("distinct.mp4");
 
-        let reference = dir.join("reference.mp4");
-        let remuxed = dir.join("remuxed.mkv");
-        let reencoded = dir.join("reencoded.mp4");
-        let scaled = dir.join("scaled.mp4");
-        let distinct = dir.join("distinct.mp4");
-
-        let ok = generate_near_phash_fixtures(
+        generate_near_phash_fixtures(
             &reference,
             &remuxed,
             &reencoded,
             &scaled,
             &distinct,
         );
-        if !ok {
-            let _ = fs::remove_dir_all(&dir);
-            eprintln!("skip: ffmpeg fixture generation failed (issue #56)");
-            return;
-        }
 
-        let hash_reference = match calculate_video_phash(&reference) {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&dir);
-                panic!("phash reference failed: {e:#}");
-            }
-        };
+        let hash_reference =
+            calculate_video_phash(&reference).expect("phash reference");
         let hash_remuxed = calculate_video_phash(&remuxed).expect("phash remuxed");
         let hash_reencoded = calculate_video_phash(&reencoded).expect("phash reencoded");
         let hash_scaled = calculate_video_phash(&scaled).expect("phash scaled");
@@ -610,35 +589,18 @@ mod tests {
         let threshold = default_near_phash_max_distance;
 
         // Same content after remux / CRF change / scale should stay within threshold.
-        // Empirically these land at Exact (0) on lavfi testsrc; allow Suspected too.
+        // Empirically remux/scale land Exact (0); CRF re-encode may be Suspected.
         assert!(
             dist_remux <= threshold,
             "remux distance {dist_remux} exceeds threshold {threshold}"
         );
-        assert_ne!(
-            classify_phash_distance(dist_remux, threshold),
-            PhashMatchKind::Distinct,
-            "remux should not be Distinct"
-        );
-
         assert!(
             dist_reencode <= threshold,
             "re-encode distance {dist_reencode} exceeds threshold {threshold}"
         );
-        assert_ne!(
-            classify_phash_distance(dist_reencode, threshold),
-            PhashMatchKind::Distinct,
-            "re-encode should not be Distinct"
-        );
-
         assert!(
             dist_scaled <= threshold,
             "scaled distance {dist_scaled} exceeds threshold {threshold}"
-        );
-        assert_ne!(
-            classify_phash_distance(dist_scaled, threshold),
-            PhashMatchKind::Distinct,
-            "scaled should not be Distinct"
         );
 
         // Different lavfi source must fall outside the default near-phash band.
@@ -650,69 +612,52 @@ mod tests {
             classify_phash_distance(dist_distinct, threshold),
             PhashMatchKind::Distinct
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Build reference / remux / re-encode / scaled / distinct clips. Returns false
-    /// when ffmpeg cannot be spawned or a generation step fails (caller skips).
+    /// Build reference / remux / re-encode / scaled / distinct clips.
+    /// Panics with a clear reason when any ffmpeg step fails (caller already
+    /// confirmed ffmpeg is on PATH).
     fn generate_near_phash_fixtures(
         reference: &Path,
         remuxed: &Path,
         reencoded: &Path,
         scaled: &Path,
         distinct: &Path,
-    ) -> bool {
+    ) {
         // Reference: 1280x720 testsrc, CRF 18, short clip for 25-frame sampling.
-        if !run_ffmpeg_fixture(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=1280x720:rate=10",
-            "-t",
-            "3",
-            "-c:v",
-            "libx264",
-            "-crf",
-            "18",
-            "-pix_fmt",
-            "yuv420p",
-            "-y",
-        ], reference) {
-            return false;
-        }
-
-        // Remux: container change only (mp4 → mkv stream copy).
-        if !run_ffmpeg_fixture(
-            &["-i", path_arg(reference), "-c", "copy", "-y"],
-            remuxed,
-        ) {
-            return false;
-        }
-
-        // Re-encode: same pixels timeline, higher CRF.
-        if !run_ffmpeg_fixture(
+        run_ffmpeg_fixture(
             &[
+                "-f",
+                "lavfi",
                 "-i",
-                path_arg(reference),
+                "testsrc=size=1280x720:rate=10",
+                "-t",
+                "3",
                 "-c:v",
                 "libx264",
                 "-crf",
-                "28",
+                "18",
                 "-pix_fmt",
                 "yuv420p",
                 "-y",
             ],
+            None,
+            reference,
+        );
+
+        // Remux: container change only (mp4 → mkv stream copy).
+        run_ffmpeg_fixture(&["-c", "copy", "-y"], Some(reference), remuxed);
+
+        // Re-encode: same pixels timeline, higher CRF.
+        run_ffmpeg_fixture(
+            &["-c:v", "libx264", "-crf", "28", "-pix_fmt", "yuv420p", "-y"],
+            Some(reference),
             reencoded,
-        ) {
-            return false;
-        }
+        );
 
         // Scaled: half resolution re-encode.
-        if !run_ffmpeg_fixture(
+        run_ffmpeg_fixture(
             &[
-                "-i",
-                path_arg(reference),
                 "-vf",
                 "scale=640:360",
                 "-c:v",
@@ -723,13 +668,12 @@ mod tests {
                 "yuv420p",
                 "-y",
             ],
+            Some(reference),
             scaled,
-        ) {
-            return false;
-        }
+        );
 
         // Distinct source: different lavfi pattern (smptebars).
-        if !run_ffmpeg_fixture(
+        run_ffmpeg_fixture(
             &[
                 "-f",
                 "lavfi",
@@ -745,35 +689,27 @@ mod tests {
                 "yuv420p",
                 "-y",
             ],
+            None,
             distinct,
-        ) {
-            return false;
-        }
-
-        true
+        );
     }
 
-    fn path_arg(path: &Path) -> &str {
-        path.to_str().expect("fixture path must be utf-8")
-    }
-
-    fn run_ffmpeg_fixture(args_before_out: &[&str], output: &Path) -> bool {
+    /// Run ffmpeg with optional `-i input` Path args and Path output.
+    /// Uses `cmd.arg(path)` so non-UTF-8 temp paths do not panic on Windows.
+    fn run_ffmpeg_fixture(args: &[&str], input: Option<&Path>, output: &Path) {
         let mut cmd = ffmpeg_command();
-        cmd.args(args_before_out).arg(output);
-        match cmd.status() {
-            Ok(status) if status.success() => true,
-            Ok(status) => {
-                eprintln!(
-                    "ffmpeg fixture failed for {:?}: exit {:?}",
-                    output,
-                    status.code()
-                );
-                false
-            }
-            Err(e) => {
-                eprintln!("ffmpeg spawn failed for {:?}: {e}", output);
-                false
-            }
+        if let Some(path) = input {
+            cmd.arg("-i").arg(path);
         }
+        cmd.args(args).arg(output);
+        let status = cmd.status().unwrap_or_else(|e| {
+            panic!("ffmpeg spawn failed for {:?}: {e}", output);
+        });
+        assert!(
+            status.success(),
+            "ffmpeg fixture failed for {:?}: exit {:?}",
+            output,
+            status.code()
+        );
     }
 }
