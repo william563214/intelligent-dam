@@ -50,7 +50,7 @@ pub use crate::missing_reconcile::{
 pub use crate::missing_reconcile::test_hooks as missing_reconcile_test_hooks;
 pub use crate::scanner::write_phashes;
 pub use crate::settings::BackupSchedule;
-pub use crate::file_stability::StabilityOptions;
+pub use crate::file_stability::{stability_error_category, StabilityOptions, StableOutcome};
 pub use crate::path_template::{
     discard_overwrite_backup, is_same_file_identity, move_file_overwrite_via_copy, overwrite_fault,
     read_fs_file_id, FsFileId,

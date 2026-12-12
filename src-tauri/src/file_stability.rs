@@ -43,13 +43,23 @@
 //! this wait. Failures do not write `scrape_failed` (that status is reserved
 //! for scrape pipeline outcomes per the status machine).
 
+use crate::app_log;
 use fs4::{FileExt, TryLockError};
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use thiserror::Error;
+
+/// ErrorLog category for stability gate config / held-degrade warns (#54)
+#[allow(non_upper_case_globals)]
+pub const stability_error_category: &str = "stability";
+
+/// Process-wide cache for [`StabilityOptions::from_env`] (read + warn once)
+#[allow(non_upper_case_globals)]
+static env_options_bundle: OnceLock<(StabilityOptions, Vec<String>)> = OnceLock::new();
 
 #[allow(non_upper_case_globals)]
 const default_poll_interval: Duration = Duration::from_millis(500);
@@ -119,67 +129,148 @@ impl Default for StabilityOptions {
 
 impl StabilityOptions {
     /// Built-in defaults with optional env overrides for production tuning
+    ///
+    /// Cached in-process via [`OnceLock`]: env is read and config warns are
+    /// emitted through [`app_log`] at most once per process (matches README)
     pub fn from_env() -> Self {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        env_options_bundle
+            .get_or_init(|| {
+                let (opts, warns) =
+                    Self::from_lookup_collecting(|name| std::env::var(name).ok());
+                for message in &warns {
+                    app_log::warn(message);
+                }
+                (opts, warns)
+            })
+            .0
+            .clone()
+    }
+
+    /// Warnings produced the first time [`from_env`] ran (empty if unused)
+    pub fn env_startup_warnings() -> &'static [String] {
+        env_options_bundle
+            .get()
+            .map(|(_, warns)| warns.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Same as [`from_env`] but reads via `get` (tests inject values; no `set_var`)
+    ///
+    /// Emits parse / clamp / ineffective-degrade warns via [`app_log`] each call
+    /// (unlike [`from_env`], which dedupes for the process lifetime)
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let (opts, warns) = Self::from_lookup_collecting(get);
+        for message in &warns {
+            app_log::warn(message);
+        }
+        opts
+    }
+
+    /// Build options and return warn messages without emitting them
+    pub fn from_lookup_collecting(get: impl Fn(&str) -> Option<String>) -> (Self, Vec<String>) {
         let mut opts = Self::default();
+        let mut warns = Vec::new();
 
         if let Some(raw) = get(env_poll_ms) {
-            if let Some(ms) = parse_u64_env(env_poll_ms, &raw) {
-                let clamped = ms.max(floor_poll_interval.as_millis() as u64);
-                if clamped != ms {
-                    eprintln!(
-                        "warn: {env_poll_ms}={ms} clamped to {} ms (floor)",
-                        floor_poll_interval.as_millis()
-                    );
+            match parse_u64_env(env_poll_ms, &raw) {
+                Some(ms) => {
+                    let clamped = ms.max(floor_poll_interval.as_millis() as u64);
+                    if clamped != ms {
+                        warns.push(format!(
+                            "{env_poll_ms}={ms} clamped to {} ms (floor)",
+                            floor_poll_interval.as_millis()
+                        ));
+                    }
+                    opts.poll_interval = Duration::from_millis(clamped);
                 }
-                opts.poll_interval = Duration::from_millis(clamped);
+                None => warns.push(format!("ignoring invalid {env_poll_ms}={raw:?} (expected u64)")),
             }
         }
 
         if let Some(raw) = get(env_stable_checks) {
-            if let Some(n) = parse_u64_env(env_stable_checks, &raw) {
-                let capped = n.min(u64::from(u32::MAX));
-                let clamped = capped.max(u64::from(floor_stable_checks));
-                if clamped != n {
-                    eprintln!(
-                        "warn: {env_stable_checks}={n} clamped to {clamped} (floor {floor_stable_checks})"
-                    );
+            match parse_u64_env(env_stable_checks, &raw) {
+                Some(n) => {
+                    let capped = n.min(u64::from(u32::MAX));
+                    let clamped = capped.max(u64::from(floor_stable_checks));
+                    if clamped != n {
+                        warns.push(format!(
+                            "{env_stable_checks}={n} clamped to {clamped} (floor {floor_stable_checks})"
+                        ));
+                    }
+                    opts.stable_checks = clamped as u32;
                 }
-                opts.stable_checks = clamped as u32;
+                None => {
+                    warns.push(format!(
+                        "ignoring invalid {env_stable_checks}={raw:?} (expected u64)"
+                    ));
+                }
             }
         }
 
         if let Some(raw) = get(env_timeout_secs) {
-            if let Some(secs) = parse_u64_env(env_timeout_secs, &raw) {
-                let floor_secs = floor_timeout.as_secs();
-                let clamped = secs.max(floor_secs);
-                if clamped != secs {
-                    eprintln!(
-                        "warn: {env_timeout_secs}={secs} clamped to {clamped} s (floor)"
-                    );
+            match parse_u64_env(env_timeout_secs, &raw) {
+                Some(secs) => {
+                    let floor_secs = floor_timeout.as_secs();
+                    let clamped = secs.max(floor_secs);
+                    if clamped != secs {
+                        warns.push(format!(
+                            "{env_timeout_secs}={secs} clamped to {clamped} s (floor)"
+                        ));
+                    }
+                    opts.timeout = Duration::from_secs(clamped);
                 }
-                opts.timeout = Duration::from_secs(clamped);
+                None => {
+                    warns.push(format!(
+                        "ignoring invalid {env_timeout_secs}={raw:?} (expected u64)"
+                    ));
+                }
             }
         }
 
         if let Some(raw) = get(env_missing_grace_ms) {
-            if let Some(ms) = parse_u64_env(env_missing_grace_ms, &raw) {
-                opts.missing_grace = Duration::from_millis(ms.max(1));
+            match parse_u64_env(env_missing_grace_ms, &raw) {
+                Some(ms) => {
+                    opts.missing_grace = Duration::from_millis(ms.max(1));
+                }
+                None => {
+                    warns.push(format!(
+                        "ignoring invalid {env_missing_grace_ms}={raw:?} (expected u64)"
+                    ));
+                }
             }
         }
 
         if let Some(raw) = get(env_held_degrade_ms) {
-            if let Some(ms) = parse_u64_env(env_held_degrade_ms, &raw) {
-                // 0 disables degrade; otherwise keep as requested
-                opts.held_degrade_after = Duration::from_millis(ms);
+            match parse_u64_env(env_held_degrade_ms, &raw) {
+                Some(ms) => {
+                    // 0 disables degrade; otherwise keep as requested
+                    opts.held_degrade_after = Duration::from_millis(ms);
+                }
+                None => {
+                    warns.push(format!(
+                        "ignoring invalid {env_held_degrade_ms}={raw:?} (expected u64)"
+                    ));
+                }
             }
         }
 
-        opts
+        warns.extend(opts.ineffective_held_degrade_warnings());
+        (opts, warns)
+    }
+
+    /// Warn text when held_degrade can never fire before timeout (#54)
+    pub fn ineffective_held_degrade_warnings(&self) -> Vec<String> {
+        if self.held_degrade_after.is_zero() {
+            return Vec::new();
+        }
+        if self.held_degrade_after < self.timeout {
+            return Vec::new();
+        }
+        vec![format!(
+            "{env_held_degrade_ms}={:?} >= timeout {:?}: held degrade will never run (TimedOut wins); set held degrade below timeout or use 0 to disable",
+            self.held_degrade_after, self.timeout
+        )]
     }
 
     /// Faster timings for unit and integration tests
@@ -210,14 +301,8 @@ impl StabilityOptions {
     }
 }
 
-fn parse_u64_env(name: &str, raw: &str) -> Option<u64> {
-    match raw.trim().parse::<u64>() {
-        Ok(v) => Some(v),
-        Err(_) => {
-            eprintln!("warn: ignoring invalid {name}={raw:?} (expected u64)");
-            None
-        }
-    }
+fn parse_u64_env(_name: &str, raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok()
 }
 
 #[derive(Debug, Error)]
@@ -236,6 +321,15 @@ pub enum StabilityError {
     },
 }
 
+/// Successful stability wait outcome (#54: surface held-degrade for ErrorLog)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StableOutcome {
+    pub size: u64,
+    /// True when size+mtime were stable but the writer probe stayed Held and
+    /// we accepted after [`StabilityOptions::held_degrade_after`]
+    pub held_degraded: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileSample {
     size: u64,
@@ -250,7 +344,7 @@ pub fn wait_until_stable<F>(
     path: &Path,
     options: &StabilityOptions,
     mut should_abort: F,
-) -> Result<u64, StabilityError>
+) -> Result<StableOutcome, StabilityError>
 where
     F: FnMut() -> bool,
 {
@@ -312,18 +406,27 @@ where
 
                 if stable_count >= required {
                     match try_confirm_ready(path) {
-                        LockProbe::Free => return Ok(sample.size),
+                        LockProbe::Free => {
+                            return Ok(StableOutcome {
+                                size: sample.size,
+                                held_degraded: false,
+                            });
+                        }
                         LockProbe::Held => {
                             let now = Instant::now();
                             let since = probe_held_since.get_or_insert(now);
                             if !options.held_degrade_after.is_zero()
                                 && now.duration_since(*since) >= options.held_degrade_after
                             {
-                                eprintln!(
-                                    "warn: stability: writer probe still Held after {:?} of size+mtime-stable for {}; degrading to stable",
+                                let message = format!(
+                                    "stability: writer probe still Held after {:?} of size+mtime-stable for {}; degrading to stable",
                                     options.held_degrade_after, path_label
                                 );
-                                return Ok(sample.size);
+                                app_log::warn(&message);
+                                return Ok(StableOutcome {
+                                    size: sample.size,
+                                    held_degraded: true,
+                                });
                             }
                             // Keep near the threshold so the next matching sample re-probes
                             stable_count = required.saturating_sub(1);
@@ -345,7 +448,12 @@ where
                             stable_count = 0;
                             probe_held_since = None;
                         }
-                        LockProbe::Unavailable => return Ok(sample.size),
+                        LockProbe::Unavailable => {
+                            return Ok(StableOutcome {
+                                size: sample.size,
+                                held_degraded: false,
+                            });
+                        }
                     }
                 }
             }
@@ -482,9 +590,10 @@ mod tests {
         let path = unique_temp_file("stable");
         fs::write(&path, b"hello-video-bytes").unwrap();
 
-        let size = wait_until_stable(&path, &StabilityOptions::for_tests(), || false)
+        let outcome = wait_until_stable(&path, &StabilityOptions::for_tests(), || false)
             .expect("stable file");
-        assert_eq!(size, 17);
+        assert_eq!(outcome.size, 17);
+        assert!(!outcome.held_degraded);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -521,10 +630,11 @@ mod tests {
             held_degrade_after: Duration::from_secs(30),
         };
 
-        let size = wait_until_stable(&path, &opts, || false).expect("eventually stable");
+        let outcome = wait_until_stable(&path, &opts, || false).expect("eventually stable");
         writer.join().unwrap();
         assert!(*done.lock().unwrap());
-        assert_eq!(size, 8 * 64);
+        assert_eq!(outcome.size, 8 * 64);
+        assert!(!outcome.held_degraded);
         assert_eq!(fs::metadata(&path).unwrap().len(), 8 * 64);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -558,10 +668,11 @@ mod tests {
             held_degrade_after: Duration::from_secs(30),
         };
 
-        let size = wait_until_stable(&path, &opts, || false).expect("eventually stable");
+        let outcome = wait_until_stable(&path, &opts, || false).expect("eventually stable");
         writer.join().unwrap();
         assert!(*done.lock().unwrap());
-        assert_eq!(size, 8 * 64);
+        assert_eq!(outcome.size, 8 * 64);
+        assert!(!outcome.held_degraded);
         assert_eq!(fs::metadata(&path).unwrap().len(), 8 * 64);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -669,8 +780,8 @@ mod tests {
             missing_grace: Duration::from_millis(200),
             held_degrade_after: Duration::from_secs(30),
         };
-        let size = wait_until_stable(&path, &settle, || false).expect("after settle");
-        assert_eq!(size, payload.len() as u64);
+        let outcome = wait_until_stable(&path, &settle, || false).expect("after settle");
+        assert_eq!(outcome.size, payload.len() as u64);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -781,9 +892,11 @@ mod tests {
             held_degrade_after: Duration::from_secs(10),
         };
 
-        let size = wait_until_stable(&path_for_waiter, &opts, || false).expect("after unlock");
+        let outcome =
+            wait_until_stable(&path_for_waiter, &opts, || false).expect("after unlock");
         unlocker.join().unwrap();
-        assert_eq!(size, 20);
+        assert_eq!(outcome.size, 20);
+        assert!(!outcome.held_degraded);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -804,8 +917,33 @@ mod tests {
             held_degrade_after: Duration::from_millis(250),
         };
 
-        let size = wait_until_stable(&path, &opts, || false).expect("degrade to stable");
-        assert_eq!(size, b"degrade-payload-bytes".len() as u64);
+        let outcome = wait_until_stable(&path, &opts, || false).expect("degrade to stable");
+        assert_eq!(outcome.size, b"degrade-payload-bytes".len() as u64);
+        assert!(outcome.held_degraded);
+        drop(holder);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn held_with_degrade_disabled_times_out() {
+        // #54: Held + IDAM_STABILITY_HELD_DEGRADE_MS=0 → TimedOut
+        let path = unique_temp_file("held_no_degrade");
+        fs::write(&path, b"held-no-degrade-bytes").unwrap();
+
+        let holder = File::open(&path).unwrap();
+        holder.try_lock().expect("hold lock");
+
+        let opts = StabilityOptions {
+            poll_interval: Duration::from_millis(30),
+            stable_checks: 2,
+            timeout: Duration::from_millis(350),
+            missing_grace: Duration::from_millis(100),
+            held_degrade_after: Duration::ZERO,
+        };
+
+        let err = wait_until_stable(&path, &opts, || false).expect_err("should time out");
+        assert!(matches!(err, StabilityError::TimedOut { .. }));
         drop(holder);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -854,8 +992,31 @@ mod tests {
     #[test]
     fn from_lookup_ignores_invalid_parse() {
         let map: HashMap<&str, &str> = HashMap::from([(env_poll_ms, "not-a-number")]);
-        let opts = StabilityOptions::from_lookup(|k| map.get(k).map(|s| (*s).to_string()));
+        let (opts, warns) =
+            StabilityOptions::from_lookup_collecting(|k| map.get(k).map(|s| (*s).to_string()));
         assert_eq!(opts.poll_interval, default_poll_interval);
+        assert!(
+            warns.iter().any(|w| w.contains(env_poll_ms) && w.contains("invalid")),
+            "expected invalid-parse warn, got {warns:?}"
+        );
+    }
+
+    #[test]
+    fn from_lookup_warns_when_held_degrade_at_or_above_timeout() {
+        let map: HashMap<&str, &str> = HashMap::from([
+            (env_timeout_secs, "10"),
+            (env_held_degrade_ms, "10000"),
+        ]);
+        let (opts, warns) =
+            StabilityOptions::from_lookup_collecting(|k| map.get(k).map(|s| (*s).to_string()));
+        assert_eq!(opts.timeout, Duration::from_secs(10));
+        assert_eq!(opts.held_degrade_after, Duration::from_millis(10_000));
+        assert!(
+            !opts.ineffective_held_degrade_warnings().is_empty()
+                || warns.iter().any(|w| w.contains(env_held_degrade_ms)),
+            "expected held_degrade>=timeout warn, got {warns:?}"
+        );
+        assert!(warns.iter().any(|w| w.contains("never run")));
     }
 
     #[cfg(windows)]
@@ -901,8 +1062,10 @@ mod tests {
             missing_grace: Duration::from_millis(200),
             held_degrade_after: Duration::from_secs(10),
         };
-        let size = wait_until_stable(&path, &opts, || false).expect("ingest despite reader");
-        assert_eq!(size, b"readonly-holder-payload".len() as u64);
+        let outcome =
+            wait_until_stable(&path, &opts, || false).expect("ingest despite reader");
+        assert_eq!(outcome.size, b"readonly-holder-payload".len() as u64);
+        assert!(!outcome.held_degraded);
         drop(reader);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());

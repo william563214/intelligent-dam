@@ -55,7 +55,7 @@ sudo yum install ffmpeg      # CentOS/RHEL
 
 ## 環境變數（正式發行亦生效）
 
-Watcher 寫入完成偵測（`file_stability`）可透過下列變數覆寫；未設定時使用括號內預設。數值過低會被抬到下限並在 stderr 印出一次 warn；無法解析的值會忽略並 warn。
+Watcher 寫入完成偵測（`file_stability`）可透過下列變數覆寫；未設定時使用括號內預設。數值過低會被抬到下限；無法解析的值會忽略。正式路徑 `StabilityOptions::from_env`（Watcher 預設）以行程內 `OnceLock` 快取，**同一行程只讀 env 並透過 `app_log`／`ErrorLog`（`level=warn`、category=`stability`）印出一次**；測試用 `from_lookup` 每次都會重新評估。
 
 | 變數 | 預設 | 下限 | 說明 |
 | --- | --- | --- | --- |
@@ -63,7 +63,7 @@ Watcher 寫入完成偵測（`file_stability`）可透過下列變數覆寫；�
 | `IDAM_STABILITY_CHECKS` | 3 | 2 | 連續不變的 size+mtime 次數 |
 | `IDAM_STABILITY_TIMEOUT_SECS` | 120 | 5 | 總等待逾時（秒） |
 | `IDAM_STABILITY_MISSING_GRACE_MS` | 5000 | 1 | 路徑暫時消失的寬限（毫秒） |
-| `IDAM_STABILITY_HELD_DEGRADE_MS` | 30000 | — | size+mtime 已穩定但 writer probe 仍 Held 時，超過此時間則 warn 後降級為穩定；`0` 關閉降級 |
+| `IDAM_STABILITY_HELD_DEGRADE_MS` | 30000 | — | size+mtime 已穩定但 writer probe 仍 Held 時，超過此時間則 warn 後降級為穩定；`0` 關閉降級。若 `held_degrade >= timeout`，降級永遠不會發生（逾時先到），會發出 warn；請設成小於 timeout，或設 `0` 關閉 |
 
 其他既有覆寫（節錄）：`IDAM_NEAR_PHASH_MAX_DISTANCE`、`IDAM_QUEUE_CONCURRENCY`、`IDAM_PIPELINE_*`、`IDAM_PHASH_BATCH_SIZE`（掃描匯入時每批寫入幾支 phash，預設 `1`、下限 `1`）。
 

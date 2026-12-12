@@ -150,6 +150,101 @@ fn write_chunked(path: &Path, chunks: usize, chunk_bytes: usize, pause: Duration
 }
 
 #[test]
+fn held_degrade_partial_ingest_then_modify_updates_same_row() {
+    // #54: held-degrade mid-pause partial ingest, then resume write grows the
+    // file so Modify(Data) refreshes the same Files row (final size + phash).
+    let mut opts = WatcherOptions::for_tests();
+    opts.stability.held_degrade_after = Duration::from_millis(250);
+    opts.stability.timeout = Duration::from_secs(12);
+    let fx = Fixture::with_options("partial_update", opts);
+
+    let dest = fx.path("partial-update.mp4");
+    let half = 512usize;
+    let total = half * 2;
+    let partial_hash = "aaaaaaaaaaaaaaaa";
+    let final_hash = "bbbbbbbbbbbbbbbb";
+    let sidecar = PathBuf::from(format!("{}.phash", dest.display()));
+    fs::write(&sidecar, partial_hash).expect("partial sidecar");
+
+    let mid = dest.with_extension("mid");
+    let _ = fs::remove_file(&mid);
+    let pause_ms = 1800u64;
+    let mut writer = KillChildOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_idam_pause_writer"))
+            .args([
+                dest.to_str().expect("utf8 dest"),
+                &half.to_string(),
+                &pause_ms.to_string(),
+            ])
+            .spawn()
+            .expect("spawn pause writer"),
+    );
+
+    assert!(
+        wait_until(ingest_timeout, || mid.exists()),
+        "writer should reach mid-pause"
+    );
+    assert!(
+        wait_until(ingest_timeout, || fx.file_count() == 1),
+        "held degrade should ingest partial size during pause"
+    );
+    let (file_id, partial_size) = {
+        let files = get_all_files(&fx.db).expect("list");
+        assert_eq!(files.len(), 1);
+        (files[0].file.id, files[0].file.size)
+    };
+    assert_eq!(partial_size, half as u64, "partial ingest size");
+
+    assert!(
+        wait_until(ingest_timeout, || fx.queued_job_count() >= 1),
+        "phash job after partial ingest"
+    );
+    let _ = fx.queue.drain_for_test().expect("drain partial phash");
+    {
+        let row = fx
+            .db
+            .lock()
+            .expect("lock")
+            .get_file_by_id(file_id)
+            .expect("partial row");
+        assert_eq!(row.phash.as_deref(), Some(partial_hash));
+    }
+
+    fs::write(&sidecar, final_hash).expect("final sidecar");
+
+    let status = writer.0.wait().expect("writer wait");
+    assert!(status.success(), "pause writer exit {status}");
+
+    assert!(
+        wait_until(ingest_timeout, || {
+            get_all_files(&fx.db)
+                .ok()
+                .and_then(|files| {
+                    (files.len() == 1
+                        && files[0].file.id == file_id
+                        && files[0].file.size == total as u64)
+                        .then_some(())
+                })
+                .is_some()
+        }),
+        "final size must update the same Files row via Modify(Data)"
+    );
+
+    assert!(
+        wait_until(ingest_timeout, || fx.queued_job_count() >= 1),
+        "size growth must enqueue a fresh phash job"
+    );
+    let drained = fx.queue.drain_for_test().expect("drain final phash");
+    assert!(drained >= 1, "expected final phash drain, got {drained}");
+
+    let files = get_all_files(&fx.db).expect("list");
+    assert_eq!(files.len(), 1, "must not duplicate Files rows");
+    assert_eq!(files[0].file.id, file_id);
+    assert_eq!(files[0].file.size, total as u64);
+    assert_eq!(files[0].file.phash.as_deref(), Some(final_hash));
+}
+
+#[test]
 fn paused_then_resumed_write_ingests_only_after_completion() {
     // Pause longer than for_watcher_e2e stability (~500ms) while a *child*
     // process holds the write handle (+ advisory lock). Same-process flock on
