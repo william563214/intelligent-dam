@@ -19,6 +19,8 @@ import {
   createDatabaseBackup,
   restoreDatabaseBackup,
   regenerateAssets,
+  checkMissingFiles,
+  cleanupMissingFiles,
 } from "../api";
 import type {
   AppLogLevelSetting,
@@ -28,6 +30,8 @@ import type {
   ConnectivityReport,
   DuplicateTombstone,
   LibraryViewSetting,
+  MissingCleanupOptions,
+  MissingReconcileReport,
   PipelineProgressEvent,
   ScanPhashProgressEvent,
   TaskQueueProgressEvent,
@@ -48,6 +52,11 @@ import {
   handle_confirm_restore,
   sort_backups_newest_first,
 } from "../utils/dbBackupSettings";
+import {
+  default_missing_cleanup_options,
+  format_orphan_cache_bytes,
+  handle_confirm_missing_cleanup,
+} from "../utils/missingReconcileSettings";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   clamp_queue_concurrency,
@@ -238,6 +247,12 @@ export default function Settings() {
   const [restoreBusyPath, setRestoreBusyPath] = useState<string | null>(null);
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
   const [manualRestorePath, setManualRestorePath] = useState("");
+  const [missingReport, setMissingReport] =
+    useState<MissingReconcileReport | null>(null);
+  const [missingCleanupOptions, setMissingCleanupOptions] =
+    useState<MissingCleanupOptions>({ ...default_missing_cleanup_options });
+  const [missingBusy, setMissingBusy] = useState(false);
+  const [missingMessage, setMissingMessage] = useState<string | null>(null);
 
   useEffect(() => {
     loadSettings();
@@ -349,6 +364,54 @@ export default function Settings() {
       }
     } catch (e) {
       console.error("Failed to pick restore file:", e);
+    }
+  };
+
+  const handleCheckMissingFiles = async () => {
+    try {
+      setMissingBusy(true);
+      setMissingMessage(null);
+      const report = await checkMissingFiles();
+      setMissingReport(report);
+      setMissingMessage(
+        `檢查完成：含個人資料 ${report.summary.missingWithPersonalDataCount} 筆、無個人資料 ${report.summary.missingWithoutPersonalDataCount} 筆、孤兒快取 ${report.summary.orphanCacheCount} 個（約 ${format_orphan_cache_bytes(report.summary.orphanCacheBytes)}）`
+      );
+    } catch (e) {
+      setMissingMessage(
+        `檢查失敗: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setMissingBusy(false);
+    }
+  };
+
+  const handleCleanupMissingFiles = async () => {
+    if (!missingReport) {
+      setMissingMessage("請先執行「檢查消失檔案」");
+      return;
+    }
+    const confirmed = await handle_confirm_missing_cleanup(
+      missingReport.summary,
+      missingCleanupOptions
+    );
+    if (!confirmed) {
+      return;
+    }
+    try {
+      setMissingBusy(true);
+      setMissingMessage(null);
+      const result = await cleanupMissingFiles(missingCleanupOptions);
+      setMissingMessage(
+        `清理完成：標為 missing ${result.markedMissingCount} 筆、刪除列 ${result.deletedRowCount} 筆、刪除孤兒快取 ${result.deletedOrphanCacheCount} 個（約 ${format_orphan_cache_bytes(result.deletedOrphanCacheBytes)}）；含個人資料保留 ${result.skippedPersonalDataRowCount} 筆`
+      );
+      const report = await checkMissingFiles();
+      setMissingReport(report);
+    } catch (e) {
+      setMissingMessage(
+        `清理失敗: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setMissingBusy(false);
     }
   };
 
@@ -2276,6 +2339,126 @@ export default function Settings() {
               </span>
             </li>
           </ul>
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">
+            消失檔案對帳
+          </label>
+          <p className="mb-3 text-xs text-gray-500">
+            兩段式流程：先唯讀檢查（不改資料庫、不刪檔），確認後再清理孤兒快取；含個人資料的列只會標成
+            missing 並保留，檔案再出現時可依 size／phash 自動接回。
+          </p>
+          <div className="space-y-3">
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCheckMissingFiles()}
+                disabled={missingBusy || !!loadError}
+                className="px-4 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:bg-gray-400"
+              >
+                {missingBusy ? "處理中..." : "檢查消失檔案"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCleanupMissingFiles()}
+                disabled={missingBusy || !!loadError || !missingReport}
+                className="px-4 py-2 bg-amber-600 text-white rounded hover:bg-amber-700 disabled:bg-gray-400"
+              >
+                確認後清理
+              </button>
+            </div>
+
+            {missingReport && (
+              <div className="space-y-2 text-sm border border-gray-200 rounded-md p-3 bg-gray-50">
+                <div className="font-medium text-gray-700">檢查預覽</div>
+                <ul className="text-xs text-gray-600 space-y-1">
+                  <li>
+                    含個人資料（將標 missing 並保留）：
+                    {missingReport.summary.missingWithPersonalDataCount} 筆
+                  </li>
+                  <li>
+                    無個人資料：
+                    {missingReport.summary.missingWithoutPersonalDataCount} 筆
+                  </li>
+                  <li>
+                    孤兒快取：{missingReport.summary.orphanCacheCount} 個（約{" "}
+                    {format_orphan_cache_bytes(
+                      missingReport.summary.orphanCacheBytes
+                    )}
+                    ）
+                  </li>
+                </ul>
+
+                <label className="flex items-start gap-2 text-xs text-gray-700">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={missingCleanupOptions.deleteOrphanCache}
+                    onChange={(e) =>
+                      setMissingCleanupOptions((prev) => ({
+                        ...prev,
+                        deleteOrphanCache: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>
+                    刪除孤兒 sprite／VTT／縮圖快取（
+                    {missingReport.summary.orphanCacheCount} 個）
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-xs text-gray-700">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={
+                      missingCleanupOptions.deleteRowsWithoutPersonalData
+                    }
+                    onChange={(e) =>
+                      setMissingCleanupOptions((prev) => ({
+                        ...prev,
+                        deleteRowsWithoutPersonalData: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>
+                    刪除無個人資料的消失檔案列（
+                    {
+                      missingReport.summary.missingWithoutPersonalDataCount
+                    }{" "}
+                    筆；預設關閉，較安全）
+                  </span>
+                </label>
+
+                {(missingReport.missingWithPersonalData.length > 0 ||
+                  missingReport.missingWithoutPersonalData.length > 0) && (
+                  <div className="max-h-40 overflow-y-auto border border-gray-200 rounded p-2 bg-white">
+                    <div className="text-xs font-medium text-gray-600 mb-1">
+                      消失檔案清單（預覽）
+                    </div>
+                    <ul className="space-y-1 font-mono text-[11px] text-gray-700">
+                      {missingReport.missingWithPersonalData.map((row) => (
+                        <li key={`p-${row.fileId}`} className="break-all">
+                          [保留] #{row.fileId} {row.path}
+                        </li>
+                      ))}
+                      {missingReport.missingWithoutPersonalData.map((row) => (
+                        <li key={`e-${row.fileId}`} className="break-all">
+                          [無個資] #{row.fileId} {row.path}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {missingMessage && (
+              <p className="text-sm text-gray-700 bg-gray-50 border border-gray-200 rounded px-3 py-2">
+                {missingMessage}
+              </p>
+            )}
+          </div>
         </div>
 
         <div>

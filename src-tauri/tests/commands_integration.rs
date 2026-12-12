@@ -9,19 +9,19 @@
 #![allow(clippy::field_reassign_with_default)]
 
 use intelligent_dam_lib::test_support::{
-    add_file_tag, clear_error_logs, clear_file_tags, current_schema_user_version,
-    discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files, get_error_logs,
-    get_error_logs_filtered, get_file_detail, get_file_tags, get_folder_tree, get_or_create_tag,
-    get_settings,
-    heal_identity_override, insert_error_log, is_same_file_identity, list_actor_categories,
-    list_duplicate_tombstones, list_studio_categories, list_tag_categories,
-    move_file_overwrite_via_copy, overwrite_fault, path_collision_tx_fault, preview_output_template,
-    query_library, read_fs_file_id, recover_pending_moves, regenerate_assets,
-    remove_duplicate_tombstone, resolve_path_collision, resolve_suspected_duplicate,
-    resolve_suspected_duplicate_with_enqueue, save_settings, scan_directory,
-    scan_multiple_directories, AppSettings, CategoryListQuery, CategorySortBy, CategorySortDir,
-    Database, LibraryQuery, Metadata, PipelineOptions, RegenerateAssetsRequest,
-    ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore, TaskQueue,
+    add_file_tag, check_missing_files, cleanup_missing_files, clear_error_logs, clear_file_tags,
+    current_schema_user_version, discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files,
+    get_error_logs, get_error_logs_filtered, get_file_detail, get_file_tags, get_folder_tree,
+    get_or_create_tag, get_settings, heal_identity_override, insert_error_log,
+    is_same_file_identity, list_actor_categories, list_duplicate_tombstones,
+    list_studio_categories, list_tag_categories, move_file_overwrite_via_copy, overwrite_fault,
+    path_collision_tx_fault, preview_output_template, query_library, read_fs_file_id,
+    recover_pending_moves, regenerate_assets, remove_duplicate_tombstone, resolve_path_collision,
+    resolve_suspected_duplicate, resolve_suspected_duplicate_with_enqueue, save_settings,
+    scan_directory, scan_multiple_directories, AppSettings, CategoryListQuery, CategorySortBy,
+    CategorySortDir, Database, LibraryQuery, Metadata, MissingCleanupOptions, PipelineOptions,
+    RegenerateAssetsRequest, ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore,
+    TaskQueue,
 };
 use std::fs;
 use std::path::Path;
@@ -1764,4 +1764,87 @@ fn startup_recover_refuses_exact_duplicate_different_fs_id() {
             .any(|e| e.message.contains("fs id")),
         "ErrorLog on fs id mismatch"
     );
+}
+
+#[test]
+fn missing_reconcile_check_cleanup_and_reattach_roundtrip() {
+    let fx = Fixture::new();
+    let app_data = fx.temp();
+    let covers = app_data.join("covers");
+    fs::create_dir_all(&covers).expect("covers");
+    let orphan = covers.join("cover_orphan.jpg");
+    fs::write(&orphan, b"orphan").expect("orphan");
+
+    let rated = app_data.join("rated.mp4");
+    let empty = app_data.join("empty.mp4");
+    fs::write(&rated, b"rated-bytes").expect("rated");
+    fs::write(&empty, b"empty-bytes").expect("empty");
+
+    let (rated_id, empty_id) = {
+        let db = fx.db.lock().expect("lock");
+        let (rated_id, _) = db
+            .upsert_file(
+                rated.to_str().unwrap(),
+                11,
+                Some("aabbccdd11223344".into()),
+            )
+            .expect("insert rated");
+        db.set_file_rating(rated_id, Some(5)).expect("rating");
+        let (empty_id, _) = db
+            .upsert_file(empty.to_str().unwrap(), 11, None)
+            .expect("insert empty");
+        (rated_id, empty_id)
+    };
+    fs::remove_file(&rated).expect("rm rated");
+    fs::remove_file(&empty).expect("rm empty");
+
+    {
+        let db = fx.db.lock().expect("lock");
+        let report = check_missing_files(&db, app_data).expect("check");
+        assert_eq!(report.summary.missing_with_personal_data_count, 1);
+        assert_eq!(report.summary.missing_without_personal_data_count, 1);
+        assert!(report.summary.orphan_cache_count >= 1);
+        assert_eq!(db.get_file_by_id(rated_id).unwrap().status, "ready");
+    }
+
+    {
+        let db = fx.db.lock().expect("lock");
+        let result = cleanup_missing_files(
+            &db,
+            app_data,
+            &MissingCleanupOptions {
+                delete_orphan_cache: true,
+                delete_rows_without_personal_data: true,
+            },
+        )
+        .expect("cleanup");
+        assert_eq!(result.deleted_row_count, 1);
+        assert!(result.marked_missing_count >= 1);
+        assert!(result.deleted_orphan_cache_count >= 1);
+        assert!(!orphan.exists());
+        assert!(db.get_file_by_id(empty_id).is_err());
+        let kept = db.get_file_by_id(rated_id).unwrap();
+        assert_eq!(kept.status, "missing");
+        assert_eq!(kept.rating, Some(5));
+    }
+
+    let moved = app_data.join("library").join("moved.mp4");
+    fs::create_dir_all(moved.parent().unwrap()).expect("mkdir");
+    fs::write(&moved, b"rated-bytes").expect("moved");
+    {
+        let db = fx.db.lock().expect("lock");
+        let id = db
+            .reattach_missing_by_identity(
+                moved.to_str().unwrap(),
+                11,
+                "aabbccdd11223344",
+                None,
+            )
+            .expect("reattach")
+            .expect("matched");
+        assert_eq!(id, rated_id);
+        let row = db.get_file_by_id(rated_id).unwrap();
+        assert_eq!(row.status, "ready");
+        assert_eq!(row.rating, Some(5));
+    }
 }

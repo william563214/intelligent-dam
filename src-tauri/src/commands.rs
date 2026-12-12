@@ -2237,6 +2237,49 @@ pub async fn restore_database_backup_command(
     .map_err(|e| format!("{e:#}"))
 }
 
+/// #74: read-only missing-file / orphan-cache report (zero writes)
+#[tauri::command]
+pub async fn check_missing_files_command(
+    db: State<'_, Arc<Mutex<Database>>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<crate::missing_reconcile::MissingReconcileReport, String> {
+    let app_data_dir = {
+        let store = settings_store
+            .lock()
+            .map_err(|e| format!("Settings lock error: {e}"))?;
+        store.app_data_dir().to_path_buf()
+    };
+    let db = db.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        crate::missing_reconcile::check_missing_files_locked(&db, &app_data_dir)
+    })
+    .await
+    .map_err(|e| format!("check_missing_files join error: {e}"))?
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// #74: confirmed cleanup after check (personal-data rows never deleted)
+#[tauri::command]
+pub async fn cleanup_missing_files_command(
+    options: crate::missing_reconcile::MissingCleanupOptions,
+    db: State<'_, Arc<Mutex<Database>>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<crate::missing_reconcile::MissingCleanupResult, String> {
+    let app_data_dir = {
+        let store = settings_store
+            .lock()
+            .map_err(|e| format!("Settings lock error: {e}"))?;
+        store.app_data_dir().to_path_buf()
+    };
+    let db = db.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        crate::missing_reconcile::cleanup_missing_files_locked(&db, &app_data_dir, &options)
+    })
+    .await
+    .map_err(|e| format!("cleanup_missing_files join error: {e}"))?
+    .map_err(|e| format!("{e:#}"))
+}
+
 #[tauri::command]
 pub async fn start_watcher_command(
     app: AppHandle,

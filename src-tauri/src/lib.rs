@@ -7,6 +7,7 @@ mod batch_organize;
 mod connectivity;
 mod db_backup;
 mod file_open;
+mod missing_reconcile;
 mod file_stability;
 mod file_status;
 mod folder_tree;
@@ -386,6 +387,8 @@ pub fn run() {
             commands::create_database_backup_command,
             commands::restore_database_backup_command,
             commands::get_backup_dir_command,
+            commands::check_missing_files_command,
+            commands::cleanup_missing_files_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -43,6 +43,10 @@ pub use crate::db_backup::{
     create_backup, list_backups, restore_fault, restore_from_backup, validate_backup_file,
     BackupFileInfo, BackupResult,
 };
+pub use crate::missing_reconcile::{
+    check_missing_files, cleanup_missing_files, MissingCleanupOptions, MissingCleanupResult,
+    MissingReconcileReport,
+};
 pub use crate::settings::BackupSchedule;
 pub use crate::file_stability::StabilityOptions;
 pub use crate::path_template::{

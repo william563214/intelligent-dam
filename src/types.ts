@@ -387,6 +387,59 @@ export interface BackupResult {
   deletedOldCount: number;
 }
 
+/** #74 personal-data flags on a missing file row */
+export interface PersonalDataFlags {
+  rating: boolean;
+  tags: boolean;
+  actors: boolean;
+  studio: boolean;
+  playStats: boolean;
+  lockedFields: boolean;
+}
+
+export interface MissingFileEntry {
+  fileId: number;
+  path: string;
+  size: number;
+  phash: string | null;
+  status: string;
+  hasPersonalData: boolean;
+  personalData: PersonalDataFlags;
+}
+
+export interface OrphanCacheEntry {
+  path: string;
+  kind: string;
+  sizeBytes: number;
+}
+
+export interface MissingReconcileSummary {
+  missingWithPersonalDataCount: number;
+  missingWithoutPersonalDataCount: number;
+  orphanCacheCount: number;
+  orphanCacheBytes: number;
+}
+
+export interface MissingReconcileReport {
+  missingWithPersonalData: MissingFileEntry[];
+  missingWithoutPersonalData: MissingFileEntry[];
+  orphanCache: OrphanCacheEntry[];
+  summary: MissingReconcileSummary;
+}
+
+export interface MissingCleanupOptions {
+  deleteOrphanCache: boolean;
+  deleteRowsWithoutPersonalData: boolean;
+}
+
+export interface MissingCleanupResult {
+  markedMissingCount: number;
+  deletedRowCount: number;
+  deletedOrphanCacheCount: number;
+  deletedOrphanCacheBytes: number;
+  skippedPersonalDataRowCount: number;
+}
+
 /** get_settings_command response (flatten AppSettings + env override metadata) */
 export interface SettingsResponse extends AppSettings {
   /** Backend never returns the raw StashDB ApiKey — only this flag (#97) */

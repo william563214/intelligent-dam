@@ -599,6 +599,32 @@ pub fn import_files_pending_phash(
             .clone()
             .filter(|h| !h.trim().is_empty());
 
+        // #74: moved missing file with known phash → reattach before creating a new row
+        if db.get_file_by_path(path_str).ok().flatten().is_none() {
+            if let Some(ref hash) = insert_phash {
+                match db.reattach_missing_by_identity(path_str, file.size, hash, file.mtime) {
+                    Ok(Some(file_id)) => {
+                        eprintln!(
+                            "import: reattached missing file_id {} at new path {}",
+                            file_id, path_str
+                        );
+                        imported.push(ImportedFile {
+                            file_id,
+                            is_new: false,
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "import: reattach attempt failed for {}: {}",
+                            path_str, e
+                        );
+                    }
+                }
+            }
+        }
+
         let (file_id, is_new) =
             match db.upsert_file_with_mtime(path_str, file.size, insert_phash, file.mtime) {
                 Ok(v) => v,
@@ -1879,6 +1905,25 @@ pub fn write_phashes(
                         }
                         outcomes.push((*file_id, PhashApplyOutcome::Written));
                     }
+                }
+            }
+
+            // #74: provisional new path may match a missing row (size+phash)
+            match db.absorb_provisional_into_missing(*file_id) {
+                Ok(Some(survivor_id)) => {
+                    eprintln!(
+                        "phash: absorbed provisional file_id {} into missing file_id {}",
+                        file_id, survivor_id
+                    );
+                    // Provisional row is gone; skip processing clear on deleted id
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!(
+                        "phash: absorb into missing failed for file_id {}: {}",
+                        file_id, e
+                    );
                 }
             }
         } else {
