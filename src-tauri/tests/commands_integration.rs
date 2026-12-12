@@ -14,15 +14,17 @@ use intelligent_dam_lib::test_support::{
     get_error_logs, get_error_logs_filtered, get_file_detail, get_file_tags, get_folder_tree,
     get_or_create_tag, get_settings, heal_identity_override, insert_error_log,
     is_same_file_identity, list_actor_categories, list_duplicate_tombstones,
-    list_studio_categories, list_tag_categories, move_file_overwrite_via_copy, overwrite_fault,
-    path_collision_tx_fault, preview_output_template, query_library, read_fs_file_id,
-    recover_pending_moves, regenerate_assets, remove_duplicate_tombstone, resolve_path_collision,
+    list_studio_categories, list_tag_categories, move_file_overwrite_via_copy,
+    missing_reconcile_test_hooks, overwrite_fault, path_collision_tx_fault,
+    preview_output_template, query_library, read_fs_file_id, recover_pending_moves,
+    regenerate_assets, remove_duplicate_tombstone, resolve_path_collision,
     resolve_suspected_duplicate, resolve_suspected_duplicate_with_enqueue, save_settings,
-    scan_directory, scan_multiple_directories, AppSettings, CategoryListQuery, CategorySortBy,
-    CategorySortDir, Database, LibraryQuery, Metadata, MissingCleanupOptions, PipelineOptions,
-    RegenerateAssetsRequest, ResolvePathCollisionOutcome, ResolveSuspectedOutcome, SettingsStore,
-    TaskQueue,
+    scan_directory, scan_multiple_directories, write_phashes, AppSettings, CategoryListQuery,
+    CategorySortBy, CategorySortDir, Database, LibraryQuery, Metadata, MissingCleanupOptions,
+    PipelineOptions, RegenerateAssetsRequest, ResolvePathCollisionOutcome,
+    ResolveSuspectedOutcome, SettingsStore, TaskQueue,
 };
+use std::time::Duration;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -1770,6 +1772,7 @@ fn startup_recover_refuses_exact_duplicate_different_fs_id() {
 fn missing_reconcile_check_cleanup_and_reattach_roundtrip() {
     let fx = Fixture::new();
     let app_data = fx.temp();
+    missing_reconcile_test_hooks::set(Some(Duration::from_secs(0)));
     let covers = app_data.join("covers");
     fs::create_dir_all(&covers).expect("covers");
     let orphan = covers.join("cover_orphan.jpg");
@@ -1846,5 +1849,65 @@ fn missing_reconcile_check_cleanup_and_reattach_roundtrip() {
         let row = db.get_file_by_id(rated_id).unwrap();
         assert_eq!(row.status, "ready");
         assert_eq!(row.rating, Some(5));
+    }
+    missing_reconcile_test_hooks::clear();
+}
+
+#[test]
+fn write_phashes_reattaches_moved_missing_before_exact_dedup() {
+    // #74 B2: full write_phashes path must absorb into missing, not PathSuppress
+    let fx = Fixture::new();
+    let app_data = fx.temp();
+    let old = app_data.join("original.mp4");
+    fs::write(&old, b"identical-bytes").expect("old");
+    let missing_id = {
+        let db = fx.db.lock().expect("lock");
+        let (id, _) = db
+            .upsert_file(
+                old.to_str().unwrap(),
+                15,
+                Some("0123456789abcdef".into()),
+            )
+            .expect("insert");
+        db.set_file_rating(id, Some(5)).expect("rating");
+        db.update_file_status(id, "missing").expect("missing");
+        id
+    };
+    fs::remove_file(&old).expect("rm old");
+
+    let moved = app_data.join("elsewhere").join("copy.mp4");
+    fs::create_dir_all(moved.parent().unwrap()).expect("mkdir");
+    fs::write(&moved, b"identical-bytes").expect("moved");
+    let provisional_id = {
+        let db = fx.db.lock().expect("lock");
+        let (id, _) = db
+            .upsert_file(moved.to_str().unwrap(), 15, None)
+            .expect("provisional");
+        db.update_file_status(id, "processing").expect("processing");
+        id
+    };
+
+    {
+        let db = fx.db.lock().expect("lock");
+        let outcomes = write_phashes(
+            &db,
+            &[(provisional_id, Some("0123456789abcdef".into()))],
+            None,
+            4,
+        )
+        .expect("write_phashes");
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            db.get_file_by_id(provisional_id).is_err(),
+            "provisional must be absorbed"
+        );
+        let row = db.get_file_by_id(missing_id).expect("missing survivor");
+        assert_eq!(row.status, "ready");
+        assert_eq!(row.rating, Some(5));
+        assert!(
+            row.path.contains("copy.mp4"),
+            "path updated to moved location: {}",
+            row.path
+        );
     }
 }

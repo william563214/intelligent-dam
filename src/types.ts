@@ -395,6 +395,10 @@ export interface PersonalDataFlags {
   studio: boolean;
   playStats: boolean;
   lockedFields: boolean;
+  /** Any Metadata row — treated as protected from hard delete */
+  metadata?: boolean;
+  /** Files.organized_at set — treated as protected from hard delete */
+  organized?: boolean;
 }
 
 export interface MissingFileEntry {
@@ -438,6 +442,8 @@ export interface MissingCleanupResult {
   deletedOrphanCacheCount: number;
   deletedOrphanCacheBytes: number;
   skippedPersonalDataRowCount: number;
+  skippedOfflineRowCount?: number;
+  orphanCacheSkippedBusy?: boolean;
 }
 
 /** get_settings_command response (flatten AppSettings + env override metadata) */

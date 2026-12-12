@@ -47,6 +47,8 @@ pub use crate::missing_reconcile::{
     check_missing_files, cleanup_missing_files, MissingCleanupOptions, MissingCleanupResult,
     MissingReconcileReport,
 };
+pub use crate::missing_reconcile::test_hooks as missing_reconcile_test_hooks;
+pub use crate::scanner::write_phashes;
 pub use crate::settings::BackupSchedule;
 pub use crate::file_stability::StabilityOptions;
 pub use crate::path_template::{

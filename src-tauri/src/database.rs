@@ -67,6 +67,12 @@ pub struct FilePersonalSnapshot {
     pub has_actors: bool,
     pub has_studio: bool,
     pub has_locked_fields: bool,
+    /// Any Metadata row (scraped title/cover/etc) — protect from hard delete (#74 B4)
+    pub has_metadata: bool,
+    /// Files.organized_at set — protect from hard delete (#74 B4)
+    pub is_organized: bool,
+    /// Non-empty pending_move_to — skip hard delete while move in flight (#74 B4)
+    pub has_pending_move: bool,
 }
 
 /// Columns selected for [`FileRecord`] mapping (order matches [`map_file_record`])
@@ -3524,6 +3530,10 @@ impl Database {
         let mut best: Option<(FileRecord, u32)> = None;
         for row in rows {
             let file = row?;
+            // #74 B2: missing rows are reattach candidates, not dedup keepers
+            if file.status == file_status::missing {
+                continue;
+            }
             // Skip rows already suspected-of this file (reverse link)
             if self.is_suspected_of(file.id, exclude_file_id)? {
                 continue;
@@ -4672,6 +4682,18 @@ impl Database {
         self.clear_file_tags(file_id)?;
         self.conn
             .execute("DELETE FROM Metadata WHERE file_id = ?1", params![file_id])?;
+        // PathCollisions.occupant_file_id FK has no ON DELETE — clear before Files delete (#74 B4)
+        if self.table_exists("PathCollisions")? {
+            self.conn.execute(
+                "UPDATE PathCollisions SET occupant_file_id = NULL
+                 WHERE occupant_file_id = ?1",
+                params![file_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM PathCollisions WHERE file_id = ?1",
+                params![file_id],
+            )?;
+        }
         // Collect batches that touch this file before CASCADE removes their items
         let mut batch_stmt = self
             .conn
@@ -6755,48 +6777,62 @@ impl Database {
         Ok(false)
     }
 
+    /// SQL projection shared by list/get personal snapshots (#74)
+    #[allow(non_upper_case_globals)]
+    const file_personal_snapshot_select: &'static str = "
+        SELECT f.id, f.path, f.size, f.phash, f.status, f.rating, f.play_count, f.last_played_at,
+               EXISTS(
+                 SELECT 1 FROM FileTags ft
+                 INNER JOIN Tags t ON t.id = ft.tag_id
+                 WHERE ft.file_id = f.id AND t.category = 'Tag'
+               ),
+               EXISTS(
+                 SELECT 1 FROM FileTags ft
+                 INNER JOIN Tags t ON t.id = ft.tag_id
+                 WHERE ft.file_id = f.id AND t.category = 'Actor'
+               ),
+               EXISTS(
+                 SELECT 1 FROM Metadata m
+                 WHERE m.file_id = f.id
+                   AND m.studio IS NOT NULL AND trim(m.studio) != ''
+               ),
+               EXISTS(
+                 SELECT 1 FROM field_provenance fp
+                 WHERE fp.file_id = f.id AND fp.locked != 0
+               ),
+               EXISTS(SELECT 1 FROM Metadata m WHERE m.file_id = f.id),
+               (f.organized_at IS NOT NULL AND trim(f.organized_at) != ''),
+               (f.pending_move_to IS NOT NULL AND trim(f.pending_move_to) != '')
+        FROM Files f";
+
+    fn map_file_personal_snapshot(row: &rusqlite::Row<'_>) -> SqliteResult<FilePersonalSnapshot> {
+        Ok(FilePersonalSnapshot {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            size: row.get::<_, i64>(2)? as u64,
+            phash: row.get(3)?,
+            status: row.get(4)?,
+            rating: row.get(5)?,
+            play_count: row.get::<_, i64>(6).unwrap_or(0),
+            last_played_at: row.get(7)?,
+            has_tags: row.get::<_, i64>(8)? != 0,
+            has_actors: row.get::<_, i64>(9)? != 0,
+            has_studio: row.get::<_, i64>(10)? != 0,
+            has_locked_fields: row.get::<_, i64>(11)? != 0,
+            has_metadata: row.get::<_, i64>(12)? != 0,
+            is_organized: row.get::<_, i64>(13)? != 0,
+            has_pending_move: row.get::<_, i64>(14)? != 0,
+        })
+    }
+
     /// All Files rows with personal-data flags for missing reconcile (#74)
     pub fn list_file_personal_snapshots(&self) -> SqliteResult<Vec<FilePersonalSnapshot>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT f.id, f.path, f.size, f.phash, f.status, f.rating, f.play_count, f.last_played_at,
-                    EXISTS(
-                      SELECT 1 FROM FileTags ft
-                      INNER JOIN Tags t ON t.id = ft.tag_id
-                      WHERE ft.file_id = f.id AND t.category = 'Tag'
-                    ),
-                    EXISTS(
-                      SELECT 1 FROM FileTags ft
-                      INNER JOIN Tags t ON t.id = ft.tag_id
-                      WHERE ft.file_id = f.id AND t.category = 'Actor'
-                    ),
-                    EXISTS(
-                      SELECT 1 FROM Metadata m
-                      WHERE m.file_id = f.id
-                        AND m.studio IS NOT NULL AND trim(m.studio) != ''
-                    ),
-                    EXISTS(
-                      SELECT 1 FROM field_provenance fp
-                      WHERE fp.file_id = f.id AND fp.locked != 0
-                    )
-             FROM Files f
-             ORDER BY f.id ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(FilePersonalSnapshot {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                size: row.get::<_, i64>(2)? as u64,
-                phash: row.get(3)?,
-                status: row.get(4)?,
-                rating: row.get(5)?,
-                play_count: row.get::<_, i64>(6).unwrap_or(0),
-                last_played_at: row.get(7)?,
-                has_tags: row.get::<_, i64>(8)? != 0,
-                has_actors: row.get::<_, i64>(9)? != 0,
-                has_studio: row.get::<_, i64>(10)? != 0,
-                has_locked_fields: row.get::<_, i64>(11)? != 0,
-            })
-        })?;
+        let sql = format!(
+            "{} ORDER BY f.id ASC",
+            Self::file_personal_snapshot_select
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::map_file_personal_snapshot)?;
         rows.collect()
     }
 
@@ -6805,47 +6841,43 @@ impl Database {
         &self,
         file_id: i64,
     ) -> SqliteResult<Option<FilePersonalSnapshot>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT f.id, f.path, f.size, f.phash, f.status, f.rating, f.play_count, f.last_played_at,
-                    EXISTS(
-                      SELECT 1 FROM FileTags ft
-                      INNER JOIN Tags t ON t.id = ft.tag_id
-                      WHERE ft.file_id = f.id AND t.category = 'Tag'
-                    ),
-                    EXISTS(
-                      SELECT 1 FROM FileTags ft
-                      INNER JOIN Tags t ON t.id = ft.tag_id
-                      WHERE ft.file_id = f.id AND t.category = 'Actor'
-                    ),
-                    EXISTS(
-                      SELECT 1 FROM Metadata m
-                      WHERE m.file_id = f.id
-                        AND m.studio IS NOT NULL AND trim(m.studio) != ''
-                    ),
-                    EXISTS(
-                      SELECT 1 FROM field_provenance fp
-                      WHERE fp.file_id = f.id AND fp.locked != 0
-                    )
-             FROM Files f
-             WHERE f.id = ?1",
-        )?;
+        let sql = format!("{} WHERE f.id = ?1", Self::file_personal_snapshot_select);
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![file_id])?;
         match rows.next()? {
-            Some(row) => Ok(Some(FilePersonalSnapshot {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                size: row.get::<_, i64>(2)? as u64,
-                phash: row.get(3)?,
-                status: row.get(4)?,
-                rating: row.get(5)?,
-                play_count: row.get::<_, i64>(6).unwrap_or(0),
-                last_played_at: row.get(7)?,
-                has_tags: row.get::<_, i64>(8)? != 0,
-                has_actors: row.get::<_, i64>(9)? != 0,
-                has_studio: row.get::<_, i64>(10)? != 0,
-                has_locked_fields: row.get::<_, i64>(11)? != 0,
-            })),
+            Some(row) => Ok(Some(Self::map_file_personal_snapshot(row)?)),
             None => Ok(None),
+        }
+    }
+
+    /// True when any media/scan work may still be writing cache files (#74 B3)
+    pub fn has_active_media_work(&self) -> SqliteResult<bool> {
+        let processing: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM Files WHERE status = ?1",
+            params![file_status::processing],
+            |row| row.get(0),
+        )?;
+        if processing > 0 {
+            return Ok(true);
+        }
+        if !self.table_exists("Jobs")? {
+            return Ok(false);
+        }
+        let running: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM Jobs WHERE status = 'running'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(running > 0)
+    }
+
+    /// Cumulative DB change counter for read-only assertions (#74)
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sqlite_total_changes(&self) -> i64 {
+        // rusqlite 0.31 does not wrap total_changes; use the FFI counter.
+        #[allow(unsafe_code)]
+        unsafe {
+            rusqlite::ffi::sqlite3_total_changes(self.conn.handle()) as i64
         }
     }
 
@@ -6858,6 +6890,39 @@ impl Database {
             .prepare("SELECT cover_image, sprite_sheet_path FROM Metadata")?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect()
+    }
+
+    /// True when a provisional import row is safe to delete during missing reattach (#74 B1)
+    pub fn is_absorbable_provisional(&self, file_id: i64) -> SqliteResult<bool> {
+        let Some(snap) = self.get_file_personal_snapshot(file_id)? else {
+            return Ok(false);
+        };
+        if snap.size == 0 {
+            return Ok(false);
+        }
+        if snap.has_metadata || snap.is_organized || snap.has_pending_move {
+            return Ok(false);
+        }
+        if snap.rating.is_some()
+            || snap.has_tags
+            || snap.has_actors
+            || snap.has_studio
+            || snap.play_count > 0
+            || snap.last_played_at.is_some()
+            || snap.has_locked_fields
+        {
+            return Ok(false);
+        }
+        if snap.status == file_status::path_collision
+            || snap.status == file_status::suspected_duplicate
+            || snap.status == file_status::missing
+        {
+            return Ok(false);
+        }
+        if !self.may_auto_act_on_self(file_id)? {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Reattach a missing row to a new on-disk path matched by size + phash (#74)
@@ -6873,7 +6938,7 @@ impl Database {
     ) -> SqliteResult<Option<i64>> {
         let new_path = normalize_db_path(new_path);
         let phash = phash.trim();
-        if phash.is_empty() {
+        if phash.is_empty() || size == 0 {
             return Ok(None);
         }
         if self.get_file_by_path(&new_path)?.is_some() {
@@ -6881,22 +6946,27 @@ impl Database {
         }
 
         let mut stmt = self.conn.prepare(
-            "SELECT id FROM Files
+            "SELECT id, path FROM Files
              WHERE status = ?1
                AND size = ?2
                AND phash IS NOT NULL AND lower(phash) = lower(?3)
              ORDER BY id ASC",
         )?;
-        let ids: Vec<i64> = stmt
+        let matches: Vec<(i64, String)> = stmt
             .query_map(
                 params![file_status::missing, size as i64, phash],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?
             .collect::<SqliteResult<Vec<_>>>()?;
-        if ids.len() != 1 {
+        // Ambiguous multi-match → refuse rather than guess
+        if matches.len() != 1 {
             return Ok(None);
         }
-        let file_id = ids[0];
+        let (file_id, old_path) = matches[0].clone();
+        // Old path still present → not a moved reappear
+        if Path::new(&old_path).exists() {
+            return Ok(None);
+        }
 
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<i64> {
@@ -6909,6 +6979,11 @@ impl Database {
             if current.status != file_status::missing {
                 return Err(rusqlite::Error::InvalidParameterName(
                     "reattach target is no longer missing".into(),
+                ));
+            }
+            if Path::new(&current.path).exists() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "reattach refused: old path exists again".into(),
                 ));
             }
             if !file_status::can_transition(file_status::missing, file_status::ready) {
@@ -6956,16 +7031,23 @@ impl Database {
 
     /// After a provisional import gains a phash, absorb it into a missing twin (#74)
     ///
-    /// Deletes the provisional row and moves the missing row onto its path.
+    /// Deletes the provisional row only when it has no personal data / metadata /
+    /// organized marker / running job (B1). Moves the missing row onto its path.
     pub fn absorb_provisional_into_missing(
         &self,
         provisional_id: i64,
     ) -> SqliteResult<Option<i64>> {
+        if !self.is_absorbable_provisional(provisional_id)? {
+            return Ok(None);
+        }
         let provisional = match self.get_file_by_id(provisional_id) {
             Ok(r) => r,
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
             Err(e) => return Err(e),
         };
+        if provisional.size == 0 {
+            return Ok(None);
+        }
         let Some(ref phash) = provisional.phash else {
             return Ok(None);
         };
@@ -6975,14 +7057,14 @@ impl Database {
         }
 
         let mut stmt = self.conn.prepare(
-            "SELECT id FROM Files
+            "SELECT id, path FROM Files
              WHERE status = ?1
                AND id != ?2
                AND size = ?3
                AND phash IS NOT NULL AND lower(phash) = lower(?4)
              ORDER BY id ASC",
         )?;
-        let ids: Vec<i64> = stmt
+        let matches: Vec<(i64, String)> = stmt
             .query_map(
                 params![
                     file_status::missing,
@@ -6990,21 +7072,35 @@ impl Database {
                     provisional.size as i64,
                     phash
                 ],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?
             .collect::<SqliteResult<Vec<_>>>()?;
-        if ids.len() != 1 {
+        if matches.len() != 1 {
             return Ok(None);
         }
-        let missing_id = ids[0];
+        let (missing_id, old_path) = matches[0].clone();
+        if Path::new(&old_path).exists() {
+            return Ok(None);
+        }
         let new_path = provisional.path.clone();
 
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<i64> {
+            // Re-check absorbability inside the transaction
+            if !self.is_absorbable_provisional(provisional_id)? {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "provisional no longer absorbable".into(),
+                ));
+            }
             let missing = self.get_file_by_id(missing_id)?;
             if missing.status != file_status::missing {
                 return Err(rusqlite::Error::InvalidParameterName(
                     "absorb target is no longer missing".into(),
+                ));
+            }
+            if Path::new(&missing.path).exists() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "absorb refused: missing path exists again".into(),
                 ));
             }
             // Free the path then delete provisional children+row
@@ -7042,6 +7138,9 @@ impl Database {
             Err(e) => {
                 if let Err(rb) = self.conn.execute("ROLLBACK", []) {
                     eprintln!("warn: ROLLBACK failed after absorb_provisional_into_missing: {rb}");
+                }
+                if matches!(&e, rusqlite::Error::InvalidParameterName(_)) {
+                    return Ok(None);
                 }
                 Err(e)
             }
