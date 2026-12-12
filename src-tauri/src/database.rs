@@ -2336,27 +2336,70 @@ impl Database {
         if !self.files_column_exists("path_lookup_key")? {
             return Ok(false);
         }
-        if !self.index_exists("idx_files_path_lookup_key")? {
+        if !self.path_lookup_key_index_ready()? {
             return Ok(false);
         }
+        // Empty Files.path rows may keep '' lookup keys forever skip them
         let empty: i64 = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM Files WHERE path_lookup_key = '' LIMIT 1)",
+            "SELECT EXISTS(
+                SELECT 1 FROM Files
+                WHERE path_lookup_key = '' AND path != ''
+                LIMIT 1
+            )",
             [],
             |row| row.get(0),
         )?;
         Ok(empty == 0)
     }
 
-    fn index_exists(&self, name: &str) -> SqliteResult<bool> {
-        let found: Option<i64> = self
-            .conn
+    fn index_sql(&self, name: &str) -> SqliteResult<Option<String>> {
+        self.conn
             .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
                 params![name],
                 |row| row.get(0),
             )
-            .optional()?;
-        Ok(found.is_some())
+            .optional()
+    }
+
+    /// Win/macOS queries use COLLATE NOCASE so the index must match (#72 review)
+    fn path_lookup_key_index_ready(&self) -> SqliteResult<bool> {
+        let Some(sql) = self.index_sql("idx_files_path_lookup_key")? else {
+            return Ok(false);
+        };
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            Ok(sql.to_ascii_uppercase().contains("NOCASE"))
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = sql;
+            Ok(true)
+        }
+    }
+
+    fn ensure_path_lookup_key_index(&self) -> SqliteResult<()> {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if !self.path_lookup_key_index_ready()? {
+                self.conn
+                    .execute("DROP INDEX IF EXISTS idx_files_path_lookup_key", [])?;
+            }
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_files_path_lookup_key
+                 ON Files(path_lookup_key COLLATE NOCASE)",
+                [],
+            )?;
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_files_path_lookup_key
+                 ON Files(path_lookup_key)",
+                [],
+            )?;
+        }
+        Ok(())
     }
 
     /// Idempotent ADD + index + NFC backfill for Files.path_lookup_key (#72)
@@ -2367,9 +2410,7 @@ impl Database {
                 [],
             )?;
         }
-        self.conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_files_path_lookup_key ON Files(path_lookup_key);",
-        )?;
+        self.ensure_path_lookup_key_index()?;
         self.backfill_path_lookup_keys()?;
         Ok(())
     }
@@ -2377,7 +2418,9 @@ impl Database {
     /// Fill empty path_lookup_key from Files.path via NFC (does not rewrite path)
     fn backfill_path_lookup_keys(&self) -> SqliteResult<()> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, path FROM Files WHERE path_lookup_key = '' ORDER BY id ASC",
+            "SELECT id, path FROM Files
+             WHERE path_lookup_key = '' AND path != ''
+             ORDER BY id ASC",
         )?;
         let rows: Vec<(i64, String)> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -3698,9 +3741,9 @@ impl Database {
 
     /// Upsert by path with optional filesystem mtime (#130).
     ///
-    /// Identity uses NFC [`path_lookup_key`] so NFC/NFD spellings of the same path
-    /// update one row (#72). `Files.path` stores the observed FS spelling from
-    /// [`normalize_db_path`] (no cross-platform NFC rewrite on Linux/Windows).
+    /// Row identity is exact `Files.path` (UNIQUE / ON CONFLICT) — never
+    /// [`path_lookup_key`]. NFC lookup keys are written alongside for occupant /
+    /// collision queries only (#72 B1).
     pub fn upsert_file_with_mtime(
         &self,
         path: &str,
@@ -3710,34 +3753,8 @@ impl Database {
     ) -> SqliteResult<(i64, bool)> {
         let path = normalize_db_path(path);
         let lookup = path_lookup_key(&path);
-        if let Some(existing) = self.find_file_by_path_or_lookup(&path, &lookup)? {
-            // 掃描再次找到檔案時 若先前為 missing 則恢復 ready
-            // Refresh path to current FS spelling while keeping NFC lookup key
-            self.conn.execute(
-                "UPDATE Files SET
-                   path = ?1,
-                   path_lookup_key = ?2,
-                   size = ?3,
-                   phash = COALESCE(?4, phash),
-                   mtime = COALESCE(?5, mtime),
-                   status = CASE
-                     WHEN status = ?6 THEN ?7
-                     ELSE status
-                   END
-                 WHERE id = ?8",
-                params![
-                    path,
-                    lookup,
-                    size as i64,
-                    phash,
-                    mtime,
-                    file_status::missing,
-                    file_status::ready,
-                    existing.id
-                ],
-            )?;
-            return Ok((existing.id, false));
-        }
+        let existed = self.get_file_by_path(&path)?.is_some();
+        // 掃描再次找到檔案時 若先前為 missing 則恢復 ready
         self.conn.execute(
             "INSERT INTO Files (path, path_lookup_key, size, phash, status, mtime)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -3760,11 +3777,11 @@ impl Database {
                 file_status::missing
             ],
         )?;
-        let id = match self.find_file_by_path_or_lookup(&path, &lookup)? {
+        let id = match self.get_file_by_path(&path)? {
             Some(f) => f.id,
             None => self.conn.last_insert_rowid(),
         };
-        Ok((id, true))
+        Ok((id, !existed))
     }
 
     /// Persist ffprobe media fields for a Files row (#130).
@@ -4551,9 +4568,10 @@ impl Database {
 
     /// Find a library row currently occupying `path` (excludes `exclude_id`).
     ///
-    /// Matches on NFC [`path_lookup_key`] (#72) so NFC/NFD spellings collide.
-    /// Windows/macOS also use `COLLATE NOCASE` (ASCII A–Z) on the lookup key;
-    /// Linux uses exact match. Falls back to `Files.path` for legacy empty keys.
+    /// Matches NFC [`path_lookup_key`] so NFC/NFD spellings collide for organize
+    /// / collision (#72). Prefer an exact `Files.path` hit when both match
+    /// (`ORDER BY (path = ?3) DESC`). Windows/macOS also use `COLLATE NOCASE`
+    /// (ASCII A–Z). Falls back to `Files.path` for legacy empty keys.
     pub fn find_file_occupying_path(
         &self,
         path: &str,
@@ -4568,6 +4586,7 @@ impl Database {
                path_lookup_key = ?2 COLLATE NOCASE
                OR path = ?3 COLLATE NOCASE
              )
+             ORDER BY (path = ?3) DESC, id ASC
              LIMIT 1"
         );
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -4577,6 +4596,7 @@ impl Database {
                path_lookup_key = ?2
                OR path = ?3
              )
+             ORDER BY (path = ?3) DESC, id ASC
              LIMIT 1"
         );
 
@@ -5263,36 +5283,15 @@ impl Database {
         Ok(out)
     }
 
+    /// Row identity by exact `Files.path` after [`normalize_db_path`].
+    /// Does **not** match via [`path_lookup_key`] (#72 B1).
     pub fn get_file_by_path(&self, path: &str) -> SqliteResult<Option<FileRecord>> {
         let path = normalize_db_path(path);
-        let lookup = path_lookup_key(&path);
-        self.find_file_by_path_or_lookup(&path, &lookup)
-    }
-
-    /// Match by NFC lookup key first then exact `Files.path` (legacy empty keys)
-    fn find_file_by_path_or_lookup(
-        &self,
-        path: &str,
-        lookup: &str,
-    ) -> SqliteResult<Option<FileRecord>> {
-        #[cfg(any(windows, target_os = "macos"))]
-        let sql = format!(
-            "SELECT {file_select_columns} FROM Files
-             WHERE path_lookup_key = ?1 COLLATE NOCASE
-                OR path = ?2 COLLATE NOCASE
-             LIMIT 1"
-        );
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let sql = format!(
-            "SELECT {file_select_columns} FROM Files
-             WHERE path_lookup_key = ?1
-                OR path = ?2
-             LIMIT 1"
-        );
-        match self
-            .conn
-            .query_row(&sql, params![lookup, path], map_file_record)
-        {
+        match self.conn.query_row(
+            &format!("SELECT {file_select_columns} FROM Files WHERE path = ?1"),
+            params![path],
+            map_file_record,
+        ) {
             Ok(file) => Ok(Some(file)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e),
@@ -17534,9 +17533,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// #72: occupant / get_file_by_path match NFC vs NFD without rewriting Files.path
+    /// #72: occupant matches NFC vs NFD; get_file_by_path stays exact-path identity
     #[test]
-    fn path_lookup_key_equates_nfc_nfd_for_occupant_and_get() {
+    fn path_lookup_key_equates_nfc_nfd_for_occupant_only() {
         let db = open_memory_db();
         let nfc_ga = "\u{30ac}";
         let nfd_ga = "\u{30ab}\u{3099}";
@@ -17571,39 +17570,197 @@ mod tests {
             "Files.path must keep NFD codepoints got {stored}"
         );
 
-        let by_nfc = db
-            .get_file_by_path(&nfc_path)
-            .expect("get nfc")
-            .expect("found via NFC query");
-        assert_eq!(by_nfc.id, id);
-        assert_eq!(by_nfc.path, stored, "get must not rewrite stored path");
+        // B1: get_file_by_path is exact path identity — NFC must not resolve NFD row
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(
+                db.get_file_by_path(&nfc_path)
+                    .expect("get nfc")
+                    .is_none(),
+                "get_file_by_path must not match via path_lookup_key"
+            );
+            let by_nfd = db
+                .get_file_by_path(&nfd_path)
+                .expect("get nfd")
+                .expect("exact NFD path");
+            assert_eq!(by_nfd.id, id);
+            assert_eq!(by_nfd.path, stored);
+        }
 
         let occupant = db
             .find_file_occupying_path(&nfc_path, id + 999)
             .expect("occupant")
-            .expect("NFC query finds NFD row");
+            .expect("NFC query finds NFD row via lookup key");
         assert_eq!(occupant.id, id);
         assert_eq!(occupant.path, stored);
+    }
 
-        // Collision / upsert identity: NFC spelling updates same row
-        let (upsert_id, is_new) = db
-            .upsert_file_with_mtime(&nfc_path, 99, None, Some(1))
-            .expect("upsert");
-        assert_eq!(upsert_id, id);
-        assert!(!is_new);
-        let after = db.get_file_by_id(id).expect("after");
-        // Path may refresh to NFC FS spelling; lookup key stays NFC
-        let key: String = db
+    /// #72 B1: Linux/Windows NFC+NFD are distinct FS entities — upsert must not merge
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn upsert_keeps_nfc_and_nfd_as_separate_stable_rows() {
+        let db = open_memory_db();
+        let nfc_ga = "\u{30ac}";
+        let nfd_ga = "\u{30ab}\u{3099}";
+        #[cfg(windows)]
+        let (nfc_path, nfd_path) = (
+            format!(r"C:\videos\{nfc_ga}\clip.mp4"),
+            format!(r"C:\videos\{nfd_ga}\clip.mp4"),
+        );
+        #[cfg(not(windows))]
+        let (nfc_path, nfd_path) = (
+            format!("/videos/{nfc_ga}/clip.mp4"),
+            format!("/videos/{nfd_ga}/clip.mp4"),
+        );
+        assert_ne!(
+            normalize_db_path(&nfc_path),
+            normalize_db_path(&nfd_path),
+            "precondition: storage paths must differ on non-macOS"
+        );
+
+        let (nfc_id, nfc_new) = db
+            .upsert_file_with_mtime(&nfc_path, 10, None, Some(1))
+            .expect("nfc insert");
+        let (nfd_id, nfd_new) = db
+            .upsert_file_with_mtime(&nfd_path, 20, None, Some(2))
+            .expect("nfd insert");
+        assert!(nfc_new && nfd_new);
+        assert_ne!(nfc_id, nfd_id);
+        assert_eq!(db.count_files().expect("count"), 2);
+
+        // Repeat upserts — paths must not flip and row count stays 2
+        for _ in 0..3 {
+            let (id_a, new_a) = db
+                .upsert_file_with_mtime(&nfc_path, 11, None, Some(3))
+                .expect("nfc upsert");
+            let (id_b, new_b) = db
+                .upsert_file_with_mtime(&nfd_path, 21, None, Some(4))
+                .expect("nfd upsert");
+            assert!(!new_a && !new_b);
+            assert_eq!(id_a, nfc_id);
+            assert_eq!(id_b, nfd_id);
+            assert_eq!(db.count_files().expect("count"), 2);
+            assert_eq!(
+                db.get_file_by_id(nfc_id).expect("nfc").path,
+                normalize_db_path(&nfc_path)
+            );
+            assert_eq!(
+                db.get_file_by_id(nfd_id).expect("nfd").path,
+                normalize_db_path(&nfd_path)
+            );
+        }
+
+        // Same lookup key but distinct path identity
+        let key_nfc: String = db
             .conn
             .query_row(
                 "SELECT path_lookup_key FROM Files WHERE id = ?1",
-                params![id],
+                params![nfc_id],
                 |row| row.get(0),
             )
-            .expect("key");
-        assert_eq!(key, path_lookup_key(&nfc_path));
-        assert_eq!(after.size, 99);
-        assert_eq!(db.count_files().expect("count"), 1);
+            .expect("key nfc");
+        let key_nfd: String = db
+            .conn
+            .query_row(
+                "SELECT path_lookup_key FROM Files WHERE id = ?1",
+                params![nfd_id],
+                |row| row.get(0),
+            )
+            .expect("key nfd");
+        assert_eq!(key_nfc, key_nfd);
+        assert_eq!(
+            db.get_file_by_path(&nfc_path).expect("get").expect("row").id,
+            nfc_id
+        );
+        assert_eq!(
+            db.get_file_by_path(&nfd_path).expect("get").expect("row").id,
+            nfd_id
+        );
+    }
+
+    /// #72 B1: v16 dual NFC+NFD same-name rows upgrade without UNIQUE / wrong-id merge
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn migration_17_preserves_dual_nfc_nfd_row_identity_for_get_and_upsert() {
+        let nfc_ga = "\u{30ac}";
+        let nfd_ga = "\u{30ab}\u{3099}";
+        #[cfg(windows)]
+        let (nfc_stored, nfd_stored) = (
+            format!(r"C:\lib\{nfc_ga}\clip.mp4"),
+            format!(r"C:\lib\{nfd_ga}\clip.mp4"),
+        );
+        #[cfg(not(windows))]
+        let (nfc_stored, nfd_stored) = (
+            format!("/lib/{nfc_ga}/clip.mp4"),
+            format!("/lib/{nfd_ga}/clip.mp4"),
+        );
+        let path = temp_db_path("v16-dual-nfc-nfd");
+        {
+            let db = Database::new(path.to_str().expect("utf8")).expect("fresh");
+            // Insert placeholders then force exact NFC/NFD path bytes as legacy v16
+            let nfc_id = db.insert_file(&nfc_stored, 10, None).expect("nfc");
+            let nfd_id = db.insert_file(&nfd_stored, 20, None).expect("nfd");
+            assert_ne!(nfc_id, nfd_id);
+            db.conn
+                .execute(
+                    "UPDATE Files SET path = ?1 WHERE id = ?2",
+                    params![nfc_stored, nfc_id],
+                )
+                .expect("force nfc");
+            db.conn
+                .execute(
+                    "UPDATE Files SET path = ?1 WHERE id = ?2",
+                    params![nfd_stored, nfd_id],
+                )
+                .expect("force nfd");
+            db.conn
+                .execute_batch(
+                    "
+                    DROP INDEX IF EXISTS idx_files_path_lookup_key;
+                    ALTER TABLE Files DROP COLUMN path_lookup_key;
+                    ",
+                )
+                .expect("drop lookup");
+            db.set_user_version(16).expect("stamp v16");
+        }
+        assert_eq!(raw_user_version(&path), 16);
+
+        let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
+        assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
+        assert!(db.path_lookup_key_ready().expect("ready"));
+        assert_eq!(db.count_files().expect("count"), 2);
+
+        let nfc_row = db
+            .get_file_by_path(&nfc_stored)
+            .expect("get nfc")
+            .expect("nfc row");
+        let nfd_row = db
+            .get_file_by_path(&nfd_stored)
+            .expect("get nfd")
+            .expect("nfd row");
+        assert_ne!(nfc_row.id, nfd_row.id);
+        assert_eq!(nfc_row.path, nfc_stored);
+        assert_eq!(nfd_row.path, nfd_stored);
+
+        let (up_nfc, new_nfc) = db
+            .upsert_file_with_mtime(&nfc_stored, 11, None, Some(1))
+            .expect("upsert nfc");
+        let (up_nfd, new_nfd) = db
+            .upsert_file_with_mtime(&nfd_stored, 21, None, Some(2))
+            .expect("upsert nfd");
+        assert!(!new_nfc && !new_nfd);
+        assert_eq!(up_nfc, nfc_row.id);
+        assert_eq!(up_nfd, nfd_row.id);
+        assert_eq!(db.count_files().expect("count"), 2);
+        assert_eq!(
+            db.get_file_by_id(nfc_row.id).expect("nfc").path,
+            nfc_stored
+        );
+        assert_eq!(
+            db.get_file_by_id(nfd_row.id).expect("nfd").path,
+            nfd_stored
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

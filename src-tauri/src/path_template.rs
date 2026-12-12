@@ -557,8 +557,9 @@ pub fn render_output_path(
 /// 4. **Windows prefixes** — see [`normalize_windows_extended_prefix`].
 /// 5. **Windows separators** — `/` → `\`, collapse repeated `\`, keep UNC `\\` prefix.
 ///
-/// This is the single entry point for DB path **writes** (`Files.path`). Occupant /
-/// collision / duplicate-path **queries** must use [`path_lookup_key`].
+/// This is the single entry point for DB path **writes** and row-identity lookups
+/// (`Files.path` / `get_file_by_path` / upsert). Occupant / collision **queries**
+/// use [`path_lookup_key`] (#72).
 pub fn normalize_db_path(path: &str) -> String {
     if path.is_empty() {
         return String::new();
