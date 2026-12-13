@@ -1182,7 +1182,7 @@ pub fn scan_idam_transient_leftovers(roots: &[impl AsRef<Path>]) -> Vec<PathBuf>
 ///   (Rust `fs::rename` replaces on Windows and must not be used here)
 ///
 /// Returns `ErrorKind::AlreadyExists` when `dest` is occupied
-/// Returns `ErrorKind::CrossesDevices` (EXDEV) when a same-volume rename is impossible
+/// Returns EXDEV / `ERROR_NOT_SAME_DEVICE` (raw 17) when a same-volume rename is impossible
 pub fn rename_noreplace(source: &Path, dest: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -1276,10 +1276,18 @@ fn rename_noreplace_macos(source: &Path, dest: &Path) -> std::io::Result<()> {
     Err(err)
 }
 
+#[cfg(unix)]
+fn is_cross_device_io_error(err: &std::io::Error) -> bool {
+    // CrossesDevices ErrorKind is still unstable on our MSRV; match EXDEV directly
+    err.raw_os_error() == Some(libc::EXDEV)
+}
+
 /// Atomic no-overwrite when noreplace rename is unavailable: hard_link then unlink source
 ///
 /// `hard_link` fails with AlreadyExists if dest exists (no silent replace)
 /// Cross-device hard links return EXDEV so callers can copy with create_new
+/// Other hard_link failures (no hard-link support): recheck dest free then `fs::rename`
+/// so same-volume large files do not fall into a full copy
 #[cfg(unix)]
 fn rename_noreplace_hardlink_fallback(source: &Path, dest: &Path) -> std::io::Result<()> {
     match fs::hard_link(source, dest) {
@@ -1290,19 +1298,30 @@ fn rename_noreplace_hardlink_fallback(source: &Path, dest: &Path) -> std::io::Re
             }
             Ok(())
         }
-        Err(e) => Err(e),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || is_cross_device_io_error(&e) => {
+            Err(e)
+        }
+        Err(_hard_link_err) => {
+            // FS lacks hard links or noreplace; avoid whole-file copy on same volume
+            if dest.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
+            }
+            fs::rename(source, dest)
+        }
     }
 }
 
-/// Windows no-overwrite rename via MoveFileExW (omit MOVEFILE_REPLACE_EXISTING)
+/// Windows no-overwrite rename via MoveFileExW with flags 0
+///
+/// Do not use `std::fs::rename` here: on Windows it replaces an existing dest
+/// (`MOVEFILE_REPLACE_EXISTING`). Flags 0 refuses replace (`ERROR_ALREADY_EXISTS`)
+/// and returns `ERROR_NOT_SAME_DEVICE` across volumes for the copy fallback.
 #[cfg(windows)]
 fn rename_noreplace_windows(source: &Path, dest: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-
-    #[allow(non_upper_case_globals)]
-    const movefile_copy_allowed: u32 = 0x2;
-    #[allow(non_upper_case_globals)]
-    const movefile_write_through: u32 = 0x8;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1313,21 +1332,23 @@ fn rename_noreplace_windows(source: &Path, dest: &Path) -> std::io::Result<()> {
         ) -> i32;
     }
 
-    fn path_to_wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    fn path_to_wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.iter().any(|&c| c == 0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains interior NUL wide char",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
     }
 
-    let from = path_to_wide(source);
-    let to = path_to_wide(dest);
+    let from = path_to_wide(source)?;
+    let to = path_to_wide(dest)?;
     // SAFETY: from/to are owned NUL-terminated UTF-16 paths valid for this call
-    // Flags omit MOVEFILE_REPLACE_EXISTING so an occupied dest returns an error
-    let ok = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            movefile_copy_allowed | movefile_write_through,
-        )
-    };
+    // dwFlags=0 omits MOVEFILE_REPLACE_EXISTING so occupied dest fails
+    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
     if ok != 0 {
         Ok(())
     } else {
@@ -1658,6 +1679,9 @@ fn copy_then_remove(
             format!("Failed to open source {}", source.display())
         }
     })?;
+    let src_meta = src_file.metadata().with_context(|| {
+        format!("Failed to stat source {}", source.display())
+    })?;
     let mut dest_file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1692,13 +1716,15 @@ fn copy_then_remove(
                 .with_context(|| format!("Failed writing {}", dest.display()))?;
         }
         dest_file
+            .set_permissions(src_meta.permissions())
+            .with_context(|| {
+                format!("Failed to set permissions on {}", dest.display())
+            })?;
+        dest_file
             .sync_all()
             .with_context(|| format!("Failed to sync_all {}", dest.display()))?;
         // Verify size matches before unlinking source
-        let src_len = src_file
-            .metadata()
-            .with_context(|| format!("Failed to stat source {}", source.display()))?
-            .len();
+        let src_len = src_meta.len();
         let dest_len = dest_file
             .metadata()
             .with_context(|| format!("Failed to stat dest {}", dest.display()))?
@@ -1716,7 +1742,9 @@ fn copy_then_remove(
         let _ = fs::remove_file(dest);
         return Err(e);
     }
+    // Close handles before unlink so Windows does not leave a pending-delete source
     drop(dest_file);
+    drop(src_file);
 
     if let Err(remove_err) = fs::remove_file(source) {
         let _ = fs::remove_file(dest);
