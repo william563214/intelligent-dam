@@ -16,8 +16,17 @@ const listStudios = vi.fn(async (): Promise<string[]> => []);
 const getSettings = vi.fn(async () => ({ scanDirectories: [] as string[] }));
 const getLastUndoableOrganizeBatch = vi.fn(async () => null);
 
+type event_handler = (event: { payload: unknown }) => void;
+const listen_handlers = new Map<string, event_handler>();
+const listen = vi.fn(async (event: string, handler: event_handler) => {
+  listen_handlers.set(event, handler);
+  return () => {
+    listen_handlers.delete(event);
+  };
+});
+
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async () => () => {}),
+  listen: (event: string, handler: event_handler) => listen(event, handler),
 }));
 
 vi.mock("../api", () => ({
@@ -78,49 +87,60 @@ async function settle_browser() {
   await flush();
 }
 
+function reset_browser_mocks() {
+  localStorage.clear();
+  document.body.innerHTML = "";
+  listen_handlers.clear();
+  listen.mockClear();
+  queryLibrary.mockReset();
+  queryLibraryPendingCounts.mockReset();
+  listFilteredFileIds.mockReset();
+  batchEditFilesMetadata.mockReset();
+  listTags.mockReset();
+  listStudios.mockReset();
+  getSettings.mockReset();
+  getLastUndoableOrganizeBatch.mockReset();
+  queryLibrary.mockResolvedValue({
+    items: [sample_item(1, "Alpha"), sample_item(2, "Beta")],
+    total: 2,
+    page: 1,
+    pageSize: 40,
+  });
+  queryLibraryPendingCounts.mockResolvedValue({
+    all: 0,
+    review: 0,
+    candidates: 0,
+    scrapeFailed: 0,
+    suspectedDuplicate: 0,
+    pathCollision: 0,
+    missing: 0,
+  });
+  listFilteredFileIds.mockResolvedValue([1, 2, 3]);
+  batchEditFilesMetadata.mockResolvedValue({
+    affectedFiles: 2,
+    tagsChanged: 2,
+    actorsChanged: 0,
+    studioChanged: 0,
+    changeBatchId: 1,
+  });
+  listTags.mockResolvedValue([
+    { id: 1, name: "Hot", category: "Tag" },
+    { id: 2, name: "Ada", category: "Actor" },
+  ]);
+  listStudios.mockResolvedValue(["StudioA"]);
+  getSettings.mockResolvedValue({ scanDirectories: [] });
+  getLastUndoableOrganizeBatch.mockResolvedValue(null);
+}
+
 describe("FileBrowser view modes", () => {
   beforeEach(() => {
-    localStorage.clear();
-    document.body.innerHTML = "";
-    queryLibrary.mockReset();
-    queryLibraryPendingCounts.mockReset();
-    listFilteredFileIds.mockReset();
-    batchEditFilesMetadata.mockReset();
-    queryLibrary.mockResolvedValue({
-      items: [sample_item(1, "Alpha"), sample_item(2, "Beta")],
-      total: 2,
-      page: 1,
-      pageSize: 40,
-    });
-    queryLibraryPendingCounts.mockResolvedValue({
-      all: 0,
-      review: 0,
-      candidates: 0,
-      scrapeFailed: 0,
-      suspectedDuplicate: 0,
-      pathCollision: 0,
-      missing: 0,
-    });
-    listFilteredFileIds.mockResolvedValue([1, 2, 3]);
-    batchEditFilesMetadata.mockResolvedValue({
-      affectedFiles: 2,
-      tagsChanged: 2,
-      actorsChanged: 0,
-      studioChanged: 0,
-      changeBatchId: 1,
-    });
-    listTags.mockResolvedValue([
-      { id: 1, name: "Hot", category: "Tag" },
-      { id: 2, name: "Ada", category: "Actor" },
-    ]);
-    listStudios.mockResolvedValue(["StudioA"]);
-    getSettings.mockResolvedValue({ scanDirectories: [] });
-    getLastUndoableOrganizeBatch.mockResolvedValue(null);
+    reset_browser_mocks();
   });
 
   afterEach(() => {
     document.body.innerHTML = "";
     localStorage.clear();
+    vi.useRealTimers();
   });
 
   it("defaults to grid and switches among list and wall without losing selection", async () => {
@@ -373,6 +393,275 @@ describe("FileBrowser view modes", () => {
         (call) => (call[0] as { pathPrefix?: string }).pathPrefix === ""
       )
     ).toBe(true);
+    await unmount();
+  });
+});
+
+describe("FileBrowser library query follow-up (#136)", () => {
+  beforeEach(() => {
+    reset_browser_mocks();
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+    localStorage.clear();
+    vi.useRealTimers();
+  });
+
+  it("applies status studio and tag filters then clears them", async () => {
+    const onLibraryChange = vi.fn();
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(
+      h(FileBrowser, { onLibraryChange })
+    );
+    await settle_browser();
+
+    const selects = Array.from(el.querySelectorAll("select"));
+    const status_select = selects.find((node) =>
+      Array.from(node.options).some((opt) => opt.value === "ready")
+    ) as HTMLSelectElement;
+    const studio_select = selects.find((node) =>
+      Array.from(node.options).some((opt) => opt.value === "StudioA")
+    ) as HTMLSelectElement;
+    expect(status_select).toBeTruthy();
+    expect(studio_select).toBeTruthy();
+
+    await act(async () => {
+      status_select.value = "ready";
+      status_select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle_browser();
+    expect(
+      queryLibrary.mock.calls.some(
+        (call) => (call[0] as { status?: string | null }).status === "ready"
+      )
+    ).toBe(true);
+
+    await act(async () => {
+      studio_select.value = "StudioA";
+      studio_select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle_browser();
+    expect(
+      queryLibrary.mock.calls.some(
+        (call) => (call[0] as { studio?: string | null }).studio === "StudioA"
+      )
+    ).toBe(true);
+
+    const hot_tag = Array.from(el.querySelectorAll("button")).find((node) =>
+      node.textContent?.includes("Hot")
+    ) as HTMLButtonElement;
+    await act(async () => {
+      hot_tag.click();
+    });
+    await settle_browser();
+    expect(
+      queryLibrary.mock.calls.some((call) => {
+        const tags = (call[0] as { tagIds?: number[] }).tagIds;
+        return Array.isArray(tags) && tags.includes(1);
+      })
+    ).toBe(true);
+
+    const clear_btn = Array.from(el.querySelectorAll("button")).find((node) =>
+      node.textContent?.includes("清除條件")
+    ) as HTMLButtonElement;
+    await act(async () => {
+      clear_btn.click();
+    });
+    await settle_browser();
+    expect(
+      onLibraryChange.mock.calls.some((call) => {
+        const draft = call[0] as {
+          status?: string;
+          studio?: string;
+          tagIds?: number[];
+        };
+        return (
+          draft.status === "" &&
+          draft.studio === "" &&
+          Array.isArray(draft.tagIds) &&
+          draft.tagIds.length === 0
+        );
+      })
+    ).toBe(true);
+    await unmount();
+  });
+
+  it("cancels title search debounce when clearFilters runs (#136 N6)", async () => {
+    vi.useFakeTimers();
+    const library = default_library_filter_draft();
+    library.status = "ready";
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser, { library }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const input = el.querySelector(
+      "input[placeholder='搜尋標題或檔名']"
+    ) as HTMLInputElement;
+    expect(input).toBeTruthy();
+
+    const fire_title_change = async (value: string) => {
+      const react_props_key = Object.keys(input).find((key) =>
+        key.startsWith("__reactProps")
+      );
+      expect(react_props_key).toBeTruthy();
+      const react_props = (
+        input as unknown as Record<
+          string,
+          { onChange?: (e: { target: { value: string } }) => void }
+        >
+      )[react_props_key!];
+      await act(async () => {
+        react_props.onChange?.({ target: { value } });
+      });
+    };
+
+    // First debounce applies title so a pending second edit is the race under test
+    await fire_title_change("alpha");
+    await act(async () => {
+      vi.advanceTimersByTime(250);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      queryLibrary.mock.calls.some(
+        (call) =>
+          (call[0] as { titleContains?: string | null }).titleContains ===
+          "alpha"
+      )
+    ).toBe(true);
+
+    await fire_title_change("stale-query");
+    const clear_btn = Array.from(el.querySelectorAll("button")).find((node) =>
+      node.textContent?.includes("清除條件")
+    ) as HTMLButtonElement;
+    expect(clear_btn.disabled).toBe(false);
+    await act(async () => {
+      clear_btn.click();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      queryLibrary.mock.calls.some(
+        (call) =>
+          (call[0] as { titleContains?: string | null }).titleContains ===
+          "stale-query"
+      )
+    ).toBe(false);
+    await unmount();
+  });
+
+  it("labels select-page as 全選本頁 (#136 N7)", async () => {
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const select_page = el.querySelector(
+      "[data-testid=library-select-page]"
+    ) as HTMLButtonElement;
+    expect(select_page).toBeTruthy();
+    expect(select_page.textContent).toContain("全選本頁");
+    expect(select_page.getAttribute("aria-label")).toBe("全選本頁");
+
+    await act(async () => {
+      select_page.click();
+    });
+    expect(el.textContent).toContain("已選 2／篩選 2");
+    await unmount();
+  });
+
+  it("syncs UI page when backend clamps out-of-range page (#136 N5)", async () => {
+    queryLibrary.mockResolvedValue({
+      items: [sample_item(9, "Last")],
+      total: 5,
+      page: 2,
+      pageSize: 3,
+    });
+    const library = default_library_filter_draft(3);
+    library.page = 99;
+    const onLibraryChange = vi.fn();
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(
+      h(FileBrowser, { library, onLibraryChange })
+    );
+    await settle_browser();
+    expect(el.textContent).toContain("第 2 /");
+    expect(
+      onLibraryChange.mock.calls.some(
+        (call) => (call[0] as { page?: number }).page === 2
+      )
+    ).toBe(true);
+    await unmount();
+  });
+
+  it("refreshes filter options after scan and pipeline events (#136 N8)", async () => {
+    vi.useFakeTimers();
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listen_handlers.has("scan-phash-progress")).toBe(true);
+    expect(listen_handlers.has("watcher-pipeline-progress")).toBe(true);
+
+    const tags_before = listTags.mock.calls.length;
+    const studios_before = listStudios.mock.calls.length;
+
+    await act(async () => {
+      listen_handlers.get("scan-phash-progress")?.({
+        payload: {
+          completed: 1,
+          total: 1,
+          current_path: null,
+          file_id: 1,
+          phase: "finished",
+        },
+      });
+      vi.advanceTimersByTime(300);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listTags.mock.calls.length).toBeGreaterThan(tags_before);
+    expect(listStudios.mock.calls.length).toBeGreaterThan(studios_before);
+
+    listTags.mockResolvedValueOnce([
+      { id: 1, name: "Hot", category: "Tag" },
+      { id: 3, name: "NewTag", category: "Tag" },
+    ]);
+    listStudios.mockResolvedValueOnce(["StudioA", "StudioB"]);
+    const tags_mid = listTags.mock.calls.length;
+    await act(async () => {
+      listen_handlers.get("watcher-pipeline-progress")?.({
+        payload: {
+          fileId: 1,
+          step: "done",
+          status: "ok",
+          message: null,
+          newPath: null,
+        },
+      });
+      vi.advanceTimersByTime(300);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listTags.mock.calls.length).toBeGreaterThan(tags_mid);
+    expect(el.textContent).toContain("NewTag");
+    expect(el.textContent).toContain("StudioB");
     await unmount();
   });
 });

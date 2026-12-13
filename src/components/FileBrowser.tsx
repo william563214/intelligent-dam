@@ -320,6 +320,8 @@ export default function FileBrowser({
         const request_id = next_library_request_id(request_id_ref.current);
         request_id_ref.current = request_id;
         const draft = filter_ref.current;
+        // Refresh tags/studios after scan scrape or library updates (#136 N8)
+        void loadFilterOptions();
         void Promise.all([
           queryLibrary(draft_to_library_query(draft)),
           loadPendingCounts(draft, request_id),
@@ -345,7 +347,7 @@ export default function FileBrowser({
           });
       }, 250);
     },
-    [applyLibraryResult, loadPendingCounts]
+    [applyLibraryResult, loadFilterOptions, loadPendingCounts]
   );
 
   useEffect(() => {
@@ -462,6 +464,11 @@ export default function FileBrowser({
   };
 
   const clearFilters = () => {
+    // Cancel pending title debounce so a stale search cannot overwrite clear (#136 N6)
+    if (search_timer.current) {
+      clearTimeout(search_timer.current);
+      search_timer.current = null;
+    }
     const next = default_library_filter_draft(filter.pageSize);
     setTitleInput("");
     setFilter(next);
@@ -1058,6 +1065,8 @@ export default function FileBrowser({
           disabled={files.length === 0}
           className="px-3 py-1 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
           data-testid="library-select-page"
+          title="只選取目前頁面的項目"
+          aria-label="全選本頁"
         >
           全選本頁
         </button>

@@ -620,6 +620,16 @@ async fn finish_scan_import(
         }
     }
 
+    // Light missing/ready reconcile after scan so query paths stay read-only (#136 N3)
+    {
+        let db = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        if let Err(e) = db.reconcile_missing_files() {
+            eprintln!("warn: post-scan missing reconcile failed: {e}");
+        }
+    }
+
     Ok(ScanResult {
         imported_count: file_ids.len(),
         file_ids,
@@ -1724,7 +1734,10 @@ pub async fn scan_multiple_directories_command(
 pub async fn get_all_files_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<FileWithMetadata>, String> {
-    get_all_files(&db)
+    let db_arc = Arc::clone(&db);
+    tokio::task::spawn_blocking(move || get_all_files(&db_arc))
+        .await
+        .map_err(|e| format!("get_all_files join error: {e}"))?
 }
 
 #[tauri::command]
@@ -1732,7 +1745,10 @@ pub async fn query_library_command(
     query: LibraryQuery,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<LibraryQueryResult, String> {
-    query_library(&db, query)
+    let db_arc = Arc::clone(&db);
+    tokio::task::spawn_blocking(move || query_library(&db_arc, query))
+        .await
+        .map_err(|e| format!("query_library join error: {e}"))?
 }
 
 #[tauri::command]
@@ -1740,7 +1756,10 @@ pub async fn list_filtered_file_ids_command(
     query: LibraryQuery,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<i64>, String> {
-    list_filtered_file_ids(&db, query)
+    let db_arc = Arc::clone(&db);
+    tokio::task::spawn_blocking(move || list_filtered_file_ids(&db_arc, query))
+        .await
+        .map_err(|e| format!("list_filtered_file_ids join error: {e}"))?
 }
 
 #[tauri::command]
@@ -1759,7 +1778,10 @@ pub async fn query_library_pending_counts_command(
     query: LibraryQuery,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<LibraryPendingCounts, String> {
-    query_library_pending_counts(&db, query)
+    let db_arc = Arc::clone(&db);
+    tokio::task::spawn_blocking(move || query_library_pending_counts(&db_arc, query))
+        .await
+        .map_err(|e| format!("query_library_pending_counts join error: {e}"))?
 }
 
 #[tauri::command]
@@ -1864,14 +1886,20 @@ pub async fn list_tags_command(
     category: Option<String>,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<Tag>, String> {
-    list_tags(&db, category)
+    let db_arc = Arc::clone(&db);
+    tokio::task::spawn_blocking(move || list_tags(&db_arc, category))
+        .await
+        .map_err(|e| format!("list_tags join error: {e}"))?
 }
 
 #[tauri::command]
 pub async fn list_studios_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<String>, String> {
-    list_studios(&db)
+    let db_arc = Arc::clone(&db);
+    tokio::task::spawn_blocking(move || list_studios(&db_arc))
+        .await
+        .map_err(|e| format!("list_studios join error: {e}"))?
 }
 
 #[tauri::command]
