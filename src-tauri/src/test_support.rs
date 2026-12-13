@@ -7,18 +7,18 @@ pub use crate::batch_organize::{
     OrganizeUndoResult,
 };
 pub use crate::commands::{
-    add_file_tag, backfill_media_info, clear_error_logs, clear_file_tags, enqueue_pipeline_jobs,
-    execute_batch_organize, get_all_files, get_error_logs, get_error_logs_filtered, get_file_detail,
-    get_file_tags,
-    get_folder_tree, get_last_undoable_organize_batch, get_or_create_tag, get_scrape_choice_pending,
-    get_settings, insert_error_log, list_actor_categories, list_duplicate_tombstones,
-    list_studio_categories, list_studios, list_tag_categories, list_tags, preview_batch_organize,
-    preview_output_template, query_codec_distribution, query_library, query_library_pending_counts,
-    regenerate_assets, remove_duplicate_tombstone, resolve_path_collision,
-    resolve_suspected_duplicate_with_enqueue, save_settings, scan_directory,
-    scan_multiple_directories, set_file_rating, undo_last_organize_batch, EnqueueResult,
-    PipelineOptionsInput, PreviewTemplateResult, RegenerateAssetsRequest, RegenerateAssetsResult,
-    ResolvePathCollisionOutcome, ResolveSuspectedOutcome, ScanResult,
+    add_file_tag, cancel_backfill_media_info, clear_error_logs, clear_file_tags,
+    enqueue_pipeline_jobs, execute_batch_organize, get_all_files, get_error_logs,
+    get_error_logs_filtered, get_file_detail, get_file_tags, get_folder_tree,
+    get_last_undoable_organize_batch, get_or_create_tag, get_scrape_choice_pending, get_settings,
+    insert_error_log, list_actor_categories, list_duplicate_tombstones, list_studio_categories,
+    list_studios, list_tag_categories, list_tags, preview_batch_organize, preview_output_template,
+    query_codec_distribution, query_library, query_library_pending_counts, regenerate_assets,
+    remove_duplicate_tombstone, resolve_path_collision, resolve_suspected_duplicate_with_enqueue,
+    save_settings, scan_directory, scan_multiple_directories, set_file_rating,
+    undo_last_organize_batch, EnqueueResult, PipelineOptionsInput, PreviewTemplateResult,
+    RegenerateAssetsRequest, RegenerateAssetsResult, ResolvePathCollisionOutcome,
+    ResolveSuspectedOutcome, ScanResult,
 };
 pub use crate::folder_tree::{build_folder_tree, FolderTreeNode};
 
@@ -32,12 +32,12 @@ pub fn resolve_suspected_duplicate(
     resolve_suspected_duplicate_with_enqueue(db, queue, file_id, action, None, None, None)
 }
 pub use crate::database::{
-    current_schema_user_version, path_collision_tx_fault, CategoryListItem, CategoryListQuery,
-    CategorySortBy, CategorySortDir, CodecCount, CodecDistribution, Database, DuplicateTombstone,
-    ErrorLogEntry, FileDetail, FileMediaInfoUpdate, FileWithMetadata, JobRow, LibraryPendingCounts,
-    LibraryPendingKind, LibraryQuery, LibraryQueryResult, LibrarySortDir, LibrarySortField,
-    Metadata, NewJobRow, OrganizeBatch, OrganizeBatchItem, PathTombstoneAction, ScrapeChoicePending,
-    Tag,
+    codec_bucket_none, codec_bucket_probe_failed, codec_bucket_unprobed, current_schema_user_version,
+    path_collision_tx_fault, CategoryListItem, CategoryListQuery, CategorySortBy, CategorySortDir,
+    CodecCount, CodecDistribution, Database, DuplicateTombstone, ErrorLogEntry, FileDetail,
+    FileMediaInfoUpdate, FileWithMetadata, JobRow, LibraryPendingCounts, LibraryPendingKind,
+    LibraryQuery, LibraryQueryResult, LibrarySortDir, LibrarySortField, Metadata, NewJobRow,
+    OrganizeBatch, OrganizeBatchItem, PathTombstoneAction, ScrapeChoicePending, Tag,
 };
 pub use crate::db_backup::{
     create_backup, list_backups, restore_fault, restore_from_backup, validate_backup_file,
@@ -61,7 +61,16 @@ pub use crate::pipeline::{
 };
 pub use crate::scanner::{
     log_interrupted_phash_recovery_failure, recover_interrupted_phash_processing,
+    MediaInfoBackfillResult,
 };
 pub use crate::settings::{AppSettings, SettingsStore};
 pub use crate::task_queue::{max_terminal_jobs, JobKind, TaskQueue};
 pub use crate::watcher::{WatcherManager, WatcherOptions, WatcherStatus};
+
+/// Test helper: backfill without Tauri progress emit (#130 / #140)
+pub fn backfill_media_info(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    limit: Option<usize>,
+) -> Result<MediaInfoBackfillResult, String> {
+    crate::commands::backfill_media_info(db, limit, None)
+}

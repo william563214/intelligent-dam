@@ -11,8 +11,8 @@ use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{
-    self, ScanCoverProgressEvent, ScanMediaInfoProgressEvent, ScanPhashProgressEvent,
-    ScanSpriteProgressEvent, ScanWalkOptions,
+    self, MediaInfoBackfillResult, ScanCoverProgressEvent, ScanMediaInfoProgressEvent,
+    ScanPhashProgressEvent, ScanSpriteProgressEvent, ScanWalkOptions,
 };
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::disk_space::{self, disk_space_error_category};
@@ -27,6 +27,7 @@ use crate::watcher::{self, WatcherManager, WatcherStatus};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -780,16 +781,61 @@ const default_media_info_backfill_limit: usize = 50;
 #[allow(non_upper_case_globals)]
 const max_media_info_backfill_limit: usize = 500;
 
-/// Backfill ffprobe media fields for rows that still lack them (#130).
-/// Settings UI toggle lands in #96; this command is the backend hook.
+fn clamp_media_info_backfill_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(default_media_info_backfill_limit)
+        .clamp(1, max_media_info_backfill_limit)
+}
+
+/// Single-flight lock for command-driven media-info backfill (#140 B1)
+#[allow(non_upper_case_globals)]
+static media_info_backfill_running: AtomicBool = AtomicBool::new(false);
+/// Cancel token owned by the active command-layer backfill run (#140 B1 / B2)
+#[allow(non_upper_case_globals)]
+static media_info_backfill_cancel: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard: clears cancel + running on drop (success, error, or panic)
+struct MediaInfoBackfillRunGuard;
+
+impl MediaInfoBackfillRunGuard {
+    fn try_acquire() -> Result<Self, String> {
+        media_info_backfill_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "Media info backfill already running".to_string())?;
+        // Only clear cancel after we own the run so a racing cancel cannot be wiped
+        media_info_backfill_cancel.store(false, Ordering::SeqCst);
+        Ok(Self)
+    }
+}
+
+impl Drop for MediaInfoBackfillRunGuard {
+    fn drop(&mut self) {
+        media_info_backfill_cancel.store(false, Ordering::SeqCst);
+        media_info_backfill_running.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Backfill ffprobe media fields for rows that still lack them (#130 / #140 N5).
+/// Pass `app` to emit `backfill-media-info-progress` events.
+/// Rejects concurrent starts (#140 B1); cancel via [`cancel_backfill_media_info`].
 pub fn backfill_media_info(
     db: &Arc<Mutex<Database>>,
     limit: Option<usize>,
-) -> Result<usize, String> {
-    let limit = limit
-        .unwrap_or(default_media_info_backfill_limit)
-        .clamp(1, max_media_info_backfill_limit);
-    scanner::backfill_media_info(db, limit).map_err(|e| format!("Media info backfill failed: {e}"))
+    app: Option<&AppHandle>,
+) -> Result<MediaInfoBackfillResult, String> {
+    let _guard = MediaInfoBackfillRunGuard::try_acquire()?;
+    let limit = clamp_media_info_backfill_limit(limit);
+    scanner::backfill_media_info_with_progress(db, limit, &media_info_backfill_cancel, |progress| {
+        if let Some(app) = app {
+            let _ = app.emit(scanner::backfill_media_info_progress_event, progress);
+        }
+    })
+    .map_err(|e| format!("Media info backfill failed: {e}"))
+}
+
+/// Cooperative cancel for an in-flight media-info backfill (#140 N5)
+pub fn cancel_backfill_media_info() {
+    media_info_backfill_cancel.store(true, Ordering::SeqCst);
 }
 
 /// Aggregate video / audio codec and container counts (#130).
@@ -1726,13 +1772,20 @@ pub async fn get_scrape_choice_pending_command(
 
 #[tauri::command]
 pub async fn backfill_media_info_command(
+    app: AppHandle,
     limit: Option<usize>,
     db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<usize, String> {
+) -> Result<MediaInfoBackfillResult, String> {
     let db_arc = Arc::clone(&db);
-    tokio::task::spawn_blocking(move || backfill_media_info(&db_arc, limit))
+    tokio::task::spawn_blocking(move || backfill_media_info(&db_arc, limit, Some(&app)))
         .await
         .map_err(|e| format!("Media info backfill join failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cancel_backfill_media_info_command() -> Result<(), String> {
+    cancel_backfill_media_info();
+    Ok(())
 }
 
 #[tauri::command]
@@ -3280,6 +3333,42 @@ mod managed_state_contract_tests {
         let store = Mutex::new(SettingsStore::new(dir.path()));
         let loaded = get_settings(&store).expect("load defaults");
         assert!(loaded.theporndb_url.contains("://") || !loaded.theporndb_url.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod media_info_backfill_single_flight_tests {
+    use super::{backfill_media_info, MediaInfoBackfillRunGuard};
+    use crate::database::Database;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn concurrent_backfill_is_rejected_and_guard_releases_for_retry() {
+        let db = Arc::new(Mutex::new(Database::new(":memory:").expect("db")));
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_hold = Arc::clone(&barrier);
+        let holder = thread::spawn(move || {
+            let _guard = MediaInfoBackfillRunGuard::try_acquire().expect("acquire first");
+            barrier_hold.wait();
+            // Hold until the concurrent attempt has failed
+            thread::sleep(Duration::from_millis(50));
+            barrier_hold.wait();
+        });
+
+        barrier.wait();
+        let err = backfill_media_info(&db, Some(1), None).expect_err("second start");
+        assert!(
+            err.contains("already running"),
+            "expected already-running error, got {err}"
+        );
+        barrier.wait();
+        holder.join().expect("holder");
+
+        let ok = backfill_media_info(&db, Some(1), None).expect("retry after release");
+        assert!(!ok.cancelled);
+        assert_eq!(ok.processed, 0);
     }
 }
 

@@ -336,6 +336,7 @@ pub fn run() {
             commands::query_library_pending_counts_command,
             commands::get_scrape_choice_pending_command,
             commands::backfill_media_info_command,
+            commands::cancel_backfill_media_info_command,
             commands::query_codec_distribution_command,
             commands::get_file_detail_command,
             commands::open_with_default_player_command,

@@ -133,7 +133,17 @@ pub struct FileMediaInfoUpdate {
 #[allow(non_upper_case_globals)]
 pub const media_write_batch_size: usize = 250;
 
-/// Aggregated codec / container counts for playback strategy (#130)
+/// Codec distribution bucket: never probed (#140 N4)
+#[allow(non_upper_case_globals)]
+pub const codec_bucket_unprobed: &str = "(unprobed)";
+/// Codec distribution bucket: probe attempted and failed (#140 N4)
+#[allow(non_upper_case_globals)]
+pub const codec_bucket_probe_failed: &str = "(probe_failed)";
+/// Codec distribution bucket: probed ok but that stream is absent (#140 N4)
+#[allow(non_upper_case_globals)]
+pub const codec_bucket_none: &str = "(none)";
+
+/// Aggregated codec / container counts for playback strategy (#130 / #140)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodecDistribution {
@@ -147,6 +157,33 @@ pub struct CodecDistribution {
 pub struct CodecCount {
     pub name: String,
     pub count: u64,
+}
+
+/// SQL expression that maps a codec column into N4 buckets without schema bump.
+/// Unprobed / probe-failed / confirmed-absent stay distinct from real codec names.
+fn codec_bucket_sql(codec_column: &str) -> String {
+    // Stamped + NULL codec + any other media field ⇒ treat as confirmed absent
+    // (covers legacy rows before write-path wrote codec_bucket_none)
+    format!(
+        "CASE
+            WHEN media_probed_mtime IS NULL THEN '{unprobed}'
+            WHEN {col} IS NOT NULL AND {col} != '{none}' THEN {col}
+            WHEN {col} = '{none}' THEN '{none}'
+            WHEN audio_codec IS NOT NULL
+              OR video_codec IS NOT NULL
+              OR duration IS NOT NULL
+              OR width IS NOT NULL
+              OR height IS NOT NULL
+              OR bitrate IS NOT NULL
+              OR framerate IS NOT NULL
+              THEN '{none}'
+            ELSE '{failed}'
+         END",
+        col = codec_column,
+        unprobed = codec_bucket_unprobed,
+        none = codec_bucket_none,
+        failed = codec_bucket_probe_failed,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3904,22 +3941,26 @@ impl Database {
         rows.collect()
     }
 
-    /// Aggregate video / audio codec and container (extension) counts (#130).
+    /// Aggregate video / audio codec and container (extension) counts (#130 / #140 N4).
     pub fn query_codec_distribution(&self) -> SqliteResult<CodecDistribution> {
-        let video_codecs = self.codec_counts_query(
-            "SELECT IFNULL(video_codec, '(unknown)') AS name, COUNT(*) AS c
+        let video_bucket = codec_bucket_sql("video_codec");
+        let audio_bucket = codec_bucket_sql("audio_codec");
+        let video_sql = format!(
+            "SELECT ({video_bucket}) AS name, COUNT(*) AS c
              FROM Files
              WHERE status != ?1
-             GROUP BY IFNULL(video_codec, '(unknown)')
-             ORDER BY c DESC, name COLLATE NOCASE ASC",
-        )?;
-        let audio_codecs = self.codec_counts_query(
-            "SELECT IFNULL(audio_codec, '(unknown)') AS name, COUNT(*) AS c
+             GROUP BY ({video_bucket})
+             ORDER BY c DESC, name COLLATE NOCASE ASC"
+        );
+        let audio_sql = format!(
+            "SELECT ({audio_bucket}) AS name, COUNT(*) AS c
              FROM Files
              WHERE status != ?1
-             GROUP BY IFNULL(audio_codec, '(unknown)')
-             ORDER BY c DESC, name COLLATE NOCASE ASC",
-        )?;
+             GROUP BY ({audio_bucket})
+             ORDER BY c DESC, name COLLATE NOCASE ASC"
+        );
+        let video_codecs = self.codec_counts_query(&video_sql)?;
+        let audio_codecs = self.codec_counts_query(&audio_sql)?;
         // Container from path extension in Rust (portable across SQLite builds)
         let mut stmt = self
             .conn
@@ -18502,10 +18543,11 @@ mod tests {
             .audio_codecs
             .iter()
             .any(|c| c.name == "aac" && c.count == 1));
+        // Legacy stamped row with NULL audio_codec + other media fields ⇒ (none)
         assert!(dist
             .audio_codecs
             .iter()
-            .any(|c| c.name == "(unknown)" && c.count == 1));
+            .any(|c| c.name == codec_bucket_none && c.count == 1));
         assert!(dist
             .containers
             .iter()
@@ -18525,6 +18567,68 @@ mod tests {
         let item = page.items.iter().find(|i| i.file.id == a).expect("item a");
         assert_eq!(item.file.width, Some(1920));
         assert_eq!(item.file.audio_codec.as_deref(), Some("aac"));
+    }
+
+    #[test]
+    fn query_codec_distribution_splits_unprobed_failed_and_none_buckets() {
+        let db = open_memory_db();
+        let unprobed = db
+            .insert_file("/bucket/unprobed.mp4", 1, None)
+            .expect("unprobed");
+        let failed = db
+            .insert_file("/bucket/failed.mp4", 2, None)
+            .expect("failed");
+        let none_video = db
+            .insert_file("/bucket/audio-only.mp3", 3, None)
+            .expect("none_video");
+        let _ = unprobed;
+        db.update_file_media_info(
+            failed,
+            &FileMediaInfoUpdate {
+                mtime: Some(100),
+                media_probed_mtime: Some(100),
+                ..FileMediaInfoUpdate::default()
+            },
+        )
+        .expect("stamp failed");
+        db.update_file_media_info(
+            none_video,
+            &FileMediaInfoUpdate {
+                duration: Some(12.0),
+                video_codec: Some(codec_bucket_none.into()),
+                audio_codec: Some("aac".into()),
+                mtime: Some(200),
+                media_probed_mtime: Some(200),
+                ..FileMediaInfoUpdate::default()
+            },
+        )
+        .expect("stamp none video");
+
+        let dist = db.query_codec_distribution().expect("dist");
+        let video = |name: &str| {
+            dist.video_codecs
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| c.count)
+                .unwrap_or(0)
+        };
+        let audio = |name: &str| {
+            dist.audio_codecs
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| c.count)
+                .unwrap_or(0)
+        };
+        assert_eq!(video(codec_bucket_unprobed), 1);
+        assert_eq!(video(codec_bucket_probe_failed), 1);
+        assert_eq!(video(codec_bucket_none), 1);
+        assert_eq!(audio(codec_bucket_unprobed), 1);
+        assert_eq!(audio(codec_bucket_probe_failed), 1);
+        assert_eq!(audio("aac"), 1);
+        assert!(!dist
+            .video_codecs
+            .iter()
+            .any(|c| c.name == "(unknown)"));
     }
 
     #[test]
