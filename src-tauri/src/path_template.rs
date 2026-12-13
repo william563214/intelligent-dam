@@ -1178,7 +1178,8 @@ pub fn scan_idam_transient_leftovers(roots: &[impl AsRef<Path>]) -> Vec<PathBuf>
 /// - Linux: `renameat2(..., RENAME_NOREPLACE)` then hard-link fallback
 /// - macOS: `renamex_np(..., RENAME_EXCL)` then hard-link fallback
 /// - Other Unix: hard-link then unlink source
-/// - Windows: `fs::rename` (already fails when dest exists)
+/// - Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`
+///   (Rust `fs::rename` replaces on Windows and must not be used here)
 ///
 /// Returns `ErrorKind::AlreadyExists` when `dest` is occupied
 /// Returns `ErrorKind::CrossesDevices` (EXDEV) when a same-volume rename is impossible
@@ -1197,8 +1198,7 @@ pub fn rename_noreplace(source: &Path, dest: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        // Windows MoveFileW / std rename refuse to replace an existing file
-        fs::rename(source, dest)
+        rename_noreplace_windows(source, dest)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1291,6 +1291,47 @@ fn rename_noreplace_hardlink_fallback(source: &Path, dest: &Path) -> std::io::Re
             Ok(())
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Windows no-overwrite rename via MoveFileExW (omit MOVEFILE_REPLACE_EXISTING)
+#[cfg(windows)]
+fn rename_noreplace_windows(source: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[allow(non_upper_case_globals)]
+    const movefile_copy_allowed: u32 = 0x2;
+    #[allow(non_upper_case_globals)]
+    const movefile_write_through: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    fn path_to_wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let from = path_to_wide(source);
+    let to = path_to_wide(dest);
+    // SAFETY: from/to are owned NUL-terminated UTF-16 paths valid for this call
+    // Flags omit MOVEFILE_REPLACE_EXISTING so an occupied dest returns an error
+    let ok = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            movefile_copy_allowed | movefile_write_through,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
