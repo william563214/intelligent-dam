@@ -27,8 +27,10 @@ import {
   confirm_resolve_message,
   display_pending_value,
   field_label,
+  is_pending_stale_error,
   is_undo_conflict_error,
   merge_fields,
+  pending_stale_message,
   provenance_for_field,
   undo_batch_rejected_message,
 } from "../utils/metadataMergeReview";
@@ -269,7 +271,13 @@ export default function MetadataEditorPanel({
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       await applyReloaded(selectedFile.file.id);
-      alert(`複核失敗: ${message}`);
+      if (is_pending_stale_error(message)) {
+        const friendly = pending_stale_message();
+        setStatusMessage(friendly);
+        alert(friendly);
+      } else {
+        alert(`複核失敗: ${message}`);
+      }
     } finally {
       setScraping(false);
     }

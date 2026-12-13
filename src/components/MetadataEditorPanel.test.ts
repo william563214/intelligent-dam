@@ -1,12 +1,14 @@
 import { act } from "react";
-import { describe, expect, it, vi, beforeEach } from "vitest";
-import type { FileWithMetadata, ScrapeCandidate } from "../types";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { FileWithMetadata, MetadataMergePending, ScrapeCandidate } from "../types";
 import { flush, h, mount } from "../test/domRender";
+import { pending_stale_message } from "../utils/metadataMergeReview";
 
 const scrapeFile = vi.fn();
 const listMetadataMergePending = vi.fn();
 const listFieldProvenance = vi.fn();
 const getScrapeChoicePending = vi.fn();
+const resolveMetadataMergePending = vi.fn();
 
 vi.mock("../api", () => ({
   scrapeFile,
@@ -17,7 +19,7 @@ vi.mock("../api", () => ({
   listMetadataMergePending,
   lockMetadataField: vi.fn(),
   unlockMetadataField: vi.fn(),
-  resolveMetadataMergePending: vi.fn(),
+  resolveMetadataMergePending,
   undoMetadataChangeBatchForFile: vi.fn(),
   updateFileMetadata: vi.fn(),
 }));
@@ -57,15 +59,32 @@ const candidate: ScrapeCandidate = {
   thumbnailUrl: null,
 };
 
+const pending_title: MetadataMergePending = {
+  id: 7,
+  fileId: 5,
+  field: "title",
+  currentValue: "Before",
+  proposedValue: "Adopted",
+  proposedSource: "avdc",
+  defaultAction: "keep",
+  scrapeRoundId: "r-stale",
+  createdAt: "t",
+};
+
 describe("MetadataEditorPanel B1", () => {
   beforeEach(() => {
     scrapeFile.mockReset();
     listMetadataMergePending.mockReset();
     listFieldProvenance.mockReset();
     getScrapeChoicePending.mockReset();
+    resolveMetadataMergePending.mockReset();
     listMetadataMergePending.mockResolvedValue([]);
     listFieldProvenance.mockResolvedValue([]);
     getScrapeChoicePending.mockResolvedValue(null);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it("keeps scrape candidates after same-id reload (B1)", async () => {
@@ -119,6 +138,58 @@ describe("MetadataEditorPanel B1", () => {
 
     expect(el.textContent).toContain("選擇刮削結果");
     expect(el.textContent).toContain("Pick Me");
+
+    await unmount();
+  });
+
+  it("shows friendly Chinese tip and reloads when adopt hits pending is stale", async () => {
+    const initial = sample_file(5, "Before");
+    const reloaded = sample_file(5, "Drifted");
+    listMetadataMergePending
+      .mockResolvedValueOnce([pending_title])
+      .mockResolvedValue([]);
+    resolveMetadataMergePending.mockRejectedValue(
+      new Error(
+        "Failed to resolve merge pending: Invalid parameter name: pending is stale"
+      )
+    );
+    const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    const { default: MetadataEditorPanel } = await import(
+      "./MetadataEditorPanel"
+    );
+    const reloadFile = vi.fn(async () => reloaded);
+    const { el, unmount } = await mount(
+      h(MetadataEditorPanel, {
+        file: initial,
+        reloadFile,
+      })
+    );
+    await flush();
+    await flush();
+
+    expect(el.textContent).toContain("元資料複核");
+    const adopt_btn = Array.from(el.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("採用建議")
+    );
+    expect(adopt_btn).toBeTruthy();
+
+    await act(async () => {
+      adopt_btn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
+    await flush();
+    await flush();
+
+    expect(resolveMetadataMergePending).toHaveBeenCalledWith(5, "title", "adopt");
+    expect(reloadFile).toHaveBeenCalledWith(5);
+    expect(alertSpy).toHaveBeenCalledWith(pending_stale_message());
+    expect(alertSpy.mock.calls[0][0].toLowerCase()).not.toContain(
+      "pending is stale"
+    );
+    expect(el.textContent).toContain("過期");
+    expect(el.textContent).toContain("重新載入");
 
     await unmount();
   });

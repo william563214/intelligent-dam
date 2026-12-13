@@ -133,7 +133,15 @@ export function undo_batch_rejected_message(detail?: string): string {
   return base;
 }
 
-/** Match Rust undo refusal: `refuse undo: field '…' on file … changed after batch` */
+/**
+ * Exact Rust undo refusal core from database.rs undo_metadata_change_batch
+ * Format refuse undo field name on file id changed after batch
+ * Tauri wraps with Failed to undo metadata change batch Invalid parameter name
+ */
+export const rust_undo_conflict_message_core =
+  "refuse undo: field 'title' on file 1 changed after batch";
+
+/** Match Rust undo refusal refuse undo field on file changed after batch */
 export function is_undo_conflict_error(message: string): boolean {
   const lower = message.toLowerCase();
   return (
@@ -141,6 +149,20 @@ export function is_undo_conflict_error(message: string): boolean {
     lower.includes("changed after batch") ||
     message.includes("還原已拒絕")
   );
+}
+
+/**
+ * Exact Rust stale adopt core from database.rs resolve_metadata_merge_pending
+ * Tauri wraps with Failed to resolve merge pending Invalid parameter name
+ */
+export const rust_pending_stale_message_core = "pending is stale";
+
+export function is_pending_stale_error(message: string): boolean {
+  return message.toLowerCase().includes(rust_pending_stale_message_core);
+}
+
+export function pending_stale_message(): string {
+  return "待複核資料已過期（欄位現值已變更），已清除過期項目並重新載入最新狀態，請再確認後操作。";
 }
 
 export function pending_badge_label(count: number): string {

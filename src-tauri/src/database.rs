@@ -14737,6 +14737,150 @@ mod tests {
     }
 
     #[test]
+    fn resolve_pending_tags_adopt_rejects_stale_and_clears_pending() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-resolve-stale-tags.mp4");
+        let keep_id = db
+            .get_or_create_tag("KeepTag", Some("Tag".into()))
+            .expect("tag");
+        db.add_file_tag(file_id, keep_id, 0.5).expect("link");
+        db.upsert_field_provenance(file_id, "tags", "unknown", false)
+            .expect("prov");
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: None,
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec!["NewTag".into()],
+                actors: vec![],
+                proposed_source: "avdc".into(),
+                source_type: "scraped_avdc".into(),
+                existing_sprite: None,
+            },
+            None,
+            "round-stale-tags",
+        ))
+        .expect("pending");
+        assert!(db
+            .list_metadata_merge_pending(Some(file_id))
+            .unwrap()
+            .iter()
+            .any(|p| p.field == "tags"));
+
+        // Drift live tags without clearing pending (other write path)
+        db.conn
+            .execute(
+                "DELETE FROM FileTags WHERE file_id = ?1 AND tag_id = ?2",
+                params![file_id, keep_id],
+            )
+            .expect("unlink keep");
+        let drift_id = db
+            .get_or_create_tag("DriftTag", Some("Tag".into()))
+            .expect("drift");
+        db.add_file_tag(file_id, drift_id, 1.0).expect("link drift");
+
+        let err = db
+            .resolve_metadata_merge_pending(file_id, "tags", "adopt")
+            .expect_err("stale tags");
+        assert!(
+            err.to_string().contains("pending is stale"),
+            "unexpected: {err}"
+        );
+        assert!(
+            db.list_metadata_merge_pending(Some(file_id))
+                .unwrap()
+                .iter()
+                .all(|p| p.field != "tags"),
+            "stale tags pending must be cleared"
+        );
+        let tags = db.get_file_tags(file_id).expect("tags");
+        assert!(
+            tags.iter().any(|t| t.name == "DriftTag"),
+            "stale adopt must not overwrite drifted tags"
+        );
+        assert!(
+            !tags.iter().any(|t| t.name == "NewTag"),
+            "stale adopt must not write proposed tags"
+        );
+        assert!(!tags.iter().any(|t| t.name == "KeepTag"));
+    }
+
+    #[test]
+    fn resolve_pending_actors_adopt_rejects_stale_and_clears_pending() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/merge-resolve-stale-actors.mp4");
+        let keep_id = db
+            .get_or_create_tag("KeepActor", Some("Actor".into()))
+            .expect("actor");
+        db.add_file_tag(file_id, keep_id, 0.7).expect("link");
+        db.upsert_field_provenance(file_id, "actors", "unknown", false)
+            .expect("prov");
+        db.plan_and_persist_scrape_merge(merge_request(
+            file_id,
+            ScrapeMergeInput {
+                title: None,
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec!["NewActor".into()],
+                proposed_source: "stashdb".into(),
+                source_type: "scraped_stashdb".into(),
+                existing_sprite: None,
+            },
+            None,
+            "round-stale-actors",
+        ))
+        .expect("pending");
+        assert!(db
+            .list_metadata_merge_pending(Some(file_id))
+            .unwrap()
+            .iter()
+            .any(|p| p.field == "actors"));
+
+        // Drift live actors without clearing pending
+        db.conn
+            .execute(
+                "DELETE FROM FileTags WHERE file_id = ?1 AND tag_id = ?2",
+                params![file_id, keep_id],
+            )
+            .expect("unlink keep");
+        let drift_id = db
+            .get_or_create_tag("DriftActor", Some("Actor".into()))
+            .expect("drift");
+        db.add_file_tag(file_id, drift_id, 1.0).expect("link drift");
+
+        let err = db
+            .resolve_metadata_merge_pending(file_id, "actors", "adopt")
+            .expect_err("stale actors");
+        assert!(
+            err.to_string().contains("pending is stale"),
+            "unexpected: {err}"
+        );
+        assert!(
+            db.list_metadata_merge_pending(Some(file_id))
+                .unwrap()
+                .iter()
+                .all(|p| p.field != "actors"),
+            "stale actors pending must be cleared"
+        );
+        let tags = db.get_file_tags(file_id).expect("tags");
+        assert!(
+            tags.iter().any(|t| t.name == "DriftActor"),
+            "stale adopt must not overwrite drifted actors"
+        );
+        assert!(
+            !tags.iter().any(|t| t.name == "NewActor"),
+            "stale adopt must not write proposed actors"
+        );
+        assert!(!tags.iter().any(|t| t.name == "KeepActor"));
+    }
+
+    #[test]
     fn lock_metadata_field_manual_rejects_unknown_field() {
         let db = open_memory_db();
         let file_id = insert_test_file(&db, "/tmp/merge-lock-unknown.mp4");
