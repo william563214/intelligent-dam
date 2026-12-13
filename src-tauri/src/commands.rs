@@ -14,7 +14,7 @@ use crate::scanner::{
     self, MediaInfoBackfillResult, ScanCoverProgressEvent, ScanMediaInfoProgressEvent,
     ScanPhashProgressEvent, ScanSpriteProgressEvent, ScanWalkOptions,
 };
-use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
+use crate::scraper::{avdc_work_dir, scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::disk_space::{self, disk_space_error_category};
 use crate::settings::{
     merge_secret_fields_on_save, parse_env_queue_concurrency, parse_env_queue_max_attempts,
@@ -2547,8 +2547,28 @@ pub async fn scrape_file_command(
         )
     };
 
+    // Explicit AVDC work dir under app data — do not rely on process cwd (#141 N-b)
+    let avdc_dir = {
+        let store = settings_store
+            .lock()
+            .map_err(|e| format!("Settings lock error: {}", e))?;
+        let dir = avdc_work_dir(store.app_data_dir());
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("warn: failed to create avdc work dir {}: {e}", dir.display());
+        }
+        dir
+    };
+
     // 執行刮削（不需要持有鎖）
-    match scrape_metadata(&file_path, phash, &persisted, &known_source_ids).await {
+    match scrape_metadata(
+        &file_path,
+        phash,
+        &persisted,
+        &known_source_ids,
+        Some(avdc_dir.as_path()),
+    )
+    .await
+    {
         Ok(ScrapeRunResult::Matched {
             metadata: scraped_meta,
             source_type,

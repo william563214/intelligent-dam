@@ -604,6 +604,132 @@ describe("FileBrowser library query follow-up (#136)", () => {
     await unmount();
   });
 
+  it("updates filters on hashchange without rewriting hash (#141 N-d)", async () => {
+    window.location.hash = "#/?status=ready&page=1";
+    const onLibraryChange = vi.fn();
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(
+      h(FileBrowser, {
+        library: {
+          ...default_library_filter_draft(),
+          status: "ready",
+          page: 1,
+        },
+        onLibraryChange,
+      })
+    );
+    await settle_browser();
+
+    const calls_before = queryLibrary.mock.calls.length;
+
+    await act(async () => {
+      window.history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${window.location.search}#/?status=scrape_failed&page=3`
+      );
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await settle_browser();
+
+    expect(queryLibrary.mock.calls.length).toBeGreaterThan(calls_before);
+    // One follow-up load for the new hash — not a rewrite loop
+    expect(queryLibrary.mock.calls.length).toBeLessThanOrEqual(calls_before + 2);
+    const last_query = queryLibrary.mock.calls[
+      queryLibrary.mock.calls.length - 1
+    ]?.[0] as { status?: string | null; page?: number };
+    expect(last_query.status).toBe("scrape_failed");
+    expect(last_query.page).toBe(3);
+    // Hash listener itself does not navigate; hash stays as the back/forward target
+    expect(window.location.hash).toContain("status=scrape_failed");
+    expect(window.location.hash).toContain("page=3");
+    const status_select = Array.from(el.querySelectorAll("select")).find(
+      (node) => (node as HTMLSelectElement).value === "scrape_failed"
+    );
+    expect(status_select).toBeTruthy();
+    await unmount();
+  });
+
+  it("hashchange cancels pending title debounce (#141 N-d / #136 N6)", async () => {
+    vi.useFakeTimers();
+    window.location.hash = "#/";
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const input = el.querySelector(
+      "input[placeholder='搜尋標題或檔名']"
+    ) as HTMLInputElement;
+    expect(input).toBeTruthy();
+
+    const fire_title_change = async (value: string) => {
+      const react_props_key = Object.keys(input).find((key) =>
+        key.startsWith("__reactProps")
+      );
+      expect(react_props_key).toBeTruthy();
+      const react_props = (
+        input as unknown as Record<
+          string,
+          { onChange?: (e: { target: { value: string } }) => void }
+        >
+      )[react_props_key!];
+      await act(async () => {
+        react_props.onChange?.({ target: { value } });
+      });
+    };
+
+    const calls_before_type = queryLibrary.mock.calls.length;
+    await fire_title_change("stale-title");
+    await act(async () => {
+      // Debounce not fired yet
+      vi.advanceTimersByTime(100);
+    });
+
+    await act(async () => {
+      window.history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${window.location.search}#/?status=ready&page=2`
+      );
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const calls_after_hash = queryLibrary.mock.calls.length;
+    expect(calls_after_hash).toBeGreaterThan(calls_before_type);
+
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+    });
+    // Stale debounce must not fire another query after hash sync
+    expect(queryLibrary.mock.calls.length).toBe(calls_after_hash);
+    expect(
+      queryLibrary.mock.calls.some(
+        (call) =>
+          (call[0] as { titleContains?: string | null }).titleContains ===
+          "stale-title"
+      )
+    ).toBe(false);
+    const last_query = queryLibrary.mock.calls[
+      queryLibrary.mock.calls.length - 1
+    ]?.[0] as {
+      status?: string | null;
+      titleContains?: string | null;
+      page?: number;
+    };
+    expect(last_query.status).toBe("ready");
+    expect(last_query.page).toBe(2);
+    expect(last_query.titleContains).toBeNull();
+    await unmount();
+  });
+
   it("refreshes filter options after scan and pipeline events (#136 N8)", async () => {
     vi.useFakeTimers();
     const { default: FileBrowser } = await import("./FileBrowser");

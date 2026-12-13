@@ -357,6 +357,57 @@ fn get_file_detail_command_returns_row_or_none() {
 }
 
 #[test]
+fn get_file_detail_reconciles_only_that_file_id() {
+    // #141 N-c: command path must single-file reconcile, not whole-library
+    let fx = Fixture::new();
+    let present = fx.temp().join("present-detail.mp4");
+    fs::write(&present, b"stub").expect("write present");
+    let (present_id, absent_id) = {
+        let db = fx.db.lock().expect("lock");
+        let (pid, _) = db
+            .upsert_file(present.to_str().expect("utf8"), 8, None)
+            .expect("present");
+        let (aid, _) = db
+            .upsert_file(
+                fx.temp()
+                    .join("absent-detail-xyz.mp4")
+                    .to_str()
+                    .expect("utf8"),
+                9,
+                None,
+            )
+            .expect("absent");
+        (pid, aid)
+    };
+
+    let detail = get_file_detail(&fx.db, present_id)
+        .expect("query")
+        .expect("present");
+    assert_eq!(detail.item.file.status, "ready");
+    {
+        let db = fx.db.lock().expect("lock");
+        assert_eq!(
+            db.get_file_by_id(absent_id).expect("absent row").status,
+            "ready",
+            "sibling without disk path must stay ready"
+        );
+    }
+
+    fs::remove_file(&present).expect("unlink");
+    let after = get_file_detail(&fx.db, present_id)
+        .expect("query after")
+        .expect("present");
+    assert_eq!(after.item.file.status, "missing");
+    {
+        let db = fx.db.lock().expect("lock");
+        assert_eq!(
+            db.get_file_by_id(absent_id).expect("absent row").status,
+            "ready"
+        );
+    }
+}
+
+#[test]
 fn tag_crud_via_command_wrappers() {
     let fx = Fixture::new();
     let media = fx.temp().join("tagged.mp4");
