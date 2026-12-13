@@ -11,25 +11,34 @@
 //!    - **Windows**: open with `share_mode(FILE_SHARE_READ)` so read-only
 //!      holders (Explorer preview, players, seeders) do not block ingest,
 //!      while a write handle that denies shared read still yields Held
+//!    - **macOS**: `lsof -F a -- <path>` open-writer probe (same Held / Free /
+//!      Unavailable semantics as the Windows share probe). Access modes `w`
+//!      and `u` count as writers; read-only `r` does not. If `lsof` is
+//!      missing, times out, or fails, warn once via `app_log` and degrade to
+//!      size+mtime+flock so we never block all ingest
+//!      (https://github.com/william563214/intelligent-dam/issues/68)
 //!    - If size+mtime stay stable for `held_degrade_after` while the probe
 //!      remains Held, degrade to stable with a warn (avoid 120s TimedOut /
-//!      missed ingest). Zero disables degrade.
+//!      missed ingest). Zero disables degrade. Shared by Windows share probe,
+//!      macOS lsof probe, and advisory flock Held (#54)
 //!
 //! # Platform / filesystem notes
-//! - **Unix / macOS**: advisory `flock` (or equivalent). Downloaders that hold
-//!   an exclusive lock delay ingest until they release it. Size+mtime still
-//!   catches writers that never lock. There is no Windows-style share-mode
-//!   fallback: a writer that stalls longer than the stability window without
-//!   holding a lock is treated as complete
-//!   (https://github.com/william563214/intelligent-dam/issues/68).
-//!   Same-process flock on macOS is process-scoped: a second fd in the writer
-//!   process can take the lock while the first still holds it, so e2e pause
-//!   tests must use a cross-process writer (#93).
+//! - **Unix (non-macOS)**: advisory `flock` (or equivalent). Downloaders that
+//!   hold an exclusive lock delay ingest until they release it. Size+mtime
+//!   still catches writers that never lock.
+//! - **macOS**: same flock path, plus the `lsof` open-writer probe above so a
+//!   downloader that pauses longer than the size/mtime window without holding
+//!   an advisory lock is still treated as Held until the write handle closes
+//!   (or `held_degrade_after` fires). Same-process flock on macOS is
+//!   process-scoped: a second fd in the writer process can take the lock
+//!   while the first still holds it, so e2e pause tests must use a
+//!   cross-process writer (#93). The `lsof -F` parser is a pure function
+//!   tested on all CI platforms even though the probe runs only on macOS.
 //! - **Windows**: many copy tools do not take an advisory lock; size+mtime
 //!   plus the FILE_SHARE_READ open probe are the primary signals.
 //! - **mtime granularity**: FAT and some SMB mounts update mtime in 2s (or
 //!   coarser) steps. Brief true growth can look mtime-stable; size still
-//!   changes, and the writer share probe covers mid-copy pauses.
+//!   changes, and the writer share / lsof probe covers mid-copy pauses.
 //! - **mtime unavailable**: if `metadata.modified()` fails, `mtime` is
 //!   `None` and only size participates in equality (both sides `None`).
 //! - **delete / rename mid-wait**: a missing path (or probe `Gone`) resets
@@ -37,7 +46,7 @@
 //!
 //! Optional container tail checks (e.g. ffprobe) are intentionally omitted:
 //! they add process spawn cost and false negatives on partial-but-readable
-//! media without a clear win over size+mtime+share.
+//! media without a clear win over size+mtime+writer-probe.
 //!
 //! Timeouts never hang forever. Callers must not hold the DB mutex across
 //! this wait. Failures do not write `scrape_failed` (that status is reserved
@@ -499,11 +508,20 @@ fn sample_file(path: &Path) -> io::Result<Option<FileSample>> {
 }
 
 fn try_confirm_ready(path: &Path) -> LockProbe {
-    // Windows share probe first so we do not hold another handle that would
-    // itself interact with sharing checks.
+    // Platform writer probes first so we do not open another handle that would
+    // itself interact with sharing / open-file checks.
     #[cfg(windows)]
     {
         match try_windows_share_read(path) {
+            LockProbe::Held => return LockProbe::Held,
+            LockProbe::Gone => return LockProbe::Gone,
+            LockProbe::Free | LockProbe::Unavailable => {}
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        match try_macos_lsof_writers(path) {
             LockProbe::Held => return LockProbe::Held,
             LockProbe::Gone => return LockProbe::Gone,
             LockProbe::Free | LockProbe::Unavailable => {}
@@ -557,6 +575,151 @@ fn try_windows_share_read(path: &Path) -> LockProbe {
         Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => LockProbe::Held,
         Err(e) if e.raw_os_error() == Some(ERROR_LOCK_VIOLATION) => LockProbe::Held,
         Err(_) => LockProbe::Unavailable,
+    }
+}
+
+/// Cap for a single `lsof` probe so a hung helper cannot stall the gate (#68)
+#[cfg(target_os = "macos")]
+#[allow(non_upper_case_globals)]
+const lsof_probe_timeout: Duration = Duration::from_millis(800);
+
+#[cfg(target_os = "macos")]
+#[allow(non_upper_case_globals)]
+const lsof_probe_poll: Duration = Duration::from_millis(20);
+
+/// Warn at most once per process when the macOS lsof probe cannot run
+#[cfg(target_os = "macos")]
+#[allow(non_upper_case_globals)]
+static lsof_fallback_warned: OnceLock<()> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn warn_lsof_probe_fallback(reason: &str) {
+    if lsof_fallback_warned.set(()).is_ok() {
+        app_log::warn(&format!(
+            "stability: macOS lsof writer probe unavailable ({reason}); falling back to size+mtime+flock (#68)"
+        ));
+    }
+}
+
+/// Parse `lsof -F` machine output for open write holders (#68).
+///
+/// Primary signal is access-mode fields (`a` lines from `lsof -F a`): modes
+/// containing `w` (write) or `u` (read+write) count as a writer; `r` alone
+/// does not. Also accepts a trailing `w`/`u` on `f` (FD) lines for defensive
+/// compatibility with odd field layouts.
+///
+/// Pure and compiled under `cfg(test)` on every CI OS so Linux/Windows cover
+/// the parser; production links it only on macOS for [`try_macos_lsof_writers`].
+#[cfg(any(test, target_os = "macos"))]
+fn lsof_f_output_indicates_write_holder(stdout: &str) -> bool {
+    for line in stdout.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((tag, rest)) = line.split_at_checked(1) else {
+            continue;
+        };
+        match tag {
+            "a" => {
+                if access_mode_is_write(rest) {
+                    return true;
+                }
+            }
+            "f" => {
+                // Defensive: human FD forms like "3w" / "3u" if ever emitted in f
+                if fd_field_indicates_write(rest) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn access_mode_is_write(mode: &str) -> bool {
+    mode.bytes().any(|b| b == b'w' || b == b'u')
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn fd_field_indicates_write(fd: &str) -> bool {
+    let bytes = fd.as_bytes();
+    match bytes.last() {
+        Some(b'w' | b'u') => {
+            // Require a digit before the mode suffix (e.g. "3w"), or bare "w"/"u"
+            bytes.len() == 1 || bytes.get(bytes.len() - 2).is_some_and(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// macOS open-writer probe via `lsof` (semantic peer of Windows share probe).
+///
+/// Held when another process has the path open for write / read-write.
+/// Free when only readers (or nobody) hold it. Unavailable on tool failure
+/// so callers fall through to flock + size/mtime without blocking ingest.
+#[cfg(target_os = "macos")]
+fn try_macos_lsof_writers(path: &Path) -> LockProbe {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    match fs::metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return LockProbe::Gone,
+        Err(_) | Ok(_) => {}
+    }
+
+    let mut child = match Command::new("lsof")
+        .args(["-F", "a", "--"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            warn_lsof_probe_fallback(&format!("spawn failed: {e}"));
+            return LockProbe::Unavailable;
+        }
+    };
+
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed() >= lsof_probe_timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    warn_lsof_probe_fallback("timed out");
+                    return LockProbe::Unavailable;
+                }
+                thread::sleep(lsof_probe_poll);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                warn_lsof_probe_fallback(&format!("wait failed: {e}"));
+                return LockProbe::Unavailable;
+            }
+        }
+    }
+
+    let mut stdout = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        if let Err(e) = out.read_to_end(&mut stdout) {
+            warn_lsof_probe_fallback(&format!("stdout read failed: {e}"));
+            return LockProbe::Unavailable;
+        }
+    }
+    // Reap for exit status; lsof often exits 1 when no PIDs match (still Free)
+    let _ = child.wait();
+
+    let text = String::from_utf8_lossy(&stdout);
+    if lsof_f_output_indicates_write_holder(&text) {
+        LockProbe::Held
+    } else {
+        LockProbe::Free
     }
 }
 
@@ -615,8 +778,8 @@ mod tests {
                 file.sync_all().unwrap();
                 // Grow faster than the stable window (4 * 40ms) so mid-write
                 // samples cannot look stable under scheduler jitter.
-                // macOS has no share-mode lock fallback: a stall longer than that
-                // window (without holding flock) is treated as complete.
+                // Unlocked writer: this test relies on size growth alone
+                // (macOS lsof would also see the open write handle as Held #68)
                 thread::sleep(Duration::from_millis(15));
             }
             *done_flag.lock().unwrap() = true;
@@ -1085,6 +1248,196 @@ mod tests {
         assert_eq!(outcome.size, b"readonly-holder-payload".len() as u64);
         assert!(!outcome.held_degraded);
         drop(reader);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // --- lsof -F parser (#68): runs on all CI platforms ---------------------
+
+    #[test]
+    fn lsof_parse_empty_output_is_not_write_held() {
+        assert!(!lsof_f_output_indicates_write_holder(""));
+        assert!(!lsof_f_output_indicates_write_holder("\n\n"));
+    }
+
+    #[test]
+    fn lsof_parse_readonly_access_is_not_write_held() {
+        let out = "p1234\nf3\nar\ntREG\n";
+        assert!(
+            !lsof_f_output_indicates_write_holder(out),
+            "read-only access must not count as writer"
+        );
+    }
+
+    #[test]
+    fn lsof_parse_write_access_is_write_held() {
+        let out = "p1234\nf3\naw\ntREG\n";
+        assert!(lsof_f_output_indicates_write_holder(out));
+    }
+
+    #[test]
+    fn lsof_parse_readwrite_access_is_write_held() {
+        let out = "p1234\nf4\nau\ntREG\n";
+        assert!(
+            lsof_f_output_indicates_write_holder(out),
+            "read-write mode u must count as writer"
+        );
+    }
+
+    #[test]
+    fn lsof_parse_mixed_readers_and_writer_is_write_held() {
+        let out = "\
+p100\n\
+f3\n\
+ar\n\
+tREG\n\
+p200\n\
+f5\n\
+aw\n\
+tREG\n\
+p300\n\
+f1\n\
+ar\n\
+";
+        assert!(
+            lsof_f_output_indicates_write_holder(out),
+            "any write holder among readers must yield Held"
+        );
+    }
+
+    #[test]
+    fn lsof_parse_malformed_and_noise_lines_are_ignored() {
+        assert!(!lsof_f_output_indicates_write_holder("not-field-output\nhello\n"));
+        assert!(!lsof_f_output_indicates_write_holder("p1\ncchrome\nn/tmp/x\n"));
+        // FD name fields without write suffix must not false-positive
+        assert!(!lsof_f_output_indicates_write_holder("p1\nfcwd\ntDIR\n"));
+        assert!(!lsof_f_output_indicates_write_holder("p1\nftxt\ntREG\n"));
+    }
+
+    #[test]
+    fn lsof_parse_defensive_fd_mode_suffix() {
+        assert!(lsof_f_output_indicates_write_holder("p1\nf3w\n"));
+        assert!(lsof_f_output_indicates_write_holder("p1\nf3u\n"));
+        assert!(!lsof_f_output_indicates_write_holder("p1\nf3r\n"));
+    }
+
+    #[test]
+    fn held_degrade_path_matches_probe_held_semantics() {
+        // #54 / #68: any LockProbe::Held source (flock, Windows share, macOS
+        // lsof) must share the same degrade outcome after the threshold.
+        let path = unique_temp_file("degrade_semantics");
+        fs::write(&path, b"held-degrade-shared-path").unwrap();
+
+        let holder = File::open(&path).unwrap();
+        holder.try_lock().expect("simulate probe Held via flock");
+
+        let opts = StabilityOptions {
+            poll_interval: Duration::from_millis(25),
+            stable_checks: 2,
+            timeout: Duration::from_secs(4),
+            missing_grace: Duration::from_millis(150),
+            held_degrade_after: Duration::from_millis(200),
+        };
+
+        let started = Instant::now();
+        let outcome = wait_until_stable(&path, &opts, || false).expect("degrade");
+        assert!(outcome.held_degraded);
+        assert_eq!(outcome.size, b"held-degrade-shared-path".len() as u64);
+        assert!(
+            started.elapsed() >= Duration::from_millis(180),
+            "degrade must wait near held_degrade_after, not return immediately"
+        );
+        drop(holder);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_lsof_probe_write_held_then_free_read_free() {
+        let path = unique_temp_file("mac_lsof");
+        let mut writer = File::create(&path).expect("create");
+        writer.write_all(b"macos-lsof-probe").unwrap();
+        writer.flush().unwrap();
+
+        assert!(
+            matches!(try_macos_lsof_writers(&path), LockProbe::Held),
+            "open write handle must yield Held via lsof"
+        );
+
+        drop(writer);
+        assert!(
+            matches!(try_macos_lsof_writers(&path), LockProbe::Free),
+            "after drop must be Free"
+        );
+
+        let reader = File::open(&path).expect("read-only open");
+        assert!(
+            matches!(try_macos_lsof_writers(&path), LockProbe::Free),
+            "read-only holder must still be Free"
+        );
+        drop(reader);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_open_writer_without_flock_blocks_until_release_or_degrades() {
+        // #68: size+mtime stable mid-pause must not complete while write open
+        let path = unique_temp_file("mac_writer_hold");
+        let mut writer = File::create(&path).expect("create");
+        writer.write_all(b"partial-macos-payload!!").unwrap();
+        writer.flush().unwrap();
+
+        let opts = StabilityOptions {
+            poll_interval: Duration::from_millis(40),
+            stable_checks: 2,
+            timeout: Duration::from_millis(500),
+            missing_grace: Duration::from_millis(100),
+            // Disable degrade so Held must surface as TimedOut
+            held_degrade_after: Duration::ZERO,
+        };
+
+        let err = wait_until_stable(&path, &opts, || false).expect_err("held writer");
+        assert!(matches!(err, StabilityError::TimedOut { .. }));
+
+        drop(writer);
+        let settle = StabilityOptions {
+            poll_interval: Duration::from_millis(40),
+            stable_checks: 2,
+            timeout: Duration::from_secs(3),
+            missing_grace: Duration::from_millis(200),
+            held_degrade_after: Duration::from_secs(10),
+        };
+        let outcome = wait_until_stable(&path, &settle, || false).expect("after release");
+        assert_eq!(outcome.size, b"partial-macos-payload!!".len() as u64);
+        assert!(!outcome.held_degraded);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_open_writer_held_degrade_accepts_like_windows() {
+        // #54 + #68: lsof Held + held_degrade_after → held_degraded stable
+        let path = unique_temp_file("mac_degrade");
+        let mut writer = File::create(&path).expect("create");
+        writer.write_all(b"macos-degrade-payload").unwrap();
+        writer.flush().unwrap();
+
+        let opts = StabilityOptions {
+            poll_interval: Duration::from_millis(30),
+            stable_checks: 2,
+            timeout: Duration::from_secs(5),
+            missing_grace: Duration::from_millis(200),
+            held_degrade_after: Duration::from_millis(250),
+        };
+
+        let outcome = wait_until_stable(&path, &opts, || false).expect("degrade to stable");
+        assert_eq!(outcome.size, b"macos-degrade-payload".len() as u64);
+        assert!(outcome.held_degraded);
+        drop(writer);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
