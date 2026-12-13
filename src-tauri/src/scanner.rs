@@ -13,10 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use walkdir::WalkDir;
 
-/// Shared cancel flag for media-info backfill (#140 N5)
-#[allow(non_upper_case_globals)]
-static media_info_backfill_cancel: AtomicBool = AtomicBool::new(false);
-
 #[allow(non_upper_case_globals)]
 const env_phash_batch_size: &str = "IDAM_PHASH_BATCH_SIZE";
 
@@ -90,20 +86,6 @@ pub struct MediaInfoBackfillResult {
     /// Rows probed in this run (includes failures / none-stream stamps)
     pub processed: usize,
     pub cancelled: bool,
-}
-
-/// Request cancellation of an in-flight media-info backfill (#140 N5)
-pub fn request_cancel_media_info_backfill() {
-    media_info_backfill_cancel.store(true, Ordering::SeqCst);
-}
-
-/// Clear cancel flag before starting a new backfill run
-pub fn clear_media_info_backfill_cancel() {
-    media_info_backfill_cancel.store(false, Ordering::SeqCst);
-}
-
-fn media_info_backfill_is_cancelled() -> bool {
-    media_info_backfill_cancel.load(Ordering::SeqCst)
 }
 
 /// Terminal progress after batched phash work (success or error).
@@ -1050,15 +1032,16 @@ where
 }
 
 /// Backfill with progress callbacks and cooperative cancel (#130 / #140 N5).
+/// `cancel` is checked between files; callers own the flag (command layer or test-local).
 pub fn backfill_media_info_with_progress<F>(
     db: &std::sync::Arc<std::sync::Mutex<Database>>,
     limit: usize,
+    cancel: &AtomicBool,
     on_progress: F,
 ) -> Result<MediaInfoBackfillResult>
 where
     F: FnMut(ScanMediaInfoProgressEvent),
 {
-    clear_media_info_backfill_cancel();
     let jobs = {
         let guard = db
             .lock()
@@ -1083,7 +1066,7 @@ where
         &jobs,
         on_progress,
         ffmpeg::check_ffprobe_available(),
-        media_info_backfill_is_cancelled,
+        || cancel.load(Ordering::SeqCst),
     );
     let processed = results.len();
     let guard = db
@@ -4886,7 +4869,9 @@ mod tests {
             (bad_id, good_id)
         };
 
-        let result = backfill_media_info_with_progress(&db, 10, |_| {}).expect("backfill");
+        let cancel = AtomicBool::new(false);
+        let result =
+            backfill_media_info_with_progress(&db, 10, &cancel, |_| {}).expect("backfill");
         assert!(!result.cancelled);
         assert!(
             result.filled >= 1,
@@ -5053,10 +5038,10 @@ mod tests {
                 .upsert_file_with_mtime(second.to_str().unwrap(), 100, None, m2)
                 .expect("c2");
         }
-        clear_media_info_backfill_cancel();
-        let result = backfill_media_info_with_progress(&db, 10, |ev| {
+        let cancel = AtomicBool::new(false);
+        let result = backfill_media_info_with_progress(&db, 10, &cancel, |ev| {
             if ev.phase == "batch" && ev.completed >= 1 {
-                request_cancel_media_info_backfill();
+                cancel.store(true, Ordering::SeqCst);
             }
         })
         .expect("backfill");

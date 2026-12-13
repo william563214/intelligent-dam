@@ -67,6 +67,7 @@ import {
   format_backfill_media_info_progress,
   format_codec_distribution_summary,
 } from "../utils/codecDistribution";
+import { settle_listen_promise } from "../utils/eventListen";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   clamp_queue_concurrency,
@@ -469,10 +470,12 @@ export default function Settings() {
   };
 
   useEffect(() => {
+    let cancelled = false;
     let unlistenFile: (() => void) | undefined;
     let unlistenPipeline: (() => void) | undefined;
     let unlistenQueue: (() => void) | undefined;
     let unlistenScan: (() => void) | undefined;
+    let unlistenMediaBackfill: (() => void) | undefined;
 
     listen<WatcherFileEvent>("watcher-file-detected", (event) => {
       const payload = event.payload;
@@ -487,7 +490,9 @@ export default function Settings() {
       );
     })
       .then((fn) => {
-        unlistenFile = fn;
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlistenFile = u;
+        });
       })
       .catch((err) => {
         console.error("Failed to listen watcher events:", err);
@@ -502,7 +507,9 @@ export default function Settings() {
       );
     })
       .then((fn) => {
-        unlistenPipeline = fn;
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlistenPipeline = u;
+        });
       })
       .catch((err) => {
         console.error("Failed to listen pipeline events:", err);
@@ -523,7 +530,9 @@ export default function Settings() {
       void refreshQueueStatus();
     })
       .then((fn) => {
-        unlistenQueue = fn;
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlistenQueue = u;
+        });
       })
       .catch((err) => {
         console.error("Failed to listen task-queue events:", err);
@@ -533,13 +542,14 @@ export default function Settings() {
       setScanPhashProgress(event.payload);
     })
       .then((fn) => {
-        unlistenScan = fn;
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlistenScan = u;
+        });
       })
       .catch((err) => {
         console.error("Failed to listen scan-phash-progress:", err);
       });
 
-    let unlistenMediaBackfill: (() => void) | undefined;
     listen<ScanMediaInfoProgressEvent>(
       "backfill-media-info-progress",
       (event) => {
@@ -547,7 +557,9 @@ export default function Settings() {
       }
     )
       .then((fn) => {
-        unlistenMediaBackfill = fn;
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlistenMediaBackfill = u;
+        });
       })
       .catch((err) => {
         console.error("Failed to listen backfill-media-info-progress:", err);
@@ -560,6 +572,7 @@ export default function Settings() {
       });
 
     return () => {
+      cancelled = true;
       if (unlistenFile) {
         unlistenFile();
       }

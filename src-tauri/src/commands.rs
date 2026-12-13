@@ -27,6 +27,7 @@ use crate::watcher::{self, WatcherManager, WatcherStatus};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -786,15 +787,45 @@ fn clamp_media_info_backfill_limit(limit: Option<usize>) -> usize {
         .clamp(1, max_media_info_backfill_limit)
 }
 
+/// Single-flight lock for command-driven media-info backfill (#140 B1)
+#[allow(non_upper_case_globals)]
+static media_info_backfill_running: AtomicBool = AtomicBool::new(false);
+/// Cancel token owned by the active command-layer backfill run (#140 B1 / B2)
+#[allow(non_upper_case_globals)]
+static media_info_backfill_cancel: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard: clears cancel + running on drop (success, error, or panic)
+struct MediaInfoBackfillRunGuard;
+
+impl MediaInfoBackfillRunGuard {
+    fn try_acquire() -> Result<Self, String> {
+        media_info_backfill_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "Media info backfill already running".to_string())?;
+        // Only clear cancel after we own the run so a racing cancel cannot be wiped
+        media_info_backfill_cancel.store(false, Ordering::SeqCst);
+        Ok(Self)
+    }
+}
+
+impl Drop for MediaInfoBackfillRunGuard {
+    fn drop(&mut self) {
+        media_info_backfill_cancel.store(false, Ordering::SeqCst);
+        media_info_backfill_running.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Backfill ffprobe media fields for rows that still lack them (#130 / #140 N5).
 /// Pass `app` to emit `backfill-media-info-progress` events.
+/// Rejects concurrent starts (#140 B1); cancel via [`cancel_backfill_media_info`].
 pub fn backfill_media_info(
     db: &Arc<Mutex<Database>>,
     limit: Option<usize>,
     app: Option<&AppHandle>,
 ) -> Result<MediaInfoBackfillResult, String> {
+    let _guard = MediaInfoBackfillRunGuard::try_acquire()?;
     let limit = clamp_media_info_backfill_limit(limit);
-    scanner::backfill_media_info_with_progress(db, limit, |progress| {
+    scanner::backfill_media_info_with_progress(db, limit, &media_info_backfill_cancel, |progress| {
         if let Some(app) = app {
             let _ = app.emit(scanner::backfill_media_info_progress_event, progress);
         }
@@ -804,7 +835,7 @@ pub fn backfill_media_info(
 
 /// Cooperative cancel for an in-flight media-info backfill (#140 N5)
 pub fn cancel_backfill_media_info() {
-    scanner::request_cancel_media_info_backfill();
+    media_info_backfill_cancel.store(true, Ordering::SeqCst);
 }
 
 /// Aggregate video / audio codec and container counts (#130).
@@ -3265,6 +3296,42 @@ mod managed_state_contract_tests {
         let store = Mutex::new(SettingsStore::new(dir.path()));
         let loaded = get_settings(&store).expect("load defaults");
         assert!(loaded.theporndb_url.contains("://") || !loaded.theporndb_url.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod media_info_backfill_single_flight_tests {
+    use super::{backfill_media_info, MediaInfoBackfillRunGuard};
+    use crate::database::Database;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn concurrent_backfill_is_rejected_and_guard_releases_for_retry() {
+        let db = Arc::new(Mutex::new(Database::new(":memory:").expect("db")));
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_hold = Arc::clone(&barrier);
+        let holder = thread::spawn(move || {
+            let _guard = MediaInfoBackfillRunGuard::try_acquire().expect("acquire first");
+            barrier_hold.wait();
+            // Hold until the concurrent attempt has failed
+            thread::sleep(Duration::from_millis(50));
+            barrier_hold.wait();
+        });
+
+        barrier.wait();
+        let err = backfill_media_info(&db, Some(1), None).expect_err("second start");
+        assert!(
+            err.contains("already running"),
+            "expected already-running error, got {err}"
+        );
+        barrier.wait();
+        holder.join().expect("holder");
+
+        let ok = backfill_media_info(&db, Some(1), None).expect("retry after release");
+        assert!(!ok.cancelled);
+        assert_eq!(ok.processed, 0);
     }
 }
 
