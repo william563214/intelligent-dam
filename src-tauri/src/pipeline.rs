@@ -3223,4 +3223,38 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), b"data");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn finalize_move_refuses_overwrite_when_dest_appears_after_check() {
+        // #92: simulate TOCTOU after destination_collides unlock — dest already exists
+        let dir = unique_temp_dir("fin_noreplace");
+        let src = dir.join("incoming.mp4");
+        let dest = dir.join("StudioA").join("Demo.mp4");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&src, b"new-bytes").unwrap();
+        fs::write(&dest, b"keep-me").unwrap();
+
+        let db = open_db();
+        let file_id = db
+            .insert_file(src.to_str().unwrap(), 9, None)
+            .expect("insert");
+        let arc = Arc::new(Mutex::new(db));
+
+        let err = finalize_move(&arc, file_id, &src, &dest, None).expect_err("must refuse");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("already exists") || msg.contains("refusing to overwrite"),
+            "unexpected error: {msg}"
+        );
+        assert!(src.exists(), "source must remain");
+        assert_eq!(fs::read(&dest).unwrap(), b"keep-me");
+        let guard = arc.lock().unwrap();
+        let file = guard.get_file_by_id(file_id).unwrap();
+        assert_eq!(Path::new(&file.path), src.as_path());
+        assert!(
+            guard.get_pending_move_to(file_id).unwrap().is_none(),
+            "pending must clear after pre-FS refusal"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

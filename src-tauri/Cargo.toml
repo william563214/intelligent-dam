@@ -58,6 +58,10 @@ rfd = { version = "~0.16.0", default-features = false }
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
 
+# #92: renameat2(RENAME_NOREPLACE) / renamex_np(RENAME_EXCL) for no-overwrite moves
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # #63: NFC rewrite for Files.path storage is still macOS-only in path_template;
 # #72: path_lookup_key applies NFC on every OS for DB queries; also ADR 0002.
 

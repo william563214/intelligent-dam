@@ -2015,6 +2015,7 @@ dependencies = [
  "glob",
  "handlebars",
  "image",
+ "libc",
  "notify",
  "regex",
  "reqwest 0.11.27",

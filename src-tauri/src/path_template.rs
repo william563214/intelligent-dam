@@ -1173,8 +1173,129 @@ pub fn scan_idam_transient_leftovers(roots: &[impl AsRef<Path>]) -> Vec<PathBuf>
     found
 }
 
+/// Atomically rename without overwriting an existing destination (#92)
+///
+/// - Linux: `renameat2(..., RENAME_NOREPLACE)` then hard-link fallback
+/// - macOS: `renamex_np(..., RENAME_EXCL)` then hard-link fallback
+/// - Other Unix: hard-link then unlink source
+/// - Windows: `fs::rename` (already fails when dest exists)
+///
+/// Returns `ErrorKind::AlreadyExists` when `dest` is occupied
+/// Returns `ErrorKind::CrossesDevices` (EXDEV) when a same-volume rename is impossible
+pub fn rename_noreplace(source: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        rename_noreplace_linux(source, dest)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        rename_noreplace_macos(source, dest)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        rename_noreplace_hardlink_fallback(source, dest)
+    }
+    #[cfg(windows)]
+    {
+        // Windows MoveFileW / std rename refuse to replace an existing file
+        fs::rename(source, dest)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::rename(source, dest)
+    }
+}
+
+#[cfg(unix)]
+fn path_to_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })
+}
+
+/// True when the FS rejected noreplace flags (caller should use hard-link fallback)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_noreplace_unsupported(err: &std::io::Error) -> bool {
+    // Compare with == so identical ENOTSUP/EOPNOTSUPP values (Linux) stay clippy-clean
+    match err.raw_os_error() {
+        Some(code) => {
+            code == libc::ENOSYS
+                || code == libc::EINVAL
+                || code == libc::EOPNOTSUPP
+                || code == libc::ENOTSUP
+        }
+        None => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace_linux(source: &Path, dest: &Path) -> std::io::Result<()> {
+    let src_c = path_to_cstring(source)?;
+    let dst_c = path_to_cstring(dest)?;
+    // SAFETY: src_c/dst_c are owned NUL-terminated paths valid for this call
+    // AT_FDCWD means paths are resolved relative to the process cwd
+    // RENAME_NOREPLACE refuses to replace an existing dest (EEXIST)
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dst_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if rename_noreplace_unsupported(&err) {
+        return rename_noreplace_hardlink_fallback(source, dest);
+    }
+    Err(err)
+}
+
+#[cfg(target_os = "macos")]
+fn rename_noreplace_macos(source: &Path, dest: &Path) -> std::io::Result<()> {
+    let src_c = path_to_cstring(source)?;
+    let dst_c = path_to_cstring(dest)?;
+    // SAFETY: src_c/dst_c are owned NUL-terminated paths valid for this call
+    // RENAME_EXCL fails with EEXIST when dest already exists
+    let rc = unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if rename_noreplace_unsupported(&err) {
+        return rename_noreplace_hardlink_fallback(source, dest);
+    }
+    Err(err)
+}
+
+/// Atomic no-overwrite when noreplace rename is unavailable: hard_link then unlink source
+///
+/// `hard_link` fails with AlreadyExists if dest exists (no silent replace)
+/// Cross-device hard links return EXDEV so callers can copy with create_new
+#[cfg(unix)]
+fn rename_noreplace_hardlink_fallback(source: &Path, dest: &Path) -> std::io::Result<()> {
+    match fs::hard_link(source, dest) {
+        Ok(()) => {
+            if let Err(remove_err) = fs::remove_file(source) {
+                let _ = fs::remove_file(dest);
+                return Err(remove_err);
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Move `source` to `dest` creating parent dirs
-/// Prefers rename falls back to copy+remove on cross-device errors
+/// Prefers no-overwrite rename falls back to copy+remove on cross-device errors (#92)
 pub fn move_file(source: &Path, dest: &Path) -> Result<()> {
     move_file_inner(source, dest, false)
 }
@@ -1440,6 +1561,7 @@ fn copy_sync_rename_then_remove(source: &Path, dest: &Path) -> Result<()> {
 fn move_file_inner(source: &Path, dest: &Path, force_copy: bool) -> Result<()> {
     if is_same_file_identity(source, dest) || source == dest {
         if source != dest {
+            // Case-only / hard-link identity rename; dest is the same file
             fs::rename(source, dest).with_context(|| {
                 format!(
                     "Failed same-file rename {} → {}",
@@ -1460,8 +1582,14 @@ fn move_file_inner(source: &Path, dest: &Path, force_copy: bool) -> Result<()> {
     }
 
     if !force_copy {
-        match fs::rename(source, dest) {
+        match rename_noreplace(source, dest) {
             Ok(()) => return Ok(()),
+            Err(rename_err) if rename_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::bail!(
+                    "Destination already exists (refusing to overwrite): {}",
+                    dest.display()
+                );
+            }
             Err(rename_err) => {
                 return copy_then_remove(source, dest, Some(rename_err));
             }
@@ -1471,22 +1599,84 @@ fn move_file_inner(source: &Path, dest: &Path, force_copy: bool) -> Result<()> {
     copy_then_remove(source, dest, None)
 }
 
+/// Cross-device (or forced) copy that never overwrites: open dest with create_new
 fn copy_then_remove(
     source: &Path,
     dest: &Path,
     rename_err: Option<std::io::Error>,
 ) -> Result<()> {
-    fs::copy(source, dest).with_context(|| {
-        if let Some(err) = rename_err {
+    use std::io::{Read, Write};
+
+    let mut src_file = fs::File::open(source).with_context(|| {
+        if let Some(ref err) = rename_err {
             format!(
-                "Rename failed ({}) and copy to {} also failed",
-                err,
-                dest.display()
+                "Rename failed ({err}) and open source {} also failed",
+                source.display()
             )
         } else {
-            format!("Copy to {} failed", dest.display())
+            format!("Failed to open source {}", source.display())
         }
     })?;
+    let mut dest_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow::anyhow!(
+                    "Destination already exists (refusing to overwrite): {}",
+                    dest.display()
+                )
+            } else if let Some(ref err) = rename_err {
+                anyhow::anyhow!(
+                    "Rename failed ({err}) and create_new {} also failed: {e}",
+                    dest.display()
+                )
+            } else {
+                anyhow::anyhow!("create_new {} failed: {e}", dest.display())
+            }
+        })?;
+
+    let mut buf = [0u8; 64 * 1024];
+    let copy_result = (|| -> Result<()> {
+        loop {
+            let n = src_file
+                .read(&mut buf)
+                .with_context(|| format!("Failed reading {}", source.display()))?;
+            if n == 0 {
+                break;
+            }
+            dest_file
+                .write_all(&buf[..n])
+                .with_context(|| format!("Failed writing {}", dest.display()))?;
+        }
+        dest_file
+            .sync_all()
+            .with_context(|| format!("Failed to sync_all {}", dest.display()))?;
+        // Verify size matches before unlinking source
+        let src_len = src_file
+            .metadata()
+            .with_context(|| format!("Failed to stat source {}", source.display()))?
+            .len();
+        let dest_len = dest_file
+            .metadata()
+            .with_context(|| format!("Failed to stat dest {}", dest.display()))?
+            .len();
+        if src_len != dest_len {
+            anyhow::bail!(
+                "Copy verify failed: source len {src_len} != dest len {dest_len} ({})",
+                dest.display()
+            );
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = copy_result {
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    drop(dest_file);
+
     if let Err(remove_err) = fs::remove_file(source) {
         let _ = fs::remove_file(dest);
         return Err(remove_err).with_context(|| {
@@ -1767,6 +1957,69 @@ mod tests {
         move_file(&src, &dest).expect("move");
         assert!(!src.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"video-bytes");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_noreplace_succeeds_when_dest_free() {
+        let dir = unique_temp_dir("rn_ok");
+        let src = dir.join("a.mp4");
+        let dest = dir.join("b.mp4");
+        fs::write(&src, b"payload-ok").unwrap();
+        rename_noreplace(&src, &dest).expect("rename_noreplace");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"payload-ok");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_noreplace_errors_without_overwriting_dest() {
+        let dir = unique_temp_dir("rn_exist");
+        let src = dir.join("incoming.mp4");
+        let dest = dir.join("occupied.mp4");
+        fs::write(&src, b"new-bytes").unwrap();
+        fs::write(&dest, b"keep-me").unwrap();
+        let err = rename_noreplace(&src, &dest).expect_err("must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(src.exists(), "source must remain after refused rename");
+        assert_eq!(fs::read(&dest).unwrap(), b"keep-me");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_file_errors_without_overwriting_existing_dest() {
+        let dir = unique_temp_dir("mv_exist");
+        let src = dir.join("incoming.mp4");
+        let dest = dir.join("nested").join("occupied.mp4");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&src, b"new-bytes").unwrap();
+        fs::write(&dest, b"keep-me").unwrap();
+        let err = move_file(&src, &dest).expect_err("must refuse overwrite");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("already exists") || msg.contains("refusing to overwrite"),
+            "unexpected error: {msg}"
+        );
+        assert!(src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"keep-me");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_file_via_copy_errors_without_overwriting_existing_dest() {
+        let dir = unique_temp_dir("cp_exist");
+        let src = dir.join("incoming.mp4");
+        let dest = dir.join("occupied.mp4");
+        fs::write(&src, b"new-bytes").unwrap();
+        fs::write(&dest, b"keep-me").unwrap();
+        let err = move_file_via_copy(&src, &dest).expect_err("must refuse");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("already exists") || msg.contains("refusing to overwrite"),
+            "unexpected error: {msg}"
+        );
+        assert!(src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"keep-me");
         let _ = fs::remove_dir_all(&dir);
     }
 
