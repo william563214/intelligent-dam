@@ -21,18 +21,23 @@ import {
   regenerateAssets,
   checkMissingFiles,
   cleanupMissingFiles,
+  backfillMediaInfo,
+  cancelBackfillMediaInfo,
+  queryCodecDistribution,
 } from "../api";
 import type {
   AppLogLevelSetting,
   AppSettings,
   BackupFileInfo,
   BackupSchedule,
+  CodecDistribution,
   ConnectivityReport,
   DuplicateTombstone,
   LibraryViewSetting,
   MissingCleanupOptions,
   MissingReconcileReport,
   PipelineProgressEvent,
+  ScanMediaInfoProgressEvent,
   ScanPhashProgressEvent,
   TaskQueueProgressEvent,
   TaskQueueStatus,
@@ -58,6 +63,10 @@ import {
   format_orphan_cache_bytes,
   handle_confirm_missing_cleanup,
 } from "../utils/missingReconcileSettings";
+import {
+  format_backfill_media_info_progress,
+  format_codec_distribution_summary,
+} from "../utils/codecDistribution";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   clamp_queue_concurrency,
@@ -226,6 +235,14 @@ export default function Settings() {
   const [regenForce, setRegenForce] = useState(false);
   const [regenBusy, setRegenBusy] = useState(false);
   const [regenMessage, setRegenMessage] = useState<string | null>(null);
+  const [mediaBackfillBusy, setMediaBackfillBusy] = useState(false);
+  const [mediaBackfillProgress, setMediaBackfillProgress] =
+    useState<ScanMediaInfoProgressEvent | null>(null);
+  const [mediaBackfillMessage, setMediaBackfillMessage] = useState<
+    string | null
+  >(null);
+  const [codecDistribution, setCodecDistribution] =
+    useState<CodecDistribution | null>(null);
   const [newDirectory, setNewDirectory] = useState("");
   const [newExcludePath, setNewExcludePath] = useState("");
   const [scanning, setScanning] = useState(false);
@@ -522,6 +539,26 @@ export default function Settings() {
         console.error("Failed to listen scan-phash-progress:", err);
       });
 
+    let unlistenMediaBackfill: (() => void) | undefined;
+    listen<ScanMediaInfoProgressEvent>(
+      "backfill-media-info-progress",
+      (event) => {
+        setMediaBackfillProgress(event.payload);
+      }
+    )
+      .then((fn) => {
+        unlistenMediaBackfill = fn;
+      })
+      .catch((err) => {
+        console.error("Failed to listen backfill-media-info-progress:", err);
+      });
+
+    void queryCodecDistribution()
+      .then((dist) => setCodecDistribution(dist))
+      .catch((err) => {
+        console.error("Failed to query codec distribution:", err);
+      });
+
     return () => {
       if (unlistenFile) {
         unlistenFile();
@@ -534,6 +571,9 @@ export default function Settings() {
       }
       if (unlistenScan) {
         unlistenScan();
+      }
+      if (unlistenMediaBackfill) {
+        unlistenMediaBackfill();
       }
     };
   }, []);
@@ -772,6 +812,52 @@ export default function Settings() {
       );
     } finally {
       setRegenBusy(false);
+    }
+  };
+
+  const refreshCodecDistribution = async () => {
+    try {
+      const dist = await queryCodecDistribution();
+      setCodecDistribution(dist);
+    } catch (e) {
+      console.error("Failed to query codec distribution:", e);
+    }
+  };
+
+  const handleBackfillMediaInfo = async () => {
+    if (loadError) {
+      return;
+    }
+    try {
+      setMediaBackfillBusy(true);
+      setMediaBackfillMessage(null);
+      setMediaBackfillProgress(null);
+      const result = await backfillMediaInfo();
+      if (result.cancelled) {
+        setMediaBackfillMessage(
+          `已取消：已處理 ${result.processed} 筆、寫入媒體欄位 ${result.filled} 筆`
+        );
+      } else {
+        setMediaBackfillMessage(
+          `完成：已處理 ${result.processed} 筆、寫入媒體欄位 ${result.filled} 筆`
+        );
+      }
+      await refreshCodecDistribution();
+    } catch (e) {
+      setMediaBackfillMessage(
+        `補齊失敗: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setMediaBackfillBusy(false);
+      setMediaBackfillProgress(null);
+    }
+  };
+
+  const handleCancelBackfillMediaInfo = async () => {
+    try {
+      await cancelBackfillMediaInfo();
+    } catch (e) {
+      console.error("Failed to cancel media info backfill:", e);
     }
   };
 
@@ -1428,6 +1514,58 @@ export default function Settings() {
             </button>
             {regenMessage && (
               <p className="text-sm text-gray-700">{regenMessage}</p>
+            )}
+          </div>
+
+          <div className="mt-4 space-y-3 border border-gray-200 rounded-md p-4">
+            <h3 className="text-sm font-semibold text-gray-900">
+              媒體資訊補齊（ffprobe）
+            </h3>
+            <p className="text-xs text-gray-500">
+              對尚未探測或 mtime 變更的列補跑時長／解析度／編碼。編碼分佈會區分尚未探測、探測失敗與無該流。
+            </p>
+            {format_codec_distribution_summary(codecDistribution) && (
+              <p className="text-xs text-gray-700">
+                {format_codec_distribution_summary(codecDistribution)}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleBackfillMediaInfo()}
+                disabled={mediaBackfillBusy || !!loadError}
+                className="px-4 py-2 bg-sky-600 text-white rounded hover:bg-sky-700 disabled:bg-gray-400"
+              >
+                {mediaBackfillBusy
+                  ? mediaBackfillProgress && mediaBackfillProgress.total > 0
+                    ? `補齊中 ${mediaBackfillProgress.completed}/${mediaBackfillProgress.total}`
+                    : "補齊中..."
+                  : "補齊媒體資訊"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCancelBackfillMediaInfo()}
+                disabled={!mediaBackfillBusy}
+                className="px-4 py-2 bg-gray-700 text-white rounded hover:bg-gray-800 disabled:bg-gray-400"
+              >
+                取消補齊
+              </button>
+              <button
+                type="button"
+                onClick={() => void refreshCodecDistribution()}
+                className="px-3 py-2 text-sm bg-gray-200 rounded hover:bg-gray-300"
+              >
+                重新整理分佈
+              </button>
+            </div>
+            {mediaBackfillBusy &&
+              format_backfill_media_info_progress(mediaBackfillProgress) && (
+                <p className="text-sm text-amber-800">
+                  {format_backfill_media_info_progress(mediaBackfillProgress)}
+                </p>
+              )}
+            {mediaBackfillMessage && (
+              <p className="text-sm text-gray-700">{mediaBackfillMessage}</p>
             )}
           </div>
         </div>

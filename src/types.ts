@@ -27,17 +27,22 @@ export interface FileRecord {
   last_played_at?: string | null;
 }
 
-/** #130 scan-time media probe progress */
+/** #130 scan-time media probe progress; also used by backfill (#140 N5) */
 export interface ScanMediaInfoProgressEvent {
   completed: number;
   total: number;
   currentPath?: string | null;
   fileId?: number | null;
-  /** started | batch | finished | failed */
+  /** started | batch | finished | failed | cancelled */
   phase: string;
 }
 
-/** Aggregated codec / container counts (#130) */
+/** Codec distribution bucket labels (#140 N4) */
+export const codec_bucket_unprobed = "(unprobed)";
+export const codec_bucket_probe_failed = "(probe_failed)";
+export const codec_bucket_none = "(none)";
+
+/** Aggregated codec / container counts (#130 / #140) */
 export interface CodecCount {
   name: string;
   count: number;
@@ -47,6 +52,13 @@ export interface CodecDistribution {
   videoCodecs: CodecCount[];
   audioCodecs: CodecCount[];
   containers: CodecCount[];
+}
+
+/** #140 N5 media-info backfill command result */
+export interface MediaInfoBackfillResult {
+  filled: number;
+  processed: number;
+  cancelled: boolean;
 }
 
 export interface Metadata {

@@ -1,4 +1,6 @@
-use crate::database::{Database, FileMediaInfoUpdate};
+use crate::database::{
+    codec_bucket_none, Database, FileMediaInfoUpdate,
+};
 use crate::disk_space::{self, disk_space_error_category};
 use crate::ffmpeg::{self, MediaInfo};
 use crate::file_status;
@@ -6,9 +8,14 @@ use crate::path_suppression::PathSuppression;
 use crate::phash;
 use crate::settings::MediaGenOptions;
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use walkdir::WalkDir;
+
+/// Shared cancel flag for media-info backfill (#140 N5)
+#[allow(non_upper_case_globals)]
+static media_info_backfill_cancel: AtomicBool = AtomicBool::new(false);
 
 #[allow(non_upper_case_globals)]
 const env_phash_batch_size: &str = "IDAM_PHASH_BATCH_SIZE";
@@ -63,12 +70,41 @@ pub struct ScanMediaInfoProgressEvent {
     pub total: usize,
     pub current_path: Option<String>,
     pub file_id: Option<i64>,
-    /// started | batch | finished | failed
+    /// started | batch | finished | failed | cancelled
     pub phase: String,
 }
 
 #[allow(non_upper_case_globals)]
 pub const scan_media_info_progress_event: &str = "scan-media-info-progress";
+
+/// Progress event name for command-driven media-info backfill (#140 N5)
+#[allow(non_upper_case_globals)]
+pub const backfill_media_info_progress_event: &str = "backfill-media-info-progress";
+
+/// Outcome of a media-info backfill run (#140 N5)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfoBackfillResult {
+    /// Rows that gained at least one real media field
+    pub filled: usize,
+    /// Rows probed in this run (includes failures / none-stream stamps)
+    pub processed: usize,
+    pub cancelled: bool,
+}
+
+/// Request cancellation of an in-flight media-info backfill (#140 N5)
+pub fn request_cancel_media_info_backfill() {
+    media_info_backfill_cancel.store(true, Ordering::SeqCst);
+}
+
+/// Clear cancel flag before starting a new backfill run
+pub fn clear_media_info_backfill_cancel() {
+    media_info_backfill_cancel.store(false, Ordering::SeqCst);
+}
+
+fn media_info_backfill_is_cancelled() -> bool {
+    media_info_backfill_cancel.load(Ordering::SeqCst)
+}
 
 /// Terminal progress after batched phash work (success or error).
 /// Callers must emit this even when [`process_phash_jobs_in_batches`] fails
@@ -780,33 +816,38 @@ pub struct MediaProbeResult {
     pub tool_unavailable: bool,
 }
 
-/// Probe ffprobe for pending jobs (no DB). Bad-file / per-file timeout stamp; tool missing does not.
-pub fn compute_media_info_jobs(jobs: &[MediaInfoJob]) -> Vec<MediaProbeResult> {
-    compute_media_info_jobs_with_progress(jobs, |_| {})
-}
-
-/// Same as [`compute_media_info_jobs`] with a progress callback (#130 S1).
+/// Probe ffprobe for pending jobs with a progress callback (#130 S1).
+/// Returns `(results, cancelled)`.
 pub fn compute_media_info_jobs_with_progress<F>(
     jobs: &[MediaInfoJob],
     on_progress: F,
-) -> Vec<MediaProbeResult>
+) -> (Vec<MediaProbeResult>, bool)
 where
     F: FnMut(ScanMediaInfoProgressEvent),
 {
-    compute_media_info_jobs_with_probe_gate(jobs, on_progress, ffmpeg::check_ffprobe_available())
+    compute_media_info_jobs_with_probe_gate(
+        jobs,
+        on_progress,
+        ffmpeg::check_ffprobe_available(),
+        || false,
+    )
 }
 
 /// Testable entry: `probe_ok` overrides the ffprobe availability check (#130 SF2).
-pub fn compute_media_info_jobs_with_probe_gate<F>(
+/// `should_cancel` is checked between files (#140 N5).
+pub fn compute_media_info_jobs_with_probe_gate<F, C>(
     jobs: &[MediaInfoJob],
     mut on_progress: F,
     probe_ok: bool,
-) -> Vec<MediaProbeResult>
+    should_cancel: C,
+) -> (Vec<MediaProbeResult>, bool)
 where
     F: FnMut(ScanMediaInfoProgressEvent),
+    C: Fn() -> bool,
 {
     let total = jobs.len();
     let mut results = Vec::with_capacity(total);
+    let mut cancelled = false;
     if !probe_ok {
         eprintln!("media info: ffprobe unavailable; skipping probe without stamping");
     }
@@ -820,6 +861,10 @@ where
         phase: "started".into(),
     });
     for (idx, job) in jobs.iter().enumerate() {
+        if should_cancel() {
+            cancelled = true;
+            break;
+        }
         let mtime = ffmpeg::file_mtime_unix(&job.path);
         let (info, error, should_stamp, tool_unavailable) = if !probe_ok {
             (
@@ -868,14 +913,34 @@ where
             phase: "batch".into(),
         });
     }
+    let completed = results.len();
     on_progress(ScanMediaInfoProgressEvent {
-        completed: total,
+        completed,
         total,
         current_path: None,
         file_id: None,
-        phase: "finished".into(),
+        phase: if cancelled {
+            "cancelled".into()
+        } else {
+            "finished".into()
+        },
     });
-    results
+    (results, cancelled)
+}
+
+/// Map probe result codecs for DB write (#140 N4).
+/// Successful probes write [`codec_bucket_none`] for absent streams so stats
+/// can tell failure apart from confirmed no-stream without a schema bump.
+fn media_codec_for_write(probe_ok: bool, codec: &Option<String>) -> Option<String> {
+    if probe_ok {
+        Some(
+            codec
+                .clone()
+                .unwrap_or_else(|| codec_bucket_none.to_string()),
+        )
+    } else {
+        codec.clone()
+    }
 }
 
 /// Persist probe stamps + media fields in short batched transactions (#130 S3).
@@ -911,12 +976,13 @@ pub fn write_media_info(db: &Database, results: &[MediaProbeResult]) -> Result<u
                     .ok()
                     .and_then(|row| row.mtime)
             })?;
+            let probe_ok = r.error.is_none();
             let update = FileMediaInfoUpdate {
                 duration: r.info.duration,
                 width: r.info.width,
                 height: r.info.height,
-                video_codec: r.info.video_codec.clone(),
-                audio_codec: r.info.audio_codec.clone(),
+                video_codec: media_codec_for_write(probe_ok, &r.info.video_codec),
+                audio_codec: media_codec_for_write(probe_ok, &r.info.audio_codec),
                 bitrate: r.info.bitrate,
                 framerate: r.info.framerate,
                 mtime: r.mtime.or(Some(probed_mtime)),
@@ -976,18 +1042,23 @@ where
     if jobs.is_empty() {
         return Ok(0);
     }
-    let results = compute_media_info_jobs_with_progress(&jobs, on_progress);
+    let (results, _cancelled) = compute_media_info_jobs_with_progress(&jobs, on_progress);
     let guard = db
         .lock()
         .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
     write_media_info(&guard, &results)
 }
 
-/// Backfill up to `limit` rows still needing a probe (#130).
-pub fn backfill_media_info(
+/// Backfill with progress callbacks and cooperative cancel (#130 / #140 N5).
+pub fn backfill_media_info_with_progress<F>(
     db: &std::sync::Arc<std::sync::Mutex<Database>>,
     limit: usize,
-) -> Result<usize> {
+    on_progress: F,
+) -> Result<MediaInfoBackfillResult>
+where
+    F: FnMut(ScanMediaInfoProgressEvent),
+{
+    clear_media_info_backfill_cancel();
     let jobs = {
         let guard = db
             .lock()
@@ -1002,13 +1073,28 @@ pub fn backfill_media_info(
             .collect::<Vec<_>>()
     };
     if jobs.is_empty() {
-        return Ok(0);
+        return Ok(MediaInfoBackfillResult {
+            filled: 0,
+            processed: 0,
+            cancelled: false,
+        });
     }
-    let results = compute_media_info_jobs(&jobs);
+    let (results, cancelled) = compute_media_info_jobs_with_probe_gate(
+        &jobs,
+        on_progress,
+        ffmpeg::check_ffprobe_available(),
+        media_info_backfill_is_cancelled,
+    );
+    let processed = results.len();
     let guard = db
         .lock()
         .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
-    write_media_info(&guard, &results)
+    let filled = write_media_info(&guard, &results)?;
+    Ok(MediaInfoBackfillResult {
+        filled,
+        processed,
+        cancelled,
+    })
 }
 
 /// Clear `processing` on rows that already have a phash (interrupted write_phashes).
@@ -4616,7 +4702,9 @@ mod tests {
                 path: b.clone(),
             },
         ];
-        let results = compute_media_info_jobs_with_probe_gate(&jobs, |_| {}, false);
+        let (results, cancelled) =
+            compute_media_info_jobs_with_probe_gate(&jobs, |_| {}, false, || false);
+        assert!(!cancelled);
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| !r.should_stamp));
         let filled = write_media_info(&db, &results).expect("write");
@@ -4798,9 +4886,10 @@ mod tests {
             (bad_id, good_id)
         };
 
-        let filled = backfill_media_info(&db, 10).expect("backfill");
+        let result = backfill_media_info_with_progress(&db, 10, |_| {}).expect("backfill");
+        assert!(!result.cancelled);
         assert!(
-            filled >= 1,
+            result.filled >= 1,
             "backfill must probe past stamped failure and fill good file"
         );
         let guard = db.lock().expect("lock");
@@ -4817,6 +4906,173 @@ mod tests {
         );
         let needing = guard.list_files_needing_media_info(10).expect("need");
         assert!(needing.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_media_info_success_writes_none_sentinel_for_absent_streams() {
+        let db = open_memory_db();
+        let id = db
+            .upsert_file_with_mtime("/audio-only.mp3", 10, None, Some(50))
+            .expect("upsert")
+            .0;
+        let results = vec![MediaProbeResult {
+            file_id: id,
+            path: PathBuf::from("/audio-only.mp3"),
+            info: MediaInfo {
+                duration: Some(3.5),
+                audio_codec: Some("aac".into()),
+                ..MediaInfo::default()
+            },
+            mtime: Some(50),
+            filled: true,
+            error: None,
+            should_stamp: true,
+            tool_unavailable: false,
+        }];
+        let filled = write_media_info(&db, &results).expect("write");
+        assert_eq!(filled, 1);
+        let row = db.get_file_by_id(id).expect("row");
+        assert_eq!(row.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(
+            row.video_codec.as_deref(),
+            Some(crate::database::codec_bucket_none)
+        );
+        let dist = db.query_codec_distribution().expect("dist");
+        assert!(dist
+            .video_codecs
+            .iter()
+            .any(|c| c.name == crate::database::codec_bucket_none && c.count == 1));
+    }
+
+    #[test]
+    fn write_media_info_failure_leaves_codecs_null_as_probe_failed_bucket() {
+        let db = open_memory_db();
+        let id = db
+            .upsert_file_with_mtime("/bad.mp4", 10, None, Some(77))
+            .expect("upsert")
+            .0;
+        let results = vec![MediaProbeResult {
+            file_id: id,
+            path: PathBuf::from("/bad.mp4"),
+            info: MediaInfo::default(),
+            mtime: Some(77),
+            filled: false,
+            error: Some("ffprobe failed: boom".into()),
+            should_stamp: true,
+            tool_unavailable: false,
+        }];
+        let filled = write_media_info(&db, &results).expect("write");
+        assert_eq!(filled, 0);
+        let row = db.get_file_by_id(id).expect("row");
+        assert!(row.video_codec.is_none());
+        assert!(row.audio_codec.is_none());
+        assert_eq!(row.media_probed_mtime, Some(77));
+        let dist = db.query_codec_distribution().expect("dist");
+        assert!(dist.video_codecs.iter().any(|c| {
+            c.name == crate::database::codec_bucket_probe_failed && c.count == 1
+        }));
+    }
+
+    #[test]
+    fn compute_media_info_jobs_respects_cancel_flag_and_emits_cancelled_phase() {
+        let dir = std::env::temp_dir().join(format!(
+            "idam-media-cancel-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let a = dir.join("a.mp4");
+        let b = dir.join("b.mp4");
+        fs::write(&a, b"x").expect("a");
+        fs::write(&b, b"y").expect("b");
+        let jobs = vec![
+            MediaInfoJob {
+                file_id: 1,
+                path: a,
+            },
+            MediaInfoJob {
+                file_id: 2,
+                path: b,
+            },
+        ];
+        let cancel_after_first = std::sync::atomic::AtomicBool::new(false);
+        let phases = std::sync::Mutex::new(Vec::<String>::new());
+        let (results, cancelled) = compute_media_info_jobs_with_probe_gate(
+            &jobs,
+            |ev| {
+                phases.lock().expect("phases").push(ev.phase.clone());
+                if ev.phase == "batch" {
+                    cancel_after_first.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+            false,
+            || cancel_after_first.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        assert!(cancelled);
+        assert_eq!(results.len(), 1, "second job must be skipped after cancel");
+        let phases = phases.lock().expect("phases");
+        assert_eq!(phases.first().map(String::as_str), Some("started"));
+        assert_eq!(phases.last().map(String::as_str), Some("cancelled"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backfill_media_info_cancel_stops_midway_and_persists_partial() {
+        if !crate::ffmpeg::check_ffprobe_available() {
+            eprintln!("skip: ffprobe unavailable for cancel backfill test");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "idam-media-backfill-cancel-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let clip = make_test_clip(&dir);
+        if !clip.is_file() {
+            eprintln!("skip: ffmpeg unavailable for cancel backfill test");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let second = dir.join("second.mp4");
+        fs::copy(&clip, &second).expect("copy");
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        {
+            let guard = db.lock().expect("lock");
+            let m1 = crate::ffmpeg::file_mtime_unix(&clip);
+            let m2 = crate::ffmpeg::file_mtime_unix(&second);
+            let _ = guard
+                .upsert_file_with_mtime(clip.to_str().unwrap(), 100, None, m1)
+                .expect("c1");
+            let _ = guard
+                .upsert_file_with_mtime(second.to_str().unwrap(), 100, None, m2)
+                .expect("c2");
+        }
+        clear_media_info_backfill_cancel();
+        let result = backfill_media_info_with_progress(&db, 10, |ev| {
+            if ev.phase == "batch" && ev.completed >= 1 {
+                request_cancel_media_info_backfill();
+            }
+        })
+        .expect("backfill");
+        assert!(result.cancelled, "backfill must report cancelled");
+        assert!(
+            result.processed >= 1 && result.processed < 2,
+            "partial progress expected, got processed={}",
+            result.processed
+        );
+        let guard = db.lock().expect("lock");
+        let needing = guard.list_files_needing_media_info(10).expect("need");
+        assert_eq!(
+            needing.len(),
+            1,
+            "one file should remain needing media info after cancel"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

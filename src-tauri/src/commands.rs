@@ -11,8 +11,8 @@ use crate::file_status;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{
-    self, ScanCoverProgressEvent, ScanMediaInfoProgressEvent, ScanPhashProgressEvent,
-    ScanSpriteProgressEvent, ScanWalkOptions,
+    self, MediaInfoBackfillResult, ScanCoverProgressEvent, ScanMediaInfoProgressEvent,
+    ScanPhashProgressEvent, ScanSpriteProgressEvent, ScanWalkOptions,
 };
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::disk_space::{self, disk_space_error_category};
@@ -780,16 +780,31 @@ const default_media_info_backfill_limit: usize = 50;
 #[allow(non_upper_case_globals)]
 const max_media_info_backfill_limit: usize = 500;
 
-/// Backfill ffprobe media fields for rows that still lack them (#130).
-/// Settings UI toggle lands in #96; this command is the backend hook.
+fn clamp_media_info_backfill_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(default_media_info_backfill_limit)
+        .clamp(1, max_media_info_backfill_limit)
+}
+
+/// Backfill ffprobe media fields for rows that still lack them (#130 / #140 N5).
+/// Pass `app` to emit `backfill-media-info-progress` events.
 pub fn backfill_media_info(
     db: &Arc<Mutex<Database>>,
     limit: Option<usize>,
-) -> Result<usize, String> {
-    let limit = limit
-        .unwrap_or(default_media_info_backfill_limit)
-        .clamp(1, max_media_info_backfill_limit);
-    scanner::backfill_media_info(db, limit).map_err(|e| format!("Media info backfill failed: {e}"))
+    app: Option<&AppHandle>,
+) -> Result<MediaInfoBackfillResult, String> {
+    let limit = clamp_media_info_backfill_limit(limit);
+    scanner::backfill_media_info_with_progress(db, limit, |progress| {
+        if let Some(app) = app {
+            let _ = app.emit(scanner::backfill_media_info_progress_event, progress);
+        }
+    })
+    .map_err(|e| format!("Media info backfill failed: {e}"))
+}
+
+/// Cooperative cancel for an in-flight media-info backfill (#140 N5)
+pub fn cancel_backfill_media_info() {
+    scanner::request_cancel_media_info_backfill();
 }
 
 /// Aggregate video / audio codec and container counts (#130).
@@ -1726,13 +1741,20 @@ pub async fn get_scrape_choice_pending_command(
 
 #[tauri::command]
 pub async fn backfill_media_info_command(
+    app: AppHandle,
     limit: Option<usize>,
     db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<usize, String> {
+) -> Result<MediaInfoBackfillResult, String> {
     let db_arc = Arc::clone(&db);
-    tokio::task::spawn_blocking(move || backfill_media_info(&db_arc, limit))
+    tokio::task::spawn_blocking(move || backfill_media_info(&db_arc, limit, Some(&app)))
         .await
         .map_err(|e| format!("Media info backfill join failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cancel_backfill_media_info_command() -> Result<(), String> {
+    cancel_backfill_media_info();
+    Ok(())
 }
 
 #[tauri::command]

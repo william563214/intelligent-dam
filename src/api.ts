@@ -24,6 +24,7 @@ import type {
   LibraryPendingCounts,
   LibraryQuery,
   LibraryQueryResult,
+  MediaInfoBackfillResult,
   MetadataMergePending,
   ScrapeChoicePending,
   MetadataMergeResolveAction,
@@ -94,11 +95,18 @@ export async function getScrapeChoicePending(
   return await invoke("get_scrape_choice_pending_command", { fileId });
 }
 
-/** #130 backfill ffprobe media fields for rows still missing them */
-export async function backfillMediaInfo(limit?: number | null): Promise<number> {
+/** #130 / #140 backfill ffprobe media fields for rows still missing them */
+export async function backfillMediaInfo(
+  limit?: number | null
+): Promise<MediaInfoBackfillResult> {
   return await invoke("backfill_media_info_command", {
     limit: limit ?? null,
   });
+}
+
+/** #140 N5 cancel an in-flight media-info backfill */
+export async function cancelBackfillMediaInfo(): Promise<void> {
+  return await invoke("cancel_backfill_media_info_command");
 }
 
 /** #130 aggregate video / audio codec and container counts */
