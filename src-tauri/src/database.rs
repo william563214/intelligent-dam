@@ -5,7 +5,7 @@ use crate::metadata_merge::{
 use crate::path_template::{normalize_db_path, path_lookup_key, FsFileId};
 use crate::phash;
 use crate::studio_fold::{
-    merge_studio_spellings, studio_canonical_map_from_rows, studio_compare_key,
+    merge_studio_spellings, studio_canonical_map_from_rows, studio_segment_compare_key,
 };
 use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqliteResult};
@@ -6066,9 +6066,9 @@ impl Database {
         ))
     }
 
-    /// Every TRIM spelling that case-folds to the same key as `needle`
+    /// Every TRIM spelling that sanitize+case-folds to the same key as `needle`
     pub fn studio_spellings_matching(&self, needle: &str) -> SqliteResult<Vec<String>> {
-        let key = studio_compare_key(needle);
+        let key = studio_segment_compare_key(needle);
         if key.is_empty() {
             return Ok(Vec::new());
         }
@@ -6076,7 +6076,7 @@ impl Database {
         Ok(raw
             .into_iter()
             .map(|(name, _)| name)
-            .filter(|name| studio_compare_key(name) == key)
+            .filter(|name| studio_segment_compare_key(name) == key)
             .collect())
     }
 
@@ -6149,9 +6149,9 @@ impl Database {
         let mut merged = merge_studio_spellings(rows.filter_map(Result::ok));
 
         if let Some(needle) = name_contains {
-            let needle_fold = studio_compare_key(&needle);
+            let needle_fold = studio_segment_compare_key(&needle);
             merged.retain(|(name, _)| {
-                studio_compare_key(name).contains(&needle_fold)
+                studio_segment_compare_key(name).contains(&needle_fold)
                     || name.to_lowercase().contains(&needle.to_lowercase())
             });
         }
@@ -6165,14 +6165,16 @@ impl Database {
                     };
                     count_ord
                         .then_with(|| {
-                            studio_compare_key(&a.0).cmp(&studio_compare_key(&b.0))
+                            studio_segment_compare_key(&a.0)
+                                .cmp(&studio_segment_compare_key(&b.0))
                         })
                         .then_with(|| a.0.cmp(&b.0))
                 });
             }
             CategorySortBy::Name => {
                 merged.sort_by(|a, b| {
-                    let name_ord = studio_compare_key(&a.0).cmp(&studio_compare_key(&b.0));
+                    let name_ord = studio_segment_compare_key(&a.0)
+                        .cmp(&studio_segment_compare_key(&b.0));
                     let name_ord = match sort_dir {
                         CategorySortDir::Asc => name_ord,
                         CategorySortDir::Desc => name_ord.reverse(),
@@ -16029,6 +16031,15 @@ mod tests {
         assert_eq!(cats.len(), 1);
         assert_eq!(cats[0].file_count, 3);
         assert_eq!(cats[0].name, "STUDIO");
+
+        let missing = db
+            .query_library(&LibraryQuery {
+                studio: Some("NoSuchStudio".into()),
+                ..LibraryQuery::default()
+            })
+            .expect("missing studio");
+        assert_eq!(missing.total, 0);
+        assert!(missing.items.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

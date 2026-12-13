@@ -14,7 +14,9 @@ use crate::path_template::{
 };
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::settings::{AppSettings, MediaGenOptions, SettingsStore};
-use crate::studio_fold::resolve_studio_display_name;
+use crate::studio_fold::{
+    path_ends_with_folded, resolve_studio_display_name, studio_segment_compare_key,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -240,8 +242,36 @@ pub fn destination_equals_source(
         && !path_template::is_absolute_template(template)
     {
         let relative = render_output_path(template, &ctx, Path::new(""))?;
-        if !relative.as_os_str().is_empty() && source.ends_with(&relative) {
+        if !relative.as_os_str().is_empty()
+            && (source.ends_with(&relative) || path_ends_with_folded(&source, &relative))
+        {
             return Ok(true);
+        }
+        // #128 B1: minority casing already on disk — also render with the file's
+        // own studio spelling so ends_with / fold match before nesting another folder
+        let raw_studio = meta.as_ref().and_then(|m| m.studio.as_deref());
+        if let Some(raw) = raw_studio.map(str::trim).filter(|s| !s.is_empty()) {
+            let same_key = studio_resolved
+                .as_deref()
+                .map(|r| studio_segment_compare_key(r) == studio_segment_compare_key(raw))
+                .unwrap_or(false);
+            let spelling_differs = studio_resolved.as_deref() != Some(raw);
+            if same_key && spelling_differs {
+                let ctx_raw = TemplateContext::from_metadata(
+                    &source,
+                    Some(raw),
+                    meta.as_ref().and_then(|m| m.release_date.as_deref()),
+                    meta.as_ref().and_then(|m| m.title.as_deref()),
+                    first_actor,
+                );
+                let relative_raw = render_output_path(template, &ctx_raw, Path::new(""))?;
+                if !relative_raw.as_os_str().is_empty()
+                    && (source.ends_with(&relative_raw)
+                        || path_ends_with_folded(&source, &relative_raw))
+                {
+                    return Ok(true);
+                }
+            }
         }
     }
 
@@ -1810,6 +1840,69 @@ mod tests {
         assert!(
             opts.enable_move,
             "one-click / manual enqueue must keep move enabled"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destination_equals_source_true_for_minority_studio_casing_already_organized() {
+        // #128 B1: empty organize_output_root + relative template
+        // File already at .../studio/One.mp4 while DB majority spelling is Studio
+        // must stay put (not nest .../studio/Studio/One.mp4)
+        let dir = unique_temp_dir("studio_case_already");
+        let organized = dir.join("inbox").join("studio").join("One.mp4");
+        fs::create_dir_all(organized.parent().unwrap()).unwrap();
+        fs::write(&organized, b"payload").unwrap();
+
+        let db = open_db();
+        // Majority Studio (2) vs minority studio (1) on the organized file
+        let majority_a = dir.join("other").join("a.mp4");
+        let majority_b = dir.join("other").join("b.mp4");
+        fs::create_dir_all(majority_a.parent().unwrap()).unwrap();
+        fs::write(&majority_a, b"a").unwrap();
+        fs::write(&majority_b, b"b").unwrap();
+        let mut organized_id = 0i64;
+        for (path, title, studio) in [
+            (&majority_a, "A", "Studio"),
+            (&majority_b, "B", "Studio"),
+            (&organized, "One", "studio"),
+        ] {
+            let id = db
+                .insert_file(path.to_str().unwrap(), 1, None)
+                .expect("insert");
+            db.update_metadata(&Metadata {
+                file_id: id,
+                title: Some(title.to_string()),
+                studio: Some(studio.to_string()),
+                release_date: Some("2024-01-01".to_string()),
+                summary: None,
+                cover_image: None,
+                sprite_sheet_path: None,
+                source_type: Some("test".to_string()),
+            })
+            .unwrap();
+            if path == &organized {
+                organized_id = id;
+            }
+        }
+        let file_id = organized_id;
+
+        let settings = AppSettings {
+            output_template: "{{studio}}/{{title}}.{{ext}}".to_string(),
+            organize_output_root: String::new(),
+            ..AppSettings::default()
+        };
+
+        assert!(
+            destination_equals_source(&db, file_id, &settings).expect("check"),
+            "minority-casing file already under matching studio folder must be organized"
+        );
+        let opts =
+            options_for_existing_file(&db, file_id, &PipelineOptions::default(), Some(&settings))
+                .expect("opts");
+        assert!(
+            !opts.enable_move,
+            "re-enqueue must not plan a nested studio move"
         );
         let _ = fs::remove_dir_all(&dir);
     }
