@@ -5637,8 +5637,7 @@ impl Database {
     }
 
     pub fn get_files_with_metadata(&self) -> SqliteResult<Vec<FileWithMetadata>> {
-        // 列表時輕量核對磁碟路徑 缺檔 → missing 復現 → ready
-        self.reconcile_missing_files()?;
+        // Missing reconcile runs on scan / explicit check-cleanup not on list (#136 N3)
 
         // One query for all pending suspicions / collisions / card flags (avoids N+1)
         let suspected_map = self.load_pending_suspected_map()?;
@@ -5670,15 +5669,13 @@ impl Database {
 
     /// Filtered / sorted / paginated library listing (#99)
     /// Tag ids use a TEMP table so large multi-selects never hit SQLite variable limits
+    /// Does not run missing reconcile — scan / explicit check-cleanup owns that (#136 N3)
     pub fn query_library(&self, query: &LibraryQuery) -> SqliteResult<LibraryQueryResult> {
-        self.reconcile_missing_files()?;
-
         let page_size = query
             .page_size
             .unwrap_or(library_default_page_size)
             .clamp(1, library_max_page_size);
-        let page = query.page.unwrap_or(1).max(1);
-        let offset = u64::from(page.saturating_sub(1)).saturating_mul(u64::from(page_size));
+        let requested_page = query.page.unwrap_or(1).max(1);
 
         let sort_by = query.sort_by.unwrap_or_default();
         let sort_dir = query.sort_dir.unwrap_or_default();
@@ -5719,6 +5716,16 @@ impl Database {
                 row.get::<_, i64>(0)
             })? as u64
         };
+
+        // Clamp out-of-range page to the last page total=0 stays page 1 (#136 N5)
+        let total_pages = if total == 0 {
+            1u32
+        } else {
+            let pages = total.div_ceil(u64::from(page_size));
+            u32::try_from(pages).unwrap_or(u32::MAX).max(1)
+        };
+        let page = requested_page.min(total_pages);
+        let offset = u64::from(page.saturating_sub(1)).saturating_mul(u64::from(page_size));
 
         let list_sql = format!(
             "SELECT {file_select_columns_f}
@@ -5766,9 +5773,8 @@ impl Database {
     }
 
     /// All file ids matching the current library filters ignoring pagination (#110)
+    /// Does not run missing reconcile — scan / explicit check-cleanup owns that (#136 N3)
     pub fn list_filtered_file_ids(&self, query: &LibraryQuery) -> SqliteResult<Vec<i64>> {
-        self.reconcile_missing_files()?;
-
         let mut q = query.clone();
         q.page = None;
         q.page_size = None;
@@ -5814,7 +5820,7 @@ impl Database {
 
     /// Pending-attention counts under the same non-pending filters as [#99] (#134)
     /// `pending_kind` / pagination on the input are ignored
-    /// Does not re-run full-library missing reconcile (caller / list query owns that) (#134 S4)
+    /// Does not run missing reconcile — scan / explicit check-cleanup owns that (#136 N3)
     pub fn query_library_pending_counts(
         &self,
         query: &LibraryQuery,
@@ -5866,6 +5872,7 @@ impl Database {
         &self,
         query: &LibraryQuery,
     ) -> SqliteResult<(String, Vec<Value>)> {
+        let had_tag_ids = !query.tag_ids.is_empty();
         let tag_ids: Vec<i64> = query
             .tag_ids
             .iter()
@@ -5874,10 +5881,15 @@ impl Database {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        // Non-empty tag_ids that are all <= 0 must not degrade to unfiltered (#136 N1)
+        let tags_impossible = had_tag_ids && tag_ids.is_empty();
         self.prepare_library_query_tag_table(&tag_ids)?;
 
         let mut where_parts: Vec<String> = Vec::new();
         let mut bind_values: Vec<Value> = Vec::new();
+        if tags_impossible {
+            where_parts.push("1 = 0".into());
+        }
 
         if let Some(status) = query
             .status
@@ -15909,6 +15921,7 @@ mod tests {
         assert_eq!(page2.items[0].file.id, c);
         assert_eq!(page2.items[1].file.id, d);
 
+        // Out-of-range page clamps to last page (#136 N5)
         let page3 = db
             .query_library(&LibraryQuery {
                 sort_by: Some(LibrarySortField::CreatedAt),
@@ -15917,9 +15930,12 @@ mod tests {
                 page_size: Some(2),
                 ..LibraryQuery::default()
             })
-            .expect("page3 empty");
+            .expect("page3 clamps");
         assert_eq!(page3.total, 4);
-        assert!(page3.items.is_empty());
+        assert_eq!(page3.page, 2);
+        assert_eq!(page3.items.len(), 2);
+        assert_eq!(page3.items[0].file.id, c);
+        assert_eq!(page3.items[1].file.id, d);
 
         // page_size clamp
         let clamped = db
@@ -15929,6 +15945,30 @@ mod tests {
             })
             .expect("clamp");
         assert_eq!(clamped.page_size, 1);
+
+        // All tag ids <= 0 must not degrade to unfiltered (#136 N1)
+        let bad_tags = db
+            .query_library(&LibraryQuery {
+                tag_ids: vec![0, -1, -99],
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("bad tags");
+        assert_eq!(bad_tags.total, 0);
+        assert!(bad_tags.items.is_empty());
+
+        // Empty library out-of-range page stays page 1 (#136 N5)
+        let empty_db = open_memory_db();
+        let empty_page = empty_db
+            .query_library(&LibraryQuery {
+                page: Some(9),
+                page_size: Some(10),
+                ..LibraryQuery::default()
+            })
+            .expect("empty page clamp");
+        assert_eq!(empty_page.total, 0);
+        assert_eq!(empty_page.page, 1);
+        assert!(empty_page.items.is_empty());
 
         // list helpers
         let tags = db.list_tags(Some("Tag")).expect("list tags");
