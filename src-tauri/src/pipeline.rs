@@ -14,8 +14,10 @@ use crate::path_template::{
 };
 use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::settings::{AppSettings, MediaGenOptions, SettingsStore};
+use crate::studio_fold::resolve_studio_display_name;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -208,14 +210,23 @@ pub fn destination_equals_source(
         .iter()
         .find(|t| t.category.as_deref() == Some("Actor"))
         .map(|t| t.name.as_str());
+    let base_dir = settings.organize_base_dir_for(&source);
+    // #128 same studio folder folding as batch organize preview/execute
+    let studio_canon = db.studio_canonical_map().unwrap_or_default();
+    let mut batch_studio = HashMap::new();
+    let studio_resolved = resolve_studio_display_name(
+        meta.as_ref().and_then(|m| m.studio.as_deref()),
+        &base_dir,
+        &studio_canon,
+        &mut batch_studio,
+    );
     let ctx = TemplateContext::from_metadata(
         &source,
-        meta.as_ref().and_then(|m| m.studio.as_deref()),
+        studio_resolved.as_deref(),
         meta.as_ref().and_then(|m| m.release_date.as_deref()),
         meta.as_ref().and_then(|m| m.title.as_deref()),
         first_actor,
     );
-    let base_dir = settings.organize_base_dir_for(&source);
     let desired = render_output_path(template, &ctx, &base_dir)?;
     if path_template::paths_equal(&source, &desired) {
         return Ok(true);
@@ -1361,16 +1372,24 @@ fn step_move(
             .iter()
             .find(|t| t.category.as_deref() == Some("Actor"))
             .map(|t| t.name.as_str());
-
+        // #124 relative templates join organize_output_root when configured
+        let base_dir = settings.organize_base_dir_for(&source);
+        // #128 fold studio folder spelling (disk → DB → first)
+        let studio_canon = guard.studio_canonical_map().unwrap_or_default();
+        let mut batch_studio = HashMap::new();
+        let studio_resolved = resolve_studio_display_name(
+            meta.as_ref().and_then(|m| m.studio.as_deref()),
+            &base_dir,
+            &studio_canon,
+            &mut batch_studio,
+        );
         let ctx = TemplateContext::from_metadata(
             &source,
-            meta.as_ref().and_then(|m| m.studio.as_deref()),
+            studio_resolved.as_deref(),
             meta.as_ref().and_then(|m| m.release_date.as_deref()),
             meta.as_ref().and_then(|m| m.title.as_deref()),
             first_actor,
         );
-        // #124 relative templates join organize_output_root when configured
-        let base_dir = settings.organize_base_dir_for(&source);
         (source, ctx, base_dir)
     };
 

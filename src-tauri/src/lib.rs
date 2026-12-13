@@ -17,6 +17,7 @@ mod scanner;
 mod ffmpeg;
 mod path_suppression;
 mod path_template;
+mod studio_fold;
 mod phash;
 mod pipeline;
 mod scraper;

@@ -3,8 +3,8 @@
 //! Concepts only from Stash / peach — no AGPL code copied
 
 use crate::database::{Metadata, Tag};
+use crate::studio_fold::studio_compare_key;
 use serde::{Deserialize, Serialize};
-use unicode_normalization::UnicodeNormalization;
 
 #[allow(non_upper_case_globals)]
 pub const field_title: &str = "title";
@@ -121,11 +121,9 @@ pub fn is_scalar_empty(value: &Option<String>) -> bool {
 
 /// Normalize a display string into a comparison key (NFC width fold case-fold)
 /// Display / storage keep the original spelling
+/// Shared with studio folder / filter folding (#128)
 pub fn collection_compare_key(name: &str) -> String {
-    let trimmed = name.trim();
-    // NFKC folds fullwidth forms then NFC for stability
-    let nfkc: String = trimmed.nfkc().collect();
-    nfkc.to_lowercase()
+    studio_compare_key(name)
 }
 
 fn normalize_date_for_compare(raw: &str) -> String {

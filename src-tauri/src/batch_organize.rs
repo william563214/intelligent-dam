@@ -12,6 +12,7 @@ use crate::path_suppression::PathSuppression;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, dest_matches_mover_identity};
 use crate::settings::AppSettings;
+use crate::studio_fold::resolve_studio_display_name;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -121,7 +122,7 @@ pub fn preview_batch_organize(
         anyhow::bail!("output_template is empty");
     }
 
-    let ids = {
+    let (ids, studio_canon) = {
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
@@ -130,12 +131,22 @@ pub fn preview_batch_organize(
             _ => guard.list_organizable_file_ids()?,
         };
         // #124 exclude paths never enter preview
-        filter_organize_file_ids(&guard, settings, raw)?
+        let ids = filter_organize_file_ids(&guard, settings, raw)?;
+        // #128 shared studio folder spelling for the whole batch
+        let studio_canon = guard.studio_canonical_map()?;
+        (ids, studio_canon)
     };
 
+    let mut batch_studio: HashMap<String, String> = HashMap::new();
     let mut items = Vec::with_capacity(ids.len());
     for file_id in ids {
-        items.push(preview_one(db, settings, file_id)?);
+        items.push(preview_one(
+            db,
+            settings,
+            file_id,
+            &studio_canon,
+            &mut batch_studio,
+        )?);
     }
     dedupe_batch_destinations(&mut items);
     let move_count = items.iter().filter(|i| i.outcome == OUTCOME_MOVE).count();
@@ -190,6 +201,8 @@ fn preview_one(
     db: &Arc<Mutex<Database>>,
     settings: &AppSettings,
     file_id: i64,
+    studio_canon: &HashMap<String, String>,
+    batch_studio: &mut HashMap<String, String>,
 ) -> Result<OrganizePreviewItem> {
     let template = settings.output_template.trim();
     let guard = db
@@ -244,15 +257,22 @@ fn preview_one(
         .iter()
         .find(|t| t.category.as_deref() == Some("Actor"))
         .map(|t| t.name.as_str());
+    // #124 relative templates join organize_output_root when configured
+    let base_dir = settings.organize_base_dir_for(&source);
+    // #128 fold studio folder spelling (disk → DB → batch first)
+    let studio_resolved = resolve_studio_display_name(
+        meta.as_ref().and_then(|m| m.studio.as_deref()),
+        &base_dir,
+        studio_canon,
+        batch_studio,
+    );
     let ctx = TemplateContext::from_metadata(
         &source,
-        meta.as_ref().and_then(|m| m.studio.as_deref()),
+        studio_resolved.as_deref(),
         meta.as_ref().and_then(|m| m.release_date.as_deref()),
         meta.as_ref().and_then(|m| m.title.as_deref()),
         first_actor,
     );
-    // #124 relative templates join organize_output_root when configured
-    let base_dir = settings.organize_base_dir_for(&source);
 
     let desired = match path_template::render_output_path(template, &ctx, &base_dir) {
         Ok(p) => p,
@@ -918,6 +938,15 @@ mod tests {
     }
 
     fn seed_file(db: &Arc<Mutex<Database>>, path: &Path, title: &str) -> i64 {
+        seed_file_with_studio(db, path, title, "Studio")
+    }
+
+    fn seed_file_with_studio(
+        db: &Arc<Mutex<Database>>,
+        path: &Path,
+        title: &str,
+        studio: &str,
+    ) -> i64 {
         let bytes = b"batch-organize-fixture-bytes";
         fs::write(path, bytes).expect("write");
         let guard = db.lock().expect("lock");
@@ -927,7 +956,7 @@ mod tests {
         let meta = Metadata {
             file_id: id,
             title: Some(title.into()),
-            studio: Some("Studio".into()),
+            studio: Some(studio.into()),
             release_date: Some("2024-01-01".into()),
             summary: None,
             cover_image: None,
@@ -975,6 +1004,96 @@ mod tests {
         assert_eq!(out[0].file_id, 1);
         assert_eq!(out[0].dst_path, "/a");
         assert_eq!(out[1].file_id, 2);
+    }
+
+    #[test]
+    fn preview_and_execute_fold_studio_case_into_one_folder() {
+        // #128: Studio / studio / STUDIO share one folder in preview and execute
+        let root = temp_root("studio-case-fold");
+        let db = open_db(&root);
+        let out_root = root.join("library");
+        fs::create_dir_all(&out_root).expect("mkdir out");
+        let src_a = root.join("inbox").join("a.mp4");
+        let src_b = root.join("inbox").join("b.mp4");
+        let src_c = root.join("inbox").join("c.mp4");
+        let src_d = root.join("inbox").join("d.mp4");
+        fs::create_dir_all(src_a.parent().unwrap()).expect("mkdir inbox");
+        // Majority spelling Studio (2) beats studio / STUDIO
+        let id_a = seed_file_with_studio(&db, &src_a, "One", "Studio");
+        let id_b = seed_file_with_studio(&db, &src_b, "Two", "studio");
+        let id_c = seed_file_with_studio(&db, &src_c, "Three", "STUDIO");
+        let id_d = seed_file_with_studio(&db, &src_d, "Four", "Studio");
+        let mut settings = settings_with_template("{{studio}}/{{title}}.{{ext}}");
+        settings.organize_output_root = out_root.to_string_lossy().to_string();
+
+        let preview = preview_batch_organize(
+            &db,
+            &settings,
+            Some(vec![id_a, id_b, id_c, id_d]),
+        )
+        .expect("preview");
+        assert_eq!(preview.move_count, 4);
+        let parents: Vec<PathBuf> = preview
+            .items
+            .iter()
+            .map(|i| {
+                PathBuf::from(&i.dst_path)
+                    .parent()
+                    .expect("parent")
+                    .to_path_buf()
+            })
+            .collect();
+        assert!(parents.windows(2).all(|w| w[0] == w[1]));
+        let folder_name = parents[0]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("folder name");
+        assert_eq!(folder_name, "Studio");
+
+        let exec =
+            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None).expect("exec");
+        assert_eq!(exec.moved, 4);
+        assert_eq!(exec.plan_changed, 0);
+        for item in &preview.items {
+            assert!(
+                PathBuf::from(&item.dst_path).is_file(),
+                "execute must land at preview dst {}",
+                item.dst_path
+            );
+        }
+        let studio_dirs: Vec<_> = fs::read_dir(&out_root)
+            .expect("read out")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .collect();
+        assert_eq!(studio_dirs.len(), 1);
+        assert_eq!(
+            studio_dirs[0].file_name().to_string_lossy(),
+            folder_name
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_prefers_existing_studio_dir_casing() {
+        let root = temp_root("studio-existing-dir");
+        let db = open_db(&root);
+        let out_root = root.join("library");
+        let existing = out_root.join("Studio");
+        fs::create_dir_all(&existing).expect("mkdir Studio");
+        let src = root.join("inbox").join("clip.mp4");
+        fs::create_dir_all(src.parent().unwrap()).expect("mkdir inbox");
+        let id = seed_file_with_studio(&db, &src, "Clip", "studio");
+        let mut settings = settings_with_template("{{studio}}/{{title}}.{{ext}}");
+        settings.organize_output_root = out_root.to_string_lossy().to_string();
+
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        assert_eq!(preview.move_count, 1);
+        let expected = path_template::normalize_db_path(
+            existing.join("Clip.mp4").to_str().expect("utf8"),
+        );
+        assert_eq!(preview.items[0].dst_path, expected);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
