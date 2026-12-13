@@ -18768,6 +18768,113 @@ mod tests {
     }
 
     #[test]
+    fn get_file_detail_reconciles_only_requested_file_id() {
+        // #141 N-c: single-file reconcile must not scan the whole library
+        let db = open_memory_db();
+        let root = ensure_temp_tests_dir().join(format!(
+            "detail-reconcile-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let present = root.join("present.mp4");
+        std::fs::write(&present, b"ok").expect("touch present");
+        let present_id = db
+            .insert_file(present.to_str().expect("utf8"), 1, None)
+            .expect("insert present");
+        let absent_id = db
+            .insert_file(
+                root.join("never-exists-xyz.mp4").to_str().expect("utf8"),
+                1,
+                None,
+            )
+            .expect("insert absent");
+        assert_eq!(
+            db.get_file_by_id(absent_id).unwrap().status,
+            file_status::ready
+        );
+
+        let detail = db
+            .get_file_detail(present_id)
+            .expect("detail")
+            .expect("some");
+        assert_eq!(detail.item.file.id, present_id);
+        assert_eq!(detail.item.file.status, file_status::ready);
+        // Sibling with missing path must stay ready — only present_id was checked
+        assert_eq!(
+            db.get_file_by_id(absent_id).unwrap().status,
+            file_status::ready,
+            "get_file_detail must not full-library reconcile"
+        );
+
+        std::fs::remove_file(&present).expect("unlink");
+        let after = db
+            .get_file_detail(present_id)
+            .expect("detail after unlink")
+            .expect("some");
+        assert_eq!(after.item.file.status, file_status::missing);
+        assert_eq!(
+            db.get_file_by_id(absent_id).unwrap().status,
+            file_status::ready
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_file_missing_status_only_touches_one_id() {
+        // #141 N-c unit: single-id reconcile marks missing/ready for that row only
+        let db = open_memory_db();
+        let root = ensure_temp_tests_dir().join(format!(
+            "single-reconcile-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let path = root.join("clip.mp4");
+        std::fs::write(&path, b"x").expect("touch");
+        let target = db
+            .insert_file(path.to_str().expect("utf8"), 1, None)
+            .expect("insert target");
+        let other = db
+            .insert_file(
+                root.join("other-missing.mp4").to_str().expect("utf8"),
+                2,
+                None,
+            )
+            .expect("insert other");
+
+        std::fs::remove_file(&path).expect("unlink");
+        assert!(db.reconcile_file_missing_status(target).expect("reconcile"));
+        assert_eq!(
+            db.get_file_by_id(target).unwrap().status,
+            file_status::missing
+        );
+        assert_eq!(
+            db.get_file_by_id(other).unwrap().status,
+            file_status::ready,
+            "other id must be untouched"
+        );
+
+        std::fs::write(&path, b"x").expect("restore");
+        assert!(db.reconcile_file_missing_status(target).expect("restore"));
+        assert_eq!(
+            db.get_file_by_id(target).unwrap().status,
+            file_status::ready
+        );
+        assert_eq!(
+            db.get_file_by_id(other).unwrap().status,
+            file_status::ready
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn get_file_detail_returns_metadata_and_organize_fields() {
         let db = open_memory_db();
         let root = ensure_temp_tests_dir().join(format!(

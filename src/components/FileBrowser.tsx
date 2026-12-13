@@ -46,6 +46,8 @@ import { library_selection_scope_key } from "../utils/batchEditConfirm";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   library_filter_storage_key,
+  load_remembered_library_draft,
+  resolve_library_draft_from_hash,
   serialize_library_draft,
 } from "../utils/appRoute";
 import {
@@ -306,10 +308,45 @@ export default function FileBrowser({
       return;
     }
     last_external_library_ref.current = serialized;
+    // Cancel pending title debounce so hash sync is not overwritten (#136 N6 / #141 N-d)
+    if (search_timer.current) {
+      clearTimeout(search_timer.current);
+      search_timer.current = null;
+    }
     setFilter(incoming);
     setTitleInput(incoming.titleContains);
     void loadFiles(incoming);
   }, [library, loadFiles]);
+
+  // Browser back/forward: follow hash even when parent library prop is sticky (#141 N-d)
+  useEffect(() => {
+    const apply_hash_filters = () => {
+      const hash = window.location.hash || "";
+      const query = hash.includes("?")
+        ? hash.slice(hash.indexOf("?") + 1)
+        : "";
+      const params = new URLSearchParams(query);
+      const incoming = normalize_library_draft(
+        resolve_library_draft_from_hash(params, load_remembered_library_draft())
+      );
+      const serialized = serialize_library_draft(incoming);
+      if (serialized === last_external_library_ref.current) {
+        return;
+      }
+      last_external_library_ref.current = serialized;
+      if (search_timer.current) {
+        clearTimeout(search_timer.current);
+        search_timer.current = null;
+      }
+      setFilter(incoming);
+      setTitleInput(incoming.titleContains);
+      // Do not call onLibraryChange here — parent hashchange already owns the route
+      // Avoid rewrite loops when App.replaceState dispatches hashchange
+      void loadFiles(incoming);
+    };
+    window.addEventListener("hashchange", apply_hash_filters);
+    return () => window.removeEventListener("hashchange", apply_hash_filters);
+  }, [loadFiles]);
 
   const scheduleLibraryRefresh = useCallback(
     (label: string) => {

@@ -23,7 +23,7 @@ Intelligent DAM 是一款 Windows 平台下的高效能桌面應用程式，用�
 - **支援平台**：Windows 10/11（正式產品／發行目標）。Linux 僅由 CI（`ubuntu-latest`）編譯與測試，不提供 macOS 支援或發行。
 - Node.js 18+ 和 npm
 - Rust 1.83+（與 `src-tauri/Cargo.toml` 的 `rust-version` 一致；依賴樹中 `pest`／`icu_*` 等宣告的最低版本）。**MSRV 1.83 僅在使用已提交的 `src-tauri/Cargo.lock` 並以 `cargo … --locked` 建置時成立**；未鎖定解析時依賴可能拉取較新的 `rust-version`）
-- Python 3.x (用於 AV_Data_Capture)
+- Python 3.x (用於 AV_Data_Capture)。非 Windows（含 Linux CI）測試／刮削會呼叫 `python3`；Windows 使用 `python`（見 `src-tauri/src/scraper.rs` 的 `python_bin`）
 - FFmpeg (用於媒體處理)
 
 ## 安裝步驟
@@ -76,6 +76,15 @@ npm run dev
 # 或使用 Tauri 開發模式（會同時啟動前端和後端）
 npm run tauri dev
 ```
+
+### 開發／測試：Python 解譯器
+
+AV_Data_Capture 刮削與相關測試會透過 `python_bin()` 啟動 Python：
+
+- **Windows**：`python`
+- **非 Windows**（含 Linux CI）：`python3`
+
+請在 Linux／macOS 開發機與 CI 映像確保 `python3` 在 `PATH` 中（不必另設 `python` 別名）。
 
 ### 開發者備註：SQLite schema / DuplicateTombstones
 

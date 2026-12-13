@@ -9,6 +9,8 @@ const listMetadataMergePending = vi.fn();
 const listFieldProvenance = vi.fn();
 const getScrapeChoicePending = vi.fn();
 const resolveMetadataMergePending = vi.fn();
+const lockMetadataField = vi.fn();
+const unlockMetadataField = vi.fn();
 
 vi.mock("../api", () => ({
   scrapeFile,
@@ -17,8 +19,8 @@ vi.mock("../api", () => ({
   getScrapeChoicePending,
   listFieldProvenance,
   listMetadataMergePending,
-  lockMetadataField: vi.fn(),
-  unlockMetadataField: vi.fn(),
+  lockMetadataField: (...args: unknown[]) => lockMetadataField(...args),
+  unlockMetadataField: (...args: unknown[]) => unlockMetadataField(...args),
   resolveMetadataMergePending,
   undoMetadataChangeBatchForFile: vi.fn(),
   updateFileMetadata: vi.fn(),
@@ -78,9 +80,13 @@ describe("MetadataEditorPanel B1", () => {
     listFieldProvenance.mockReset();
     getScrapeChoicePending.mockReset();
     resolveMetadataMergePending.mockReset();
+    lockMetadataField.mockReset();
+    unlockMetadataField.mockReset();
     listMetadataMergePending.mockResolvedValue([]);
     listFieldProvenance.mockResolvedValue([]);
     getScrapeChoicePending.mockResolvedValue(null);
+    lockMetadataField.mockResolvedValue(undefined);
+    unlockMetadataField.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -190,6 +196,64 @@ describe("MetadataEditorPanel B1", () => {
     );
     expect(el.textContent).toContain("過期");
     expect(el.textContent).toContain("重新載入");
+
+    await unmount();
+  });
+
+  it("lock passes reloaded file to onReloaded without double provenance/pending (#141 N-a)", async () => {
+    const initial = sample_file(5, "Before");
+    const reloaded = sample_file(5, "After Lock");
+    listFieldProvenance.mockResolvedValue([
+      {
+        fileId: 5,
+        field: "title",
+        origin: "manual",
+        locked: false,
+        updatedAt: "t",
+      },
+    ]);
+
+    const { default: MetadataEditorPanel } = await import(
+      "./MetadataEditorPanel"
+    );
+    const reloadFile = vi.fn(async () => reloaded);
+    const onReloaded = vi.fn();
+    const { el, unmount } = await mount(
+      h(MetadataEditorPanel, {
+        file: initial,
+        reloadFile,
+        onReloaded,
+      })
+    );
+    await flush();
+    await flush();
+
+    const provenance_after_mount = listFieldProvenance.mock.calls.length;
+    const pending_after_mount = listMetadataMergePending.mock.calls.length;
+    expect(provenance_after_mount).toBeGreaterThanOrEqual(1);
+    expect(pending_after_mount).toBeGreaterThanOrEqual(1);
+
+    const lock_btn = Array.from(el.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("鎖定")
+    );
+    expect(lock_btn).toBeTruthy();
+
+    await act(async () => {
+      lock_btn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
+    await flush();
+    await flush();
+
+    expect(lockMetadataField).toHaveBeenCalledWith(5, "title");
+    expect(reloadFile).toHaveBeenCalledWith(5);
+    expect(onReloaded).toHaveBeenCalledTimes(1);
+    expect(onReloaded.mock.calls[0][0]).toBe(reloaded);
+
+    // Parent owns file prop updates; without prop churn only mount loads once more is none
+    // Lock path must not itself call refreshProvenance/pending (N-a)
+    expect(listFieldProvenance.mock.calls.length).toBe(provenance_after_mount);
+    expect(listMetadataMergePending.mock.calls.length).toBe(pending_after_mount);
 
     await unmount();
   });

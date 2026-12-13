@@ -188,12 +188,17 @@ fn python_bin() -> &'static str {
     }
 }
 
+/// AVDC working directory under app data (`{app_data}/avdc/`) like covers/sprites
+pub fn avdc_work_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("avdc")
+}
+
 fn resolve_avdc_work_dir(file_path: &Path, work_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = work_dir {
         return dir.to_path_buf();
     }
-    // Preserve historical AVDC behavior (relative JAV_output under process cwd)
-    // Fall back to the video parent when cwd is unavailable
+    // Legacy fallback when callers omit work_dir (tests may still pass None)
+    // Production scrape paths must pass an explicit directory (#141 N-b)
     std::env::current_dir().unwrap_or_else(|_| {
         file_path
             .parent()
@@ -204,7 +209,7 @@ fn resolve_avdc_work_dir(file_path: &Path, work_dir: Option<&Path>) -> PathBuf {
 
 // AV_Data_Capture 整合
 /// `work_dir` is where AVDC writes relative `JAV_output` (and where python runs).
-/// Pass an absolute directory in tests; production may omit to use process cwd.
+/// Pass an absolute directory (prefer `avdc_work_dir(app_data)`); None falls back to cwd.
 pub async fn scrape_with_avdc(
     file_path: &Path,
     avdc_path: Option<&str>,
@@ -623,11 +628,13 @@ async fn maybe_wait_interval(ms: u64) {
 
 /// 刮削策略：依 Settings 優先序嘗試已啟用來源；429／失敗降級下一來源不中斷。
 /// `known_source_ids` is (source, remote_id) pairs already stored for this file.
+/// `avdc_work_dir` should be an absolute dir (e.g. `avdc_work_dir(app_data)`); do not rely on cwd (#141 N-b).
 pub async fn scrape_metadata(
     file_path: &Path,
     phash: Option<String>,
     settings: &AppSettings,
     known_source_ids: &[(String, String)],
+    avdc_work_dir: Option<&Path>,
 ) -> Result<ScrapeRunResult> {
     let post = reqwest_json_post_probe(Duration::from_secs(20))
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -640,7 +647,7 @@ pub async fn scrape_metadata(
         known_source_ids,
         &post,
         &get,
-        None,
+        avdc_work_dir,
     )
     .await
 }
@@ -1229,5 +1236,12 @@ out.mkdir(parents=True, exist_ok=True)
             }
             other => panic!("expected AVDC match, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn avdc_work_dir_joins_under_app_data() {
+        let root = PathBuf::from("/tmp/idam-appdata");
+        let dir = avdc_work_dir(&root);
+        assert_eq!(dir, root.join("avdc"));
     }
 }

@@ -12,7 +12,7 @@ use crate::path_suppression::PathSuppression;
 use crate::path_template::{
     self, destination_collides, move_file, render_output_path, rollback_move, TemplateContext,
 };
-use crate::scraper::{scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
+use crate::scraper::{avdc_work_dir, scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
 use crate::settings::{AppSettings, MediaGenOptions, SettingsStore};
 use crate::studio_fold::{
     path_ends_with_folded, resolve_studio_display_name, studio_segment_compare_key,
@@ -446,7 +446,7 @@ pub fn run_for_file(
                 new_path: None,
             },
         );
-        match step_scrape(db, file_id, &settings) {
+        match step_scrape(db, file_id, &settings, app) {
             Ok(true) => {
                 result.scrape_ok = Some(true);
                 emit_progress(
@@ -722,6 +722,19 @@ pub(crate) fn load_settings(app: &AppHandle) -> AppSettings {
     }
 }
 
+/// Prefer SettingsStore app_data; fall back to Tauri app_data_dir or temp (#141 N-b)
+fn resolve_pipeline_avdc_work_dir(app: &AppHandle) -> PathBuf {
+    if let Some(store) = app.try_state::<Mutex<SettingsStore>>() {
+        if let Ok(guard) = store.lock() {
+            return avdc_work_dir(guard.app_data_dir());
+        }
+    }
+    if let Ok(dir) = app.path().app_data_dir() {
+        return avdc_work_dir(&dir);
+    }
+    avdc_work_dir(&std::env::temp_dir().join("intelligent_dam_appdata"))
+}
+
 fn current_path(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<String> {
     let guard = db
         .lock()
@@ -749,7 +762,12 @@ fn emit_progress(app: &AppHandle, payload: PipelineProgressEvent) {
 
 /// Scrape using persisted settings Persist success or mark scrape_failed
 /// Returns Ok(true) on metadata write Ok(false) should not happen; Err on I/O
-fn step_scrape(db: &Arc<Mutex<Database>>, file_id: i64, settings: &AppSettings) -> Result<bool> {
+fn step_scrape(
+    db: &Arc<Mutex<Database>>,
+    file_id: i64,
+    settings: &AppSettings,
+    app: &AppHandle,
+) -> Result<bool> {
     let (file_path, phash) = {
         let guard = db
             .lock()
@@ -779,11 +797,21 @@ fn step_scrape(db: &Arc<Mutex<Database>>, file_id: i64, settings: &AppSettings) 
             .collect::<Vec<_>>()
     };
 
+    // Explicit AVDC work dir under app data — do not rely on process cwd (#141 N-b)
+    let avdc_dir = resolve_pipeline_avdc_work_dir(app);
+    if let Err(e) = std::fs::create_dir_all(&avdc_dir) {
+        eprintln!(
+            "warn: failed to create avdc work dir {}: {e}",
+            avdc_dir.display()
+        );
+    }
+
     let scrape_outcome = runtime.block_on(scrape_metadata(
         &file_path,
         phash,
         settings,
         &known_source_ids,
+        Some(avdc_dir.as_path()),
     ));
 
     match scrape_outcome {

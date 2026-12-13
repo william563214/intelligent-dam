@@ -295,10 +295,15 @@ export default function MetadataEditorPanel({
         await lockMetadataField(selectedFile.file.id, field);
         setStatusMessage(`已鎖定「${field_label(field)}」`);
       }
-      await refreshProvenance(selectedFile.file.id);
-      await refreshPending(selectedFile.file.id);
-      // Notify parent so ManualOrganize left-list pending badges refresh (N3)
-      onReloaded?.(selectedFile);
+      // Pass reloaded object (#141 N-a) let selectedFile effect load provenance/pending once
+      const refreshed = await reloadFile(selectedFile.file.id);
+      if (refreshed) {
+        if (onReloaded) {
+          onReloaded(refreshed);
+        } else {
+          setSelectedFile(refreshed);
+        }
+      }
     } catch (err) {
       alert(`鎖定操作失敗: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
