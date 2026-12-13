@@ -4,6 +4,9 @@ use crate::metadata_merge::{
 };
 use crate::path_template::{normalize_db_path, path_lookup_key, FsFileId};
 use crate::phash;
+use crate::studio_fold::{
+    merge_studio_spellings, studio_canonical_map_from_rows, studio_segment_compare_key,
+};
 use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqliteResult};
 use serde::{Deserialize, Serialize};
@@ -415,7 +418,7 @@ pub struct LibraryQuery {
     /// Exact Files.status match
     #[serde(default)]
     pub status: Option<String>,
-    /// Exact Metadata.studio match after TRIM (foundation for #101)
+    /// Metadata.studio match after TRIM with Unicode case-fold (#128 / #101)
     #[serde(default)]
     pub studio: Option<String>,
     /// true = has Metadata row false = no Metadata row
@@ -5873,9 +5876,22 @@ impl Database {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            // TRIM so padded Metadata.studio rows match category-page grouping (#101)
-            where_parts.push("TRIM(m.studio) = ?".into());
-            bind_values.push(Value::Text(studio));
+            // #128 case-fold: expand to every TRIM spelling that shares the compare key
+            let variants = self.studio_spellings_matching(&studio)?;
+            if variants.is_empty() {
+                where_parts.push("1 = 0".into());
+            } else if variants.len() == 1 {
+                where_parts.push("TRIM(m.studio) = ?".into());
+                bind_values.push(Value::Text(variants[0].clone()));
+            } else {
+                let placeholders = std::iter::repeat_n("?", variants.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                where_parts.push(format!("TRIM(m.studio) IN ({placeholders})"));
+                for spelling in variants {
+                    bind_values.push(Value::Text(spelling));
+                }
+            }
         }
 
         if let Some(has_metadata) = query.has_metadata {
@@ -6016,14 +6032,52 @@ impl Database {
     }
 
     /// Distinct studios for filter toolbar (#99 / #101 foundation)
+    /// Case-fold duplicates collapse to one canonical spelling (#128)
     pub fn list_studios(&self) -> SqliteResult<Vec<String>> {
+        Ok(self
+            .list_studio_spelling_counts()?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    /// TRIM studio spellings with row counts (pre case-fold merge)
+    pub fn list_raw_studio_spelling_counts(&self) -> SqliteResult<Vec<(String, u64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT TRIM(studio) AS studio FROM Metadata
+            "SELECT TRIM(studio) AS studio, COUNT(*) AS c FROM Metadata
              WHERE studio IS NOT NULL AND TRIM(studio) != ''
-             ORDER BY studio COLLATE NOCASE ASC",
+             GROUP BY TRIM(studio)",
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
         rows.collect()
+    }
+
+    /// Canonical studio labels with merged counts (#128)
+    pub fn list_studio_spelling_counts(&self) -> SqliteResult<Vec<(String, u64)>> {
+        Ok(merge_studio_spellings(self.list_raw_studio_spelling_counts()?))
+    }
+
+    /// compare-key → canonical display spelling from Metadata (#128)
+    pub fn studio_canonical_map(&self) -> SqliteResult<HashMap<String, String>> {
+        Ok(studio_canonical_map_from_rows(
+            self.list_raw_studio_spelling_counts()?,
+        ))
+    }
+
+    /// Every TRIM spelling that sanitize+case-folds to the same key as `needle`
+    pub fn studio_spellings_matching(&self, needle: &str) -> SqliteResult<Vec<String>> {
+        let key = studio_segment_compare_key(needle);
+        if key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw = self.list_raw_studio_spelling_counts()?;
+        Ok(raw
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| studio_segment_compare_key(name) == key)
+            .collect())
     }
 
     /// All indexed file paths for folder-tree construction (#100)
@@ -6062,7 +6116,7 @@ impl Database {
     }
 
     /// Studios with file counts for the studio category page (#101)
-    /// Groups by TRIM(studio) so counts match query_library studio filter
+    /// Groups by Unicode case-fold key so counts match query_library (#128)
     pub fn list_studio_categories(
         &self,
         query: &CategoryListQuery,
@@ -6074,7 +6128,6 @@ impl Database {
                 CategorySortBy::Name => CategorySortDir::Asc,
                 CategorySortBy::FileCount => CategorySortDir::Desc,
             });
-        let order_sql = category_list_order_sql(sort_by, sort_dir, "name");
 
         let name_contains = query
             .name_contains
@@ -6082,29 +6135,63 @@ impl Database {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let mut sql = String::from(
+        // Count files per TRIM spelling then merge by compare key (#128)
+        let mut stmt = self.conn.prepare(
             "SELECT TRIM(m.studio) AS name, COUNT(f.id) AS file_count
              FROM Files f
              INNER JOIN Metadata m ON m.file_id = f.id
-             WHERE m.studio IS NOT NULL AND TRIM(m.studio) != ''",
-        );
-        let mut binds: Vec<Value> = Vec::new();
-        if let Some(needle) = name_contains {
-            sql.push_str(" AND TRIM(m.studio) LIKE ? ESCAPE '\\'");
-            binds.push(Value::Text(format!("%{}%", escape_like_pattern(&needle))));
-        }
-        sql.push_str(" GROUP BY TRIM(m.studio)");
-        sql.push_str(&format!(" ORDER BY {order_sql}"));
-
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
-            Ok(CategoryListItem {
-                id: None,
-                name: row.get(0)?,
-                file_count: row.get::<_, i64>(1)? as u64,
-            })
+             WHERE m.studio IS NOT NULL AND TRIM(m.studio) != ''
+             GROUP BY TRIM(m.studio)",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
         })?;
-        rows.collect()
+        let mut merged = merge_studio_spellings(rows.filter_map(Result::ok));
+
+        if let Some(needle) = name_contains {
+            let needle_fold = studio_segment_compare_key(&needle);
+            merged.retain(|(name, _)| {
+                studio_segment_compare_key(name).contains(&needle_fold)
+                    || name.to_lowercase().contains(&needle.to_lowercase())
+            });
+        }
+
+        match sort_by {
+            CategorySortBy::FileCount => {
+                merged.sort_by(|a, b| {
+                    let count_ord = match sort_dir {
+                        CategorySortDir::Asc => a.1.cmp(&b.1),
+                        CategorySortDir::Desc => b.1.cmp(&a.1),
+                    };
+                    count_ord
+                        .then_with(|| {
+                            studio_segment_compare_key(&a.0)
+                                .cmp(&studio_segment_compare_key(&b.0))
+                        })
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+            }
+            CategorySortBy::Name => {
+                merged.sort_by(|a, b| {
+                    let name_ord = studio_segment_compare_key(&a.0)
+                        .cmp(&studio_segment_compare_key(&b.0));
+                    let name_ord = match sort_dir {
+                        CategorySortDir::Asc => name_ord,
+                        CategorySortDir::Desc => name_ord.reverse(),
+                    };
+                    name_ord.then_with(|| a.0.cmp(&b.0))
+                });
+            }
+        }
+
+        Ok(merged
+            .into_iter()
+            .map(|(name, file_count)| CategoryListItem {
+                id: None,
+                name,
+                file_count,
+            })
+            .collect())
     }
 
     fn list_tag_categories_for(
@@ -15997,6 +16084,106 @@ mod tests {
             distinct,
             vec!["StudioX".to_string(), "StudioY".to_string()]
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn studio_filter_and_lists_fold_case_variants() {
+        // #128 / #136: vendor filter options and queries are case-insensitive
+        let db = open_memory_db();
+        let root = ensure_temp_tests_dir().join(format!(
+            "studio-case-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let a = seed_library_file(
+            &db,
+            &root.join("a.mp4"),
+            100,
+            "2024-01-01 00:00:00",
+            "ready",
+        );
+        let b = seed_library_file(
+            &db,
+            &root.join("b.mp4"),
+            200,
+            "2024-01-02 00:00:00",
+            "ready",
+        );
+        let c = seed_library_file(
+            &db,
+            &root.join("c.mp4"),
+            300,
+            "2024-01-03 00:00:00",
+            "ready",
+        );
+        db.update_metadata(&Metadata {
+            file_id: a,
+            title: Some("A".into()),
+            studio: Some("Studio".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta a");
+        db.update_metadata(&Metadata {
+            file_id: b,
+            title: Some("B".into()),
+            studio: Some("studio".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta b");
+        db.update_metadata(&Metadata {
+            file_id: c,
+            title: Some("C".into()),
+            studio: Some("STUDIO".into()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .expect("meta c");
+
+        let studios = db.list_studios().expect("list studios");
+        assert_eq!(studios.len(), 1);
+        // Equal counts → lexicographically smallest spelling
+        assert_eq!(studios[0], "STUDIO");
+
+        for needle in ["Studio", "studio", "STUDIO", "StUdIo"] {
+            let q = db
+                .query_library(&LibraryQuery {
+                    studio: Some(needle.into()),
+                    ..LibraryQuery::default()
+                })
+                .expect("query");
+            assert_eq!(q.total, 3, "needle {needle} should match all case variants");
+        }
+
+        let cats = db
+            .list_studio_categories(&CategoryListQuery::default())
+            .expect("categories");
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].file_count, 3);
+        assert_eq!(cats[0].name, "STUDIO");
+
+        let missing = db
+            .query_library(&LibraryQuery {
+                studio: Some("NoSuchStudio".into()),
+                ..LibraryQuery::default()
+            })
+            .expect("missing studio");
+        assert_eq!(missing.total, 0);
+        assert!(missing.items.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }
