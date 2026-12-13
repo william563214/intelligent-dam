@@ -7,7 +7,10 @@
 //! CI covers Linux Windows and macOS for these offline probe tests.
 
 use crate::ffmpeg;
-use crate::settings::{sanitize_error_message, settings_secrets, AppSettings};
+use crate::settings::{
+    sanitize_error_message, settings_secrets, theporndb_url_insecure_scheme_warning,
+    warn_theporndb_insecure_url_if_needed, AppSettings,
+};
 use serde::Serialize;
 use std::future::Future;
 use std::path::Path;
@@ -323,6 +326,10 @@ pub async fn check_theporndb_with_probe(
         };
     }
 
+    // #122: warn before probe when URL is non-https outside loopback
+    warn_theporndb_insecure_url_if_needed(trimmed);
+    let scheme_note = theporndb_url_insecure_scheme_warning(trimmed);
+
     // Lightweight auth probe (#103): list one site; 401/403 = failure
     let url = format!("{}/sites?per_page=1", trimmed.trim_end_matches('/'));
     let headers = vec![(
@@ -330,7 +337,7 @@ pub async fn check_theporndb_with_probe(
         format!("Bearer {}", token),
     )];
 
-    match probe(url, headers).await {
+    let mut check = match probe(url, headers).await {
         Ok(status) => {
             if (500..600).contains(&status) {
                 ConnectivityCheck {
@@ -362,7 +369,11 @@ pub async fn check_theporndb_with_probe(
                 format!("無法連線 ThePornDB: {}", e),
             ),
         },
+    };
+    if let Some(note) = scheme_note {
+        check.message = format!("{}；{}", note, check.message);
     }
+    check
 }
 
 #[cfg(test)]
@@ -569,6 +580,43 @@ mod tests {
         assert!(headers
             .iter()
             .any(|(k, v)| k == "Authorization" && v == "Bearer tpdb-token-abc"));
+    }
+
+    #[test]
+    fn theporndb_http_remote_mentions_insecure_scheme_without_token() {
+        use crate::settings::theporndb_insecure_url_warning;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut settings = AppSettings::default();
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_url = "http://api.theporndb.net".to_string();
+        settings.theporndb_api_token = "tpdb-token-abc".to_string();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let probe = mock_get_probe(Ok(200), captured);
+        let r = rt.block_on(check_theporndb_with_probe(&settings, &probe));
+        assert!(r.ok);
+        assert!(r.message.contains(theporndb_insecure_url_warning));
+        assert!(!r.message.contains("tpdb-token-abc"));
+    }
+
+    #[test]
+    fn theporndb_http_loopback_skips_insecure_scheme_note() {
+        use crate::settings::theporndb_insecure_url_warning;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut settings = AppSettings::default();
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_url = "http://127.0.0.1:9090".to_string();
+        settings.theporndb_api_token = "tok".to_string();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let probe = mock_get_probe(Ok(200), captured);
+        let r = rt.block_on(check_theporndb_with_probe(&settings, &probe));
+        assert!(r.ok);
+        assert!(!r.message.contains(theporndb_insecure_url_warning));
     }
 
     #[test]

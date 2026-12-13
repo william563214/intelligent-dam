@@ -2,7 +2,9 @@
 //! Concepts only from public API docs / community plugins — no AGPL code copied.
 
 use crate::scraper::{ScrapedMetadata, SourceFailure};
-use crate::settings::{sanitize_error_message, settings_secrets, AppSettings};
+use crate::settings::{
+    sanitize_error_message, settings_secrets, warn_theporndb_insecure_url_if_needed, AppSettings,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -122,6 +124,8 @@ async fn get_json(
     probe: &JsonGetProbe,
     url: String,
 ) -> Result<(u16, String), SourceFailure> {
+    // #122: warn before sending Bearer over non-https (localhost exempt)
+    warn_theporndb_insecure_url_if_needed(&settings.theporndb_url);
     let headers = bearer_headers(settings)?;
     let (status, text, retry_after) = probe(url, headers).await.map_err(|e| {
         SourceFailure::new(
@@ -823,6 +827,51 @@ mod tests {
             .unwrap_err();
         assert!(!err.message.contains("tpdb-secret-token-xyz"));
         assert!(err.message.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn insecure_remote_http_still_redacts_token_on_request() {
+        use crate::settings::{
+            theporndb_insecure_url_warning, theporndb_url_insecure_scheme_warning,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let probe: JsonGetProbe = Box::new(move |_url, _headers| {
+            Box::pin(
+                async move { Err("upstream rejected Bearer tpdb-secret-token-xyz".to_string()) },
+            )
+        });
+        let mut settings = AppSettings::default();
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_url = "http://api.theporndb.net".to_string();
+        settings.theporndb_api_token = "tpdb-secret-token-xyz".to_string();
+        assert_eq!(
+            theporndb_url_insecure_scheme_warning(&settings.theporndb_url),
+            Some(theporndb_insecure_url_warning)
+        );
+        let err = rt
+            .block_on(scrape_with_theporndb(
+                Path::new("/tmp/SSNI-644.mp4"),
+                None,
+                &settings,
+                &probe,
+                None,
+            ))
+            .unwrap_err();
+        assert!(!err.message.contains("tpdb-secret-token-xyz"));
+        assert!(err.message.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn loopback_http_url_is_not_flagged_insecure() {
+        use crate::settings::theporndb_url_insecure_scheme_warning;
+        let mut settings = AppSettings::default();
+        settings.theporndb_url = "http://localhost:18080".to_string();
+        assert!(theporndb_url_insecure_scheme_warning(&settings.theporndb_url).is_none());
+        settings.theporndb_url = "http://[::1]/".to_string();
+        assert!(theporndb_url_insecure_scheme_warning(&settings.theporndb_url).is_none());
     }
 
     #[test]

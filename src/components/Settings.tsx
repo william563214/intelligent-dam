@@ -72,6 +72,7 @@ import {
   ordered_scrape_source_keys,
   scrape_source_labels,
   secret_status_label,
+  theporndb_url_insecure_scheme_warning,
   type scrape_source_key,
 } from "../utils/scraperSettings";
 import {
@@ -1132,6 +1133,10 @@ export default function Settings() {
     }
   };
 
+  const theporndb_url_scheme_warning = theporndb_url_insecure_scheme_warning(
+    settings.theporndbUrl
+  );
+
   if (loading) {
     return (
       <div className="p-6">
@@ -1865,6 +1870,12 @@ export default function Settings() {
                 placeholder="https://api.theporndb.net"
                 className="w-full px-3 py-2 border border-gray-300 rounded-md mb-2"
               />
+              {theporndb_url_scheme_warning && (
+                <p className="mb-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                  {theporndb_url_scheme_warning}
+                  （本機 localhost／127.0.0.1／::1 測試除外）
+                </p>
+              )}
               <div className="flex flex-wrap items-center gap-2 mb-1">
                 <label className="block text-xs text-gray-600">
                   Bearer token
