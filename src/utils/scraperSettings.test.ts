@@ -5,6 +5,8 @@ import {
   move_scrape_source,
   ordered_scrape_source_keys,
   secret_status_label,
+  theporndb_insecure_url_warning,
+  theporndb_url_insecure_scheme_warning,
 } from "./scraperSettings";
 
 const base_settings: AppSettings = {
@@ -90,5 +92,40 @@ describe("scraperSettings", () => {
   it("secret_status_label reports configured state", () => {
     expect(secret_status_label(true)).toBe("已設定");
     expect(secret_status_label(false)).toBe("未設定");
+  });
+
+  it("theporndb_url_insecure_scheme_warning allows https", () => {
+    expect(
+      theporndb_url_insecure_scheme_warning("https://api.theporndb.net")
+    ).toBeNull();
+    expect(
+      theporndb_url_insecure_scheme_warning("HTTPS://api.theporndb.net/v1")
+    ).toBeNull();
+    expect(theporndb_url_insecure_scheme_warning("")).toBeNull();
+    expect(theporndb_url_insecure_scheme_warning("   ")).toBeNull();
+  });
+
+  it("theporndb_url_insecure_scheme_warning flags remote http", () => {
+    expect(
+      theporndb_url_insecure_scheme_warning("http://api.theporndb.net")
+    ).toBe(theporndb_insecure_url_warning);
+    expect(
+      theporndb_url_insecure_scheme_warning("http://evil.example/path")
+    ).toBe(theporndb_insecure_url_warning);
+    expect(theporndb_url_insecure_scheme_warning("ftp://files.example")).toBe(
+      theporndb_insecure_url_warning
+    );
+    expect(theporndb_insecure_url_warning).not.toContain("tpdb-secret");
+    expect(theporndb_insecure_url_warning).not.toContain("Authorization:");
+  });
+
+  it("theporndb_url_insecure_scheme_warning allows loopback http", () => {
+    expect(
+      theporndb_url_insecure_scheme_warning("http://localhost:8080")
+    ).toBeNull();
+    expect(
+      theporndb_url_insecure_scheme_warning("http://127.0.0.1/api")
+    ).toBeNull();
+    expect(theporndb_url_insecure_scheme_warning("http://[::1]/")).toBeNull();
   });
 });

@@ -1983,6 +1983,9 @@ pub async fn save_settings_command(
         secret_opts.clear_theporndb_api_token,
     )?;
 
+    // #122: warn when theporndb_url is non-https outside loopback (never log tokens)
+    persist_theporndb_insecure_url_warning(&db, &settings.theporndb_url);
+
     // Apply queue concurrency / max attempts immediately (#96)
     queue
         .apply_settings_options(&settings)
@@ -2000,6 +2003,40 @@ pub async fn save_settings_command(
     }
 
     Ok(())
+}
+
+/// Persist settings-time theporndb insecure URL warn to app_log + ErrorLog (#122)
+fn persist_theporndb_insecure_url_warning(db: &Arc<Mutex<Database>>, theporndb_url: &str) {
+    let Some(message) = crate::settings::theporndb_url_insecure_scheme_warning(theporndb_url)
+    else {
+        return;
+    };
+    crate::app_log::warn(message);
+    let Ok(guard) = db.lock() else {
+        return;
+    };
+    match guard.has_error_log_entry(
+        crate::settings::theporndb_url_warning_category,
+        None,
+        message,
+    ) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("commands: ErrorLog dedupe check failed: {e}");
+            return;
+        }
+    }
+    if let Err(e) = guard.insert_error_log_with_level(
+        crate::settings::theporndb_url_warning_category,
+        None,
+        None,
+        message,
+        None,
+        "warn",
+    ) {
+        eprintln!("commands: failed to write ErrorLog: {e}");
+    }
 }
 
 /// Request to regenerate phash / cover / sprite without full scrape (#96)

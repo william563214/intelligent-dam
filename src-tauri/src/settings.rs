@@ -21,6 +21,15 @@ const legacy_stashdb_base_url: &str = "https://stashdb.org";
 #[allow(non_upper_case_globals)]
 const default_theporndb_url_value: &str = "https://api.theporndb.net";
 
+/// User-facing / ErrorLog warn when theporndb_url is non-https outside loopback (#122)
+#[allow(non_upper_case_globals)]
+pub const theporndb_insecure_url_warning: &str =
+    "ThePornDB URL 未使用 https，Bearer token 可能以明文傳送";
+
+/// ErrorLog category for settings-time theporndb URL scheme warns (#122)
+#[allow(non_upper_case_globals)]
+pub const theporndb_url_warning_category: &str = "settings";
+
 #[allow(non_upper_case_globals)]
 const default_request_interval_ms_value: u64 = 1000;
 
@@ -235,6 +244,47 @@ pub fn settings_secrets(settings: &AppSettings) -> Vec<&str> {
         secrets.push(settings.theporndb_api_token.as_str());
     }
     secrets
+}
+
+/// True for localhost / 127.0.0.1 / ::1 hosts used in local testing (#122)
+pub fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Warn when theporndb_url scheme is not https outside loopback (#122)
+///
+/// Never include API keys or Bearer tokens in the returned message
+pub fn theporndb_url_insecure_scheme_warning(url: &str) -> Option<&'static str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match reqwest::Url::parse(trimmed) {
+        Ok(parsed) => {
+            if parsed.scheme().eq_ignore_ascii_case("https") {
+                return None;
+            }
+            if is_loopback_host(parsed.host_str()) {
+                return None;
+            }
+            Some(theporndb_insecure_url_warning)
+        }
+        Err(_) => {
+            // Unparseable values are not treated as remote http endpoints here
+            None
+        }
+    }
+}
+
+/// Emit app_log warn when theporndb_url is insecure (#122)
+pub fn warn_theporndb_insecure_url_if_needed(url: &str) {
+    if let Some(msg) = theporndb_url_insecure_scheme_warning(url) {
+        crate::app_log::warn(msg);
+    }
 }
 
 /// Strip secrets for frontend SettingsResponse (#97).
@@ -1548,5 +1598,47 @@ mod tests {
         assert_eq!(clamp_min_free_disk_mb(0), 0);
         assert_eq!(clamp_min_free_disk_mb(500), 500);
         assert_eq!(clamp_min_free_disk_mb(u64::MAX), max_min_free_disk_mb);
+    }
+
+    #[test]
+    fn theporndb_url_https_is_ok() {
+        assert!(theporndb_url_insecure_scheme_warning("https://api.theporndb.net").is_none());
+        assert!(theporndb_url_insecure_scheme_warning("HTTPS://api.theporndb.net/v1").is_none());
+        assert!(theporndb_url_insecure_scheme_warning("").is_none());
+        assert!(theporndb_url_insecure_scheme_warning("   ").is_none());
+    }
+
+    #[test]
+    fn theporndb_url_non_https_remote_warns() {
+        let msg = theporndb_url_insecure_scheme_warning("http://api.theporndb.net")
+            .expect("http remote should warn");
+        assert_eq!(msg, theporndb_insecure_url_warning);
+        // Message may mention Bearer conceptually but must never embed secret values
+        assert!(!msg.contains("tpdb-secret"));
+        assert!(!msg.contains("Authorization:"));
+        assert!(theporndb_url_insecure_scheme_warning("http://evil.example/path").is_some());
+        assert!(theporndb_url_insecure_scheme_warning("ftp://files.example").is_some());
+    }
+
+    #[test]
+    fn theporndb_url_loopback_allows_non_https() {
+        assert!(theporndb_url_insecure_scheme_warning("http://localhost:8080").is_none());
+        assert!(theporndb_url_insecure_scheme_warning("http://127.0.0.1/api").is_none());
+        assert!(theporndb_url_insecure_scheme_warning("http://[::1]/").is_none());
+        assert!(theporndb_url_insecure_scheme_warning("HTTP://LocalHost").is_none());
+        assert!(is_loopback_host(Some("localhost")));
+        assert!(is_loopback_host(Some("127.0.0.1")));
+        assert!(is_loopback_host(Some("::1")));
+        assert!(is_loopback_host(Some("[::1]")));
+        assert!(!is_loopback_host(Some("127.0.0.1.evil.test")));
+    }
+
+    #[test]
+    fn theporndb_url_warning_never_embeds_secrets() {
+        let msg = theporndb_insecure_url_warning;
+        assert!(!msg.contains("tpdb"));
+        assert!(!msg.contains("Authorization"));
+        assert!(!msg.contains("api_token"));
+        assert!(!msg.contains("ApiKey"));
     }
 }

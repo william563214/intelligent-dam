@@ -85,3 +85,37 @@ export function move_scrape_source(
 export function secret_status_label(configured: boolean): string {
   return configured ? "已設定" : "未設定";
 }
+
+/** User-facing warn when theporndbUrl is non-https outside loopback (#122) */
+export const theporndb_insecure_url_warning =
+  "ThePornDB URL 未使用 https，Bearer token 可能以明文傳送";
+
+function is_loopback_hostname(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1";
+}
+
+/**
+ * Warn when theporndbUrl scheme is not https outside loopback (#122).
+ * Never include API keys or Bearer token values in the returned string.
+ */
+export function theporndb_url_insecure_scheme_warning(
+  url: string
+): string | null {
+  const trimmed = url.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol.toLowerCase() === "https:") {
+      return null;
+    }
+    if (is_loopback_hostname(parsed.hostname)) {
+      return null;
+    }
+    return theporndb_insecure_url_warning;
+  } catch {
+    return null;
+  }
+}
