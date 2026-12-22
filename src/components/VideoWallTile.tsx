@@ -207,13 +207,13 @@ export default function VideoWallTile({
             title={
               suspectedDuplicate.distance === 0
                 ? `與 #${suspectedDuplicate.keeperId} 完全相同`
-                : `疑似重複 Hamming ${suspectedDuplicate.distance}`
+                : `畫面特徵相近（差異 ${suspectedDuplicate.distance}／64）`
             }
             onClick={(e) => {
               stop_tile_nav(e);
               void onResolveSuspected(file.id, "confirm");
             }}
-            className="px-1.5 py-0.5 text-[10px] bg-orange-600 text-white rounded disabled:opacity-50"
+            className="px-1.5 py-0.5 text-[10px] bg-blue-600 text-white rounded disabled:opacity-50"
           >
             確認重複
           </button>
@@ -225,7 +225,7 @@ export default function VideoWallTile({
               stop_tile_nav(e);
               void onResolveSuspected(file.id, "ignore");
             }}
-            className="px-1.5 py-0.5 text-[10px] bg-gray-200 text-gray-800 rounded disabled:opacity-50"
+            className="px-1.5 py-0.5 text-[10px] bg-gray-100 text-gray-800 rounded disabled:opacity-50"
           >
             忽略
           </button>
@@ -251,7 +251,7 @@ export default function VideoWallTile({
                 pathCollision.desiredPath
               );
             }}
-            className="px-1.5 py-0.5 text-[10px] bg-yellow-600 text-white rounded disabled:opacity-50"
+            className="px-1.5 py-0.5 text-[10px] bg-blue-600 text-white rounded disabled:opacity-50"
           >
             加後綴
           </button>
@@ -267,7 +267,7 @@ export default function VideoWallTile({
                 pathCollision.desiredPath
               );
             }}
-            className="px-1.5 py-0.5 text-[10px] bg-gray-200 text-gray-800 rounded disabled:opacity-50"
+            className="px-1.5 py-0.5 text-[10px] bg-gray-100 text-gray-800 rounded disabled:opacity-50"
           >
             跳過
           </button>

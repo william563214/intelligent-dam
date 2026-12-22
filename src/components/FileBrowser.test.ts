@@ -2,16 +2,17 @@ import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileWithMetadata } from "../types";
 import { default_library_filter_draft } from "../utils/libraryQuery";
-import {
-  library_view_mode_storage_key,
-} from "../utils/libraryViewMode";
+import { library_view_mode_storage_key } from "../utils/libraryViewMode";
 import { flush, h, mount } from "../test/domRender";
 
 const queryLibrary = vi.fn();
 const queryLibraryPendingCounts = vi.fn();
 const listFilteredFileIds = vi.fn();
 const batchEditFilesMetadata = vi.fn();
-const listTags = vi.fn(async (): Promise<{ id: number; name: string; category: string }[]> => []);
+const previewBatchOrganize = vi.fn();
+const listTags = vi.fn(
+  async (): Promise<{ id: number; name: string; category: string }[]> => []
+);
 const listStudios = vi.fn(async (): Promise<string[]> => []);
 const getSettings = vi.fn(async () => ({ scanDirectories: [] as string[] }));
 const getLastUndoableOrganizeBatch = vi.fn(async () => null);
@@ -43,12 +44,13 @@ vi.mock("../api", () => ({
   enqueuePipelineJobs: vi.fn(),
   executeBatchOrganize: vi.fn(),
   organizeEligibleFiles: vi.fn(),
-  previewBatchOrganize: vi.fn(),
+  previewBatchOrganize: () => previewBatchOrganize(),
   undoLastOrganizeBatch: vi.fn(),
 }));
 
 vi.mock("../utils/spritePreview", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../utils/spritePreview")>();
+  const actual =
+    await importOriginal<typeof import("../utils/spritePreview")>();
   return {
     ...actual,
     path_to_asset_url: async (path: string) => path,
@@ -152,9 +154,9 @@ describe("FileBrowser view modes", () => {
 
     expect(el.querySelector("[data-testid=library-view-grid]")).toBeTruthy();
     expect(
-      el.querySelector("[data-testid=library-view-mode-grid]")?.getAttribute(
-        "aria-pressed"
-      )
+      el
+        .querySelector("[data-testid=library-view-mode-grid]")
+        ?.getAttribute("aria-pressed")
     ).toBe("true");
 
     const first_checkbox = el.querySelector(
@@ -212,9 +214,9 @@ describe("FileBrowser view modes", () => {
     await settle_browser();
     expect(el.querySelector("[data-testid=library-view-list]")).toBeTruthy();
     expect(
-      el.querySelector("[data-testid=library-view-mode-list]")?.getAttribute(
-        "aria-pressed"
-      )
+      el
+        .querySelector("[data-testid=library-view-mode-list]")
+        ?.getAttribute("aria-pressed")
     ).toBe("true");
     await unmount();
   });
@@ -232,9 +234,7 @@ describe("FileBrowser view modes", () => {
     const onOpenFile = vi.fn();
     localStorage.setItem(library_view_mode_storage_key, "list");
     const { default: FileBrowser } = await import("./FileBrowser");
-    const list_mount = await mount(
-      h(FileBrowser, { onOpenFile })
-    );
+    const list_mount = await mount(h(FileBrowser, { onOpenFile }));
     await settle_browser();
     await act(async () => {
       (
@@ -248,9 +248,7 @@ describe("FileBrowser view modes", () => {
 
     onOpenFile.mockClear();
     localStorage.setItem(library_view_mode_storage_key, "wall");
-    const wall_mount = await mount(
-      h(FileBrowser, { onOpenFile })
-    );
+    const wall_mount = await mount(h(FileBrowser, { onOpenFile }));
     await settle_browser();
     await act(async () => {
       (
@@ -321,15 +319,14 @@ describe("FileBrowser view modes", () => {
     await unmount();
   });
 
-  it("disables batch edit until selection and opens dialog with selected ids", async () => {
+  it("shows batch actions only with a selection and opens dialog with selected ids", async () => {
     const { default: FileBrowser } = await import("./FileBrowser");
     const { el, unmount } = await mount(h(FileBrowser));
     await settle_browser();
 
-    const batch_edit = el.querySelector(
-      "[data-testid=library-batch-edit]"
-    ) as HTMLButtonElement;
-    expect(batch_edit.disabled).toBe(true);
+    const find_batch_edit = () =>
+      el.querySelector("[data-testid=library-batch-edit]") as HTMLButtonElement;
+    expect(find_batch_edit()).toBeNull();
 
     const first_checkbox = el.querySelector(
       "[data-testid=library-view-grid] input[type=checkbox]"
@@ -337,10 +334,10 @@ describe("FileBrowser view modes", () => {
     await act(async () => {
       first_checkbox.click();
     });
-    expect(batch_edit.disabled).toBe(false);
+    expect(find_batch_edit()).toBeTruthy();
 
     await act(async () => {
-      batch_edit.click();
+      find_batch_edit().click();
     });
     await flush();
     expect(
@@ -379,7 +376,9 @@ describe("FileBrowser view modes", () => {
       h(FileBrowser, { library, onLibraryChange })
     );
     await settle_browser();
-    expect(el.querySelector("[data-testid=library-folder-filter-chip]")).toBeTruthy();
+    expect(
+      el.querySelector("[data-testid=library-folder-filter-chip]")
+    ).toBeTruthy();
     expect(el.textContent).toContain("/videos/movies");
 
     await act(async () => {
@@ -413,9 +412,7 @@ describe("FileBrowser library query follow-up (#136)", () => {
   it("applies status studio and tag filters then clears them", async () => {
     const onLibraryChange = vi.fn();
     const { default: FileBrowser } = await import("./FileBrowser");
-    const { el, unmount } = await mount(
-      h(FileBrowser, { onLibraryChange })
-    );
+    const { el, unmount } = await mount(h(FileBrowser, { onLibraryChange }));
     await settle_browser();
 
     const selects = Array.from(el.querySelectorAll("select"));
@@ -486,6 +483,51 @@ describe("FileBrowser library query follow-up (#136)", () => {
         );
       })
     ).toBe(true);
+    await unmount();
+  });
+
+  it("removes one condition from its chip and keeps the rest", async () => {
+    const library = {
+      ...default_library_filter_draft(),
+      status: "ready",
+      played: "no" as const,
+    };
+    const onLibraryChange = vi.fn();
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(
+      h(FileBrowser, { library, onLibraryChange })
+    );
+    await settle_browser();
+    const chip = el.querySelector(
+      'button[title="移除「就緒」"]'
+    ) as HTMLButtonElement;
+    await act(async () => chip.click());
+    await settle_browser();
+    expect(onLibraryChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "", played: "no" })
+    );
+    await unmount();
+  });
+
+  it("offers 確認執行 only after an organize preview", async () => {
+    previewBatchOrganize.mockResolvedValue({
+      items: [],
+      moveCount: 0,
+      skipCount: 2,
+    });
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const by_text = (text: string) =>
+      Array.from(el.querySelectorAll("button")).find((node) =>
+        node.textContent?.startsWith(text)
+      );
+    expect(by_text("確認執行")).toBeUndefined();
+    await act(async () => by_text("整理")!.click());
+    await act(async () => by_text("預覽整理")!.click());
+    await settle_browser();
+    expect(by_text("確認執行")!.disabled).toBe(true);
+    expect(by_text("預覽整理")).toBeUndefined();
     await unmount();
   });
 
@@ -636,7 +678,9 @@ describe("FileBrowser library query follow-up (#136)", () => {
 
     expect(queryLibrary.mock.calls.length).toBeGreaterThan(calls_before);
     // One follow-up load for the new hash — not a rewrite loop
-    expect(queryLibrary.mock.calls.length).toBeLessThanOrEqual(calls_before + 2);
+    expect(queryLibrary.mock.calls.length).toBeLessThanOrEqual(
+      calls_before + 2
+    );
     const last_query = queryLibrary.mock.calls[
       queryLibrary.mock.calls.length - 1
     ]?.[0] as { status?: string | null; page?: number };

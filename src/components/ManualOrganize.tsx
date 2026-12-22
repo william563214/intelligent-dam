@@ -67,35 +67,37 @@ export default function ManualOrganize() {
   }
 
   return (
-    <div className="p-6">
+    <div>
       <div className="flex items-center justify-between mb-4 gap-4 flex-wrap">
-        <h2 className="text-2xl font-bold text-gray-900">手動整理</h2>
+        <h2 className="text-xl font-semibold text-gray-900">手動整理</h2>
         {pendingAll.length > 0 ? (
           <span className="px-2 py-1 text-xs rounded bg-amber-100 text-amber-900">
             {pending_badge_label(pendingAll.length)}
           </span>
         ) : null}
       </div>
-      <div className="grid grid-cols-2 gap-6">
+      <div className="grid gap-6 lg:grid-cols-2">
         <div>
           <h3 className="text-lg font-semibold mb-2">選擇檔案</h3>
-          <div className="bg-white rounded-lg shadow max-h-96 overflow-y-auto">
+          <div className="bg-white rounded-lg shadow max-h-80 lg:max-h-[75vh] overflow-y-auto">
             {files.map((file) => {
               const pendingN = pendingCountFor(file.file.id);
               return (
-                <div
+                <button
+                  type="button"
                   key={file.file.id}
                   onClick={() => {
                     setSelectedFile(file);
                   }}
-                  className={`p-3 border-b cursor-pointer hover:bg-gray-50 ${
+                  className={`block w-full p-3 text-left border-b hover:bg-gray-50 ${
                     selectedFile?.file.id === file.file.id
                       ? "bg-blue-50 border-blue-500"
                       : ""
                   }`}
                 >
                   <div className="font-medium truncate">
-                    {file.metadata?.title || file.file.path.split(/[/\\]/).pop()}
+                    {file.metadata?.title ||
+                      file.file.path.split(/[/\\]/).pop()}
                   </div>
                   <div className="text-sm text-gray-500 truncate">
                     {file.file.path}
@@ -116,7 +118,7 @@ export default function ManualOrganize() {
                       <span>標籤 {file.tags.length}</span>
                     ) : null}
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>

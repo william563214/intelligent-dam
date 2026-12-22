@@ -6,7 +6,8 @@ import {
   updateSmartList,
 } from "../api";
 import type { SmartList } from "../types";
-import { serialize_library_draft } from "../utils/appRoute";
+import { library_condition_key } from "../utils/appRoute";
+import { notify_library_changed } from "../utils/libraryChanged";
 import {
   draft_to_library_query,
   library_filters_active,
@@ -14,17 +15,11 @@ import {
   type LibraryFilterDraft,
 } from "../utils/libraryQuery";
 
-/** Same condition and sort, whatever page is showing */
-function condition_key(draft: LibraryFilterDraft): string {
-  return serialize_library_draft({ ...draft, page: 1, pageSize: 40 });
-}
-
 interface SmartListBarProps {
   filter: LibraryFilterDraft;
-  onOpen: (draft: LibraryFilterDraft) => void;
 }
 
-export default function SmartListBar({ filter, onOpen }: SmartListBarProps) {
+export default function SmartListBar({ filter }: SmartListBarProps) {
   const [lists, setLists] = useState<SmartList[]>([]);
   const [openedId, setOpenedId] = useState<number | null>(null);
   /** null = closed, "new" = saving, "rename" = renaming the opened list */
@@ -45,10 +40,15 @@ export default function SmartListBar({ filter, onOpen }: SmartListBarProps) {
     void reload();
   }, [reload]);
 
-  const current_key = condition_key(filter);
+  const current_key = library_condition_key(filter);
   const matching = lists.find(
-    (list) => condition_key(library_query_to_draft(list.query)) === current_key
+    (list) =>
+      library_condition_key(library_query_to_draft(list.query)) === current_key
   );
+  const matching_id = matching?.id;
+  useEffect(() => {
+    if (matching_id !== undefined) setOpenedId(matching_id);
+  }, [matching_id]);
   const opened = matching ?? lists.find((list) => list.id === openedId);
   const can_save = library_filters_active(filter);
 
@@ -59,6 +59,7 @@ export default function SmartListBar({ filter, onOpen }: SmartListBarProps) {
       setOpenedId(await work());
       setEditing(null);
       await reload();
+      notify_library_changed();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -82,47 +83,20 @@ export default function SmartListBar({ filter, onOpen }: SmartListBarProps) {
     });
   };
 
-  const small_button =
-    "px-2 py-1 text-xs text-gray-700 underline disabled:opacity-50";
+  if (!can_save) return null;
 
   return (
     <div className="space-y-2" data-testid="smart-list-bar">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm text-gray-600">智慧片單</span>
-        {lists.length === 0 && (
-          <span className="text-xs text-gray-500">
-            設定篩選條件後即可存成片單
-          </span>
-        )}
-        {lists.map((list) => (
-          <button
-            key={list.id}
-            type="button"
-            aria-pressed={matching?.id === list.id}
-            onClick={() => {
-              setOpenedId(list.id);
-              setEditing(null);
-              onOpen(library_query_to_draft(list.query, filter.pageSize));
-            }}
-            className={`px-2.5 py-1 text-xs rounded border ${
-              matching?.id === list.id
-                ? "bg-slate-800 text-white border-slate-800"
-                : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
-            }`}
-          >
-            {list.name}
-            {list.origin === "ai" ? "（AI）" : ""}
-          </button>
-        ))}
         {!matching && (
           <button
             type="button"
-            disabled={!can_save || busy}
+            disabled={busy}
             onClick={() => {
               setName("");
               setEditing("new");
             }}
-            className={small_button}
+            className="btn-link"
           >
             存成片單
           </button>
@@ -132,7 +106,7 @@ export default function SmartListBar({ filter, onOpen }: SmartListBarProps) {
             {!matching && (
               <button
                 type="button"
-                disabled={!can_save || busy}
+                disabled={busy}
                 onClick={() =>
                   void run(
                     async () =>
@@ -143,7 +117,7 @@ export default function SmartListBar({ filter, onOpen }: SmartListBarProps) {
                       ).id
                   )
                 }
-                className={small_button}
+                className="btn-link"
               >
                 更新「{opened.name}」的條件
               </button>
@@ -155,7 +129,7 @@ export default function SmartListBar({ filter, onOpen }: SmartListBarProps) {
                 setName(opened.name);
                 setEditing("rename");
               }}
-              className={small_button}
+              className="btn-link"
             >
               重新命名
             </button>
@@ -163,7 +137,7 @@ export default function SmartListBar({ filter, onOpen }: SmartListBarProps) {
               type="button"
               disabled={busy}
               onClick={() => remove(opened)}
-              className={small_button}
+              className="btn-link"
             >
               刪除片單
             </button>
@@ -189,14 +163,14 @@ export default function SmartListBar({ filter, onOpen }: SmartListBarProps) {
           <button
             type="submit"
             disabled={busy || !name.trim()}
-            className="rounded bg-blue-600 px-3 py-1 text-sm text-white disabled:bg-gray-400"
+            className="btn-primary"
           >
             儲存
           </button>
           <button
             type="button"
             onClick={() => setEditing(null)}
-            className={small_button}
+            className="btn-link"
           >
             取消
           </button>

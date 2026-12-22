@@ -421,7 +421,7 @@ export default function MetadataEditorPanel({
                     type="button"
                     disabled={scraping}
                     onClick={() => handleResolve(item, "keep")}
-                    className="px-3 py-1.5 text-sm bg-gray-600 text-white rounded hover:bg-gray-700 disabled:bg-gray-400"
+                    className="btn"
                   >
                     保留現值
                   </button>
@@ -430,7 +430,7 @@ export default function MetadataEditorPanel({
                     disabled={scraping || !adoptOk}
                     title={adoptOk ? undefined : adopt_blocked_message(item.field)}
                     onClick={() => handleResolve(item, "adopt")}
-                    className="px-3 py-1.5 text-sm bg-teal-600 text-white rounded hover:bg-teal-700 disabled:bg-gray-400"
+                    className="btn-primary"
                   >
                     採用建議
                   </button>
@@ -609,21 +609,21 @@ export default function MetadataEditorPanel({
               <>
                 <button
                   onClick={() => setEditing(true)}
-                  className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
+                  className="btn"
                 >
                   編輯
                 </button>
                 <button
                   onClick={handleScrape}
                   disabled={scraping}
-                  className="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600 disabled:bg-gray-400"
+                  className="btn"
                 >
                   {scraping ? "刮削中..." : "網路刮削"}
                 </button>
                 <button
                   onClick={handleGeneratePreview}
                   disabled={scraping}
-                  className="px-4 py-2 bg-purple-500 text-white rounded hover:bg-purple-600 disabled:bg-gray-400"
+                  className="btn"
                 >
                   {scraping ? "生成中..." : "生成預覽"}
                 </button>
@@ -633,7 +633,7 @@ export default function MetadataEditorPanel({
                 <button
                   onClick={handleSave}
                   disabled={scraping}
-                  className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 disabled:bg-gray-400"
+                  className="btn-primary"
                 >
                   {scraping ? "儲存中..." : "儲存"}
                 </button>
@@ -644,7 +644,7 @@ export default function MetadataEditorPanel({
                       setFormData(selectedFile.metadata);
                     }
                   }}
-                  className="px-4 py-2 bg-gray-500 text-white rounded hover:bg-gray-600"
+                  className="btn"
                 >
                   取消
                 </button>

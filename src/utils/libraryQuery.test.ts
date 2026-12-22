@@ -98,7 +98,7 @@ describe("libraryQuery helpers", () => {
     expect(library_pending_chip_label("待複核", 0)).toBe("待複核（0）");
     expect(library_pending_chip_label("待複核", 3)).toBe("待複核（3）");
     expect(library_pending_chip_class(false, 0)).toContain("text-gray-400");
-    expect(library_pending_chip_class(true, 0)).toContain("bg-slate-800");
+    expect(library_pending_chip_class(true, 0)).toContain("bg-blue-600");
     expect(empty_library_pending_counts().all).toBe(0);
   });
 

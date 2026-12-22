@@ -7,6 +7,7 @@ import { library_selection_scope_key } from "./batchEditConfirm";
 import {
   default_library_filter_draft,
   draft_to_library_query,
+  library_filter_chips,
   library_filters_active,
   library_query_to_draft,
   type LibraryFilterDraft,
@@ -52,6 +53,30 @@ describe("advanced library filters", () => {
     const draft = library_draft_from_search(
       new URLSearchParams("minRating=abc&minSize=-1&maxSize=")
     );
+    expect(library_filters_active(draft)).toBe(false);
+  });
+
+  it("lists each condition as a chip, and clearing them all leaves none", () => {
+    const base = { ...full, titleContains: "", pendingKind: null };
+    const tags = [{ id: 3, name: "海邊" }];
+    const chips = library_filter_chips(base, tags);
+    expect(chips.map((chip) => chip.label)).toEqual([
+      "無 Metadata",
+      "海邊",
+      "標籤 #5",
+      "4 星以上",
+      "長邊 3200–9000 px",
+      "hevc",
+      "沒看過",
+      "至少 30 天未看",
+      "片長 10–120 分",
+      "大小 0–0 GB",
+      "缺封面",
+    ]);
+    let draft: LibraryFilterDraft = base;
+    for (let left = chips.length; left > 0; left -= 1) {
+      draft = { ...draft, ...library_filter_chips(draft, tags)[0].clear };
+    }
     expect(library_filters_active(draft)).toBe(false);
   });
 

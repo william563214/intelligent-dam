@@ -41,36 +41,28 @@ describe("SmartListBar", () => {
     api.listSmartLists.mockResolvedValue([list]);
   });
 
-  it("opens a list as a filter and keeps the page size", async () => {
-    const onOpen = vi.fn();
-    const { el: container, unmount } = await mount(
-      h(SmartListBar, { filter: default_library_filter_draft(80), onOpen })
+  it("shows nothing without a filter", async () => {
+    const { el, unmount } = await mount(
+      h(SmartListBar, { filter: default_library_filter_draft(80) })
     );
     await flush();
-    act(() => button(container, "4K").click());
-    expect(onOpen).toHaveBeenCalledWith({ ...uhd, pageSize: 80 });
-    expect(button(container, "存成片單").disabled).toBe(true);
+    expect(el.textContent).toBe("");
     await unmount();
   });
 
-  it("marks the list matching the current filter and offers an update after edits", async () => {
-    const view = await mount(h(SmartListBar, { filter: uhd, onOpen: vi.fn() }));
-    await flush();
-    const chip = button(view.el, "4K");
-    expect(chip.getAttribute("aria-pressed")).toBe("true");
-    await view.unmount();
-
+  it("offers to update the opened list after its filter is edited", async () => {
     api.updateSmartList.mockResolvedValue(list);
-    const edited = await mount(
-      h(SmartListBar, { filter: { ...uhd, minRating: 4 }, onOpen: vi.fn() })
-    );
+    const { el, root, unmount } = await mount(h(SmartListBar, { filter: uhd }));
     await flush();
-    act(() => button(edited.el, "4K").click());
-    act(() => button(edited.el, "更新「4K」").click());
+    expect(el.textContent).not.toContain("存成片單");
+    act(() =>
+      root.render(h(SmartListBar, { filter: { ...uhd, minRating: 4 } }))
+    );
+    act(() => button(el, "更新「4K」").click());
     await flush();
     expect(api.updateSmartList).toHaveBeenCalledWith(7, {
       query: expect.objectContaining({ minRating: 4, minLongSide: 3200 }),
     });
-    await edited.unmount();
+    await unmount();
   });
 });

@@ -415,7 +415,7 @@ export default function BatchMetadataEditDialog({
               type="button"
               onClick={go_confirm}
               disabled={busy}
-              className="rounded bg-blue-600 px-3 py-2 text-sm text-white hover:bg-blue-700 disabled:bg-gray-400"
+              className="btn-primary"
               data-testid="batch-edit-next"
             >
               下一步：確認影響筆數
@@ -425,7 +425,7 @@ export default function BatchMetadataEditDialog({
               type="button"
               onClick={() => void submit()}
               disabled={busy}
-              className="rounded bg-blue-600 px-3 py-2 text-sm text-white hover:bg-blue-700 disabled:bg-gray-400"
+              className="btn-primary"
               data-testid="batch-edit-submit"
             >
               {busy ? "寫入中..." : "確認套用"}

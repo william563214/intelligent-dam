@@ -119,7 +119,7 @@ export default function VideoListRow({
         </label>
 
         <div
-          className="grid min-w-0 flex-1 cursor-pointer grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1.2fr)_minmax(0,1fr)_auto_auto] items-center gap-3"
+          className="grid min-w-0 flex-1 cursor-pointer grid-cols-[auto_minmax(0,1fr)_auto] sm:grid-cols-[auto_minmax(0,1fr)_auto_auto] lg:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1.2fr)_minmax(0,1fr)_auto_auto] items-center gap-3"
           data-testid="video-list-row-open"
           onClick={() => onOpen?.()}
           onKeyDown={handle_open_key}
@@ -171,7 +171,7 @@ export default function VideoListRow({
             </div>
           </div>
 
-          <div className="min-w-0">
+          <div className="hidden min-w-0 lg:block">
             <span
               className="block truncate font-mono text-xs text-gray-500"
               data-testid="video-list-row-path"
@@ -182,7 +182,7 @@ export default function VideoListRow({
           </div>
 
           <div
-            className="flex min-w-0 flex-wrap items-center gap-1"
+            className="hidden min-w-0 flex-wrap items-center gap-1 lg:flex"
             data-testid="video-list-row-tags"
           >
             {visible_actors.map((tag) => (
@@ -253,7 +253,7 @@ export default function VideoListRow({
           </div>
 
           <div
-            className="min-w-[4.5rem] text-right text-[11px] tabular-nums text-gray-600"
+            className="hidden min-w-[4.5rem] text-right sm:block text-[11px] tabular-nums text-gray-600"
             data-testid="video-list-row-media"
           >
             {[duration_label, resolution].filter(Boolean).join(" · ") || "—"}
@@ -269,8 +269,8 @@ export default function VideoListRow({
         >
           <p className="text-xs text-orange-900">
             {suspectedDuplicate.distance === 0
-              ? `與 #${suspectedDuplicate.keeperId} 完全相同（exact 降級為疑似）`
-              : `疑似重複（Hamming ${suspectedDuplicate.distance}）`}
+              ? `與 #${suspectedDuplicate.keeperId} 畫面特徵相同`
+              : `畫面特徵相近（差異 ${suspectedDuplicate.distance}／64）`}
             {" "}相對：
             <span
               className="ml-1 inline-block max-w-[12rem] truncate align-bottom"
@@ -289,7 +289,7 @@ export default function VideoListRow({
                   stop_row_nav(e);
                   void onResolveSuspected(file.id, "confirm");
                 }}
-                className="px-2 py-1 text-xs bg-orange-600 text-white rounded hover:bg-orange-700 disabled:opacity-50"
+                className="px-2 py-1 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
               >
                 確認重複
               </button>
@@ -343,7 +343,7 @@ export default function VideoListRow({
                     pathCollision.desiredPath
                   );
                 }}
-                className="px-2 py-1 text-xs bg-yellow-600 text-white rounded hover:bg-yellow-700 disabled:opacity-50"
+                className="px-2 py-1 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
               >
                 加後綴
               </button>
