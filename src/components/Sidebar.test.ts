@@ -12,6 +12,7 @@ import { flush, h, mount } from "../test/domRender";
 const api = vi.hoisted(() => ({
   listSmartLists: vi.fn(),
   queryLibraryPendingCounts: vi.fn(),
+  countNewReleases: vi.fn(async () => 3),
 }));
 vi.mock("../api", () => api);
 
@@ -45,6 +46,7 @@ describe("Sidebar", () => {
     await flush();
     expect(item(plain.el, "片庫").getAttribute("aria-current")).toBe("page");
     expect(item(plain.el, "待處理").textContent).toContain("12");
+    expect(item(plain.el, "新作").textContent).toContain("3");
     act(() => item(plain.el, "4K").click());
     expect(window.location.hash).toContain("minLongSide=3200");
     act(() => item(plain.el, "待處理").click());

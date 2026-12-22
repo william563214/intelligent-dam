@@ -16,7 +16,7 @@ pub enum NameKind {
 }
 
 impl NameKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             NameKind::Actor => "actor",
             NameKind::Studio => "studio",

@@ -42,9 +42,14 @@ import type {
   OrganizePreviewResult,
   OrganizeUndoResult,
   PipelineOptionsInput,
+  Follow,
+  FollowCandidate,
+  FollowCheck,
   NumberRule,
   NumberRuleTest,
   PreviewTemplateResult,
+  Release,
+  ReleaseStatus,
   ResolvePathCollisionOutcome,
   ResolveSuspectedOutcome,
   ScanResult,
@@ -585,4 +590,53 @@ export async function cleanupMissingFiles(
   options: MissingCleanupOptions
 ): Promise<MissingCleanupResult> {
   return await invoke("cleanup_missing_files_command", { options });
+}
+
+export async function listFollows(): Promise<Follow[]> {
+  return await invoke("list_follows_command");
+}
+
+/** Sends the name to the configured StashDB */
+export async function searchFollowCandidates(
+  kind: NameKind,
+  name: string
+): Promise<FollowCandidate[]> {
+  return await invoke("search_follow_candidates_command", { kind, name });
+}
+
+export async function followName(
+  kind: NameKind,
+  name: string,
+  candidate: FollowCandidate
+): Promise<Follow> {
+  return await invoke("follow_command", { kind, name, candidate });
+}
+
+export async function unfollow(id: number): Promise<boolean> {
+  return await invoke("unfollow_command", { id });
+}
+
+export async function checkFollows(): Promise<FollowCheck> {
+  return await invoke("check_follows_command");
+}
+
+export async function listReleases(status: ReleaseStatus): Promise<Release[]> {
+  return await invoke("list_releases_command", { status });
+}
+
+/** New releases that are not in the library yet */
+export async function countNewReleases(): Promise<number> {
+  return await invoke("count_new_releases_command");
+}
+
+export async function setReleaseStatus(
+  ids: number[],
+  status: ReleaseStatus
+): Promise<number> {
+  return await invoke("set_release_status_command", { ids, status });
+}
+
+/** Returns the number as it was recognised */
+export async function addWantedNumber(number: string): Promise<string> {
+  return await invoke("add_wanted_number_command", { number });
 }

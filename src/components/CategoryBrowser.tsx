@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   listActorCategories,
+  listFollows,
   listStudioCategories,
   listTagCategories,
 } from "../api";
-import type { CategoryKind, CategoryListItem } from "../types";
+import type { CategoryKind, CategoryListItem, Follow } from "../types";
 import {
   category_empty_message,
   category_filters_active,
@@ -20,7 +21,9 @@ import {
   default_library_filter_draft,
   type LibraryFilterDraft,
 } from "../utils/libraryQuery";
+import { notify_library_changed } from "../utils/libraryChanged";
 import { navigate_app_route } from "../utils/appRoute";
+import FollowButton from "./FollowButton";
 import NameMergePanel from "./NameMergePanel";
 
 interface CategoryBrowserProps {
@@ -40,6 +43,7 @@ export default function CategoryBrowser({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
+  const [follows, setFollows] = useState<Follow[]>([]);
   const filter_ref = useRef(filter);
   filter_ref.current = filter;
   const request_id_ref = useRef(0);
@@ -88,6 +92,16 @@ export default function CategoryBrowser({
       }
     };
   }, [loadItems]);
+
+  const loadFollows = useCallback(() => {
+    listFollows()
+      .then(setFollows)
+      .catch((err) => console.error("Failed to load follows:", err));
+  }, []);
+
+  useEffect(() => {
+    if (kind !== "tags") loadFollows();
+  }, [kind, loadFollows]);
 
   const applyFilterPatch = (patch: Partial<CategoryFilterDraft>) => {
     const next: CategoryFilterDraft = {
@@ -212,6 +226,7 @@ export default function CategoryBrowser({
           onChanged={() => {
             setPicked([]);
             void loadItems(filter_ref.current);
+            loadFollows();
           }}
         />
       )}
@@ -231,6 +246,11 @@ export default function CategoryBrowser({
                 <th className="px-4 py-2 font-medium w-28 text-right">
                   作品數
                 </th>
+                {merge_kind && (
+                  <th className="w-32 px-4 py-2 text-right font-medium md:w-72">
+                    新作
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody>
@@ -276,6 +296,21 @@ export default function CategoryBrowser({
                         {item.fileCount}
                       </button>
                     </td>
+                    {merge_kind && (
+                      <td className="px-4 py-2 text-right">
+                        <FollowButton
+                          kind={merge_kind}
+                          name={item.name}
+                          follow={follows.find(
+                            (f) => f.kind === merge_kind && f.name === item.name
+                          )}
+                          onChanged={() => {
+                            loadFollows();
+                            notify_library_changed();
+                          }}
+                        />
+                      </td>
+                    )}
                   </tr>
                 );
               })}

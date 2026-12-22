@@ -1058,7 +1058,8 @@ pub struct Database {
 /// 18 = SmartLists (saved library queries)
 /// 19 = NameAliases / NameMerges (actor and studio aliases)
 /// 20 = AiTagBatches / AiTagItems (tags added through the AI interface)
-const SCHEMA_USER_VERSION: i32 = 20;
+/// 21 = Follows / Releases / ReleaseFollows (new releases and wanted list)
+const SCHEMA_USER_VERSION: i32 = 21;
 
 /// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
 pub fn current_schema_user_version() -> i32 {
@@ -1801,6 +1802,7 @@ impl Database {
             18 => self.run_migration_in_tx(18, Self::install_smart_lists_schema),
             19 => self.run_migration_in_tx(19, Self::install_name_aliases_schema),
             20 => self.run_migration_in_tx(20, Self::install_ai_access_schema),
+            21 => self.run_migration_in_tx(21, Self::install_follows_schema),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -12430,7 +12432,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 20);
+        assert_eq!(SCHEMA_USER_VERSION, 21);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -12814,7 +12816,7 @@ mod tests {
     fn fresh_db_lands_at_schema_v17() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 20);
+        assert_eq!(SCHEMA_USER_VERSION, 21);
         assert!(
             db.table_exists("scrape_choice_pending").expect("scp"),
             "fresh DB must have scrape_choice_pending"
@@ -13415,7 +13417,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 20);
+        assert_eq!(SCHEMA_USER_VERSION, 21);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -13555,7 +13557,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 20);
+        assert_eq!(SCHEMA_USER_VERSION, 21);
 
         for table in [
             "field_provenance",
