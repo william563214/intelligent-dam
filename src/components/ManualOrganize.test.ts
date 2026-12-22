@@ -143,7 +143,7 @@ describe("ManualOrganize", () => {
     await flush();
     await flush();
 
-    const row = Array.from(el.querySelectorAll(".cursor-pointer")).find(
+    const row = Array.from(el.querySelectorAll("button")).find(
       (node) => (node.textContent || "").includes("Alpha")
     );
     expect(row).toBeTruthy();

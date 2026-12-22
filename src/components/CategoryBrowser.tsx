@@ -187,7 +187,7 @@ export default function CategoryBrowser({
             type="button"
             onClick={clearSearch}
             disabled={!filtersActive}
-            className="px-3 py-1.5 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
+            className="btn"
           >
             清除搜尋
           </button>

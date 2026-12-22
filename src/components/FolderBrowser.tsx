@@ -234,7 +234,7 @@ export default function FolderBrowser({ library }: FolderBrowserProps) {
             type="button"
             onClick={expandAll}
             disabled={loading || filtered.length === 0}
-            className="px-3 py-1.5 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
+            className="btn"
           >
             全部展開
           </button>
@@ -242,7 +242,7 @@ export default function FolderBrowser({ library }: FolderBrowserProps) {
             type="button"
             onClick={collapseAll}
             disabled={loading || expanded.size === 0}
-            className="px-3 py-1.5 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
+            className="btn"
           >
             全部收合
           </button>
@@ -250,7 +250,7 @@ export default function FolderBrowser({ library }: FolderBrowserProps) {
             type="button"
             onClick={clearSearch}
             disabled={!filtersActive}
-            className="px-3 py-1.5 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
+            className="btn"
           >
             清除搜尋
           </button>

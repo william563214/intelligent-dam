@@ -55,8 +55,8 @@ export default function AiAccessPanel({
     JSON.stringify({ mcpServers: { "intelligent-dam": connection } }, null, 2);
 
   return (
-    <div className="space-y-3 border-t pt-4">
-      <h3 className="text-lg font-semibold text-gray-900">AI 接口（MCP）</h3>
+    <div className="space-y-3">
+      <h3 className="text-base font-semibold text-gray-900">AI 接口（MCP）</h3>
       <label className="flex items-center gap-2 text-sm text-gray-700">
         <input
           type="checkbox"

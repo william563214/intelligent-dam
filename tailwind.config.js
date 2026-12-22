@@ -41,8 +41,8 @@ function theme_variables(dark) {
   for (const hue of hues) {
     const neutral = hue === "gray" || hue === "slate";
     for (const s of text_shades) {
-      // gray-400 on white is below 4.5:1, so light text starts at 500
-      const light = colors[hue][neutral && s === 400 ? 500 : s];
+      // gray-400 and gray-500 are below 4.5:1 on the light page, so both use 600
+      const light = colors[hue][neutral && (s === 400 || s === 500) ? 600 : s];
       const night = neutral ? neutral_text[s] : colors[hue][dark_text[s]];
       vars[`--t-${hue}-${s}`] = channels(dark ? night : light);
     }

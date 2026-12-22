@@ -55,7 +55,7 @@ export default function ErrorLogPanel() {
   return (
     <div>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-2xl font-bold text-gray-900">錯誤日誌</h2>
+        <h2 className="text-xl font-semibold text-gray-900">錯誤日誌</h2>
         <div className="flex flex-wrap gap-2 items-center">
           <label className="flex items-center gap-2 text-sm text-gray-700">
             <span>等級</span>
@@ -75,7 +75,7 @@ export default function ErrorLogPanel() {
           <button
             type="button"
             onClick={() => void loadLogs(levelFilter)}
-            className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
+            className="btn"
           >
             重新整理
           </button>
@@ -83,7 +83,7 @@ export default function ErrorLogPanel() {
             type="button"
             onClick={() => void handleClear()}
             disabled={busy || logs.length === 0}
-            className="px-4 py-2 bg-gray-600 text-white rounded hover:bg-gray-700 disabled:bg-gray-400"
+            className="btn text-red-700"
           >
             清除全部
           </button>

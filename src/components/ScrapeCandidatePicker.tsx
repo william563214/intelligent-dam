@@ -76,7 +76,7 @@ export default function ScrapeCandidatePicker({
                 type="button"
                 disabled={busy}
                 onClick={() => onSelect(candidate)}
-                className="self-center px-2 py-1 text-xs bg-green-600 text-white rounded hover:bg-green-700 disabled:bg-gray-400 shrink-0"
+                className="btn shrink-0 self-center"
               >
                 選用
               </button>

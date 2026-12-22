@@ -37,6 +37,7 @@ import {
 } from "../utils/libraryQuery";
 import { path_to_asset_url } from "../utils/spritePreview";
 import MetadataEditorPanel from "./MetadataEditorPanel";
+import { format_duration_seconds } from "../utils/videoCardMedia";
 
 interface FileDetailPageProps {
   fileId: number;
@@ -138,9 +139,7 @@ export default function FileDetailPage({
     );
   };
 
-  const reloadFile = async (
-    id: number
-  ): Promise<FileWithMetadata | null> => {
+  const reloadFile = async (id: number): Promise<FileWithMetadata | null> => {
     const row = await getFileDetail(id);
     if (!row) {
       setMissing(true);
@@ -315,61 +314,63 @@ export default function FileDetailPage({
       </div>
 
       {detailTab === "overview" && (
-        <div className="space-y-4">
-          <div className="bg-black/5 rounded-lg overflow-hidden aspect-video flex items-center justify-center relative">
-            {coverUrl ? (
-              <img
-                src={coverUrl}
-                alt={title}
-                className="w-full h-full object-contain bg-gray-900"
-              />
-            ) : (
-              <div className="text-gray-400 text-sm p-6 text-center">
-                {builtin_player_placeholder}
-              </div>
-            )}
-            {coverUrl ? (
-              <div className="absolute bottom-2 left-2 right-2 text-xs text-white/90 bg-black/50 rounded px-2 py-1">
-                {builtin_player_placeholder}
+        <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+          <div className="space-y-4">
+            <div className="bg-gray-100 rounded-lg overflow-hidden aspect-video flex items-center justify-center relative">
+              {coverUrl ? (
+                <img
+                  src={coverUrl}
+                  alt={title}
+                  className="w-full h-full object-contain bg-gray-900"
+                />
+              ) : (
+                <div className="text-gray-400 text-sm p-6 text-center">
+                  {builtin_player_placeholder}
+                </div>
+              )}
+              {coverUrl ? (
+                <div className="absolute bottom-2 left-2 right-2 text-xs text-white bg-black/70 rounded px-2 py-1">
+                  {builtin_player_placeholder}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap gap-2 items-center">
+              <button
+                type="button"
+                disabled={actionBusy !== null}
+                title={open_with_default_player_title}
+                onClick={() => void runOpenWithDefaultPlayer()}
+                className="btn-primary"
+              >
+                {actionBusy === "open"
+                  ? "開啟中..."
+                  : open_with_default_player_label}
+              </button>
+              <button
+                type="button"
+                disabled={actionBusy !== null}
+                title={reveal_in_explorer_title}
+                onClick={() => void runRevealInExplorer()}
+                className="btn"
+              >
+                {actionBusy === "reveal"
+                  ? "開啟總管中..."
+                  : reveal_in_explorer_label}
+              </button>
+            </div>
+            {actionError ? (
+              <div
+                role="alert"
+                className="text-sm text-red-600 bg-red-50 border border-red-100 rounded px-3 py-2"
+              >
+                {actionError}
               </div>
             ) : null}
           </div>
 
-          <div className="flex flex-wrap gap-2 items-center">
-            <button
-              type="button"
-              disabled={actionBusy !== null}
-              title={open_with_default_player_title}
-              onClick={() => void runOpenWithDefaultPlayer()}
-              className="px-3 py-1.5 text-sm bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {actionBusy === "open"
-                ? "開啟中..."
-                : open_with_default_player_label}
-            </button>
-            <button
-              type="button"
-              disabled={actionBusy !== null}
-              title={reveal_in_explorer_title}
-              onClick={() => void runRevealInExplorer()}
-              className="px-3 py-1.5 text-sm bg-gray-100 text-gray-800 rounded hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {actionBusy === "reveal"
-                ? "開啟總管中..."
-                : reveal_in_explorer_label}
-            </button>
-          </div>
-          {actionError ? (
-            <div
-              role="alert"
-              className="text-sm text-red-600 bg-red-50 border border-red-100 rounded px-3 py-2"
-            >
-              {actionError}
-            </div>
-          ) : null}
-
           <div className="bg-white rounded-lg shadow p-4 space-y-3">
-            <h2 className="text-2xl font-bold text-gray-900">{title}</h2>
+            <h2 className="text-xl font-semibold text-gray-900">{title}</h2>
             <div className="space-y-2">
               <div className="text-sm text-gray-500">評分</div>
               <div
@@ -395,8 +396,8 @@ export default function FileDetailPage({
                       onClick={() => void runSetRating(star)}
                       className={`h-8 w-8 text-lg leading-none rounded ${
                         active
-                          ? "text-amber-500"
-                          : "text-gray-300 hover:text-amber-400"
+                          ? "text-amber-600"
+                          : "text-gray-400 hover:text-amber-600"
                       } disabled:opacity-50 disabled:cursor-not-allowed`}
                     >
                       ★
@@ -460,7 +461,7 @@ export default function FileDetailPage({
                           tagIds: [tag.id],
                           page: 1,
                         }),
-                      "px-2 py-1 bg-pink-100 text-pink-800 text-xs rounded hover:bg-pink-200"
+                      "px-2 py-1 bg-gray-100 text-gray-800 text-xs rounded hover:bg-gray-200"
                     )
                   )}
                 </div>
@@ -483,7 +484,7 @@ export default function FileDetailPage({
                           tagIds: [tag.id],
                           page: 1,
                         }),
-                      "px-2 py-1 bg-blue-100 text-blue-800 text-xs rounded hover:bg-blue-200"
+                      "px-2 py-1 bg-gray-100 text-gray-800 text-xs rounded hover:bg-gray-200"
                     )
                   )}
                 </div>
@@ -537,7 +538,9 @@ export default function FileDetailPage({
           <div>
             <div className="text-sm text-gray-500 mb-1">路徑</div>
             <div className="flex items-start gap-2 flex-wrap">
-              <code className="text-sm break-all flex-1">{detail.file.path}</code>
+              <code className="text-sm break-all flex-1">
+                {detail.file.path}
+              </code>
               <button
                 type="button"
                 onClick={() => void copyPath()}
@@ -579,15 +582,23 @@ export default function FileDetailPage({
             </div>
             <div>
               <div className="text-gray-500">時長</div>
-              <div className="text-gray-400">尚無媒體資訊（#130）</div>
+              <div>{format_duration_seconds(detail.file.duration) || "—"}</div>
             </div>
             <div>
               <div className="text-gray-500">解析度</div>
-              <div className="text-gray-400">尚無媒體資訊（#130）</div>
+              <div>
+                {detail.file.width && detail.file.height
+                  ? `${detail.file.width}×${detail.file.height}`
+                  : "—"}
+              </div>
             </div>
             <div>
               <div className="text-gray-500">編碼</div>
-              <div className="text-gray-400">尚無媒體資訊（#130）</div>
+              <div>
+                {[detail.file.video_codec, detail.file.audio_codec]
+                  .filter(Boolean)
+                  .join("／") || "—"}
+              </div>
             </div>
           </div>
         </div>

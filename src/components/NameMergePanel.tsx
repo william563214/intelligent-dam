@@ -114,7 +114,7 @@ export default function NameMergePanel({
               type="button"
               disabled={busy}
               onClick={() => void merge()}
-              className="rounded bg-blue-600 px-3 py-1 text-white disabled:bg-gray-400"
+              className="btn-primary"
             >
               合併
             </button>

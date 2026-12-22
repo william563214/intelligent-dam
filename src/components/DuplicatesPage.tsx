@@ -13,7 +13,10 @@ import type {
 } from "../types";
 import { format_file_size } from "../utils/fileDetail";
 import { path_to_asset_url } from "../utils/spritePreview";
-import { format_duration_seconds, resolution_label } from "../utils/videoCardMedia";
+import {
+  format_duration_seconds,
+  resolution_label,
+} from "../utils/videoCardMedia";
 
 interface DuplicatesPageProps {
   onOpenFile: (fileId: number) => void;
@@ -34,7 +37,11 @@ function Cover({ path }: { path: string | null }) {
     };
   }, [path]);
   return src ? (
-    <img src={src} alt="" className="h-40 w-full rounded bg-gray-100 object-contain" />
+    <img
+      src={src}
+      alt=""
+      className="h-40 w-full rounded bg-gray-100 object-contain"
+    />
   ) : (
     <div className="flex h-40 items-center justify-center rounded bg-gray-100 text-xs text-gray-400">
       無封面
@@ -47,7 +54,10 @@ function side_rows(side: DuplicateSide): [string, string][] {
   const dimensions =
     file.width && file.height ? ` (${file.width}×${file.height})` : "";
   return [
-    ["解析度", (resolution_label(file.width, file.height) ?? "未知") + dimensions],
+    [
+      "解析度",
+      (resolution_label(file.width, file.height) ?? "未知") + dimensions,
+    ],
     ["編碼", file.video_codec ?? "未知"],
     ["片長", format_duration_seconds(file.duration) ?? "未知"],
     ["大小", disk ? format_file_size(disk.size) : "檔案不在磁碟上"],
@@ -147,7 +157,9 @@ export default function DuplicatesPage({ onOpenFile }: DuplicatesPageProps) {
         type="button"
         disabled={busy || !side.disk || !other.disk}
         onClick={() => keep(side, other)}
-        className="rounded bg-blue-600 px-3 py-1 text-sm text-white disabled:bg-gray-400"
+        className={
+          side.file.id === pair.recommendedKeepId ? "btn-primary" : "btn"
+        }
       >
         保留這個，移除另一個
       </button>
@@ -170,18 +182,24 @@ export default function DuplicatesPage({ onOpenFile }: DuplicatesPageProps) {
           type="button"
           disabled={busy}
           onClick={() => void load()}
-          className="rounded border border-gray-300 bg-white px-3 py-1 text-sm disabled:opacity-50"
+          className="btn"
         >
           重新整理
         </button>
       </div>
       {message && (
-        <p role="status" className="break-all rounded bg-green-50 p-3 text-sm text-green-800">
+        <p
+          role="status"
+          className="break-all rounded bg-green-50 p-3 text-sm text-green-800"
+        >
           {message}
         </p>
       )}
       {error && (
-        <p role="alert" className="break-all rounded bg-red-50 p-3 text-sm text-red-700">
+        <p
+          role="alert"
+          className="break-all rounded bg-red-50 p-3 text-sm text-red-700"
+        >
           {error}
         </p>
       )}
@@ -216,7 +234,10 @@ export default function DuplicatesPage({ onOpenFile }: DuplicatesPageProps) {
                     onClick={() =>
                       void run(
                         () =>
-                          resolveSuspectedDuplicate(pair.suspect.file.id, "ignore"),
+                          resolveSuspectedDuplicate(
+                            pair.suspect.file.id,
+                            "ignore"
+                          ),
                         "已標示為不是重複，兩個檔案都保留"
                       )
                     }
@@ -255,7 +276,7 @@ export default function DuplicatesPage({ onOpenFile }: DuplicatesPageProps) {
                   type="button"
                   disabled={busy || !!item.blocked}
                   onClick={() => recycle(item)}
-                  className="shrink-0 rounded border border-gray-300 px-3 py-1 disabled:opacity-50"
+                  className="btn shrink-0"
                 >
                   移到資源回收筒
                 </button>

@@ -197,8 +197,7 @@ function settings_from_response(loaded: AppSettings): AppSettings {
       loaded.queueMaxAttempts ?? default_settings.queueMaxAttempts
     ),
     scanExcludePatterns: loaded.scanExcludePatterns ?? [],
-    scanForceRescan:
-      loaded.scanForceRescan ?? default_settings.scanForceRescan,
+    scanForceRescan: loaded.scanForceRescan ?? default_settings.scanForceRescan,
     defaultLibraryView: parse_default_library_view(
       loaded.defaultLibraryView
     ) as LibraryViewSetting,
@@ -211,6 +210,23 @@ function settings_from_response(loaded: AppSettings): AppSettings {
     aiAccessEnabled: Boolean(loaded.aiAccessEnabled),
   };
 }
+
+const settings_sections = [
+  "掃描與產生",
+  "目錄監控",
+  "刮削來源",
+  "輸出位置",
+  "排除路徑",
+  "輸出模板",
+  "介面預設",
+  "日誌",
+  "重複判定",
+  "重複檔紀錄",
+  "連線測試",
+  "消失檔案",
+  "備份與還原",
+  "AI 接口",
+];
 
 export default function Settings() {
   const [settings, setSettings] = useState<AppSettings>(default_settings);
@@ -523,11 +539,7 @@ export default function Settings() {
       const p = event.payload;
       const detail = p.message ? ` (${p.message})` : "";
       const failHint =
-        p.state === "failed"
-          ? p.retryable
-            ? " — 可重試"
-            : " — 不可重試"
-          : "";
+        p.state === "failed" ? (p.retryable ? " — 可重試" : " — 不可重試") : "";
       setQueueMessage(
         `佇列 job #${p.jobId} file #${p.fileId} [${p.kind}/${p.state}] attempt ${p.attempt}${detail}${failHint}`
       );
@@ -946,9 +958,7 @@ export default function Settings() {
       await saveSettings(settings);
       const status = await startWatcher();
       setWatcherStatus(status);
-      setWatcherMessage(
-        `監控已啟動 (${status.watchedPaths.length} 個目錄)`
-      );
+      setWatcherMessage(`監控已啟動 (${status.watchedPaths.length} 個目錄)`);
     } catch (err) {
       setWatcherMessage(
         `啟動失敗: ${err instanceof Error ? err.message : String(err)}`
@@ -1222,9 +1232,7 @@ export default function Settings() {
       setSettings(next);
       await saveSettings(next);
       const result = await scanMultipleDirectories(next.scanDirectories);
-      setScanResult(
-        `掃描完成！成功匯入 ${result.imported_count} 個檔案。`
-      );
+      setScanResult(`掃描完成！成功匯入 ${result.imported_count} 個檔案。`);
     } catch (err) {
       setScanResult(
         `掃描失敗: ${err instanceof Error ? err.message : "未知錯誤"}`
@@ -1242,17 +1250,17 @@ export default function Settings() {
   if (loading) {
     return (
       <div>
-        <h2 className="text-2xl font-bold text-gray-900 mb-4">設定</h2>
+        <h2 className="text-xl font-semibold text-gray-900 mb-4">設定</h2>
         <p className="text-gray-500">載入設定中...</p>
       </div>
     );
   }
 
   return (
-    <div>
-      <h2 className="text-2xl font-bold text-gray-900 mb-4">設定</h2>
+    <div className="gap-x-6 lg:grid lg:grid-cols-[9rem_minmax(0,56rem)]">
+      <h2 className="col-span-2 text-xl font-semibold text-gray-900 mb-4">設定</h2>
       {loadError && (
-        <div className="mb-4 rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+        <div className="col-span-2 mb-4 rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700">
           <p className="font-medium">載入設定失敗</p>
           <p className="mt-1">{loadError}</p>
           <p className="mt-2 text-red-600">
@@ -1267,13 +1275,32 @@ export default function Settings() {
           </button>
         </div>
       )}
-      <div className="bg-white rounded-lg shadow p-6 space-y-6">
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+      <nav
+        aria-label="設定分區"
+        className="sticky top-0 hidden self-start lg:block"
+      >
+        {settings_sections.map((name) => (
+          <button
+            key={name}
+            type="button"
+            onClick={() =>
+              document
+                .querySelector(`[data-section="${name}"]`)
+                ?.scrollIntoView()
+            }
+            className="block w-full rounded-md px-2.5 py-1.5 text-left text-sm text-gray-700 hover:bg-gray-100"
+          >
+            {name}
+          </button>
+        ))}
+      </nav>
+      <div className="min-w-0 space-y-8 rounded-lg bg-white p-4 shadow md:p-6">
+        <section data-section="掃描與產生">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             掃描目錄（支援多個目錄，會遞迴掃描所有子資料夾）
           </label>
           <div className="space-y-2">
-            <div className="flex space-x-2">
+            <div className="flex flex-wrap gap-2">
               <input
                 type="text"
                 value={newDirectory}
@@ -1284,19 +1311,19 @@ export default function Settings() {
                   }
                 }}
                 placeholder="例如: C:/Videos 或 /Users/username/Videos"
-                className="flex-1 px-3 py-2 border border-gray-300 rounded-md"
+                className="min-w-[12rem] flex-1 px-3 py-2 border border-gray-300 rounded-md"
               />
               <button
                 type="button"
                 onClick={() => void handlePickDirectory()}
-                className="px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700"
+                className="btn"
               >
                 瀏覽…
               </button>
               <button
                 onClick={handleAddDirectory}
                 disabled={!newDirectory.trim()}
-                className="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600 disabled:bg-gray-400"
+                className="btn"
               >
                 添加
               </button>
@@ -1328,7 +1355,7 @@ export default function Settings() {
                 !!loadError ||
                 settings.scanDirectories.length === 0
               }
-              className="w-full px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 disabled:bg-gray-400"
+              className="btn w-full"
             >
               {scanning
                 ? scanPhashProgress && scanPhashProgress.total > 0
@@ -1345,7 +1372,9 @@ export default function Settings() {
           {scanResult && (
             <p
               className={`mt-2 text-sm ${
-                scanResult.includes("失敗") ? "text-red-500" : "text-green-500"
+                scanResult.includes("失敗")
+                  ? "text-red-500"
+                  : "text-green-500"
               }`}
             >
               {scanResult}
@@ -1353,7 +1382,8 @@ export default function Settings() {
           )}
           <p className="mt-1 text-xs text-gray-500">
             可以添加多個目錄，系統會遞迴掃描每個目錄及其所有子資料夾。phash
-            會分批寫入（預設每批 1 支，可用 IDAM_PHASH_BATCH_SIZE 調整），中斷後重掃只補未寫入的檔。
+            會分批寫入（預設每批 1 支，可用 IDAM_PHASH_BATCH_SIZE
+            調整），中斷後重掃只補未寫入的檔。
           </p>
 
           <div className="mt-4 space-y-3 border border-gray-200 rounded-md p-4">
@@ -1529,7 +1559,7 @@ export default function Settings() {
               type="button"
               onClick={() => void handleRegenerateAssets()}
               disabled={regenBusy || !!loadError}
-              className="px-4 py-2 bg-violet-600 text-white rounded hover:bg-violet-700 disabled:bg-gray-400"
+              className="btn"
             >
               {regenBusy ? "重跑中..." : "對媒體庫執行重跑"}
             </button>
@@ -1543,7 +1573,8 @@ export default function Settings() {
               媒體資訊補齊（ffprobe）
             </h3>
             <p className="text-xs text-gray-500">
-              對尚未探測或 mtime 變更的列補跑時長／解析度／編碼。編碼分佈會區分尚未探測、探測失敗與無該流。
+              對尚未探測或 mtime
+              變更的列補跑時長／解析度／編碼。編碼分佈會區分尚未探測、探測失敗與無該流。
             </p>
             {format_codec_distribution_summary(codecDistribution) && (
               <p className="text-xs text-gray-700">
@@ -1555,7 +1586,7 @@ export default function Settings() {
                 type="button"
                 onClick={() => void handleBackfillMediaInfo()}
                 disabled={mediaBackfillBusy || !!loadError}
-                className="px-4 py-2 bg-sky-600 text-white rounded hover:bg-sky-700 disabled:bg-gray-400"
+                className="btn"
               >
                 {mediaBackfillBusy
                   ? mediaBackfillProgress && mediaBackfillProgress.total > 0
@@ -1567,7 +1598,7 @@ export default function Settings() {
                 type="button"
                 onClick={() => void handleCancelBackfillMediaInfo()}
                 disabled={!mediaBackfillBusy}
-                className="px-4 py-2 bg-gray-700 text-white rounded hover:bg-gray-800 disabled:bg-gray-400"
+                className="btn"
               >
                 取消補齊
               </button>
@@ -1589,10 +1620,10 @@ export default function Settings() {
               <p className="text-sm text-gray-700">{mediaBackfillMessage}</p>
             )}
           </div>
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="目錄監控">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             目錄監控 (Watcher)
           </label>
           <div className="flex flex-wrap items-center gap-2">
@@ -1605,7 +1636,7 @@ export default function Settings() {
                 watcherStatus.running ||
                 settings.scanDirectories.length === 0
               }
-              className="px-4 py-2 bg-emerald-600 text-white rounded hover:bg-emerald-700 disabled:bg-gray-400"
+              className="btn"
             >
               {watcherBusy && !watcherStatus.running
                 ? "啟動中..."
@@ -1615,9 +1646,11 @@ export default function Settings() {
               type="button"
               onClick={handleStopWatcher}
               disabled={watcherBusy || !watcherStatus.running}
-              className="px-4 py-2 bg-gray-700 text-white rounded hover:bg-gray-800 disabled:bg-gray-400"
+              className="btn"
             >
-              {watcherBusy && watcherStatus.running ? "停止中..." : "停止監控"}
+              {watcherBusy && watcherStatus.running
+                ? "停止中..."
+                : "停止監控"}
             </button>
             <button
               type="button"
@@ -1744,19 +1777,22 @@ export default function Settings() {
           <p className="mt-1 text-xs text-gray-500">
             偵測 Created / Moved 影片後會入庫，並將 phash／刮削→模板搬運→預覽
             送入背景任務佇列（事件：watcher-file-detected /
-            watcher-pipeline-progress / task-queue-progress）。同檔序列。測試可用
+            watcher-pipeline-progress /
+            task-queue-progress）。同檔序列。測試可用
             IDAM_PIPELINE_DISABLE、IDAM_PIPELINE_SKIP_SCRAPE、
             IDAM_PIPELINE_SKIP_MOVE、IDAM_PIPELINE_SKIP_PREVIEW 跳過步驟。
           </p>
-        </div>
+        </section>
 
-        <div>
-          <h3 className="text-lg font-semibold text-gray-900 mb-2">
+        <section data-section="刮削來源">
+          <h3 className="text-base font-semibold text-gray-900 mb-2">
             刮削來源、金鑰與優先序
           </h3>
           <p className="mb-3 text-xs text-gray-500">
-            可單獨開關 AVDC／StashDB／ThePornDB，以上下移動調整優先序，並設定請求間隔。
-            金鑰只存本機 settings.json；後端不會把明文金鑰回傳前端，輸入框為密碼型，
+            可單獨開關
+            AVDC／StashDB／ThePornDB，以上下移動調整優先序，並設定請求間隔。
+            金鑰只存本機
+            settings.json；後端不會把明文金鑰回傳前端，輸入框為密碼型，
             留空代表維持現有金鑰，可用「清除金鑰」刪除。429／單一來源失敗會降級下一來源。
             ThePornDB 僅官方 REST（Bearer）；StashDB 為官方 GraphQL＋ApiKey。
           </p>
@@ -1787,7 +1823,8 @@ export default function Settings() {
                     type="button"
                     onClick={() => handleMoveScrapeSource(key, "down")}
                     disabled={
-                      index === ordered_scrape_source_keys(settings).length - 1
+                      index ===
+                      ordered_scrape_source_keys(settings).length - 1
                     }
                     className="px-2 py-1 text-xs bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-40"
                   >
@@ -1848,7 +1885,7 @@ export default function Settings() {
                   連線測試
                 </button>
               </div>
-              <div className="flex space-x-2">
+              <div className="flex flex-wrap gap-2">
                 <input
                   type="text"
                   value={settings.avdcPath}
@@ -1856,12 +1893,12 @@ export default function Settings() {
                     setSettings({ ...settings, avdcPath: e.target.value })
                   }
                   placeholder="例如: C:/AV_Data_Capture/AV_Data_Capture.py"
-                  className="flex-1 px-3 py-2 border border-gray-300 rounded-md"
+                  className="min-w-[12rem] flex-1 px-3 py-2 border border-gray-300 rounded-md"
                 />
                 <button
                   type="button"
                   onClick={() => void handlePickAvdc()}
-                  className="px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700"
+                  className="btn"
                 >
                   瀏覽…
                 </button>
@@ -2065,13 +2102,13 @@ export default function Settings() {
               </p>
             </div>
           </div>
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="輸出位置">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             整理輸出根目錄
           </label>
-          <div className="flex space-x-2">
+          <div className="flex flex-wrap gap-2">
             <input
               type="text"
               value={settings.organizeOutputRoot}
@@ -2082,12 +2119,12 @@ export default function Settings() {
                 })
               }
               placeholder="例如: H:/Library 或 /media/library"
-              className="flex-1 px-3 py-2 border border-gray-300 rounded-md"
+              className="min-w-[12rem] flex-1 px-3 py-2 border border-gray-300 rounded-md"
             />
             <button
               type="button"
               onClick={() => void handlePickOrganizeRoot()}
-              className="px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700"
+              className="btn"
             >
               瀏覽…
             </button>
@@ -2103,14 +2140,14 @@ export default function Settings() {
           <p className="mt-1 text-xs text-gray-500">
             相對輸出模板會接到此絕對根目錄，同一片商只會有一個子資料夾。留空則維持舊行為（以來源檔父目錄為基準）。絕對路徑模板不受此設定影響。
           </p>
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="排除路徑">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             整理排除路徑
           </label>
           <div className="space-y-2">
-            <div className="flex space-x-2">
+            <div className="flex flex-wrap gap-2">
               <input
                 type="text"
                 value={newExcludePath}
@@ -2121,12 +2158,12 @@ export default function Settings() {
                   }
                 }}
                 placeholder="例如: H:/DL/遊戲"
-                className="flex-1 px-3 py-2 border border-gray-300 rounded-md"
+                className="min-w-[12rem] flex-1 px-3 py-2 border border-gray-300 rounded-md"
               />
               <button
                 type="button"
                 onClick={() => void handlePickExcludePath()}
-                className="px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700"
+                className="btn"
               >
                 瀏覽…
               </button>
@@ -2134,7 +2171,7 @@ export default function Settings() {
                 type="button"
                 onClick={() => void handleAddExcludePath()}
                 disabled={!newExcludePath.trim()}
-                className="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600 disabled:bg-gray-400"
+                className="btn"
               >
                 添加
               </button>
@@ -2164,10 +2201,10 @@ export default function Settings() {
           <p className="mt-1 text-xs text-gray-500">
             排除路徑下的檔案不會出現在整理預覽，也不會進入一鍵整理。
           </p>
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="輸出模板">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             輸出模板 (Handlebars)
           </label>
           <input
@@ -2183,7 +2220,8 @@ export default function Settings() {
             Handlebars 變數: studio date title number filename ext actor。
             Helpers: upper lower titlecase truncate default format_date
             sanitize／path_safe。相對路徑以整理輸出根目錄為基準（未設定時以來源檔父目錄）；搬回監控樹內時會抑制
-            notify 重入並略過已刮削檔。目的地已存在時會暫停並在影片庫選擇加後綴／跳過／覆蓋。
+            notify
+            重入並略過已刮削檔。目的地已存在時會暫停並在影片庫選擇加後綴／跳過／覆蓋。
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <button
@@ -2213,7 +2251,7 @@ export default function Settings() {
                   }
                 })();
               }}
-              className="px-3 py-1.5 text-sm bg-slate-600 text-white rounded hover:bg-slate-700 disabled:bg-gray-400"
+              className="btn"
             >
               {templatePreviewBusy ? "預覽中…" : "預覽範例路徑"}
             </button>
@@ -2230,12 +2268,14 @@ export default function Settings() {
             </p>
           )}
           {templatePreviewError && (
-            <p className="mt-2 text-sm text-red-600">{templatePreviewError}</p>
+            <p className="mt-2 text-sm text-red-600">
+              {templatePreviewError}
+            </p>
           )}
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="介面預設">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             介面預設（片庫）
           </label>
           <p className="mb-3 text-xs text-gray-500">
@@ -2302,16 +2342,16 @@ export default function Settings() {
               </select>
             </div>
           </div>
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="日誌">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             日誌
           </label>
           <p className="mb-3 text-xs text-gray-500">
             控制應用程式日誌等級；啟用寫檔時會寫入應用資料目錄下的
-            logs/intelligent-dam.log（超過約 5MB 會輪替），不會寫入 API
-            key 等敏感資訊。
+            logs/intelligent-dam.log（超過約 5MB 會輪替），不會寫入 API key
+            等敏感資訊。
           </p>
           <div className="flex flex-wrap items-end gap-4">
             <div>
@@ -2351,10 +2391,10 @@ export default function Settings() {
               將日誌寫入檔案
             </label>
           </div>
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="重複判定">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             Near-phash 疑似重複閾值（Hamming）
           </label>
           <input
@@ -2392,7 +2432,8 @@ export default function Settings() {
             className="w-32 px-3 py-2 border border-gray-300 rounded-md"
           />
           <p className="mt-1 text-xs text-gray-500">
-            預設 4。距離 0（完全相同 phash）仍自動略過；1～閾值標為「疑似重複」
+            預設 4。距離 0（完全相同
+            phash）仍自動略過；1～閾值標為「疑似重複」
             不自動處理，需在瀏覽器確認或忽略。清空輸入不會變成 0，失焦後還原。
             環境變數 IDAM_NEAR_PHASH_MAX_DISTANCE 可覆寫（上限 32）。
           </p>
@@ -2403,14 +2444,15 @@ export default function Settings() {
               {settings.nearPhashMaxDistance}）
             </p>
           )}
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="重複檔紀錄">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             已確認重複墓碑（可移除）
           </label>
           <p className="mb-2 text-xs text-gray-500">
-            確認重複後會依路徑＋大小（與 phash）永久略過再匯入。同路徑但大小不同
+            確認重複後會依路徑＋大小（與
+            phash）永久略過再匯入。同路徑但大小不同
             會自動清除墓碑。可在此手動移除。
           </p>
           {tombstoneMessage && (
@@ -2452,10 +2494,10 @@ export default function Settings() {
           >
             重新整理墓碑列表
           </button>
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="連線測試">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             連線／可用性測試
           </label>
           <div className="flex flex-wrap items-center gap-2 mb-3">
@@ -2463,7 +2505,7 @@ export default function Settings() {
               type="button"
               onClick={() => void handleTestConnectivity()}
               disabled={connectivityBusy}
-              className="px-4 py-2 bg-teal-600 text-white rounded hover:bg-teal-700 disabled:bg-gray-400"
+              className="btn whitespace-normal"
             >
               {connectivityBusy
                 ? "測試中..."
@@ -2477,11 +2519,12 @@ export default function Settings() {
               僅檢查 FFmpeg
             </button>
           </div>
-          {connectivity?.scrapeOrder && connectivity.scrapeOrder.length > 0 && (
-            <p className="mb-2 text-xs text-gray-600">
-              目前啟用來源順序: {connectivity.scrapeOrder.join(" → ")}
-            </p>
-          )}
+          {connectivity?.scrapeOrder &&
+            connectivity.scrapeOrder.length > 0 && (
+              <p className="mb-2 text-xs text-gray-600">
+                目前啟用來源順序: {connectivity.scrapeOrder.join(" → ")}
+              </p>
+            )}
           <ul className="space-y-2 text-sm">
             <li className="flex items-start gap-2">
               <span
@@ -2545,7 +2588,8 @@ export default function Settings() {
                     : "✗ StashDB"}
               </span>
               <span className="text-gray-600">
-                {connectivity?.stashdb.message || "按上方按鈕測試 URL／ApiKey"}
+                {connectivity?.stashdb.message ||
+                  "按上方按鈕測試 URL／ApiKey"}
               </span>
             </li>
             <li className="flex items-start gap-2">
@@ -2570,10 +2614,10 @@ export default function Settings() {
               </span>
             </li>
           </ul>
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="消失檔案">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             消失檔案對帳
           </label>
           <p className="mb-3 text-xs text-gray-500">
@@ -2586,7 +2630,7 @@ export default function Settings() {
                 type="button"
                 onClick={() => void handleCheckMissingFiles()}
                 disabled={missingBusy || !!loadError}
-                className="px-4 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:bg-gray-400"
+                className="btn"
               >
                 {missingBusy ? "處理中..." : "檢查消失檔案"}
               </button>
@@ -2594,7 +2638,7 @@ export default function Settings() {
                 type="button"
                 onClick={() => void handleCleanupMissingFiles()}
                 disabled={missingBusy || !!loadError || !missingReport}
-                className="px-4 py-2 bg-amber-600 text-white rounded hover:bg-amber-700 disabled:bg-gray-400"
+                className="btn text-red-700"
               >
                 確認後清理
               </button>
@@ -2690,21 +2734,22 @@ export default function Settings() {
               </p>
             )}
           </div>
-        </div>
+        </section>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+        <section data-section="備份與還原">
+          <label className="block text-base font-semibold text-gray-900 mb-2">
             資料庫備份與還原
           </label>
           <p className="mb-3 text-xs text-gray-500">
-            使用 SQLite 線上備份 API，執行中不會鎖死應用程式。還原前會先自動備份目前資料庫。
+            使用 SQLite 線上備份
+            API，執行中不會鎖死應用程式。還原前會先自動備份目前資料庫。
           </p>
           <div className="space-y-3">
             <div>
               <label className="block text-xs text-gray-600 mb-1">
                 備份資料夾（空白則使用應用資料目錄下的 backups/）
               </label>
-              <div className="flex space-x-2">
+              <div className="flex flex-wrap gap-2">
                 <input
                   type="text"
                   value={settings.backupDir}
@@ -2715,12 +2760,12 @@ export default function Settings() {
                     }))
                   }
                   placeholder={resolvedBackupDir || "預設 backups/"}
-                  className="flex-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
+                  className="min-w-[12rem] flex-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
                 />
                 <button
                   type="button"
                   onClick={() => void handlePickBackupDir()}
-                  className="px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700"
+                  className="btn"
                 >
                   瀏覽…
                 </button>
@@ -2777,7 +2822,7 @@ export default function Settings() {
                 type="button"
                 onClick={() => void handleCreateBackup()}
                 disabled={backupBusy || !!loadError}
-                className="px-4 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:bg-gray-400"
+                className="btn"
               >
                 {backupBusy ? "備份中..." : "立即備份"}
               </button>
@@ -2810,7 +2855,9 @@ export default function Settings() {
                       className="flex items-start justify-between gap-2 text-sm"
                     >
                       <div className="min-w-0 break-all">
-                        <div className="font-mono text-xs">{row.fileName}</div>
+                        <div className="font-mono text-xs">
+                          {row.fileName}
+                        </div>
                         <div className="text-xs text-gray-500">
                           {format_backup_modified_at(row.modifiedAtMs)} ·{" "}
                           {format_backup_size(row.sizeBytes)}
@@ -2847,7 +2894,7 @@ export default function Settings() {
                 <button
                   type="button"
                   onClick={() => void handlePickRestoreFile()}
-                  className="px-3 py-2 bg-slate-600 text-white rounded hover:bg-slate-700 text-sm"
+                  className="btn"
                 >
                   選擇檔案…
                 </button>
@@ -2864,27 +2911,29 @@ export default function Settings() {
                     !!restoreBusyPath ||
                     backupBusy
                   }
-                  className="px-3 py-2 bg-amber-600 text-white rounded hover:bg-amber-700 disabled:bg-gray-400 text-sm"
+                  className="btn text-red-700"
                 >
                   還原此檔
                 </button>
               </div>
             </div>
           </div>
-        </div>
+        </section>
 
-        <AiAccessPanel
-          enabled={settings.aiAccessEnabled}
-          onChange={(aiAccessEnabled) =>
-            setSettings({ ...settings, aiAccessEnabled })
-          }
-        />
+        <section data-section="AI 接口">
+          <AiAccessPanel
+            enabled={settings.aiAccessEnabled}
+            onChange={(aiAccessEnabled) =>
+              setSettings({ ...settings, aiAccessEnabled })
+            }
+          />
+        </section>
 
-        <div className="pt-4 border-t">
+        <div className="sticky -bottom-4 z-10 -mx-4 border-t bg-white px-4 py-3 md:-bottom-6 md:-mx-6 md:px-6">
           <button
             onClick={handleSaveSettings}
             disabled={saving || !!loadError}
-            className="px-6 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 disabled:bg-gray-400"
+            className="btn-primary"
           >
             {saving ? "儲存中..." : "儲存設定"}
           </button>
