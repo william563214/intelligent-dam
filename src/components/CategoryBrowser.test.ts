@@ -6,11 +6,17 @@ import { default_library_filter_draft } from "../utils/libraryQuery";
 const listTagCategories = vi.fn();
 const listActorCategories = vi.fn();
 const listStudioCategories = vi.fn();
+const previewNameMerge = vi.fn();
+const mergeNames = vi.fn();
 
 vi.mock("../api", () => ({
   listTagCategories: (arg: unknown) => listTagCategories(arg),
   listActorCategories: (arg: unknown) => listActorCategories(arg),
   listStudioCategories: (arg: unknown) => listStudioCategories(arg),
+  lastNameMerge: async () => null,
+  previewNameMerge: (...args: unknown[]) => previewNameMerge(...args),
+  mergeNames: (...args: unknown[]) => mergeNames(...args),
+  undoNameMerge: vi.fn(),
 }));
 
 describe("CategoryBrowser", () => {
@@ -57,6 +63,50 @@ describe("CategoryBrowser", () => {
     });
     await flush();
     expect(window.location.hash).toContain("tags=1");
+    await unmount();
+  });
+
+  it("merges two picked actors only after confirmation", async () => {
+    listActorCategories.mockResolvedValue([
+      { id: 3, name: "Ann", fileCount: 4, aliases: ["Annie"] },
+      { id: 4, name: "安", fileCount: 1 },
+    ]);
+    const outcome = {
+      id: 1,
+      kind: "actor",
+      canonical: "安",
+      mergedNames: ["Ann"],
+      affectedFiles: 4,
+    };
+    previewNameMerge.mockResolvedValue(outcome);
+    mergeNames.mockResolvedValue(outcome);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { default: CategoryBrowser } = await import("./CategoryBrowser");
+    const { el, unmount } = await mount(
+      h(CategoryBrowser, {
+        kind: "actors",
+        library: default_library_filter_draft(),
+      })
+    );
+    await flush();
+    expect(el.textContent).toContain("別名：Annie");
+    const boxes = el.querySelectorAll<HTMLInputElement>("input[type=checkbox]");
+    await act(async () => boxes[1].click());
+    await act(async () => boxes[0].click());
+    const merge = () =>
+      Array.from(el.querySelectorAll("button")).find(
+        (node) => node.textContent === "合併"
+      );
+    await act(async () => merge()?.click());
+    await flush();
+    expect(confirm.mock.calls[0][0]).toContain("更新 4 部影片");
+    expect(mergeNames).not.toHaveBeenCalled();
+
+    confirm.mockReturnValue(true);
+    await act(async () => merge()?.click());
+    await flush();
+    expect(mergeNames).toHaveBeenCalledWith("actor", ["安", "Ann"], "安");
+    confirm.mockRestore();
     await unmount();
   });
 

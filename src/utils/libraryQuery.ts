@@ -1,4 +1,5 @@
 import type {
+  LibraryHealthKind,
   LibraryPendingCounts,
   LibraryPendingKind,
   LibraryQuery,
@@ -69,7 +70,90 @@ export const empty_library_pending_counts = (): LibraryPendingCounts => ({
   missing: 0,
 });
 
-export interface LibraryFilterDraft {
+/** Rating / media / watch-history filters; null, "" and false mean "any" */
+export interface AdvancedFilterDraft {
+  minRating: number | null;
+  unrated: boolean;
+  minLongSide: number | null;
+  maxLongSide: number | null;
+  videoCodec: string;
+  minDuration: number | null;
+  maxDuration: number | null;
+  minSize: number | null;
+  maxSize: number | null;
+  played: "" | "yes" | "no";
+  notPlayedDays: number | null;
+  health: LibraryHealthKind | "";
+}
+
+export const library_health_options: {
+  value: LibraryHealthKind;
+  label: string;
+}[] = [
+  { value: "missingCover", label: "缺封面" },
+  { value: "missingDetails", label: "缺影片資料" },
+  { value: "missingPreview", label: "缺預覽圖" },
+  { value: "unreadable", label: "無法讀取影音資訊" },
+];
+
+export const numeric_advanced_filters = [
+  "minRating",
+  "minLongSide",
+  "maxLongSide",
+  "minDuration",
+  "maxDuration",
+  "minSize",
+  "maxSize",
+  "notPlayedDays",
+] as const satisfies readonly (keyof AdvancedFilterDraft)[];
+
+export function default_advanced_filters(): AdvancedFilterDraft {
+  return {
+    minRating: null,
+    unrated: false,
+    minLongSide: null,
+    maxLongSide: null,
+    videoCodec: "",
+    minDuration: null,
+    maxDuration: null,
+    minSize: null,
+    maxSize: null,
+    played: "",
+    notPlayedDays: null,
+    health: "",
+  };
+}
+
+export function count_advanced_filters(
+  draft: Partial<AdvancedFilterDraft>
+): number {
+  const numeric = numeric_advanced_filters.filter(
+    (key) => draft[key] != null
+  ).length;
+  return (
+    numeric +
+    Number(Boolean(draft.unrated)) +
+    Number(Boolean(draft.videoCodec?.trim())) +
+    Number(Boolean(draft.played)) +
+    Number(Boolean(draft.health))
+  );
+}
+
+/** Long-side thresholds so cropped widescreen (3840x1600) still counts as 4K */
+export const library_resolution_options: {
+  value: string;
+  label: string;
+  minLongSide: number | null;
+  maxLongSide: number | null;
+}[] = [
+  { value: "", label: "解析度不限", minLongSide: null, maxLongSide: null },
+  { value: "4k", label: "4K 以上", minLongSide: 3200, maxLongSide: null },
+  { value: "1080p", label: "1080p 以上", minLongSide: 1800, maxLongSide: null },
+  { value: "720p", label: "720p 以上", minLongSide: 1200, maxLongSide: null },
+  { value: "low", label: "低於 720p", minLongSide: null, maxLongSide: 1200 },
+];
+
+export interface LibraryFilterDraft extends AdvancedFilterDraft {
   titleContains: string;
   status: string;
   studio: string;
@@ -95,6 +179,7 @@ export function default_library_filter_draft(
     hasMetadata: "",
     tagIds: [],
     pendingKind: null,
+    ...default_advanced_filters(),
     sortBy: "createdAt",
     sortDir: "desc",
     page: 1,
@@ -110,30 +195,76 @@ export function library_filters_active(draft: LibraryFilterDraft): boolean {
     draft.pathPrefix !== "" ||
     draft.hasMetadata !== "" ||
     draft.tagIds.length > 0 ||
-    draft.pendingKind !== null
+    draft.pendingKind !== null ||
+    count_advanced_filters(draft) > 0
   );
 }
 
-export function draft_to_library_query(draft: LibraryFilterDraft): LibraryQuery {
-  const hasMetadata =
-    draft.hasMetadata === "yes"
-      ? true
-      : draft.hasMetadata === "no"
-        ? false
-        : null;
+function yes_no_to_bool(value: "" | "yes" | "no"): boolean | null {
+  return value === "" ? null : value === "yes";
+}
 
+function bool_to_yes_no(value: boolean | null | undefined): "" | "yes" | "no" {
+  return value == null ? "" : value ? "yes" : "no";
+}
+
+export function draft_to_library_query(draft: LibraryFilterDraft): LibraryQuery {
   return {
     titleContains: draft.titleContains.trim() || null,
     status: draft.status || null,
     studio: draft.studio.trim() || null,
     pathPrefix: draft.pathPrefix.trim() || null,
-    hasMetadata,
+    hasMetadata: yes_no_to_bool(draft.hasMetadata),
     tagIds: [...draft.tagIds],
     pendingKind: draft.pendingKind,
+    minRating: draft.minRating,
+    unrated: draft.unrated || null,
+    minLongSide: draft.minLongSide,
+    maxLongSide: draft.maxLongSide,
+    videoCodec: draft.videoCodec.trim() || null,
+    minDuration: draft.minDuration,
+    maxDuration: draft.maxDuration,
+    minSize: draft.minSize,
+    maxSize: draft.maxSize,
+    played: yes_no_to_bool(draft.played),
+    notPlayedDays: draft.notPlayedDays,
+    health: draft.health || null,
     sortBy: draft.sortBy,
     sortDir: draft.sortDir,
     page: draft.page,
     pageSize: draft.pageSize,
+  };
+}
+
+/** Inverse of draft_to_library_query, used to open a smart list */
+export function library_query_to_draft(
+  query: LibraryQuery,
+  pageSize = library_default_page_size
+): LibraryFilterDraft {
+  const base = default_library_filter_draft(pageSize);
+  return {
+    ...base,
+    titleContains: query.titleContains ?? "",
+    status: query.status ?? "",
+    studio: query.studio ?? "",
+    pathPrefix: query.pathPrefix ?? "",
+    hasMetadata: bool_to_yes_no(query.hasMetadata),
+    tagIds: [...(query.tagIds ?? [])],
+    pendingKind: query.pendingKind ?? null,
+    minRating: query.minRating ?? null,
+    unrated: query.unrated ?? false,
+    minLongSide: query.minLongSide ?? null,
+    maxLongSide: query.maxLongSide ?? null,
+    videoCodec: query.videoCodec ?? "",
+    minDuration: query.minDuration ?? null,
+    maxDuration: query.maxDuration ?? null,
+    minSize: query.minSize ?? null,
+    maxSize: query.maxSize ?? null,
+    played: bool_to_yes_no(query.played),
+    notPlayedDays: query.notPlayedDays ?? null,
+    health: query.health ?? "",
+    sortBy: query.sortBy ?? base.sortBy,
+    sortDir: query.sortDir ?? base.sortDir,
   };
 }
 

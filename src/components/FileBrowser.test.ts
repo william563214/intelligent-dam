@@ -36,6 +36,8 @@ vi.mock("../api", () => ({
   batchEditFilesMetadata: (arg: unknown) => batchEditFilesMetadata(arg),
   listTags: () => listTags(),
   listStudios: () => listStudios(),
+  listSmartLists: async () => [],
+  getLibraryDataVersion: async () => 1,
   getSettings: () => getSettings(),
   getLastUndoableOrganizeBatch: () => getLastUndoableOrganizeBatch(),
   enqueuePipelineJobs: vi.fn(),

@@ -7,7 +7,7 @@
 ### 核心價值主張
 
 - **自動化攝取 (Auto-Ingestion)**: 監控下載目錄，自動完成「識別、刮削、改名、搬運」全流程。
-- **混合智慧 (Hybrid Intelligence)**: 優先使用網路刮削 (Web Scraping) 獲取精確資料，並以本地 AI (Local AI) 填補未知檔案的分類空缺。
+- **開放 AI 接口 (Open AI Interface)**: 以網路刮削取得精確資料，並開放本機 MCP 接口，讓使用者自選的 AI 助手協助分類與查找。程式不內建 AI 模型，也不主動上傳資料；接口預設關閉。
 - **極致體驗**: 採用 Rust 打造零延遲後端，並實現類似 Stash 的滑鼠懸停預覽 (Video Scrubbing)。
 
 ## 2. 系統架構設計 (System Architecture)
@@ -21,9 +21,9 @@
 | 表現層 (Frontend) | React + TypeScript | Vite, TailwindCSS | 現代化 UI，開發效率高，組件豐富。 |
 | 應用層 (Host) | Tauri (Rust) | tauri, tauri-plugin-window | 極致輕量 (相較 Electron)，安全性高，原生整合。 |
 | 邏輯核心 (Backend) | Rust | tokio (非同步), notify (監控) | 記憶體安全，適合處理高併發 I/O 與運算。 |
-| 資料層 (Data) | SQLite | rusqlite, sqlite-vss | 單一檔案資料庫，支援向量搜尋 (Vector Search)。 |
+| 資料層 (Data) | SQLite | rusqlite | 單一檔案資料庫，全文搜尋使用 FTS5。 |
 | 媒體處理 | FFmpeg | std::process::Command | 業界標準，用於轉碼、截圖、生成 Sprite Sheet。 |
-| AI 推論 | ONNX Runtime | ort | 支援跨平台加速，可運行 CLIP/BLIP 模型。 |
+| AI 接口 | MCP (stdio) | serde_json | 僅本機、不開網路埠；模型由使用者自選。 |
 
 ## 3. 功能模組規格 (Functional Specifications)
 
@@ -38,7 +38,7 @@
 #### 刮削 (Scraping)
 - 基於檔名或 Hash 查詢外部 API (如 StashDB, TMDB)。
 - 若成功：獲取標題、封面、標籤、演員。
-- 若失敗：標記為 Scrape_Failed，觸發 AI 分析流程。
+- 若失敗：標記為 Scrape_Failed，等待使用者重試、手動編輯，或由 AI 助手提出建議。
 
 #### 搬運 (Organization)
 - 支援 Handlebars 模板路徑，例如：`D:/Library/{{studio}}/{{date}}_{{title}}.{{ext}}`。
@@ -53,19 +53,18 @@
 #### 即時轉碼
 - 若瀏覽器不支援該編碼 (如 H.265)，即時透過 Rust 串流轉碼為 H.264。
 
-### 3.3 AI 智慧分析 (Local AI Analysis)
+### 3.3 AI 接口 (MCP)
 
-當網路刮削失敗，或使用者主動要求分析時觸發。
+AI 助手以 `intelligent-dam --mcp <應用程式資料目錄>` 啟動接口，經 stdio 溝通。權限分級見 [ADR 0001](./docs/adr/0001-mcp-cli.md)。
 
-#### 內容識別
-- 使用 CLIP 模型分析關鍵影格，生成標籤 (如：Outdoors, Beach, Car)。
-
-#### 語意搜尋
-- 將影片內容轉為向量 (Vector) 存入資料庫，支援自然語言搜尋 (如搜尋「穿紅衣服的人」)。
+- **查找**：以篩選條件、名稱與智慧片單查詢；不提供完整磁碟路徑，也不傳送影像。
+- **分類**：可新增標籤（標示為 AI 加入、整批可還原）與建立智慧片單。
+- **建議**：標題、片商、演員只寫入 `metadata_merge_pending`，由使用者複核。
+- **不提供**：搬移、改名、刪除、確認重複檔、修改使用者的片單。
 
 ## 4. 資料庫設計 (Database Schema)
 
-使用 SQLite，設計需兼顧「外部資料」與「AI 資料」。
+使用 SQLite。以下為核心資料表。
 
 ```sql
 -- 1. 檔案索引表 (物理層)
@@ -87,7 +86,7 @@ CREATE TABLE Metadata (
     summary TEXT,
     cover_image TEXT,
     sprite_sheet_path TEXT,     -- 預覽拼圖路徑
-    source_type TEXT,           -- 'scraped' (網路) 或 'ai_generated' (AI)
+    source_type TEXT,           -- 資料來源，例如 'scraped' (網路)
     FOREIGN KEY(file_id) REFERENCES Files(id)
 );
 
@@ -101,15 +100,10 @@ CREATE TABLE Tags (
 CREATE TABLE FileTags (
     file_id INTEGER,
     tag_id INTEGER,
-    confidence FLOAT DEFAULT 1.0, -- 網路資料為 1.0，AI 根據推論分數
+    confidence FLOAT DEFAULT 1.0, -- 目前一律為 1.0
     PRIMARY KEY (file_id, tag_id),
     FOREIGN KEY(file_id) REFERENCES Files(id),
     FOREIGN KEY(tag_id) REFERENCES Tags(id)
-);
-
--- 4. 向量搜尋索引 (AI 層) - 第三階段實作
-CREATE VIRTUAL TABLE Embeddings USING vss0(
-    video_vector(512)           -- 儲存 CLIP 模型產出的向量
 );
 ```
 
@@ -121,13 +115,9 @@ CREATE VIRTUAL TABLE Embeddings USING vss0(
 2. **等待 (Wait)**: 迴圈檢查 `File::open().try_lock_exclusive()` 直到成功 (代表下載軟體已釋放檔案)。
 3. **指紋 (Hash)**: 計算部分 Hash (快速) 與 PHash。
 4. **決策分支 (Decision)**:
-   - **路徑 A (Scrape)**: 呼叫 API 搜尋。
+   - 呼叫 API 搜尋。
      - 成功: 寫入 Metadata 表 (source='scraped')。
-     - 失敗: 進入路徑 B。
-   - **路徑 B (AI Analysis)**: 
-     - FFmpeg 截取 5 張關鍵圖。
-     - ONNX Runtime (CLIP) 分析圖片。
-     - 生成標籤與向量，寫入 Metadata (source='ai')。
+     - 失敗: 標記為 `scrape_failed`，等待使用者處理。
 5. **執行搬運 (Action)**: 
    - 讀取設定檔中的 Output_Template。
    - `fs::rename()` 移動檔案。
@@ -159,14 +149,15 @@ CREATE VIRTUAL TABLE Embeddings USING vss0(
 - 實作 Scraper Trait (對接 1-2 個外部網站)。
 - 實作 Handlebars 路徑重命名邏輯。
 
-### 第三階段：AI 整合 (AI Integration)
+### 第三階段：開放 AI 接口 (AI Interface)
 
-**目標**: 實現本地 AI 補全與語意搜尋。
+**目標**: 讓使用者自選的 AI 助手協助分類與查找。
 
 **工作**:
-- 整合 ort (ONNX Runtime)。
-- 下載並載入量化版 CLIP 模型。
-- 實作向量資料庫寫入與搜尋介面。
+- ✅ 本機 MCP 接口（stdio），預設關閉。
+- ✅ AI 標籤整批還原；標題、片商、演員走既有複核流程。
+
+**不做**: 內建 ONNX／CLIP 模型、向量資料庫。
 
 ## 7. 網路刮削整合
 
@@ -203,7 +194,7 @@ CREATE VIRTUAL TABLE Embeddings USING vss0(
 ### 8.2 錯誤處理
 
 - AV_Data_Capture 執行失敗 → 嘗試 StashDB
-- StashDB 失敗 → 標記為 `scrape_failed`，等待 AI 分析（第三階段）
+- StashDB 失敗 → 標記為 `scrape_failed`，等待使用者重試、手動編輯或 AI 助手建議
 - FFmpeg 失敗 → 記錄錯誤，不阻塞主流程
 
 ### 8.3 配置管理
@@ -236,13 +227,13 @@ CREATE VIRTUAL TABLE Embeddings USING vss0(
 | **Phash** | 64-bit hex；Hamming distance ≤ **`near_phash_max_distance()`**（預設 **8**，可用環境變數 `IDAM_NEAR_PHASH_MAX_DISTANCE` 覆寫）視為相同／近重複。≤8 時視覺相近但不同的片可能 **false-positive**（略過時會 log）。MVP：**略過 ingest + log，保留既有列**（刪除暫存列及其 Metadata／FileTags）。 |
 | **Orphan / 迴圈** | 刪暫存列後磁碟檔仍在。立即對該 path 做 **PathSuppress（TTL，預設約 90s，與 pipeline 搬運共用）**；Watcher／scan 在 TTL 內略過該 path，避免 ingest→phash→delete→再 notify 迴圈。TTL 過後可再入庫（需明確操作或重新掃描）；非永久隔離。 |
 | **套用點** | (1) import 時若已帶 precomputed phash；(2) `write_phashes` 寫回計算結果後。後續 pipeline 若發現 file_id 已刪則 soft-skip。 |
-| **非目標** | Phase 2 重複檔 UI（#12）、手動合併／連結列、永久 quarantine UI。 |
+| **比較與回收** | 「重複檔」頁並排比較，合併評分、播放紀錄與標籤後，把不保留的檔案移到資源回收筒；動手前重查檔案大小與修改時間，回收筒不可用時停止。 |
+| **非目標** | 自動清理、永久刪除、永久 quarantine UI。 |
 
 ## 9. 已知限制（第一階段 MVP）
 
 - 不包含自動監控（Watcher），需手動觸發掃描
-- 不包含 AI 分析（第三階段）
-- 不包含向量搜尋（第三階段）
+- 不內建 AI 模型與向量搜尋
 - 檔案搬運功能為手動觸發，不自動執行
 
 ## 10. 授權與貢獻

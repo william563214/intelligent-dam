@@ -23,6 +23,8 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 vi.mock("./api", () => ({
+  listSmartLists: async () => [],
+  getLibraryDataVersion: async () => 1,
   queryLibrary: (arg: unknown) => queryLibrary(arg),
   queryLibraryPendingCounts: (arg: unknown) => queryLibraryPendingCounts(arg),
   listTags: () => listTags(),

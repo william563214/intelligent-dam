@@ -18,8 +18,14 @@ mod scanner;
 mod ffmpeg;
 mod path_suppression;
 mod path_template;
+mod smart_lists;
 mod studio_fold;
 mod phash;
+mod ai_access;
+mod mcp_server;
+mod name_aliases;
+mod duplicate_reclaim;
+mod library_health;
 mod pipeline;
 mod scraper;
 mod theporndb;
@@ -27,6 +33,7 @@ mod settings;
 mod task_queue;
 mod watcher;
 mod commands;
+mod library_commands;
 
 /// Minimal re-exports for `tests/` command-layer integration tests.
 #[cfg(feature = "test-support")]
@@ -124,6 +131,11 @@ fn show_database_init_error_and_exit(db_path: &Path, err: &impl std::fmt::Displa
     eprintln!("error: {message}");
     show_blocking_error_dialog(database_error_dialog_title, &message);
     std::process::exit(1);
+}
+
+/// Serve AI assistants over stdio instead of opening the window
+pub fn run_mcp(data_dir: std::path::PathBuf) -> std::io::Result<()> {
+    mcp_server::run(data_dir)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -393,6 +405,22 @@ pub fn run() {
             commands::get_backup_dir_command,
             commands::check_missing_files_command,
             commands::cleanup_missing_files_command,
+            library_commands::list_smart_lists_command,
+            library_commands::create_smart_list_command,
+            library_commands::update_smart_list_command,
+            library_commands::delete_smart_list_command,
+            library_commands::preview_name_merge_command,
+            library_commands::merge_names_command,
+            library_commands::last_name_merge_command,
+            library_commands::undo_name_merge_command,
+            library_commands::duplicate_report_command,
+            library_commands::reclaim_duplicate_command,
+            library_commands::reclaim_leftover_command,
+            library_commands::health_report_command,
+            library_commands::library_data_version_command,
+            library_commands::ai_connection_command,
+            library_commands::list_ai_tag_batches_command,
+            library_commands::undo_ai_tag_batch_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -136,6 +136,18 @@ export type LibraryPendingKind =
   | "pathCollision"
   | "missing";
 
+export type LibraryHealthKind =
+  | "missingCover"
+  | "missingDetails"
+  | "missingPreview"
+  | "unreadable";
+
+export interface HealthReport {
+  total: number;
+  /** Opening `query` in the library lists exactly `count` files */
+  items: { key: string; count: number; query: LibraryQuery }[];
+}
+
 /** #99 filter / sort / pagination input */
 export interface LibraryQuery {
   tagIds?: number[];
@@ -146,10 +158,36 @@ export interface LibraryQuery {
   titleContains?: string | null;
   /** #134 pending-attention filter */
   pendingKind?: LibraryPendingKind | null;
+  minRating?: number | null;
+  unrated?: boolean | null;
+  /** Longer video side in px: inclusive min, exclusive max */
+  minLongSide?: number | null;
+  maxLongSide?: number | null;
+  videoCodec?: string | null;
+  /** Seconds */
+  minDuration?: number | null;
+  maxDuration?: number | null;
+  /** Bytes */
+  minSize?: number | null;
+  maxSize?: number | null;
+  played?: boolean | null;
+  /** Never played, or last played at least this many days ago */
+  notPlayedDays?: number | null;
+  health?: LibraryHealthKind | null;
   sortBy?: LibrarySortField | null;
   sortDir?: LibrarySortDir | null;
   page?: number | null;
   pageSize?: number | null;
+}
+
+/** Saved library query, evaluated live */
+export interface SmartList {
+  id: number;
+  name: string;
+  query: LibraryQuery;
+  origin: "user" | "ai";
+  createdAt: string;
+  updatedAt: string;
 }
 
 /** #99 paginated library result */
@@ -211,6 +249,24 @@ export interface CategoryListItem {
   id?: number | null;
   name: string;
   fileCount: number;
+  /** Old names merged into this one */
+  aliases?: string[];
+}
+
+export type NameKind = "actor" | "studio";
+
+export interface NameMerge {
+  id: number;
+  kind: NameKind;
+  canonical: string;
+  mergedNames: string[];
+  affectedFiles: number;
+}
+
+export interface NameMergeUndo {
+  restoredFiles: number;
+  /** Edited after the merge, so left as they are */
+  skippedFiles: number;
 }
 
 /** #101 category list sort field */
@@ -244,6 +300,21 @@ export interface FolderTreeNode {
 export interface FileDetail extends FileWithMetadata {
   lastOrganizeBatchId?: number | null;
   lastOrganizeBatchAt?: string | null;
+  /** Tags on this file that were added through the AI interface */
+  aiTagIds?: number[];
+}
+
+/** How an AI assistant starts the interface */
+export interface AiConnection {
+  command: string;
+  args: string[];
+}
+
+export interface AiTagBatch {
+  id: number;
+  createdAt: string;
+  fileCount: number;
+  tagNames: string[];
 }
 
 export interface ScanResult {
@@ -389,6 +460,8 @@ export interface AppSettings {
   logLevel: AppLogLevelSetting;
   /** Write application logs under app data logs/ (#98) */
   logToFile: boolean;
+  /** Let AI assistants on this computer use the MCP interface */
+  aiAccessEnabled: boolean;
 }
 
 export interface BackupFileInfo {
@@ -519,6 +592,42 @@ export interface PreviewTemplateResult {
   renderedPath: string;
   template: string;
   baseDir: string;
+}
+
+/** Disk state the user saw; sent back so changed files are refused */
+export interface DiskState {
+  size: number;
+  mtime: number | null;
+}
+
+export interface DuplicateSide {
+  file: FileRecord;
+  title: string | null;
+  coverImage: string | null;
+  tagCount: number;
+  /** null when the file is not on disk */
+  disk: DiskState | null;
+}
+
+export interface DuplicatePair {
+  distance: number;
+  suspect: DuplicateSide;
+  keeper: DuplicateSide;
+  recommendedKeepId: number;
+}
+
+export interface DuplicateLeftover {
+  tombstoneId: number;
+  path: string;
+  disk: DiskState | null;
+  keeperPath: string | null;
+  /** Why it cannot be recycled from here */
+  blocked: string | null;
+}
+
+export interface DuplicateReport {
+  pairs: DuplicatePair[];
+  leftovers: DuplicateLeftover[];
 }
 
 export interface DuplicateTombstone {

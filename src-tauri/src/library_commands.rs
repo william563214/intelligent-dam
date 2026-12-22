@@ -1,0 +1,246 @@
+//! Tauri commands for smart lists and other library tools
+
+use crate::database::{Database, LibraryQuery};
+use crate::ai_access::AiTagBatch;
+use crate::commands::{enqueue_pipeline_jobs, get_settings};
+use crate::duplicate_reclaim::{check_disk, move_to_trash, DiskState, DuplicateReport};
+use crate::library_health::HealthReport;
+use crate::name_aliases::{NameKind, NameMerge, NameMergeUndo};
+use crate::smart_lists::{SmartList, ORIGIN_USER};
+use crate::pipeline::PipelineOptions;
+use crate::settings::SettingsStore;
+use crate::task_queue::TaskQueue;
+use crate::ManagedDatabase;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, State};
+
+/// Run DB work off the UI thread while holding the shared connection
+async fn with_db<T, F>(db: State<'_, ManagedDatabase>, work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&Database) -> Result<T, String> + Send + 'static,
+{
+    let db = ManagedDatabase::clone(&db);
+    tokio::task::spawn_blocking(move || {
+        let guard = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
+        work(&guard)
+    })
+    .await
+    .map_err(|e| format!("library task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_smart_lists_command(
+    db: State<'_, ManagedDatabase>,
+) -> Result<Vec<SmartList>, String> {
+    with_db(db, |db| {
+        db.list_smart_lists().map_err(|e| format!("讀取片單失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn create_smart_list_command(
+    name: String,
+    query: LibraryQuery,
+    db: State<'_, ManagedDatabase>,
+) -> Result<SmartList, String> {
+    with_db(db, move |db| db.create_smart_list(&name, &query, ORIGIN_USER)).await
+}
+
+#[tauri::command]
+pub async fn update_smart_list_command(
+    id: i64,
+    name: Option<String>,
+    query: Option<LibraryQuery>,
+    db: State<'_, ManagedDatabase>,
+) -> Result<SmartList, String> {
+    with_db(db, move |db| {
+        db.update_smart_list(id, name.as_deref(), query.as_ref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_smart_list_command(
+    id: i64,
+    db: State<'_, ManagedDatabase>,
+) -> Result<bool, String> {
+    with_db(db, move |db| {
+        db.delete_smart_list(id).map_err(|e| format!("刪除片單失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn preview_name_merge_command(
+    kind: NameKind,
+    names: Vec<String>,
+    canonical: String,
+    db: State<'_, ManagedDatabase>,
+) -> Result<NameMerge, String> {
+    with_db(db, move |db| db.preview_name_merge(kind, &names, &canonical)).await
+}
+
+#[tauri::command]
+pub async fn merge_names_command(
+    kind: NameKind,
+    names: Vec<String>,
+    canonical: String,
+    db: State<'_, ManagedDatabase>,
+) -> Result<NameMerge, String> {
+    with_db(db, move |db| db.merge_names(kind, &names, &canonical)).await
+}
+
+#[tauri::command]
+pub async fn last_name_merge_command(
+    kind: NameKind,
+    db: State<'_, ManagedDatabase>,
+) -> Result<Option<NameMerge>, String> {
+    with_db(db, move |db| {
+        db.last_name_merge(kind)
+            .map_err(|e| format!("讀取合併紀錄失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn undo_name_merge_command(
+    kind: NameKind,
+    id: i64,
+    db: State<'_, ManagedDatabase>,
+) -> Result<NameMergeUndo, String> {
+    with_db(db, move |db| db.undo_name_merge(kind, id)).await
+}
+
+#[tauri::command]
+pub async fn duplicate_report_command(
+    db: State<'_, ManagedDatabase>,
+) -> Result<DuplicateReport, String> {
+    let mut report = with_db(db, |db| {
+        db.duplicate_report()
+            .map_err(|e| format!("讀取重複檔失敗: {e}"))
+    })
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        check_disk(&mut report);
+        report
+    })
+    .await
+    .map_err(|e| format!("library task join error: {e}"))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn reclaim_duplicate_command(
+    keep_id: i64,
+    keep_seen: DiskState,
+    remove_id: i64,
+    remove_seen: DiskState,
+    db: State<'_, ManagedDatabase>,
+    queue: State<'_, Arc<TaskQueue>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    for id in [keep_id, remove_id] {
+        if queue.has_active_pipeline(id)? {
+            return Err("檔案正在背景處理中，請稍後再試".into());
+        }
+    }
+    let shared = ManagedDatabase::clone(&db);
+    let was_suspect = with_db(db, move |db| {
+        let suspect = db
+            .get_pending_suspected_duplicate(keep_id)
+            .map_err(|e| format!("讀取重複檔失敗: {e}"))?
+            .is_some_and(|row| row.keeper_id == remove_id);
+        db.reclaim_duplicate(keep_id, keep_seen, remove_id, remove_seen, move_to_trash)?;
+        Ok(suspect)
+    })
+    .await?;
+    // Suspects skip the pipeline until resolved, same as "ignore" on the card
+    let options = PipelineOptions::from_env();
+    if was_suspect && !options.is_noop() {
+        let settings = get_settings(&settings_store).unwrap_or_default();
+        if let Err(e) =
+            enqueue_pipeline_jobs(Some(&app), &shared, &queue, &settings, vec![keep_id], options)
+        {
+            eprintln!("reclaim_duplicate: enqueue pipeline failed for {keep_id}: {e}");
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn reclaim_leftover_command(
+    tombstone_id: i64,
+    seen: DiskState,
+    db: State<'_, ManagedDatabase>,
+) -> Result<(), String> {
+    with_db(db, move |db| db.reclaim_leftover(tombstone_id, seen, move_to_trash)).await
+}
+
+#[tauri::command]
+pub async fn health_report_command(
+    db: State<'_, ManagedDatabase>,
+) -> Result<HealthReport, String> {
+    with_db(db, |db| {
+        db.health_report()
+            .map_err(|e| format!("讀取健康報告失敗: {e}"))
+    })
+    .await
+}
+
+/// Lets the library page notice writes made through the AI interface
+#[tauri::command]
+pub async fn library_data_version_command(
+    db: State<'_, ManagedDatabase>,
+) -> Result<i64, String> {
+    with_db(db, |db| {
+        db.data_version()
+            .map_err(|e| format!("讀取資料版本失敗: {e}"))
+    })
+    .await
+}
+
+/// How an AI assistant starts the interface
+#[derive(serde::Serialize)]
+pub struct AiConnection {
+    command: String,
+    args: Vec<String>,
+}
+
+#[tauri::command]
+pub fn ai_connection_command(
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<AiConnection, String> {
+    let program = std::env::current_exe().map_err(|e| format!("找不到程式位置: {e}"))?;
+    let store = settings_store
+        .lock()
+        .map_err(|e| format!("Settings lock error: {e}"))?;
+    Ok(AiConnection {
+        command: program.to_string_lossy().into_owned(),
+        args: vec![
+            "--mcp".into(),
+            store.app_data_dir().to_string_lossy().into_owned(),
+        ],
+    })
+}
+
+#[tauri::command]
+pub async fn list_ai_tag_batches_command(
+    db: State<'_, ManagedDatabase>,
+) -> Result<Vec<AiTagBatch>, String> {
+    with_db(db, |db| {
+        db.list_ai_tag_batches()
+            .map_err(|e| format!("讀取 AI 標籤紀錄失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn undo_ai_tag_batch_command(
+    batch_id: i64,
+    db: State<'_, ManagedDatabase>,
+) -> Result<usize, String> {
+    with_db(db, move |db| db.undo_ai_tag_batch(batch_id)).await
+}

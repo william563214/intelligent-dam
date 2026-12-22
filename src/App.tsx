@@ -3,8 +3,10 @@ import CategoryBrowser from "./components/CategoryBrowser";
 import FileBrowser from "./components/FileBrowser";
 import FileDetailPage from "./components/FileDetailPage";
 import FolderBrowser from "./components/FolderBrowser";
+import HealthPage from "./components/HealthPage";
 import ManualOrganize from "./components/ManualOrganize";
 import Settings from "./components/Settings";
+import DuplicatesPage from "./components/DuplicatesPage";
 import ErrorLogPanel from "./components/ErrorLogPanel";
 import {
   format_app_route,
@@ -142,6 +144,20 @@ function App() {
             </button>
             <button
               type="button"
+              onClick={() => goTab("duplicates")}
+              className={tab_class("duplicates")}
+            >
+              重複檔
+            </button>
+            <button
+              type="button"
+              onClick={() => goTab("health")}
+              className={tab_class("health")}
+            >
+              健康報告
+            </button>
+            <button
+              type="button"
               onClick={() => goTab("organize")}
               className={tab_class("organize")}
             >
@@ -191,6 +207,10 @@ function App() {
         {route.kind === "tab" && route.tab === "folders" && (
           <FolderBrowser library={route.library} />
         )}
+        {route.kind === "tab" && route.tab === "duplicates" && (
+          <DuplicatesPage onOpenFile={openFileDetail} />
+        )}
+        {route.kind === "tab" && route.tab === "health" && <HealthPage />}
         {route.kind === "tab" && route.tab === "organize" && (
           <ManualOrganize />
         )}

@@ -15,12 +15,17 @@ import type {
   CodecDistribution,
   FolderTreeNode,
   ConnectivityReport,
+  AiConnection,
+  AiTagBatch,
+  DiskState,
+  DuplicateReport,
   DuplicateTombstone,
   EnqueueResult,
   ErrorLogEntry,
   FieldProvenance,
   FileDetail,
   FileWithMetadata,
+  HealthReport,
   LibraryPendingCounts,
   LibraryQuery,
   LibraryQueryResult,
@@ -28,6 +33,9 @@ import type {
   MetadataMergePending,
   ScrapeChoicePending,
   MetadataMergeResolveAction,
+  NameKind,
+  NameMerge,
+  NameMergeUndo,
   OrganizeBatch,
   OrganizeExecutePlanItem,
   OrganizeExecuteResult,
@@ -38,6 +46,7 @@ import type {
   ResolvePathCollisionOutcome,
   ResolveSuspectedOutcome,
   ScanResult,
+  SmartList,
   ScrapeCandidate,
   ScrapeResult,
   SaveSettingsOptions,
@@ -65,6 +74,61 @@ export async function queryLibrary(
   query: LibraryQuery = {}
 ): Promise<LibraryQueryResult> {
   return await invoke("query_library_command", { query });
+}
+
+export async function listSmartLists(): Promise<SmartList[]> {
+  return await invoke("list_smart_lists_command");
+}
+
+export async function createSmartList(
+  name: string,
+  query: LibraryQuery
+): Promise<SmartList> {
+  return await invoke("create_smart_list_command", { name, query });
+}
+
+/** Omitted fields keep their current value */
+export async function updateSmartList(
+  id: number,
+  patch: { name?: string; query?: LibraryQuery }
+): Promise<SmartList> {
+  return await invoke("update_smart_list_command", {
+    id,
+    name: patch.name ?? null,
+    query: patch.query ?? null,
+  });
+}
+
+export async function deleteSmartList(id: number): Promise<boolean> {
+  return await invoke("delete_smart_list_command", { id });
+}
+
+/** Exact effect of mergeNames without writing anything */
+export async function previewNameMerge(
+  kind: NameKind,
+  names: string[],
+  canonical: string
+): Promise<NameMerge> {
+  return await invoke("preview_name_merge_command", { kind, names, canonical });
+}
+
+export async function mergeNames(
+  kind: NameKind,
+  names: string[],
+  canonical: string
+): Promise<NameMerge> {
+  return await invoke("merge_names_command", { kind, names, canonical });
+}
+
+export async function lastNameMerge(kind: NameKind): Promise<NameMerge | null> {
+  return await invoke("last_name_merge_command", { kind });
+}
+
+export async function undoNameMerge(
+  kind: NameKind,
+  id: number
+): Promise<NameMergeUndo> {
+  return await invoke("undo_name_merge_command", { kind, id });
 }
 
 /** #110 all matching file ids for current filters (ignores pagination) */
@@ -210,6 +274,55 @@ export async function resolvePathCollision(
     action,
     confirmed,
   });
+}
+
+/** Changes only when the AI interface wrote to the library */
+export async function getLibraryDataVersion(): Promise<number> {
+  return await invoke("library_data_version_command");
+}
+
+export async function getAiConnection(): Promise<AiConnection> {
+  return await invoke("ai_connection_command");
+}
+
+export async function listAiTagBatches(): Promise<AiTagBatch[]> {
+  return await invoke("list_ai_tag_batches_command");
+}
+
+/** Returns how many tags were removed */
+export async function undoAiTagBatch(batchId: number): Promise<number> {
+  return await invoke("undo_ai_tag_batch_command", { batchId });
+}
+
+export async function getHealthReport(): Promise<HealthReport> {
+  return await invoke("health_report_command");
+}
+
+export async function getDuplicateReport(): Promise<DuplicateReport> {
+  return await invoke("duplicate_report_command");
+}
+
+/** Keep one file, merge the other's data into it, move the other to the recycle bin */
+export async function reclaimDuplicate(
+  keepId: number,
+  keepSeen: DiskState,
+  removeId: number,
+  removeSeen: DiskState
+): Promise<void> {
+  await invoke("reclaim_duplicate_command", {
+    keepId,
+    keepSeen,
+    removeId,
+    removeSeen,
+  });
+}
+
+/** Recycle a file that already left the library as a duplicate */
+export async function reclaimLeftover(
+  tombstoneId: number,
+  seen: DiskState
+): Promise<void> {
+  await invoke("reclaim_leftover_command", { tombstoneId, seen });
 }
 
 export async function listDuplicateTombstones(): Promise<DuplicateTombstone[]> {
