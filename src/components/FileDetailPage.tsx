@@ -222,7 +222,7 @@ export default function FileDetailPage({
 
   if (missing) {
     return (
-      <div className="p-6 space-y-4">
+      <div className="space-y-4">
         <button
           type="button"
           onClick={() => goLibrary()}
@@ -239,7 +239,7 @@ export default function FileDetailPage({
 
   if (error || !detail) {
     return (
-      <div className="p-6 space-y-4">
+      <div className="space-y-4">
         <button
           type="button"
           onClick={() => goLibrary()}
@@ -278,7 +278,7 @@ export default function FileDetailPage({
   );
 
   return (
-    <div className="p-6 space-y-4">
+    <div className="space-y-4">
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <button
           type="button"

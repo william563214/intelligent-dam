@@ -386,3 +386,8 @@ export function safe_external_href(url: string | null | undefined): string | nul
     return null;
   }
 }
+
+/** Same condition and sort, whatever page is showing */
+export function library_condition_key(draft: LibraryFilterDraft): string {
+  return serialize_library_draft({ ...draft, page: 1, pageSize: 40 });
+}

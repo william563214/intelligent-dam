@@ -803,7 +803,7 @@ export default function FileBrowser({
   const totalPages = library_total_pages(total, filter.pageSize);
 
   return (
-    <div className="p-6">
+    <div>
       <div className="mb-4 flex flex-wrap justify-between items-center gap-2">
         <h2 className="text-2xl font-bold text-gray-900">影片庫</h2>
         <div className="flex flex-wrap gap-2">

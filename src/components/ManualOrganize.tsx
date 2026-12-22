@@ -67,7 +67,7 @@ export default function ManualOrganize() {
   }
 
   return (
-    <div className="p-6">
+    <div>
       <div className="flex items-center justify-between mb-4 gap-4 flex-wrap">
         <h2 className="text-2xl font-bold text-gray-900">手動整理</h2>
         {pendingAll.length > 0 ? (

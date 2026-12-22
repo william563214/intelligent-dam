@@ -2,6 +2,23 @@
 @tailwind components;
 @tailwind utilities;
 
+@layer base {
+  body {
+    @apply bg-canvas text-gray-800;
+  }
+  input:not([type="checkbox"], [type="radio"], [type="range"]),
+  select,
+  textarea {
+    @apply bg-white text-gray-800;
+  }
+  ::placeholder {
+    @apply text-gray-500;
+  }
+  :focus-visible {
+    @apply outline outline-2 outline-offset-2 outline-blue-500;
+  }
+}
+
 body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',

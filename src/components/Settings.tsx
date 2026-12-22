@@ -1241,7 +1241,7 @@ export default function Settings() {
 
   if (loading) {
     return (
-      <div className="p-6">
+      <div>
         <h2 className="text-2xl font-bold text-gray-900 mb-4">設定</h2>
         <p className="text-gray-500">載入設定中...</p>
       </div>
@@ -1249,7 +1249,7 @@ export default function Settings() {
   }
 
   return (
-    <div className="p-6">
+    <div>
       <h2 className="text-2xl font-bold text-gray-900 mb-4">設定</h2>
       {loadError && (
         <div className="mb-4 rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700">

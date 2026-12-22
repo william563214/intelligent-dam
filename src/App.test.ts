@@ -173,7 +173,7 @@ describe("App hash routing", () => {
     const { default: App } = await import("./App");
     const { el, unmount } = await mount(h(App));
     await flush();
-    expect(el.textContent).toContain("檔案瀏覽器");
+    expect(el.textContent).toContain("片庫");
 
     await act(async () => {
       window.history.replaceState(
