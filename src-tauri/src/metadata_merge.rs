@@ -294,7 +294,13 @@ fn plan_collection_field(
     let locked = args.provenance.map(|p| p.locked).unwrap_or(false);
 
     if !current_empty {
-        if collection_sets_equal(&current_names, &proposed) {
+        // Tags may also hold source-folder tags: only new names are worth a review
+        let nothing_new = args.field == field_tags && {
+            let have: Vec<String> =
+                current_names.iter().map(|n| collection_compare_key(n)).collect();
+            proposed.iter().all(|n| have.contains(&collection_compare_key(n)))
+        };
+        if nothing_new || collection_sets_equal(&current_names, &proposed) {
             return;
         }
         // Locked or unlocked nonempty: never auto-overwrite; same keep-default pending

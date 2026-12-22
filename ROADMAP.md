@@ -1,6 +1,6 @@
 # Intelligent DAM — Roadmap
 
-本文件整理 **第一階段 MVP** 完成後的缺口與建議實作順序，並反映 **`main` @ `f40cd0b`** 與 **v0.1.0 已發布** 現況。規格細節見 [SPECIFICATION.md](./SPECIFICATION.md)；安裝與使用見 [README.md](./README.md)。
+本文件整理 **第一階段 MVP** 完成後的缺口與建議實作順序，並反映 **`main` @ `e8d97ba`**（2026-12-13）與 **v0.1.1 已發布** 現況。規格細節見 [SPECIFICATION.md](./SPECIFICATION.md)；安裝與使用見 [README.md](./README.md)。
 
 > 實作變更請透過 Pull Request 送審，**請勿直接 merge 到 main**（合併請威廉明確指示）。細項以 GitHub Issues 為準。
 
@@ -16,15 +16,26 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 | **第二階段** 自動化與刮削 ✅ | **Automation core**（items #6–#11）✅ | Watcher、穩定度檢測、pipeline、Handlebars、佇列、去重 |
 | （README／SPEC 未單列） | **UX polish**（#12）✅ | 一鍵整理、批次、錯誤日誌、Settings 選擇器／連線測試 |
 | （發行） | **v0.1.0** ✅ | tag `v0.1.0` @ `6d19ef9`（[#29](https://github.com/william563214/intelligent-dam/pull/29) merge commit）；Linux + Windows 安裝包已上架（見下方） |
-| （README／SPEC 未單列） | **v0.2**（Issues #31–#40、#73–#77） | CI、DB／佇列硬化、整合測試、Watcher／Windows／phash 強化、Handlebars／碰撞 UI（macOS 發行已取消） |
+| （發行） | **v0.1.1** ✅ | 2026-12-02 發布；見下方 |
+| （README／SPEC 未單列） | **v0.2**（Issues #31–#40、#73–#77）✅ 待發布 | CI、DB／佇列硬化、整合測試、Watcher／Windows／phash 強化、Handlebars／碰撞 UI（macOS 發行已取消） |
 | （peach 概念） | **Phase 4**（Issues #78–#87） | 追更／想要清單、番號規則、口味分析、播放牆、字幕、跨站關注、瀏覽器加入、MCP／CLI、遙測、人臉偵測 |
 | **第三階段** 開放 AI 接口 | **收藏工具與 AI 接口**（#87） | 本機 MCP，讓 AI 助手協助分類與查找；ONNX／CLIP、向量搜尋改列「明確不做」 |
 
 ---
 
+## 建議下一步（2026-12-22 審視）
+
+1. 發布 **v0.2.0**（v0.2 項目已全部合入，使用者目前只能安裝 v0.1.1）
+2. [#80](https://github.com/william563214/intelligent-dam/issues/80) 番號規則
+3. [#78](https://github.com/william563214/intelligent-dam/issues/78) 追更＋想要清單；[#79](https://github.com/william563214/intelligent-dam/issues/79) 口味分析可並行
+4. [#87](https://github.com/william563214/intelligent-dam/issues/87) MCP／CLI：開工前需先決定 [ADR 0001](./docs/adr/0001-mcp-cli.md) 的並行方案
+5. 更新 README／SPECIFICATION 的階段與限制說明
+
+---
+
 ## 專案現況 (Status)
 
-基準：**`main` @ `f40cd0b`**（含 PR [#30](https://github.com/william563214/intelligent-dam/pull/30) Windows release workflow；以及 PR [#29](https://github.com/william563214/intelligent-dam/pull/29) v0.1.0 release prep）。
+基準：**`main` @ `e8d97ba`**，schema `user_version` 為 17。
 
 - **第一階段 MVP + wrap-up：已完成**（Issues #1–#5 對應 PR #15–#19）。
 - **第二階段 Automation core：已完成**（Issues #6–#11 對應 PR #21–#25）。
@@ -35,29 +46,23 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
   - **Linux**：`.deb`／`.rpm`／`.AppImage`（校驗：`SHA256SUMS`）；後續 CI 仍在 `ubuntu-latest` 建置／測試，正式產品目標為 Windows
   - **Windows**：MSI／NSIS（經 PR [#30](https://github.com/william563214/intelligent-dam/pull/30) `release-windows.yml` 上傳至既有 Release；**未簽章**，安裝時可能觸發 SmartScreen；校驗：`SHA256SUMS-windows.txt`）
   - **macOS**：已取消支援（Owner decision 2026-12-07）；`release-macos.yml` 與 macOS CI job 已移除，不再發佈 `.dmg`
+- **v0.1.1：已發布**（2026-12-02）— tag [`v0.1.1`](https://github.com/william563214/intelligent-dam/releases/tag/v0.1.1)，附 MSI／NSIS 與校驗檔；另含 macOS `.dmg`，早於 2026-12-07 取消 macOS 支援的決定，之後不再提供。對應 Issue [#125](https://github.com/william563214/intelligent-dam/issues/125)（安裝檔已上架，issue 待關閉）。
+- **v0.2：Issues 已全部完成，尚未發布** — v0.1.1 之後 `main` 已累積 32 個 commit。
 - **不做**：內建 ONNX／CLIP、向量搜尋；改為開放本機 MCP 接口給使用者自選的 AI 助手。
 
 ---
 
-## 與 SPECIFICATION 的已知缺口 (Known Gaps)
+## 已知缺口 (Known Gaps)
 
-以下僅列已於 `src-tauri/src` / `src/`（及 repo 根目錄）**實際確認**的剩餘缺口；已合入功能不再列為缺口。v0.2 追蹤 Issue 見備註欄。
+以下為 `main` @ `e8d97ba` 確認的剩餘缺口。舊版所列缺口（佇列持久化、near-phash 閾值、CI、整合測試、Watcher E2E、Windows 寫入完成偵測、schema 版本化、`ON CONFLICT`）皆已隨 v0.2 完成。
 
-| 缺口 | `main` @ `f40cd0b` 現況 | 備註 |
-|------|-------------------------|------|
-| Task queue 非持久化 | `task_queue.rs` 為進程內 `VecDeque` / `HashMap`；註明 in-memory、重啟遺失、非 crash-safe | Issue [#34](https://github.com/william563214/intelligent-dam/issues/34)；Issue #10 已交付佇列與進度事件 |
-| Near-phash 閾值 ≤8 可能誤判 | `phash.rs` 預設 `near_phash_max_distance = 8`（可用 `IDAM_NEAR_PHASH_MAX_DISTANCE` 覆寫）；文件註明視覺近似但不同片段可能 false-positive | Issue [#38](https://github.com/william563214/intelligent-dam/issues/38)；行為符合 Stash 風格；非阻塞 |
-| 無 CI workflow | 僅有 `release-windows.yml`；尚無 `cargo test`／`clippy`／`vitest` CI | Issue [#31](https://github.com/william563214/intelligent-dam/issues/31) |
-| 無 Tauri invoke／整合測試 | 後端多為 `#[cfg(test)]` 單元測試；前端僅 `src/utils/*.test.ts`；無 invoke／tauri-driver E2E | Issue [#35](https://github.com/william563214/intelligent-dam/issues/35)（tauri-driver E2E 延後，見該 Issue） |
-| Watcher 無 E2E | `watcher.rs` 測試僅涵蓋路徑／事件分類／debounce 等 helper，無 notify→穩定度→ingest→queue 端到端 | Issue [#36](https://github.com/william563214/intelligent-dam/issues/36) |
-| Windows 鎖偵測偏重 size stability | `file_stability.rs`：Windows 上多數複製工具不鎖目的檔，**size-stable 為主要可靠訊號**；`try_lock` 回傳 `WouldBlock` 時繼續等待，**僅其他錯誤**才退回 size-stable | Issue [#37](https://github.com/william563214/intelligent-dam/issues/37)；Issue #8 已交付穩定度閘門 |
-| ~~進階 Handlebars helpers／碰撞 UI 缺席~~ | ~~已由 Issue #40 交付~~：helpers（`format_date`／大小寫／`truncate`／`default`／`sanitize`）、Settings 模板預覽、碰撞時 UI 選加後綴／跳過／覆蓋 | Issue [#40](https://github.com/william563214/intelligent-dam/issues/40) |
-| 無 `PRAGMA user_version` schema 版本 | schema 以 `CREATE TABLE IF NOT EXISTS` + 特製遷移為主；未使用 `user_version` 做版本追蹤 | Issue [#32](https://github.com/william563214/intelligent-dam/issues/32) |
-| `get_or_create_tag` 非 `ON CONFLICT` | `database.rs` 為 select-then-insert（`SELECT` 後無列再 `INSERT`），非 `INSERT … ON CONFLICT` | Issue [#33](https://github.com/william563214/intelligent-dam/issues/33)；併發下理論上可能撞 UNIQUE |
-
-> 已由 PR [#28](https://github.com/william563214/intelligent-dam/pull/28) 修復、不再列為缺口：正式連線 `PRAGMA foreign_keys = ON`＋啟動 orphan 清理；#20 nits（碰撞斷言、`BEGIN` 失敗仍還原 FK、`Tags_mig` 備份寫入 ErrorLog）。
->
-> Issue [#39](https://github.com/william563214/intelligent-dam/issues/39)：macOS 發行已取消（Owner decision 2026-12-07）；workflow／CI 已移除，本項不再追蹤為待發佈。
+| 缺口 | 現況 | 備註 |
+|------|------|------|
+| v0.2 尚未發布 | 最新 Release 為 v0.1.1 | 見「建議下一步」 |
+| 番號規則寫死 | `theporndb.rs` 的 `extract_jav_code` 為單一正則，不可設定 | Issue [#80](https://github.com/william563214/intelligent-dam/issues/80) |
+| MCP／CLI 並行方案未定 | ADR 0001 狀態為 Proposed | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
+| 無 tauri-driver E2E | 已有 command 層與 Watcher 整合測試；未涵蓋真實視窗操作 | 於 [#35](https://github.com/william563214/intelligent-dam/issues/35) 決定延後 |
+| README／SPECIFICATION 過期 | README 仍寫不含自動監控；SPECIFICATION 仍列即時轉碼 | 需另開 PR 更新 |
 
 ---
 
@@ -100,25 +105,25 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 - [x] **Windows 安裝包** — MSI／NSIS；PR [#30](https://github.com/william563214/intelligent-dam/pull/30)（`f40cd0b`，`release-windows.yml`）；**未簽章**／可能觸發 SmartScreen（校驗：`SHA256SUMS-windows.txt`）
 - [x] **macOS 安裝包** — **已取消**（Owner decision 2026-12-07）；不再維護 `release-macos.yml`／macOS CI（Issue [#39](https://github.com/william563214/intelligent-dam/issues/39)）
 
-### v0.2（Issues #31–#40）
+### v0.1.1 — RELEASED
 
-建議 PR 順序（可依風險／依賴微調）：
+- [x] **版本對齊與安裝檔** — Issue [#125](https://github.com/william563214/intelligent-dam/issues/125) → PR [#127](https://github.com/william563214/intelligent-dam/pull/127)；Release [`v0.1.1`](https://github.com/william563214/intelligent-dam/releases/tag/v0.1.1)
 
-> [#42](https://github.com/william563214/intelligent-dam/pull/42) → [#31](https://github.com/william563214/intelligent-dam/issues/31) → [#33](https://github.com/william563214/intelligent-dam/issues/33) → [#32](https://github.com/william563214/intelligent-dam/issues/32) → [#35](https://github.com/william563214/intelligent-dam/issues/35) → [#34](https://github.com/william563214/intelligent-dam/issues/34) → [#36](https://github.com/william563214/intelligent-dam/issues/36) → [#37](https://github.com/william563214/intelligent-dam/issues/37) → [#38](https://github.com/william563214/intelligent-dam/issues/38) → [#40](https://github.com/william563214/intelligent-dam/issues/40)
+### v0.2（Issues #31–#40、#73–#77）— DONE，待發布
 
 #### 必做
 
-- [ ] **31. CI** — Issue [#31](https://github.com/william563214/intelligent-dam/issues/31)：`cargo test`／`clippy` + `vitest`（Linux／Windows，`--locked`）
-- [ ] **33. ON CONFLICT** — Issue [#33](https://github.com/william563214/intelligent-dam/issues/33)：`get_or_create_tag` 改用 `INSERT … ON CONFLICT`
-- [ ] **32. user_version** — Issue [#32](https://github.com/william563214/intelligent-dam/issues/32)：導入 `PRAGMA user_version` 遷移框架
-- [ ] **35. invoke 整合測試** — Issue [#35](https://github.com/william563214/intelligent-dam/issues/35)：臨時 DB 的 Tauri invoke 整合測試（**tauri-driver E2E 延後**，見該 Issue）
-- [ ] **34. 持久化 task queue** — Issue [#34](https://github.com/william563214/intelligent-dam/issues/34)：佇列持久化與重啟恢復（需 #32）
+- [x] **31. CI** — Issue [#31](https://github.com/william563214/intelligent-dam/issues/31)：`cargo test`／`clippy` + `vitest`（Linux／Windows，`--locked`） → PR [#43](https://github.com/william563214/intelligent-dam/pull/43)
+- [x] **33. ON CONFLICT** — Issue [#33](https://github.com/william563214/intelligent-dam/issues/33)：`get_or_create_tag` 改用 `INSERT … ON CONFLICT` → PR [#44](https://github.com/william563214/intelligent-dam/pull/44)
+- [x] **32. user_version** — Issue [#32](https://github.com/william563214/intelligent-dam/issues/32)：導入 `PRAGMA user_version` 遷移框架 → PR [#46](https://github.com/william563214/intelligent-dam/pull/46)
+- [x] **35. invoke 整合測試** — Issue [#35](https://github.com/william563214/intelligent-dam/issues/35)：臨時 DB 的 Tauri invoke 整合測試（**tauri-driver E2E 延後**，見該 Issue） → PR [#48](https://github.com/william563214/intelligent-dam/pull/48)
+- [x] **34. 持久化 task queue** — Issue [#34](https://github.com/william563214/intelligent-dam/issues/34)：佇列持久化與重啟恢復（需 #32） → PR [#49](https://github.com/william563214/intelligent-dam/pull/49)
 
 #### 建議
 
-- [ ] **36. Watcher E2E** — Issue [#36](https://github.com/william563214/intelligent-dam/issues/36)：notify→穩定度→ingest→queue（需 #35）
-- [ ] **37. Windows 寫入完成偵測** — Issue [#37](https://github.com/william563214/intelligent-dam/issues/37)（需 #36）
-- [ ] **38. Near-phash 誤判** — Issue [#38](https://github.com/william563214/intelligent-dam/issues/38)：閾值調整＋疑似重複確認
+- [x] **36. Watcher E2E** — Issue [#36](https://github.com/william563214/intelligent-dam/issues/36)：notify→穩定度→ingest→queue（需 #35） → PR [#52](https://github.com/william563214/intelligent-dam/pull/52)
+- [x] **37. Windows 寫入完成偵測** — Issue [#37](https://github.com/william563214/intelligent-dam/issues/37)（需 #36） → PR [#53](https://github.com/william563214/intelligent-dam/pull/53)
+- [x] **38. Near-phash 誤判** — Issue [#38](https://github.com/william563214/intelligent-dam/issues/38)：閾值調整＋疑似重複確認 → PR [#55](https://github.com/william563214/intelligent-dam/pull/55)
 - [x] **39. macOS workflow** — Issue [#39](https://github.com/william563214/intelligent-dam/issues/39)：**已取消**（Owner decision 2026-12-07）；移除 `release-macos.yml` 與 macOS CI，專案不再支援 macOS 發行
 
 #### 可延後
@@ -135,33 +140,55 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 
 > **參考來源與授權限制**：v0.2 新增項（#73–#77）與 Phase 4 各項借鏡 [peach-mitao/peach](https://github.com/peach-mitao/peach)（AGPL-3.0）。**只參考概念，不得複製其程式碼，以 Rust 自行重寫**；PR 審查時需確認無 AGPL 程式碼混入。
 
-- [ ] **73. 整批整理預覽／確認／一鍵還原** — Issue [#73](https://github.com/william563214/intelligent-dam/issues/73)：schema v8 批次 log，基於 #69 `pending_move_to`
+- [x] **73. 整批整理預覽／確認／一鍵還原** — Issue [#73](https://github.com/william563214/intelligent-dam/issues/73)：schema v8 批次 log，基於 #69 `pending_move_to` → PR [#90](https://github.com/william563214/intelligent-dam/pull/90)
 - [x] **74. 消失檔案兩段式對帳** — Issue [#74](https://github.com/william563214/intelligent-dam/issues/74)：唯讀檢查→確認後清理；清孤兒 sprite／VTT；有個人資料的列標「已消失」保留，再出現自動接回
 - [x] **72. 跨平台 NFC path lookup key** — Issue [#72](https://github.com/william563214/intelligent-dam/issues/72)：schema v17 `Files.path_lookup_key`；`Files.path` 仍保留原 codepoints 供 FS；occupant／collision／lookup 走 NFC 鍵
-- [ ] **75. 縮圖前檢查磁碟空間＋抽幀密度檔位** — Issue [#75](https://github.com/william563214/intelligent-dam/issues/75)
-- [ ] **76. FTS5 trigram 全文搜尋** — Issue [#76](https://github.com/william563214/intelligent-dam/issues/76)：短查詢（<3 字元）退回 `LIKE`
-- [ ] **77. NFO 只補空欄位＋接手已有收藏** — Issue [#77](https://github.com/william563214/intelligent-dam/issues/77)：覆蓋既有值需複核、手動欄位不被覆蓋；先寫 ADR
+- [x] **75. 縮圖前檢查磁碟空間＋抽幀密度檔位** — Issue [#75](https://github.com/william563214/intelligent-dam/issues/75) → PR [#155](https://github.com/william563214/intelligent-dam/pull/155)
+- [x] **76. FTS5 trigram 全文搜尋** — Issue [#76](https://github.com/william563214/intelligent-dam/issues/76)：短查詢（<3 字元）退回 `LIKE` → PR [#156](https://github.com/william563214/intelligent-dam/pull/156)
+- [x] **77. NFO 只補空欄位＋接手已有收藏** — Issue [#77](https://github.com/william563214/intelligent-dam/issues/77)：覆蓋既有值需複核、手動欄位不被覆蓋；先寫 ADR → PR [#118](https://github.com/william563214/intelligent-dam/pull/118)、[#120](https://github.com/william563214/intelligent-dam/pull/120)
+
+#### 片庫、設定與刮削（原 ROADMAP 未列，已合入）
+
+- [x] 掃描 phash 分批寫入與進度 — Issue [#95](https://github.com/william563214/intelligent-dam/issues/95) → PR [#104](https://github.com/william563214/intelligent-dam/pull/104)
+- [x] 設定：掃描／產生選項與並行度 — Issue [#96](https://github.com/william563214/intelligent-dam/issues/96) → PR [#152](https://github.com/william563214/intelligent-dam/pull/152)
+- [x] 設定：刮削來源、金鑰與優先序 — Issue [#97](https://github.com/william563214/intelligent-dam/issues/97) → PR [#151](https://github.com/william563214/intelligent-dam/pull/151)
+- [x] 設定：介面與日誌 — Issue [#98](https://github.com/william563214/intelligent-dam/issues/98) → PR [#153](https://github.com/william563214/intelligent-dam/pull/153)
+- [x] 片庫篩選、排序與分頁 — Issue [#99](https://github.com/william563214/intelligent-dam/issues/99) → PR [#135](https://github.com/william563214/intelligent-dam/pull/135)
+- [x] 資料夾樹瀏覽 — Issue [#100](https://github.com/william563214/intelligent-dam/issues/100) → PR [#149](https://github.com/william563214/intelligent-dam/pull/149)
+- [x] 標籤／廠商／演員分類頁 — Issue [#101](https://github.com/william563214/intelligent-dam/issues/101) → PR [#147](https://github.com/william563214/intelligent-dam/pull/147)
+- [x] 列表與封面牆檢視 — Issue [#102](https://github.com/william563214/intelligent-dam/issues/102) → PR [#145](https://github.com/william563214/intelligent-dam/pull/145)
+- [x] ThePornDB 刮削來源 — Issue [#103](https://github.com/william563214/intelligent-dam/issues/103) → PR [#121](https://github.com/william563214/intelligent-dam/pull/121)
+- [x] 刮削來源 ID — Issue [#108](https://github.com/william563214/intelligent-dam/issues/108) → PR [#116](https://github.com/william563214/intelligent-dam/pull/116)
+- [x] 評分、播放次數與上次觀看 — Issue [#109](https://github.com/william563214/intelligent-dam/issues/109) → PR [#146](https://github.com/william563214/intelligent-dam/pull/146)
+- [x] 批次編輯元資料 — Issue [#110](https://github.com/william563214/intelligent-dam/issues/110) → PR [#148](https://github.com/william563214/intelligent-dam/pull/148)
+- [x] 資料庫備份與還原 — Issue [#111](https://github.com/william563214/intelligent-dam/issues/111) → PR [#150](https://github.com/william563214/intelligent-dam/pull/150)
+- [x] 整理輸出收到指定根目錄 — Issue [#124](https://github.com/william563214/intelligent-dam/issues/124) → PR [#126](https://github.com/william563214/intelligent-dam/pull/126)
+- [x] 媒體資訊（時長、解析度、編碼） — Issue [#130](https://github.com/william563214/intelligent-dam/issues/130) → PR [#138](https://github.com/william563214/intelligent-dam/pull/138)
+- [x] 卡片時長、解析度與待處理標記 — Issue [#131](https://github.com/william563214/intelligent-dam/issues/131) → PR [#142](https://github.com/william563214/intelligent-dam/pull/142)
+- [x] 路由與檔案詳情頁 — Issue [#132](https://github.com/william563214/intelligent-dam/issues/132) → PR [#137](https://github.com/william563214/intelligent-dam/pull/137)
+- [x] 預設播放器開啟／檔案總管顯示 — Issue [#133](https://github.com/william563214/intelligent-dam/issues/133) → PR [#143](https://github.com/william563214/intelligent-dam/pull/143)
+- [x] 「待處理」篩選 — Issue [#134](https://github.com/william563214/intelligent-dam/issues/134) → PR [#144](https://github.com/william563214/intelligent-dam/pull/144)
 
 ### Phase 4（Issues #78–#87）
 
 > **參考來源與授權限制**：v0.2 新增項（#73–#77）與 Phase 4 各項借鏡 [peach-mitao/peach](https://github.com/peach-mitao/peach)（AGPL-3.0）。**只參考概念，不得複製其程式碼，以 Rust 自行重寫**；PR 審查時需確認無 AGPL 程式碼混入。
 
-建議順序：**追更第一**、人臉偵測最後。
+建議順序：**番號規則（#80）第一**，因為它是 #83／#85／#86 的前置；接著追更（#78）與口味分析（#79）；人臉偵測最後。
 
-- [ ] **78. 追更＋想要清單**（StashDB 來源與想要清單完成於 `feat/follow-releases`，未合併；ThePornDB 來源未做）— Issue [#78](https://github.com/william563214/intelligent-dam/issues/78)：追蹤創作者／系列／女優，定期刮外站列新作，只通知不下載；**只抓公開頁面、不代登入、不用 cookie、請求頻率限制**；來源可插拔、站台改版可降級；想要清單表
-- [x] **80. 番號規則（正則＋設定檔）**（完成於 `feat/number-rules`，未合併） — Issue [#80](https://github.com/william563214/intelligent-dam/issues/80)：刮削與輸出模板共用 `number_rules.rs`；#83／#85／#86 的前置
-- [ ] **79. 本機口味分析** — Issue [#79](https://github.com/william563214/intelligent-dam/issues/79)：只用本機觀看與評分紀錄
-- [ ] **86. 瀏覽器一鍵加入** — Issue [#86](https://github.com/william563214/intelligent-dam/issues/86)：擴充或 `idam://`，只加進想要清單、不下載（依賴 #78、#80）
+- [x] **80. 番號規則（正則＋設定檔）**（完成於 `feat/number-rules`） — Issue [#80](https://github.com/william563214/intelligent-dam/issues/80)：刮削與輸出模板共用 `number_rules.rs`；#83／#85／#86 的前置
+- [ ] **78. 追更＋想要清單**（StashDB 來源與想要清單完成於 `feat/follow-releases`；ThePornDB 來源未做）— Issue [#78](https://github.com/william563214/intelligent-dam/issues/78)：追蹤創作者／系列／女優，定期刮外站列新作，只通知不下載；**只抓公開頁面、不代登入、不用 cookie、請求頻率限制**；來源可插拔、站台改版可降級；想要清單表
+- [ ] **79. 本機口味分析** — Issue [#79](https://github.com/william563214/intelligent-dam/issues/79)：只用本機觀看與評分紀錄；所需的評分與播放次數欄位已由 #109 提供
+- [ ] **86. 瀏覽器一鍵加入** — Issue [#86](https://github.com/william563214/intelligent-dam/issues/86)：擴充或 `idam://`，只加進想要清單、不下載（依賴 #78、#80）；若採瀏覽器擴充，建議以 [download_classify](https://github.com/william563214/download_classify) 為基礎，與 unified-downloader 共用
 - [ ] **85. 跨站關注** — Issue [#85](https://github.com/william563214/intelligent-dam/issues/85)：只彙整使用者提供的 RSS／網址，同作品合一卡；不代登入、不用 cookie
 - [ ] **83. 播放牆挑片** — Issue [#83](https://github.com/william563214/intelligent-dam/issues/83)：全螢幕可拖動封面牆、原位播放、版本／分卷切換（前置 #80）
 - [ ] **84. 播放器字幕** — Issue [#84](https://github.com/william563214/intelligent-dam/issues/84)：本地 SRT／ASS、樣式可調；SubtitleCat 為可關閉外掛來源並標示可能機翻
-- [ ] **87. MCP 與 CLI 操控**（MCP 初版完成於 `feat/library-tools`，未合併；CLI 未做） — Issue [#87](https://github.com/william563214/intelligent-dam/issues/87)：`idam-core` → CLI／MCP（stdio、僅本機）；設計見 [ADR 0001](./docs/adr/0001-mcp-cli.md)（MCP 初版採並行方案 A）
+- [ ] **87. MCP 與 CLI 操控**（MCP 初版完成於 `feat/library-tools`；CLI 未做） — Issue [#87](https://github.com/william563214/intelligent-dam/issues/87)：`idam-core` → CLI／MCP（stdio、僅本機）；設計見 [ADR 0001](./docs/adr/0001-mcp-cli.md)（MCP 初版採並行方案 A）
 - [ ] **81. Sentry 遙測** — Issue [#81](https://github.com/william563214/intelligent-dam/issues/81)：預設關閉、自選開啟、遮蔽檔案路徑
 - [ ] **82. 人臉偵測（ONNX）**（排最後）— Issue [#82](https://github.com/william563214/intelligent-dam/issues/82)：需先確認模型授權；與 #13 協調
 
 > 播放牆（#83）與字幕（#84）放 Phase 4 而非 v0.2：兩者都是新增 UI 功能而非既有流程的安全／正確性修補，且 #83 依賴 #80 番號規則、#84 含外部來源外掛，規模超出 v0.2「小到中」範圍。
 
-### 收藏工具與 AI 接口（分支 `feat/library-tools`，尚未合併）
+### 收藏工具與 AI 接口（分支 `feat/library-tools`）
 
 - [x] **進階篩選與智慧片單** — schema v18
 - [x] **演員／片商別名合併** — schema v19，可逐次還原

@@ -1573,6 +1573,10 @@ pub fn save_settings_with_secret_opts(
     if let Some(error) = crate::number_rules::first_rule_error(&settings.number_rules) {
         return Err(error);
     }
+    if !settings.output_template.trim().is_empty() {
+        path_template::validate_output_template(&settings.output_template)
+            .map_err(|e| format!("{e:#}"))?;
+    }
 
     let app_data_dir = {
         let store = settings_store
