@@ -977,20 +977,7 @@ mod tests {
     #[test]
     fn timeout_on_continuously_growing_file() {
         let path = unique_temp_file("timeout");
-        let path_for_writer = path.clone();
-        let stop = Arc::new(Mutex::new(false));
-        let stop_flag = Arc::clone(&stop);
-
-        let writer = thread::spawn(move || {
-            let mut file = File::create(&path_for_writer).unwrap();
-            let mut n = 0u8;
-            while !*stop_flag.lock().unwrap() {
-                file.write_all(&[n; 32]).unwrap();
-                file.flush().unwrap();
-                n = n.wrapping_add(1);
-                thread::sleep(Duration::from_millis(25));
-            }
-        });
+        let mut content = Vec::new();
 
         let opts = StabilityOptions {
             poll_interval: Duration::from_millis(30),
@@ -1000,11 +987,16 @@ mod tests {
             held_degrade_after: Duration::ZERO,
         };
 
-        let err = wait_until_stable(&path, &opts, || false).expect_err("should time out");
+        // Grow the file on every poll, so a stalled writer thread cannot look stable.
+        // fs::write closes it again: only the growth may keep it from being ready
+        let err = wait_until_stable(&path, &opts, || {
+            content.extend([0; 32]);
+            fs::write(&path, &content).unwrap();
+            false
+        })
+        .expect_err("should time out");
         assert!(matches!(err, StabilityError::TimedOut { .. }));
 
-        *stop.lock().unwrap() = true;
-        writer.join().unwrap();
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
