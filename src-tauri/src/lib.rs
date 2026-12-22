@@ -11,6 +11,7 @@ mod file_open;
 mod missing_reconcile;
 mod file_stability;
 mod file_status;
+mod folder_tags;
 mod folder_tree;
 mod metadata_merge;
 mod scanner;

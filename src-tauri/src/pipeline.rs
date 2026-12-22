@@ -8,6 +8,7 @@ use crate::database::{Database, FileRecord, Metadata};
 use crate::disk_space::{self, disk_space_error_category};
 use crate::ffmpeg;
 use crate::file_status;
+use crate::folder_tags;
 use crate::path_suppression::PathSuppression;
 use crate::path_template::{
     self, destination_collides, move_file, render_output_path, rollback_move, TemplateContext,
@@ -185,6 +186,14 @@ fn has_sprite(db: &Database, file_id: i64) -> Result<bool> {
         .unwrap_or(false))
 }
 
+/// Nothing scraped or entered yet: organizing would only file it under `Unknown/undated_…`
+pub fn lacks_organize_metadata(meta: Option<&Metadata>) -> bool {
+    let blank = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+    meta.is_none_or(|m| {
+        blank(&m.title) && blank(&m.studio) && blank(&m.release_date)
+    })
+}
+
 /// True when template render already equals the file's current path (move no-op)
 ///
 /// Absolute templates compare full paths Relative templates also treat a path
@@ -234,14 +243,28 @@ pub fn destination_equals_source(
     if path_template::paths_equal(&source, &desired) {
         return Ok(true);
     }
+    let rootless = settings.organize_output_root.trim().is_empty()
+        && !path_template::is_absolute_template(template);
+    if !lacks_organize_metadata(meta.as_ref())
+        && path_template::is_in_template_layout(
+            template,
+            &source,
+            (!rootless).then_some(base_dir.as_path()),
+            studio_resolved.as_deref(),
+            meta.as_ref().and_then(|m| m.release_date.as_deref()),
+            meta.as_ref().and_then(|m| m.title.as_deref()),
+            first_actor,
+            &settings.number_rules,
+        )?
+    {
+        return Ok(true);
+    }
 
     // Relative template: file may already sit at .../<rendered relative>
     // after a prior organize; re-render from parent would nest another level
     // When organize_output_root is set skip this ends_with heuristic — leftover
     // files under the old source-parent layout must still move (#124 / #126 B1)
-    if settings.organize_output_root.trim().is_empty()
-        && !path_template::is_absolute_template(template)
-    {
+    if rootless {
         let relative = render_output_path(template, &ctx, Path::new(""))?;
         if !relative.as_os_str().is_empty()
             && (source.ends_with(&relative) || path_ends_with_folded(&source, &relative))
@@ -555,7 +578,7 @@ pub fn run_for_file(
                         path: initial_path.clone(),
                         step: "move".to_string(),
                         status: "skipped".to_string(),
-                        message: Some("destination equals source".to_string()),
+                        message: Some("already organized or no metadata yet".to_string()),
                         new_path: None,
                     },
                 );
@@ -1427,6 +1450,13 @@ fn step_move(
         }
         let source = PathBuf::from(&file.path);
         let meta = guard.get_metadata(file_id)?;
+        // Missing sources continue below to crash recovery
+        if source.is_file()
+            && (lacks_organize_metadata(meta.as_ref())
+                || destination_equals_source(&guard, file_id, settings)?)
+        {
+            return Ok(MoveStepOutcome::Unchanged);
+        }
         let tags = guard.get_file_tags(file_id).unwrap_or_default();
         let first_actor = tags
             .iter()
@@ -1514,6 +1544,14 @@ fn step_move(
             );
         }
         return heal_move_after_crash(db, file_id, &file_snapshot, &source, &desired);
+    }
+
+    // Before collision handling too: resolving it later moves the file without settings
+    {
+        let guard = db
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+        folder_tags::tag_source_folders(&guard, file_id, &source, settings)?;
     }
 
     // #40: do not auto-suffix; pause for UI when destination already exists
@@ -2555,9 +2593,9 @@ mod tests {
 
     #[test]
     fn step_move_heal_ignores_idam_bak_leftover_as_destination() {
-        // N2: template itself renders onto a .idam-bak sidecar path
+        // N2: the destination itself is a .idam-bak sidecar path
         let dir = unique_temp_dir("heal_bak");
-        let src = dir.join("incoming.mp4");
+        let src = dir.join("incoming.idam-bak");
         let payload = b"mover-bytes";
         fs::write(&src, payload).unwrap();
 
@@ -2578,10 +2616,10 @@ mod tests {
         .unwrap();
 
         let settings = AppSettings {
-            output_template: "{{studio}}/{{date}}_{{title}}.{{ext}}.idam-bak".to_string(),
+            output_template: "{{studio}}/{{date}}_{{title}}.{{ext}}".to_string(),
             ..AppSettings::default()
         };
-        let desired = dir.join("StudioA").join("2024-06-01_Demo.mp4.idam-bak");
+        let desired = dir.join("StudioA").join("2024-06-01_Demo.idam-bak");
         assert!(
             path_template::is_idam_transient_path(&desired),
             "template must resolve to sidecar"
@@ -3032,9 +3070,9 @@ mod tests {
     }
 
     #[test]
-    fn failure_isolation_scrape_failure_does_not_block_move_attempt() {
+    fn scrape_failure_without_metadata_leaves_file_in_place() {
         // Documented ordering scrape then move then preview even when scrape fails
-        // Move still runs with filename fallbacks
+        // The move step still runs but has nothing to name the file with
         let dir = unique_temp_dir("iso");
         let src = dir.join("XYZ-777.mp4");
         fs::write(&src, b"x").unwrap();
@@ -3050,16 +3088,12 @@ mod tests {
             ..AppSettings::default()
         };
         let arc = Arc::new(Mutex::new(db));
-        let outcome = step_move(&arc, file_id, &settings, None).expect("move with fallbacks");
-        let MoveStepOutcome::Moved(moved) = outcome else {
-            panic!("expected Moved got {outcome:?}");
-        };
-        assert!(moved
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("XYZ-777"));
-        assert!(moved.to_string_lossy().contains("organized"));
+        let outcome = step_move(&arc, file_id, &settings, None).expect("move step");
+        assert!(
+            matches!(outcome, MoveStepOutcome::Unchanged),
+            "got {outcome:?}"
+        );
+        assert!(src.is_file(), "file without metadata must stay in place");
         let guard = arc.lock().unwrap();
         assert_eq!(
             guard.get_file_by_id(file_id).unwrap().status,
