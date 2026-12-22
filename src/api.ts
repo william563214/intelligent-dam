@@ -28,6 +28,9 @@ import type {
   MetadataMergePending,
   ScrapeChoicePending,
   MetadataMergeResolveAction,
+  NameKind,
+  NameMerge,
+  NameMergeUndo,
   OrganizeBatch,
   OrganizeExecutePlanItem,
   OrganizeExecuteResult,
@@ -93,6 +96,34 @@ export async function updateSmartList(
 
 export async function deleteSmartList(id: number): Promise<boolean> {
   return await invoke("delete_smart_list_command", { id });
+}
+
+/** Exact effect of mergeNames without writing anything */
+export async function previewNameMerge(
+  kind: NameKind,
+  names: string[],
+  canonical: string
+): Promise<NameMerge> {
+  return await invoke("preview_name_merge_command", { kind, names, canonical });
+}
+
+export async function mergeNames(
+  kind: NameKind,
+  names: string[],
+  canonical: string
+): Promise<NameMerge> {
+  return await invoke("merge_names_command", { kind, names, canonical });
+}
+
+export async function lastNameMerge(kind: NameKind): Promise<NameMerge | null> {
+  return await invoke("last_name_merge_command", { kind });
+}
+
+export async function undoNameMerge(
+  kind: NameKind,
+  id: number
+): Promise<NameMergeUndo> {
+  return await invoke("undo_name_merge_command", { kind, id });
 }
 
 /** #110 all matching file ids for current filters (ignores pagination) */

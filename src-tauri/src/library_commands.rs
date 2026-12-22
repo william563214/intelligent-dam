@@ -1,6 +1,7 @@
 //! Tauri commands for smart lists and other library tools
 
 use crate::database::{Database, LibraryQuery};
+use crate::name_aliases::{NameKind, NameMerge, NameMergeUndo};
 use crate::smart_lists::{SmartList, ORIGIN_USER};
 use crate::ManagedDatabase;
 use tauri::State;
@@ -61,4 +62,45 @@ pub async fn delete_smart_list_command(
         db.delete_smart_list(id).map_err(|e| format!("刪除片單失敗: {e}"))
     })
     .await
+}
+
+#[tauri::command]
+pub async fn preview_name_merge_command(
+    kind: NameKind,
+    names: Vec<String>,
+    canonical: String,
+    db: State<'_, ManagedDatabase>,
+) -> Result<NameMerge, String> {
+    with_db(db, move |db| db.preview_name_merge(kind, &names, &canonical)).await
+}
+
+#[tauri::command]
+pub async fn merge_names_command(
+    kind: NameKind,
+    names: Vec<String>,
+    canonical: String,
+    db: State<'_, ManagedDatabase>,
+) -> Result<NameMerge, String> {
+    with_db(db, move |db| db.merge_names(kind, &names, &canonical)).await
+}
+
+#[tauri::command]
+pub async fn last_name_merge_command(
+    kind: NameKind,
+    db: State<'_, ManagedDatabase>,
+) -> Result<Option<NameMerge>, String> {
+    with_db(db, move |db| {
+        db.last_name_merge(kind)
+            .map_err(|e| format!("讀取合併紀錄失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn undo_name_merge_command(
+    kind: NameKind,
+    id: i64,
+    db: State<'_, ManagedDatabase>,
+) -> Result<NameMergeUndo, String> {
+    with_db(db, move |db| db.undo_name_merge(kind, id)).await
 }

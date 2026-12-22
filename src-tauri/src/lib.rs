@@ -20,6 +20,7 @@ mod path_template;
 mod smart_lists;
 mod studio_fold;
 mod phash;
+mod name_aliases;
 mod pipeline;
 mod scraper;
 mod theporndb;
@@ -398,6 +399,10 @@ pub fn run() {
             library_commands::create_smart_list_command,
             library_commands::update_smart_list_command,
             library_commands::delete_smart_list_command,
+            library_commands::preview_name_merge_command,
+            library_commands::merge_names_command,
+            library_commands::last_name_merge_command,
+            library_commands::undo_name_merge_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

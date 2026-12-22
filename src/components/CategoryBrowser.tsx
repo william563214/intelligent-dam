@@ -21,6 +21,7 @@ import {
   type LibraryFilterDraft,
 } from "../utils/libraryQuery";
 import { navigate_app_route } from "../utils/appRoute";
+import NameMergePanel from "./NameMergePanel";
 
 interface CategoryBrowserProps {
   kind: CategoryKind;
@@ -38,6 +39,7 @@ export default function CategoryBrowser({
   const [items, setItems] = useState<CategoryListItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string[]>([]);
   const filter_ref = useRef(filter);
   filter_ref.current = filter;
   const request_id_ref = useRef(0);
@@ -78,6 +80,7 @@ export default function CategoryBrowser({
   );
 
   useEffect(() => {
+    setPicked([]);
     void loadItems(filter_ref.current);
     return () => {
       if (search_timer.current) {
@@ -126,6 +129,13 @@ export default function CategoryBrowser({
   const filtersActive = category_filters_active(filter);
   const emptyMessage = category_empty_message(items.length, filtersActive);
   const title = category_page_title(kind);
+
+  const merge_kind =
+    kind === "actors" ? "actor" : kind === "studios" ? "studio" : null;
+  const togglePicked = (name: string) =>
+    setPicked((prev) =>
+      prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name]
+    );
 
   return (
     <div className="space-y-4">
@@ -193,6 +203,19 @@ export default function CategoryBrowser({
         </div>
       ) : null}
 
+      {merge_kind && (
+        <NameMergePanel
+          key={merge_kind}
+          kind={merge_kind}
+          picked={picked}
+          onClear={() => setPicked([])}
+          onChanged={() => {
+            setPicked([]);
+            void loadItems(filter_ref.current);
+          }}
+        />
+      )}
+
       {loading ? (
         <div className="text-sm text-gray-500">載入中…</div>
       ) : emptyMessage ? (
@@ -222,6 +245,15 @@ export default function CategoryBrowser({
                     className="border-t border-gray-100 hover:bg-slate-50"
                   >
                     <td className="px-4 py-2">
+                      {merge_kind && (
+                        <input
+                          type="checkbox"
+                          className="mr-3 align-middle"
+                          aria-label={`選取 ${item.name}`}
+                          checked={picked.includes(item.name)}
+                          onChange={() => togglePicked(item.name)}
+                        />
+                      )}
                       <button
                         type="button"
                         onClick={() => openInLibrary(item)}
@@ -229,6 +261,11 @@ export default function CategoryBrowser({
                       >
                         {item.name}
                       </button>
+                      {item.aliases && item.aliases.length > 0 && (
+                        <span className="ml-2 text-xs text-gray-500">
+                          別名：{item.aliases.join("、")}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-2 text-right text-gray-700 tabular-nums">
                       <button

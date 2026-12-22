@@ -2,6 +2,7 @@ use crate::file_status;
 use crate::metadata_merge::{
     self, FieldProvenance as MergeFieldProvenance, MergeConflict, MergeFill, ScrapeMergeInput,
 };
+use crate::name_aliases::NameKind;
 use crate::path_template::{normalize_db_path, path_lookup_key, FsFileId};
 use crate::phash;
 use crate::studio_fold::{
@@ -666,6 +667,9 @@ pub struct CategoryListItem {
     pub id: Option<i64>,
     pub name: String,
     pub file_count: u64,
+    /// Old names merged into this one
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// Sort field for category list commands (#101)
@@ -1021,7 +1025,8 @@ pub struct Database {
 /// 16 = #76 library_fts FTS5 trigram full-text search
 /// 17 = #72 Files.path_lookup_key NFC query key (storage path unchanged)
 /// 18 = SmartLists (saved library queries)
-const SCHEMA_USER_VERSION: i32 = 18;
+/// 19 = NameAliases / NameMerges (actor and studio aliases)
+const SCHEMA_USER_VERSION: i32 = 19;
 
 /// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
 pub fn current_schema_user_version() -> i32 {
@@ -1737,6 +1742,7 @@ impl Database {
             16 => self.migration_16_library_fts(),
             17 => self.migration_17_path_lookup_key(),
             18 => self.run_migration_in_tx(18, Self::install_smart_lists_schema),
+            19 => self.run_migration_in_tx(19, Self::install_name_aliases_schema),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -5446,6 +5452,8 @@ impl Database {
     }
 
     pub fn update_metadata(&self, metadata: &Metadata) -> SqliteResult<()> {
+        let studio =
+            self.canonical_scalar(metadata_merge::field_studio, metadata.studio.clone())?;
         self.conn.execute(
             "INSERT INTO Metadata (file_id, title, studio, release_date, summary, cover_image, sprite_sheet_path, source_type)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -5460,7 +5468,7 @@ impl Database {
             params![
                 metadata.file_id,
                 metadata.title,
-                metadata.studio,
+                studio,
                 metadata.release_date,
                 metadata.summary,
                 metadata.cover_image,
@@ -6029,6 +6037,7 @@ impl Database {
             .filter(|s| !s.is_empty())
         {
             // #128 case-fold: expand to every TRIM spelling that shares the compare key
+            let studio = self.canonical_name(NameKind::Studio, &studio)?;
             let variants = self.studio_spellings_matching(&studio)?;
             if variants.is_empty() {
                 where_parts.push("1 = 0".into());
@@ -6061,7 +6070,8 @@ impl Database {
             .filter(|s| !s.is_empty())
         {
             let tokens = library_search_tokens(&needle);
-            if library_search_use_fts(&tokens) {
+            let has_alias_hit = self.any_alias_contains(&tokens)?;
+            if library_search_use_fts(&tokens) && !has_alias_hit {
                 let match_query = build_fts5_match_query(&tokens);
                 where_parts.push(format!(
                     "f.id IN (SELECT rowid FROM {library_fts_table} WHERE {library_fts_table} MATCH ?)"
@@ -6069,6 +6079,7 @@ impl Database {
                 bind_values.push(Value::Text(match_query));
             } else {
                 // Short tokens cannot use trigram MATCH — LIKE across the same fields
+                // Old names live only in NameAliases, so alias hits also take this path
                 for token in tokens {
                     let like_pat = format!("%{}%", escape_like_pattern(token));
                     where_parts.push(
@@ -6079,13 +6090,23 @@ impl Database {
                               SELECT 1 FROM FileTags ft \
                               INNER JOIN Tags t ON t.id = ft.tag_id \
                               WHERE ft.file_id = f.id AND t.name LIKE ? ESCAPE '\\' \
+                          ) \
+                          OR m.studio IN ( \
+                              SELECT canonical FROM NameAliases \
+                              WHERE kind = 'studio' AND alias LIKE ? ESCAPE '\\' \
+                          ) \
+                          OR EXISTS ( \
+                              SELECT 1 FROM FileTags ft \
+                              INNER JOIN Tags t ON t.id = ft.tag_id \
+                              INNER JOIN NameAliases a ON a.canonical = t.name \
+                              WHERE ft.file_id = f.id AND t.category = 'Actor' \
+                                AND a.kind = 'actor' AND a.alias LIKE ? ESCAPE '\\' \
                           ))"
                             .into(),
                     );
-                    bind_values.push(Value::Text(like_pat.clone()));
-                    bind_values.push(Value::Text(like_pat.clone()));
-                    bind_values.push(Value::Text(like_pat.clone()));
-                    bind_values.push(Value::Text(like_pat));
+                    for _ in 0..6 {
+                        bind_values.push(Value::Text(like_pat.clone()));
+                    }
                 }
             }
         }
@@ -6132,6 +6153,20 @@ impl Database {
             metadata_merge_pending: merge_pending_set.contains(&id),
             scrape_choice_pending: choice_pending_set.contains(&id),
         })
+    }
+
+    fn any_alias_contains(&self, tokens: &[&str]) -> SqliteResult<bool> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM NameAliases
+             WHERE alias != canonical AND alias LIKE ?1 ESCAPE '\\')",
+        )?;
+        for token in tokens {
+            let pattern = format!("%{}%", escape_like_pattern(token));
+            if stmt.query_row(params![pattern], |row| row.get(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn prepare_library_query_tag_table(&self, tag_ids: &[i64]) -> SqliteResult<()> {
@@ -6299,12 +6334,19 @@ impl Database {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
         })?;
         let mut merged = merge_studio_spellings(rows.filter_map(Result::ok));
+        let mut aliases = self.aliases_by_canonical(NameKind::Studio)?;
 
         if let Some(needle) = name_contains {
             let needle_fold = studio_segment_compare_key(&needle);
             merged.retain(|(name, _)| {
                 studio_segment_compare_key(name).contains(&needle_fold)
                     || name.to_lowercase().contains(&needle.to_lowercase())
+                    || aliases
+                        .get(&studio_segment_compare_key(name))
+                        .is_some_and(|old| {
+                            old.iter()
+                                .any(|a| studio_segment_compare_key(a).contains(&needle_fold))
+                        })
             });
         }
 
@@ -6340,6 +6382,9 @@ impl Database {
             .into_iter()
             .map(|(name, file_count)| CategoryListItem {
                 id: None,
+                aliases: aliases
+                    .remove(&studio_segment_compare_key(&name))
+                    .unwrap_or_default(),
                 name,
                 file_count,
             })
@@ -6375,8 +6420,15 @@ impl Database {
         );
         let mut binds: Vec<Value> = vec![Value::Text(category.to_string())];
         if let Some(needle) = name_contains {
-            sql.push_str(" AND t.name LIKE ? ESCAPE '\\'");
-            binds.push(Value::Text(format!("%{}%", escape_like_pattern(&needle))));
+            let pattern = format!("%{}%", escape_like_pattern(&needle));
+            sql.push_str(
+                " AND (t.name LIKE ?2 ESCAPE '\\'
+                       OR (t.category = 'Actor' AND EXISTS (
+                           SELECT 1 FROM NameAliases a
+                           WHERE a.kind = 'actor' AND a.canonical = t.name
+                             AND a.alias LIKE ?2 ESCAPE '\\')))",
+            );
+            binds.push(Value::Text(pattern));
         }
         sql.push_str(" GROUP BY t.id, t.name");
         sql.push_str(&format!(" ORDER BY {order_sql}, t.id ASC"));
@@ -6387,9 +6439,19 @@ impl Database {
                 id: Some(row.get(0)?),
                 name: row.get(1)?,
                 file_count: row.get::<_, i64>(2)? as u64,
+                aliases: Vec::new(),
             })
         })?;
-        rows.collect()
+        let mut items = rows.collect::<SqliteResult<Vec<_>>>()?;
+        if category == metadata_merge::actor_category {
+            let mut aliases = self.aliases_by_canonical(NameKind::Actor)?;
+            for item in &mut items {
+                item.aliases = aliases
+                    .remove(&metadata_merge::collection_compare_key(&item.name))
+                    .unwrap_or_default();
+            }
+        }
+        Ok(items)
     }
 
     /// Load one library row with metadata tags and organize info (#132)
@@ -8215,7 +8277,11 @@ impl Database {
 
         let old_entries = self.current_collection_entries(file_id, category)?;
         let old_names: Vec<String> = old_entries.iter().map(|e| e.name.clone()).collect();
-        let op_names = metadata_merge::dedupe_preserve_order(&op.names);
+        let op_names = if category == metadata_merge::actor_category {
+            self.canonical_names(NameKind::Actor, &op.names)?
+        } else {
+            metadata_merge::dedupe_preserve_order(&op.names)
+        };
 
         let new_names: Vec<String> = match op.mode {
             CollectionEditMode::Keep => return Ok(None),
@@ -8286,6 +8352,7 @@ impl Database {
             StudioEditMode::Clear => None,
             StudioEditMode::Set => Self::normalize_optional_scalar(op.value.as_deref()),
         };
+        let next = self.canonical_scalar(metadata_merge::field_studio, next)?;
 
         let prev = self.current_scalar_field_value(file_id, metadata_merge::field_studio)?;
         if prev == next {
@@ -8370,7 +8437,10 @@ impl Database {
             let normalized = Metadata {
                 file_id: metadata.file_id,
                 title: Self::normalize_optional_scalar(metadata.title.as_deref()),
-                studio: Self::normalize_optional_scalar(metadata.studio.as_deref()),
+                studio: self.canonical_scalar(
+                    metadata_merge::field_studio,
+                    Self::normalize_optional_scalar(metadata.studio.as_deref()),
+                )?,
                 release_date: Self::normalize_optional_scalar(metadata.release_date.as_deref()),
                 summary: Self::normalize_optional_scalar(metadata.summary.as_deref()),
                 cover_image: Self::normalize_optional_scalar(metadata.cover_image.as_deref()),
@@ -8881,7 +8951,7 @@ impl Database {
         self.write_collection_entries(file_id, category, &entries)
     }
 
-    fn write_collection_entries(
+    pub(crate) fn write_collection_entries(
         &self,
         file_id: i64,
         category: &str,
@@ -8893,7 +8963,12 @@ impl Database {
             if trimmed.is_empty() {
                 continue;
             }
-            let tag_id = self.get_or_create_tag(trimmed, Some(category.to_string()))?;
+            let name = if category == metadata_merge::actor_category {
+                self.canonical_name(NameKind::Actor, trimmed)?
+            } else {
+                trimmed.to_string()
+            };
+            let tag_id = self.get_or_create_tag(&name, Some(category.to_string()))?;
             let confidence = if entry.confidence.is_finite() && entry.confidence > 0.0 {
                 entry.confidence
             } else {
@@ -8948,6 +9023,7 @@ impl Database {
              ON CONFLICT(file_id) DO NOTHING",
             params![file_id],
         )?;
+        let value = self.canonical_scalar(field, value.map(str::to_string))?;
         self.conn.execute(sql, params![value, file_id])?;
         Ok(())
     }
@@ -8959,12 +9035,12 @@ impl Database {
             .collect())
     }
 
-    fn serialize_collection_entries(entries: &[CollectionEntry]) -> String {
+    pub(crate) fn serialize_collection_entries(entries: &[CollectionEntry]) -> String {
         serde_json::to_string(entries).unwrap_or_else(|_| "[]".to_string())
     }
 
     /// Accepts legacy `["name"]` or `[{"name","confidence"}]` change-log JSON
-    fn parse_collection_entries(raw: Option<&str>) -> SqliteResult<Vec<CollectionEntry>> {
+    pub(crate) fn parse_collection_entries(raw: Option<&str>) -> SqliteResult<Vec<CollectionEntry>> {
         match raw {
             None => Ok(Vec::new()),
             Some(s) if s.trim().is_empty() => Ok(Vec::new()),
@@ -9036,7 +9112,7 @@ impl Database {
             .collect())
     }
 
-    fn current_collection_entries(
+    pub(crate) fn current_collection_entries(
         &self,
         file_id: i64,
         category: &str,
@@ -9064,7 +9140,7 @@ impl Database {
     }
 
     /// Compare pending.current_value against live DB using merge normalize rules
-    fn pending_current_matches_live(
+    pub(crate) fn pending_current_matches_live(
         &self,
         file_id: i64,
         field: &str,
@@ -9079,12 +9155,14 @@ impl Database {
             metadata_merge::field_actors => {
                 let live =
                     self.current_collection_names(file_id, metadata_merge::actor_category)?;
-                let recorded = Self::parse_collection_json(pending_current)?;
+                let recorded = self
+                    .canonical_names(NameKind::Actor, &Self::parse_collection_json(pending_current)?)?;
                 Ok(metadata_merge_sets_equal(&live, &recorded))
             }
             _ => {
                 let live = self.current_scalar_field_value(file_id, field)?;
-                let recorded = Self::normalize_optional_scalar(pending_current);
+                let recorded = self
+                    .canonical_scalar(field, Self::normalize_optional_scalar(pending_current))?;
                 Ok(live == recorded)
             }
         }
@@ -9104,14 +9182,20 @@ impl Database {
             metadata_merge::field_actors => {
                 let current =
                     self.current_collection_names(item.file_id, metadata_merge::actor_category)?;
-                let recorded = Self::parse_collection_json(item.new_value.as_deref())?;
+                let recorded = self.canonical_names(
+                    NameKind::Actor,
+                    &Self::parse_collection_json(item.new_value.as_deref())?,
+                )?;
                 if !metadata_merge_sets_equal(&current, &recorded) {
                     return Ok(false);
                 }
             }
             scalar => {
                 let current = self.current_scalar_field_value(item.file_id, scalar)?;
-                let recorded = Self::normalize_optional_scalar(item.new_value.as_deref());
+                let recorded = self.canonical_scalar(
+                    scalar,
+                    Self::normalize_optional_scalar(item.new_value.as_deref()),
+                )?;
                 if current != recorded {
                     return Ok(false);
                 }
@@ -9224,6 +9308,11 @@ impl Database {
             let existing_tags = self.get_file_tags(request.file_id)?;
             let provenance = self.get_field_provenance_map(request.file_id)?;
             let mut input = request.scraped;
+            input.studio = self.canonical_scalar(
+                metadata_merge::field_studio,
+                Self::normalize_optional_scalar(input.studio.as_deref()),
+            )?;
+            input.actors = self.canonical_names(NameKind::Actor, &input.actors)?;
             if input.existing_sprite.is_none() {
                 input.existing_sprite = existing_sprite;
             }
@@ -12279,7 +12368,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 18);
+        assert_eq!(SCHEMA_USER_VERSION, 19);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -12663,7 +12752,7 @@ mod tests {
     fn fresh_db_lands_at_schema_v17() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 18);
+        assert_eq!(SCHEMA_USER_VERSION, 19);
         assert!(
             db.table_exists("scrape_choice_pending").expect("scp"),
             "fresh DB must have scrape_choice_pending"
@@ -13264,7 +13353,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 18);
+        assert_eq!(SCHEMA_USER_VERSION, 19);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -13404,7 +13493,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 18);
+        assert_eq!(SCHEMA_USER_VERSION, 19);
 
         for table in [
             "field_provenance",

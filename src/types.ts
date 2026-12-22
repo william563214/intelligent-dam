@@ -236,6 +236,24 @@ export interface CategoryListItem {
   id?: number | null;
   name: string;
   fileCount: number;
+  /** Old names merged into this one */
+  aliases?: string[];
+}
+
+export type NameKind = "actor" | "studio";
+
+export interface NameMerge {
+  id: number;
+  kind: NameKind;
+  canonical: string;
+  mergedNames: string[];
+  affectedFiles: number;
+}
+
+export interface NameMergeUndo {
+  restoredFiles: number;
+  /** Edited after the merge, so left as they are */
+  skippedFiles: number;
 }
 
 /** #101 category list sort field */
