@@ -1207,17 +1207,27 @@ export default function FileBrowser({
           {files.map((item) => {
             const checked = selected.has(item.file.id);
             return (
-              <div key={item.file.id} className="relative">
-                <label className="absolute left-2 top-2 z-10 flex items-center gap-1 rounded bg-white/90 px-2 py-1 text-xs shadow">
+              <div key={item.file.id} className="group relative">
+                <label
+                  title="選取"
+                  className={`absolute left-1.5 top-1.5 z-10 flex cursor-pointer rounded-md bg-black/60 p-2 focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100 ${
+                    selected.size > 0 ? "" : "opacity-0"
+                  }`}
+                >
                   <input
                     type="checkbox"
+                    aria-label={`選取 ${
+                      item.metadata?.title ||
+                      item.file.path.split(/[/\\]/).pop()
+                    }`}
                     checked={checked}
                     onChange={() => toggleSelect(item.file.id)}
+                    className="h-4 w-4 accent-blue-600"
                   />
-                  選取
                 </label>
                 <VideoCard
                   fileWithMetadata={item}
+                  selected={checked}
                   onOpen={
                     onOpenFile ? () => onOpenFile(item.file.id) : undefined
                   }

@@ -1,7 +1,7 @@
 import { act } from "react";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { FileWithMetadata } from "../types";
-import { flush, h, mount } from "../test/domRender";
+import { h, mount } from "../test/domRender";
 
 vi.mock("../utils/spritePreview", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../utils/spritePreview")>();
@@ -51,16 +51,6 @@ function sample_item(
     metadataMergePending: false,
     ...overrides,
   };
-}
-
-async function open_tags_popover(el: HTMLElement) {
-  const toggle = el.querySelector(
-    "[data-testid=video-card-tags-toggle]"
-  ) as HTMLButtonElement;
-  await act(async () => {
-    toggle.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
-  await flush();
 }
 
 describe("VideoCard", () => {
@@ -180,87 +170,15 @@ describe("VideoCard", () => {
     await clean.unmount();
   });
 
-  it("shows first two actors and keeps other tags in a popover", async () => {
-    const onOpen = vi.fn();
-    const { default: VideoCard } = await import("./VideoCard");
-    const { el, unmount } = await mount(
-      h(VideoCard, { fileWithMetadata: sample_item(), onOpen })
-    );
-    const actors = Array.from(
-      el.querySelectorAll("[data-testid=video-card-actor]")
-    ).map((node) => node.textContent);
-    expect(actors).toEqual(["Ada", "Bea"]);
-    const extra = el.querySelector(
-      "[data-testid=video-card-extra-actors]"
-    ) as HTMLElement;
-    expect(extra?.textContent).toBe("+1");
-    expect(extra?.getAttribute("title")).toBe("Cara");
-    expect(el.querySelector("[data-testid=video-card-tags-popover]")).toBeNull();
-
-    await open_tags_popover(el);
-    expect(el.querySelector("[data-testid=video-card-tags-popover]")?.textContent).toContain(
-      "Outdoor"
-    );
-    expect(el.querySelector("[data-testid=video-card-tags-popover]")?.textContent).toContain(
-      "Night"
-    );
-    expect(onOpen).not.toHaveBeenCalled();
-    await unmount();
-  });
-
-  it("does not clip the tags popover with card overflow", async () => {
-    const { default: VideoCard } = await import("./VideoCard");
-    const many_tags = Array.from({ length: 12 }, (_, index) => ({
-      id: 100 + index,
-      name: `Tag-${index + 1}`,
-      category: "Tag",
-    }));
-    const { el, unmount } = await mount(
-      h(VideoCard, {
-        fileWithMetadata: sample_item({ tags: many_tags }),
-      })
-    );
-    const card = el.querySelector("[data-testid=video-card]") as HTMLElement;
-    const media = el.querySelector("[data-testid=video-card-media]") as HTMLElement;
-    expect(card.className).not.toContain("overflow-hidden");
-    expect(media.className).toContain("overflow-hidden");
-    expect(media.className).toContain("rounded-t-lg");
-
-    await open_tags_popover(el);
-    const popover = el.querySelector(
-      "[data-testid=video-card-tags-popover]"
-    ) as HTMLElement;
-    expect(popover).toBeTruthy();
-    expect(popover.textContent).toContain("Tag-12");
-    let ancestor: HTMLElement | null = popover;
-    while (ancestor && ancestor !== card) {
-      expect(getComputedStyle(ancestor).overflow).not.toBe("hidden");
-      ancestor = ancestor.parentElement;
-    }
-    await unmount();
-  });
-
-  it("closes tags popover on Escape and outside click", async () => {
+  it("shows only title, studio and year under the cover", async () => {
     const { default: VideoCard } = await import("./VideoCard");
     const { el, unmount } = await mount(
       h(VideoCard, { fileWithMetadata: sample_item() })
     );
-    await open_tags_popover(el);
-    expect(el.querySelector("[data-testid=video-card-tags-popover]")).toBeTruthy();
-
-    await act(async () => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
-    await flush();
-    expect(el.querySelector("[data-testid=video-card-tags-popover]")).toBeNull();
-
-    await open_tags_popover(el);
-    expect(el.querySelector("[data-testid=video-card-tags-popover]")).toBeTruthy();
-    await act(async () => {
-      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-    });
-    await flush();
-    expect(el.querySelector("[data-testid=video-card-tags-popover]")).toBeNull();
+    expect(el.textContent).toContain("Sample Clip");
+    expect(el.textContent).toContain("StudioX · 2024");
+    expect(el.textContent).not.toContain("Ada");
+    expect(el.textContent).not.toContain("KB");
     await unmount();
   });
 
