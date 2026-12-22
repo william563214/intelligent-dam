@@ -1570,6 +1570,10 @@ pub fn save_settings_with_secret_opts(
     }
     settings.normalize_for_save();
     validate_organize_absolute_paths(&settings)?;
+    if !settings.output_template.trim().is_empty() {
+        path_template::validate_output_template(&settings.output_template)
+            .map_err(|e| format!("{e:#}"))?;
+    }
 
     let app_data_dir = {
         let store = settings_store

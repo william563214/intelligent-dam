@@ -41,7 +41,7 @@
 - 若失敗：標記為 Scrape_Failed，等待使用者重試、手動編輯，或由 AI 助手提出建議。
 
 #### 搬運 (Organization)
-- 支援 Handlebars 模板路徑，例如：`D:/Library/{{studio}}/{{date}}_{{title}}.mp4`。
+- 支援 Handlebars 模板路徑，例如：`D:/Library/{{studio}}/{{date}}_{{title}}.{{ext}}`。
 - 自動建立目錄並移動檔案。
 
 ### 3.2 媒體體驗與預覽 (Media Experience)
