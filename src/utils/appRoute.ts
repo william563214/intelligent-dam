@@ -17,7 +17,8 @@ export type AppTab =
   | "tags"
   | "studios"
   | "actors"
-  | "folders";
+  | "folders"
+  | "duplicates";
 
 export type FileDetailTab = "overview" | "file" | "metadata";
 
@@ -41,6 +42,7 @@ const app_tabs: AppTab[] = [
   "studios",
   "actors",
   "folders",
+  "duplicates",
 ];
 const detail_tabs: FileDetailTab[] = ["overview", "file", "metadata"];
 const sort_fields: LibrarySortField[] = [

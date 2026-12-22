@@ -564,6 +564,42 @@ export interface PreviewTemplateResult {
   baseDir: string;
 }
 
+/** Disk state the user saw; sent back so changed files are refused */
+export interface DiskState {
+  size: number;
+  mtime: number | null;
+}
+
+export interface DuplicateSide {
+  file: FileRecord;
+  title: string | null;
+  coverImage: string | null;
+  tagCount: number;
+  /** null when the file is not on disk */
+  disk: DiskState | null;
+}
+
+export interface DuplicatePair {
+  distance: number;
+  suspect: DuplicateSide;
+  keeper: DuplicateSide;
+  recommendedKeepId: number;
+}
+
+export interface DuplicateLeftover {
+  tombstoneId: number;
+  path: string;
+  disk: DiskState | null;
+  keeperPath: string | null;
+  /** Why it cannot be recycled from here */
+  blocked: string | null;
+}
+
+export interface DuplicateReport {
+  pairs: DuplicatePair[];
+  leftovers: DuplicateLeftover[];
+}
+
 export interface DuplicateTombstone {
   id: number;
   path: string;

@@ -5303,7 +5303,7 @@ impl Database {
     }
 
     /// Delete file row + children. Caller must hold an open transaction when nesting.
-    fn delete_file_record_inner(&self, file_id: i64) -> SqliteResult<()> {
+    pub(crate) fn delete_file_record_inner(&self, file_id: i64) -> SqliteResult<()> {
         let mut stmt = self.conn.prepare(
             "SELECT file_id FROM SuspectedDuplicates
              WHERE keeper_id = ?1 AND resolution = 'pending'",

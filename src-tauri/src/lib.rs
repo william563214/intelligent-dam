@@ -21,6 +21,7 @@ mod smart_lists;
 mod studio_fold;
 mod phash;
 mod name_aliases;
+mod duplicate_reclaim;
 mod pipeline;
 mod scraper;
 mod theporndb;
@@ -403,6 +404,9 @@ pub fn run() {
             library_commands::merge_names_command,
             library_commands::last_name_merge_command,
             library_commands::undo_name_merge_command,
+            library_commands::duplicate_report_command,
+            library_commands::reclaim_duplicate_command,
+            library_commands::reclaim_leftover_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

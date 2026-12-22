@@ -15,6 +15,8 @@ import type {
   CodecDistribution,
   FolderTreeNode,
   ConnectivityReport,
+  DiskState,
+  DuplicateReport,
   DuplicateTombstone,
   EnqueueResult,
   ErrorLogEntry,
@@ -269,6 +271,33 @@ export async function resolvePathCollision(
     action,
     confirmed,
   });
+}
+
+export async function getDuplicateReport(): Promise<DuplicateReport> {
+  return await invoke("duplicate_report_command");
+}
+
+/** Keep one file, merge the other's data into it, move the other to the recycle bin */
+export async function reclaimDuplicate(
+  keepId: number,
+  keepSeen: DiskState,
+  removeId: number,
+  removeSeen: DiskState
+): Promise<void> {
+  await invoke("reclaim_duplicate_command", {
+    keepId,
+    keepSeen,
+    removeId,
+    removeSeen,
+  });
+}
+
+/** Recycle a file that already left the library as a duplicate */
+export async function reclaimLeftover(
+  tombstoneId: number,
+  seen: DiskState
+): Promise<void> {
+  await invoke("reclaim_leftover_command", { tombstoneId, seen });
 }
 
 export async function listDuplicateTombstones(): Promise<DuplicateTombstone[]> {

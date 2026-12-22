@@ -154,8 +154,7 @@ fn is_near_duplicate_with(a: u64, b: u64, max_distance: u32) -> bool {
 }
 
 /// Compare two hex phash strings. Returns None if either fails to parse.
-#[cfg(test)]
-fn hex_hamming_distance(a: &str, b: &str) -> Option<u32> {
+pub fn hex_hamming_distance(a: &str, b: &str) -> Option<u32> {
     let left = parse_phash_hex(a)?;
     let right = parse_phash_hex(b)?;
     Some(hamming_distance(left, right))
