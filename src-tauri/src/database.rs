@@ -5591,6 +5591,49 @@ impl Database {
         Ok(())
     }
 
+    /// Add source-folder names as tags (organize) on top of whatever is there
+    ///
+    /// A pending tags review keeps its recorded current value in step, otherwise
+    /// adopting it later would be refused as stale.
+    pub fn add_folder_tags(&self, file_id: i64, names: &[String]) -> SqliteResult<()> {
+        let category = metadata_merge::tag_category;
+        let before = self.current_collection_names(file_id, category)?;
+        for name in names {
+            let known = before.iter().any(|b| {
+                metadata_merge::collection_compare_key(b)
+                    == metadata_merge::collection_compare_key(name)
+            });
+            if !known {
+                let tag_id = self.get_or_create_tag(name, Some(category.to_string()))?;
+                self.add_file_tag(file_id, tag_id, 1.0)?;
+            }
+        }
+        let pending: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT current_value FROM metadata_merge_pending WHERE file_id = ?1 AND field = ?2",
+                params![file_id, metadata_merge::field_tags],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(recorded) = pending {
+            let recorded = Self::parse_collection_json(recorded.as_deref())?;
+            if metadata_merge_sets_equal(&recorded, &before) {
+                let now = self.current_collection_names(file_id, category)?;
+                self.conn.execute(
+                    "UPDATE metadata_merge_pending SET current_value = ?1
+                     WHERE file_id = ?2 AND field = ?3",
+                    params![
+                        serde_json::to_string(&now).unwrap_or_else(|_| "[]".to_string()),
+                        file_id,
+                        metadata_merge::field_tags
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn clear_file_tags(&self, file_id: i64) -> SqliteResult<()> {
         self.conn
             .execute("DELETE FROM FileTags WHERE file_id = ?1", params![file_id])?;
@@ -8998,7 +9041,8 @@ impl Database {
                 let current =
                     self.current_collection_names(item.file_id, metadata_merge::tag_category)?;
                 let recorded = Self::parse_collection_json(item.new_value.as_deref())?;
-                if !metadata_merge_sets_equal(&current, &recorded) {
+                // Extra names are source-folder tags; a manual edit changes provenance below
+                if !collection_missing_from(&recorded, &current).is_empty() {
                     return Ok(false);
                 }
             }
@@ -9060,7 +9104,18 @@ impl Database {
             for item in items {
                 match item.field.as_str() {
                     metadata_merge::field_tags => {
-                        let entries = Self::parse_collection_entries(item.old_value.as_deref())?;
+                        let mut entries =
+                            Self::parse_collection_entries(item.old_value.as_deref())?;
+                        // Source-folder tags did not come from this batch: keep them
+                        let filled = Self::parse_collection_json(item.new_value.as_deref())?;
+                        let current = self
+                            .current_collection_names(item.file_id, metadata_merge::tag_category)?;
+                        entries.extend(collection_missing_from(&current, &filled).into_iter().map(
+                            |name| CollectionEntry {
+                                name,
+                                confidence: 1.0,
+                            },
+                        ));
                         self.write_collection_entries(
                             item.file_id,
                             metadata_merge::tag_category,
@@ -9253,6 +9308,19 @@ impl Database {
             }
         }
     }
+}
+
+/// Names in `wanted` that `have` lacks (merge compare rules)
+fn collection_missing_from(wanted: &[String], have: &[String]) -> Vec<String> {
+    let have: Vec<String> = have
+        .iter()
+        .map(|n| metadata_merge::collection_compare_key(n))
+        .collect();
+    wanted
+        .iter()
+        .filter(|n| !have.contains(&metadata_merge::collection_compare_key(n)))
+        .cloned()
+        .collect()
 }
 
 fn metadata_merge_sets_equal(a: &[String], b: &[String]) -> bool {
@@ -14877,6 +14945,64 @@ mod tests {
     }
 
     #[test]
+    fn folder_tags_do_not_block_tag_review_or_undo() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/folder-tags-review.mp4");
+        let scrape = |tags: &[&str], round: &str| {
+            db.plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                ScrapeMergeInput {
+                    title: None,
+                    studio: None,
+                    release_date: None,
+                    summary: None,
+                    cover_image: None,
+                    tags: tags.iter().map(|t| t.to_string()).collect(),
+                    actors: vec![],
+                    proposed_source: "avdc".into(),
+                    source_type: "scraped_avdc".into(),
+                    existing_sprite: None,
+                },
+                None,
+                round,
+            ))
+            .expect("scrape");
+        };
+        let names = || -> Vec<String> {
+            let mut names: Vec<String> = db
+                .get_file_tags(file_id)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+            names.sort();
+            names
+        };
+        let pending = || db.list_metadata_merge_pending(Some(file_id)).unwrap().len();
+
+        // Undoing the scrape keeps the folder tag
+        scrape(&["Scraped"], "r1");
+        db.add_folder_tags(file_id, &["Folder".into()]).expect("folder");
+        scrape(&["Scraped"], "r2");
+        assert_eq!(pending(), 0, "same scrape again needs no review");
+        let batch = db
+            .latest_undoable_metadata_change_batch_for_file(file_id)
+            .unwrap()
+            .expect("batch");
+        db.undo_metadata_change_batch(batch.id).expect("undo");
+        assert_eq!(names(), ["Folder"]);
+
+        // A review opened before the move can still be adopted after it
+        scrape(&["New"], "r3");
+        assert_eq!(pending(), 1);
+        db.add_folder_tags(file_id, &["Folder2".into()]).expect("folder");
+        db.resolve_metadata_merge_pending(file_id, "tags", "adopt")
+            .expect("adopt")
+            .expect("batch");
+        assert_eq!(names(), ["New"]);
+    }
+
+    #[test]
     fn resolve_pending_tags_adopt_rejects_stale_and_clears_pending() {
         let db = open_memory_db();
         let file_id = insert_test_file(&db, "/tmp/merge-resolve-stale-tags.mp4");
@@ -15295,6 +15421,7 @@ mod tests {
                 filename: "clip.mp4".to_string(),
                 ext: "mp4".to_string(),
                 actor: String::new(),
+                part: String::new(),
             },
             &dir,
         )
