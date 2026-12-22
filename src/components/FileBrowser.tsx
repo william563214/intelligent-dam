@@ -29,6 +29,7 @@ import type {
   ScanPhashProgressEvent,
   Tag,
 } from "../types";
+import { notify_library_changed } from "../utils/libraryChanged";
 import { settle_listen_promise } from "../utils/eventListen";
 import {
   handle_resolve_suspected,
@@ -58,6 +59,7 @@ import {
   empty_library_pending_counts,
   library_default_page_size,
   library_empty_message,
+  library_filter_chips,
   library_filters_active,
   library_metadata_options,
   library_pending_chip_class,
@@ -86,6 +88,8 @@ import {
 } from "../utils/uiSettingsDefaults";
 import AdvancedFilters from "./AdvancedFilters";
 import BatchMetadataEditDialog from "./BatchMetadataEditDialog";
+import Icon from "./Icon";
+import Menu from "./Menu";
 import SmartListBar from "./SmartListBar";
 import VideoCard from "./VideoCard";
 import VideoListRow from "./VideoListRow";
@@ -142,6 +146,7 @@ export default function FileBrowser({
   );
   const [scanPhashProgress, setScanPhashProgress] =
     useState<ScanPhashProgressEvent | null>(null);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [viewMode, setViewMode] = useState<LibraryViewMode>(() =>
     resolve_library_view_mode()
   );
@@ -305,7 +310,9 @@ export default function FileBrowser({
         .then((version) => {
           const changed = last !== null && version !== last;
           last = version;
-          if (changed) void loadFiles_ref.current(filter_ref.current);
+          if (!changed) return;
+          void loadFiles_ref.current(filter_ref.current);
+          notify_library_changed();
         })
         .catch((err) => console.error("Failed to check for changes:", err));
     }, 5000);
@@ -341,9 +348,7 @@ export default function FileBrowser({
   useEffect(() => {
     const apply_hash_filters = () => {
       const hash = window.location.hash || "";
-      const query = hash.includes("?")
-        ? hash.slice(hash.indexOf("?") + 1)
-        : "";
+      const query = hash.includes("?") ? hash.slice(hash.indexOf("?") + 1) : "";
       const params = new URLSearchParams(query);
       const incoming = normalize_library_draft(
         resolve_library_draft_from_hash(params, load_remembered_library_draft())
@@ -378,16 +383,14 @@ export default function FileBrowser({
         const draft = filter_ref.current;
         // Refresh tags/studios after scan scrape or library updates (#136 N8)
         void loadFilterOptions();
+        notify_library_changed();
         void Promise.all([
           queryLibrary(draft_to_library_query(draft)),
           loadPendingCounts(draft, request_id),
         ])
           .then(([result]) => {
             if (
-              !should_apply_library_response(
-                request_id,
-                request_id_ref.current
-              )
+              !should_apply_library_response(request_id, request_id_ref.current)
             ) {
               return;
             }
@@ -586,10 +589,8 @@ export default function FileBrowser({
       );
       setBatchEditOpen(false);
       clearSelection();
-      await Promise.all([
-        loadFiles(filter_ref.current),
-        loadFilterOptions(),
-      ]);
+      await Promise.all([loadFiles(filter_ref.current), loadFilterOptions()]);
+      notify_library_changed();
     } catch (err) {
       setBatchMessage(
         `批次編輯失敗: ${err instanceof Error ? err.message : String(err)}`
@@ -644,6 +645,7 @@ export default function FileBrowser({
       return;
     }
     await loadFiles(filter_ref.current);
+    notify_library_changed();
     const enqueued =
       result.outcome.kind === "ignored"
         ? result.outcome.pipelineEnqueued
@@ -672,6 +674,7 @@ export default function FileBrowser({
       return;
     }
     await loadFiles(filter_ref.current);
+    notify_library_changed();
     const newPath =
       result.outcome.kind === "suffix" || result.outcome.kind === "overwrite"
         ? result.outcome.newPath
@@ -752,6 +755,7 @@ export default function FileBrowser({
         `批次整理完成：成功 ${result.moved}，略過 ${result.skipped}，計畫變更 ${result.planChanged}，失敗 ${result.failed}（batch #${result.batchId}）`
       );
       await loadFiles(filter_ref.current);
+      notify_library_changed();
       await refreshUndoable();
     } catch (err) {
       setBatchMessage(
@@ -775,6 +779,7 @@ export default function FileBrowser({
         `還原完成：成功 ${result.undone}，拒絕 ${result.refused}（batch #${result.batchId}，狀態 ${result.batch.status}）${hint}`
       );
       await loadFiles(filter_ref.current);
+      notify_library_changed();
       await refreshUndoable();
     } catch (err) {
       setBatchMessage(
@@ -802,101 +807,274 @@ export default function FileBrowser({
   );
   const totalPages = library_total_pages(total, filter.pageSize);
 
+  const filterChips = library_filter_chips(filter, availableTags);
+
   return (
     <div>
-      <div className="mb-4 flex flex-wrap justify-between items-center gap-2">
-        <h2 className="text-2xl font-bold text-gray-900">影片庫</h2>
-        <div className="flex flex-wrap gap-2">
+      <h2 className="sr-only">片庫</h2>
+      <div className="mb-3 space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="relative min-w-[12rem] flex-1">
+            <span className="sr-only">搜尋標題或檔名</span>
+            <span className="pointer-events-none absolute inset-y-0 left-2.5 flex items-center text-gray-500">
+              <Icon name="search" />
+            </span>
+            <input
+              type="search"
+              value={titleInput}
+              onChange={(e) => onTitleInputChange(e.target.value)}
+              placeholder="搜尋標題或檔名"
+              className="w-full rounded-md border border-gray-300 py-1.5 pl-8 pr-3 text-sm"
+            />
+          </label>
           <button
             type="button"
-            onClick={() => void handlePreviewOrganize()}
-            disabled={batchBusy}
-            className="px-4 py-2 bg-teal-600 text-white rounded hover:bg-teal-700 disabled:bg-gray-400"
+            aria-expanded={filtersOpen}
+            aria-controls="library-filter-panel"
+            onClick={() => setFiltersOpen((prev) => !prev)}
+            className="btn"
           >
-            整理預覽
+            <Icon name="filter" />
+            篩選{filterChips.length > 0 ? ` ${filterChips.length}` : ""}
           </button>
+          <div className="flex">
+            <select
+              aria-label="排序"
+              value={filter.sortBy}
+              onChange={(e) =>
+                applyFilterPatch({
+                  sortBy: e.target.value as LibraryFilterDraft["sortBy"],
+                  page: 1,
+                })
+              }
+              className="rounded-l-md border border-gray-300 px-2 py-1.5 text-sm"
+            >
+              {library_sort_options.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() =>
+                applyFilterPatch({
+                  sortDir: filter.sortDir === "desc" ? "asc" : "desc",
+                  page: 1,
+                })
+              }
+              className="btn -ml-px rounded-l-none px-2"
+              aria-label={
+                filter.sortDir === "desc" ? "降序，改為升序" : "升序，改為降序"
+              }
+              title={filter.sortDir === "desc" ? "降序" : "升序"}
+            >
+              <Icon name={filter.sortDir === "desc" ? "down" : "up"} />
+            </button>
+          </div>
+          <div
+            className="flex rounded-md border border-gray-300 bg-white p-0.5"
+            role="group"
+            aria-label="片庫檢視模式"
+            data-testid="library-view-mode-switcher"
+          >
+            {library_view_mode_options.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setLibraryViewMode(opt.value)}
+                aria-pressed={viewMode === opt.value}
+                aria-label={opt.aria_label}
+                title={opt.label}
+                data-testid={`library-view-mode-${opt.value}`}
+                className={`rounded p-1.5 ${
+                  viewMode === opt.value
+                    ? "bg-blue-100 text-blue-800"
+                    : "text-gray-600 hover:bg-gray-100"
+                }`}
+              >
+                <Icon name={opt.value} />
+              </button>
+            ))}
+          </div>
+          <Menu
+            label="整理"
+            items={[
+              {
+                label: "預覽整理",
+                hint:
+                  selected.size > 0
+                    ? `已選的 ${selected.size} 部，確認後才會搬移`
+                    : "整個片庫，確認後才會搬移",
+                disabled: batchBusy,
+                onSelect: () => void handlePreviewOrganize(),
+              },
+              {
+                label: "一鍵整理",
+                hint: "對可整理的影片刮削、搬移並產生預覽",
+                disabled: batchBusy,
+                onSelect: () => void handleOneClickOrganize(),
+              },
+              {
+                label: "還原上一批",
+                hint: undoableBatch
+                  ? `批次 #${undoableBatch.id}`
+                  : "尚無可還原批次",
+                disabled: batchBusy || !undoableBatch,
+                onSelect: () => void handleUndoLastBatch(),
+              },
+            ]}
+          />
           <button
             type="button"
-            onClick={() => void handleConfirmOrganize()}
-            disabled={
-              batchBusy || !organizePreview || organizePreview.moveCount === 0
-            }
-            className="px-4 py-2 bg-teal-800 text-white rounded hover:bg-teal-900 disabled:bg-gray-400"
-          >
-            確認執行
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleUndoLastBatch()}
-            disabled={batchBusy || !undoableBatch}
-            className="px-4 py-2 bg-rose-600 text-white rounded hover:bg-rose-700 disabled:bg-gray-400"
-            title={
-              undoableBatch
-                ? `還原批次 #${undoableBatch.id}`
-                : "尚無可還原批次"
-            }
-          >
-            還原上一批
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleOneClickOrganize()}
-            disabled={batchBusy}
-            className="px-4 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:bg-gray-400"
-          >
-            一鍵整理
-          </button>
-          <button
             onClick={() => {
               void loadFiles(filter_ref.current);
               void loadFilterOptions();
               void refreshUndoable();
+              notify_library_changed();
             }}
-            className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
+            className="btn px-2"
+            aria-label="重新整理"
+            title="重新整理"
           >
-            重新整理
+            <Icon name="refresh" />
           </button>
         </div>
-      </div>
 
-      <div className="mb-4 space-y-3 rounded-lg bg-white p-3 shadow">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-sm text-gray-600">待處理</span>
-          {library_pending_kind_options.map((opt) => {
-            const count = pendingCounts[opt.count_key];
-            const active = filter.pendingKind === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => setPendingKind(active ? null : opt.value)}
-                className={`px-2.5 py-1 text-xs rounded border ${library_pending_chip_class(
-                  active,
-                  count
-                )}`}
-                title={
-                  count === 0
-                    ? `${opt.label}目前沒有待辦`
-                    : `篩選${opt.label}`
+        {/* Stays mounted so half-typed numbers survive closing the panel */}
+        <div id="library-filter-panel" hidden={!filtersOpen}>
+          <div className="space-y-3 rounded-lg border bg-white p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="狀態"
+                value={filter.status}
+                onChange={(e) =>
+                  applyFilterPatch({ status: e.target.value, page: 1 })
                 }
+                className="rounded border border-gray-300 px-2 py-1.5 text-sm"
               >
-                {library_pending_chip_label(opt.label, count)}
-              </button>
-            );
-          })}
-          {filter.pendingKind !== null && (
-            <button
-              type="button"
-              onClick={() => setPendingKind(null)}
-              className="px-2 py-1 text-xs text-gray-600 underline"
-            >
-              離開待處理
-            </button>
-          )}
+                {library_status_options.map((opt) => (
+                  <option key={opt.value || "all"} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="廠商"
+                value={filter.studio}
+                onChange={(e) =>
+                  applyFilterPatch({ studio: e.target.value, page: 1 })
+                }
+                className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+              >
+                <option value="">全部廠商</option>
+                {availableStudios.map((studio) => (
+                  <option key={studio} value={studio}>
+                    {studio}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="路徑"
+                value={filter.pathPrefix}
+                onChange={(e) =>
+                  applyFilterPatch({ pathPrefix: e.target.value, page: 1 })
+                }
+                className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+              >
+                <option value="">全部路徑</option>
+                {scanRoots.map((root) => (
+                  <option key={root} value={root}>
+                    {root}
+                  </option>
+                ))}
+                {filter.pathPrefix && !scanRoots.includes(filter.pathPrefix) ? (
+                  <option value={filter.pathPrefix}>{filter.pathPrefix}</option>
+                ) : null}
+              </select>
+              <select
+                aria-label="Metadata"
+                value={filter.hasMetadata}
+                onChange={(e) =>
+                  applyFilterPatch({
+                    hasMetadata: e.target.value as "" | "yes" | "no",
+                    page: 1,
+                  })
+                }
+                className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+              >
+                {library_metadata_options.map((opt) => (
+                  <option key={opt.value || "any"} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <AdvancedFilters
+              open={filtersOpen}
+              filter={filter}
+              onChange={(patch) => applyFilterPatch({ ...patch, page: 1 })}
+            />
+            {availableTags.length > 0 && (
+              <div className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
+                {availableTags.map((tag) => {
+                  const active = filter.tagIds.includes(tag.id);
+                  return (
+                    <button
+                      key={tag.id}
+                      type="button"
+                      onClick={() =>
+                        applyFilterPatch({
+                          tagIds: toggle_tag_id(filter.tagIds, tag.id),
+                          page: 1,
+                        })
+                      }
+                      className={`px-2 py-1 text-xs rounded border ${
+                        active
+                          ? "bg-blue-600 text-white border-blue-600"
+                          : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
+                      }`}
+                      title={tag.category || undefined}
+                    >
+                      {tag.name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
-        {filter.pathPrefix.trim() ? (
+
+        {filter.pendingKind !== null && (
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm text-gray-600">資料夾</span>
+            {library_pending_kind_options.map((opt) => {
+              const count = pendingCounts[opt.count_key];
+              const active = filter.pendingKind === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setPendingKind(active ? null : opt.value)}
+                  className={`px-2.5 py-1 text-xs rounded border ${library_pending_chip_class(
+                    active,
+                    count
+                  )}`}
+                  title={
+                    count === 0
+                      ? `${opt.label}目前沒有待辦`
+                      : `篩選${opt.label}`
+                  }
+                >
+                  {library_pending_chip_label(opt.label, count)}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="text-gray-700">共 {total.toLocaleString()} 部</span>
+          {filter.pathPrefix.trim() ? (
             <span
               data-testid="library-folder-filter-chip"
               className="inline-flex max-w-full items-center gap-2 rounded border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs text-blue-800"
@@ -912,191 +1090,47 @@ export default function FileBrowser({
                 清除
               </button>
             </span>
-          </div>
-        ) : null}
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            type="search"
-            value={titleInput}
-            onChange={(e) => onTitleInputChange(e.target.value)}
-            placeholder="搜尋標題或檔名"
-            className="min-w-[12rem] flex-1 rounded border border-gray-300 px-3 py-1.5 text-sm"
-          />
-          <select
-            value={filter.status}
-            onChange={(e) =>
-              applyFilterPatch({ status: e.target.value, page: 1 })
-            }
-            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
-          >
-            {library_status_options.map((opt) => (
-              <option key={opt.value || "all"} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <select
-            value={filter.studio}
-            onChange={(e) =>
-              applyFilterPatch({ studio: e.target.value, page: 1 })
-            }
-            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
-          >
-            <option value="">全部廠商</option>
-            {availableStudios.map((studio) => (
-              <option key={studio} value={studio}>
-                {studio}
-              </option>
-            ))}
-          </select>
-          <select
-            value={filter.pathPrefix}
-            onChange={(e) =>
-              applyFilterPatch({ pathPrefix: e.target.value, page: 1 })
-            }
-            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
-          >
-            <option value="">全部路徑</option>
-            {scanRoots.map((root) => (
-              <option key={root} value={root}>
-                {root}
-              </option>
-            ))}
-            {filter.pathPrefix &&
-            !scanRoots.includes(filter.pathPrefix) ? (
-              <option value={filter.pathPrefix}>{filter.pathPrefix}</option>
-            ) : null}
-          </select>
-          <select
-            value={filter.hasMetadata}
-            onChange={(e) =>
-              applyFilterPatch({
-                hasMetadata: e.target.value as "" | "yes" | "no",
-                page: 1,
-              })
-            }
-            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
-          >
-            {library_metadata_options.map((opt) => (
-              <option key={opt.value || "any"} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <select
-            value={filter.sortBy}
-            onChange={(e) =>
-              applyFilterPatch({
-                sortBy: e.target.value as LibraryFilterDraft["sortBy"],
-                page: 1,
-              })
-            }
-            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
-          >
-            {library_sort_options.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                排序：{opt.label}
-              </option>
-            ))}
-          </select>
-          <select
-            value={filter.sortDir}
-            onChange={(e) =>
-              applyFilterPatch({
-                sortDir: e.target.value as LibraryFilterDraft["sortDir"],
-                page: 1,
-              })
-            }
-            className="rounded border border-gray-300 px-2 py-1.5 text-sm"
-          >
-            <option value="desc">降序</option>
-            <option value="asc">升序</option>
-          </select>
-          <button
-            type="button"
-            onClick={clearFilters}
-            disabled={!filtersActive}
-            className="px-3 py-1.5 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
-          >
-            清除條件
-          </button>
-        </div>
-        <AdvancedFilters
-          filter={filter}
-          onChange={(patch) => applyFilterPatch({ ...patch, page: 1 })}
-        />
-        <SmartListBar filter={filter} onOpen={replaceFilter} />
-        {availableTags.length > 0 && (
-          <div className="flex flex-wrap gap-1">
-            {availableTags.map((tag) => {
-              const active = filter.tagIds.includes(tag.id);
-              return (
-                <button
-                  key={tag.id}
-                  type="button"
-                  onClick={() =>
-                    applyFilterPatch({
-                      tagIds: toggle_tag_id(filter.tagIds, tag.id),
-                      page: 1,
-                    })
-                  }
-                  className={`px-2 py-1 text-xs rounded border ${
-                    active
-                      ? "bg-blue-600 text-white border-blue-600"
-                      : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
-                  }`}
-                  title={tag.category || undefined}
-                >
-                  {tag.name}
-                </button>
-              );
-            })}
-          </div>
-        )}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-gray-600">
-          <span>
-            共 {total} 筆，本頁 {files.length} 筆（第 {filter.page} /{" "}
-            {totalPages} 頁）
+          ) : null}
+          {filterChips.map((chip) => (
+            <button
+              key={chip.key}
+              type="button"
+              title={`移除「${chip.label}」`}
+              onClick={() => applyFilterPatch({ ...chip.clear, page: 1 })}
+              className="inline-flex items-center gap-1 rounded-md border border-gray-300 bg-white px-2 py-0.5 text-xs text-gray-800 hover:bg-gray-100"
+            >
+              {chip.label}
+              <Icon name="close" className="h-3 w-3" />
+            </button>
+          ))}
+          {filtersActive && (
+            <button type="button" onClick={clearFilters} className="btn-link">
+              清除條件
+            </button>
+          )}
+          <SmartListBar filter={filter} />
+          <span className="ml-auto flex items-center gap-2">
+            <button
+              type="button"
+              onClick={selectAll}
+              disabled={files.length === 0}
+              className="btn-link"
+              data-testid="library-select-page"
+              title="只選取目前頁面的項目"
+              aria-label="全選本頁"
+            >
+              全選本頁
+            </button>
+            <button
+              type="button"
+              onClick={() => void selectAllFiltered()}
+              disabled={batchBusy || total === 0}
+              className="btn-link"
+              data-testid="library-select-filtered"
+            >
+              全選目前篩選
+            </button>
           </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={filter.page <= 1 || loading}
-              onClick={() =>
-                applyFilterPatch({ page: Math.max(1, filter.page - 1) })
-              }
-              className="px-3 py-1 bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
-            >
-              上一頁
-            </button>
-            <button
-              type="button"
-              disabled={filter.page >= totalPages || loading}
-              onClick={() => applyFilterPatch({ page: filter.page + 1 })}
-              className="px-3 py-1 bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
-            >
-              下一頁
-            </button>
-            <select
-              value={filter.pageSize}
-              onChange={(e) =>
-                applyFilterPatch({
-                  pageSize: Number(e.target.value) || 40,
-                  page: 1,
-                })
-              }
-              className="rounded border border-gray-300 px-2 py-1 text-sm"
-            >
-              {library_page_size_options.map((size) => (
-                <option key={size} value={size}>
-                  每頁 {size}
-                </option>
-              ))}
-              {!library_page_size_options.includes(filter.pageSize) && (
-                <option value={filter.pageSize}>每頁 {filter.pageSize}</option>
-              )}
-            </select>
-          </div>
         </div>
       </div>
 
@@ -1105,6 +1139,23 @@ export default function FileBrowser({
           <div className="mb-2 font-medium text-gray-800">
             整理預覽（唯讀）— 可搬 {organizePreview.moveCount}／略過{" "}
             {organizePreview.skipCount}
+            <span className="ml-3 inline-flex gap-2">
+              <button
+                type="button"
+                onClick={() => void handleConfirmOrganize()}
+                disabled={batchBusy || organizePreview.moveCount === 0}
+                className="btn-primary"
+              >
+                確認執行
+              </button>
+              <button
+                type="button"
+                onClick={() => setOrganizePreview(null)}
+                className="btn"
+              >
+                關閉
+              </button>
+            </span>
           </div>
           <ul className="space-y-1 font-mono text-xs text-gray-700">
             {organizePreview.items.map((item) => (
@@ -1117,122 +1168,6 @@ export default function FileBrowser({
           </ul>
         </div>
       )}
-
-      <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg bg-white p-3 shadow">
-        <span className="text-sm text-gray-600" data-testid="library-selection-count">
-          已選 {selected.size}／篩選 {total}（本頁 {files.length}）
-        </span>
-        <button
-          type="button"
-          onClick={selectAll}
-          disabled={files.length === 0}
-          className="px-3 py-1 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
-          data-testid="library-select-page"
-          title="只選取目前頁面的項目"
-          aria-label="全選本頁"
-        >
-          全選本頁
-        </button>
-        <button
-          type="button"
-          onClick={() => void selectAllFiltered()}
-          disabled={batchBusy || total === 0}
-          className="px-3 py-1 text-sm bg-gray-100 rounded hover:bg-gray-200 disabled:opacity-50"
-          data-testid="library-select-filtered"
-        >
-          全選目前篩選
-        </button>
-        <button
-          type="button"
-          onClick={clearSelection}
-          className="px-3 py-1 text-sm bg-gray-100 rounded hover:bg-gray-200"
-          data-testid="library-clear-selection"
-        >
-          清除選取
-        </button>
-        <span className="mx-1 h-4 w-px bg-gray-200" />
-        <button
-          type="button"
-          disabled={batchBusy || selected.size === 0}
-          onClick={() => setBatchEditOpen(true)}
-          className="px-3 py-1 text-sm bg-sky-600 text-white rounded hover:bg-sky-700 disabled:bg-gray-400"
-          data-testid="library-batch-edit"
-        >
-          批次編輯
-        </button>
-        <button
-          type="button"
-          disabled={batchBusy || selected.size === 0}
-          onClick={() =>
-            void runBatch("批量刮削", {
-              enableScrape: true,
-              enableMove: false,
-              enablePreview: false,
-            })
-          }
-          className="px-3 py-1 text-sm bg-green-600 text-white rounded hover:bg-green-700 disabled:bg-gray-400"
-        >
-          批量刮削
-        </button>
-        <button
-          type="button"
-          disabled={batchBusy || selected.size === 0}
-          onClick={() =>
-            void runBatch("批量預覽", {
-              enableScrape: false,
-              enableMove: false,
-              enablePreview: true,
-            })
-          }
-          className="px-3 py-1 text-sm bg-purple-600 text-white rounded hover:bg-purple-700 disabled:bg-gray-400"
-        >
-          批量預覽
-        </button>
-        <button
-          type="button"
-          disabled={batchBusy || selected.size === 0}
-          onClick={() =>
-            void runBatch("批量整理", {
-              enableScrape: true,
-              enableMove: true,
-              enablePreview: true,
-            })
-          }
-          className="px-3 py-1 text-sm bg-amber-600 text-white rounded hover:bg-amber-700 disabled:bg-gray-400"
-        >
-          批量整理／搬運
-        </button>
-        {batchBusy && <span className="text-sm text-gray-500">排程中...</span>}
-        <span className="mx-1 h-4 w-px bg-gray-200" />
-        <span className="text-sm text-gray-600">檢視</span>
-        <div
-          className="inline-flex rounded border border-gray-200 overflow-hidden"
-          role="group"
-          aria-label="片庫檢視模式"
-          data-testid="library-view-mode-switcher"
-        >
-          {library_view_mode_options.map((opt) => {
-            const pressed = viewMode === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => setLibraryViewMode(opt.value)}
-                aria-pressed={pressed}
-                aria-label={opt.aria_label}
-                data-testid={`library-view-mode-${opt.value}`}
-                className={`px-3 py-1 text-sm ${
-                  pressed
-                    ? "bg-blue-600 text-white"
-                    : "bg-white text-gray-700 hover:bg-gray-50"
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
 
       {batchMessage && (
         <p className="mb-4 text-sm text-gray-700">{batchMessage}</p>
@@ -1266,7 +1201,7 @@ export default function FileBrowser({
 
       {!loading && !error && files.length > 0 && viewMode === "grid" && (
         <div
-          className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4"
+          className="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-x-4 gap-y-5"
           data-testid="library-view-grid"
         >
           {files.map((item) => {
@@ -1284,9 +1219,7 @@ export default function FileBrowser({
                 <VideoCard
                   fileWithMetadata={item}
                   onOpen={
-                    onOpenFile
-                      ? () => onOpenFile(item.file.id)
-                      : undefined
+                    onOpenFile ? () => onOpenFile(item.file.id) : undefined
                   }
                   onResolveSuspected={handleResolveSuspected}
                   onResolvePathCollision={handleResolvePathCollision}
@@ -1307,9 +1240,7 @@ export default function FileBrowser({
               fileWithMetadata={item}
               selected={selected.has(item.file.id)}
               onToggleSelect={() => toggleSelect(item.file.id)}
-              onOpen={
-                onOpenFile ? () => onOpenFile(item.file.id) : undefined
-              }
+              onOpen={onOpenFile ? () => onOpenFile(item.file.id) : undefined}
               onResolveSuspected={handleResolveSuspected}
               onResolvePathCollision={handleResolvePathCollision}
               resolveBusy={resolveBusyId === item.file.id}
@@ -1321,7 +1252,7 @@ export default function FileBrowser({
 
       {!loading && !error && files.length > 0 && viewMode === "wall" && (
         <div
-          className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 gap-1.5"
+          className="grid grid-cols-[repeat(auto-fill,minmax(130px,1fr))] gap-1.5"
           data-testid="library-view-wall"
         >
           {files.map((item) => (
@@ -1330,15 +1261,145 @@ export default function FileBrowser({
               fileWithMetadata={item}
               selected={selected.has(item.file.id)}
               onToggleSelect={() => toggleSelect(item.file.id)}
-              onOpen={
-                onOpenFile ? () => onOpenFile(item.file.id) : undefined
-              }
+              onOpen={onOpenFile ? () => onOpenFile(item.file.id) : undefined}
               onResolveSuspected={handleResolveSuspected}
               onResolvePathCollision={handleResolvePathCollision}
               resolveBusy={resolveBusyId === item.file.id}
               scanPhashProgress={scanPhashProgress}
             />
           ))}
+        </div>
+      )}
+
+      {!loading && !error && total > 0 && (
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-3 text-sm text-gray-700">
+          <span>
+            第 {filter.page} / {totalPages} 頁
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={filter.page <= 1 || loading}
+              onClick={() =>
+                applyFilterPatch({ page: Math.max(1, filter.page - 1) })
+              }
+              className="btn"
+            >
+              上一頁
+            </button>
+            <button
+              type="button"
+              disabled={filter.page >= totalPages || loading}
+              onClick={() => applyFilterPatch({ page: filter.page + 1 })}
+              className="btn"
+            >
+              下一頁
+            </button>
+            <select
+              aria-label="每頁數量"
+              value={filter.pageSize}
+              onChange={(e) =>
+                applyFilterPatch({
+                  pageSize: Number(e.target.value) || 40,
+                  page: 1,
+                })
+              }
+              className="rounded border border-gray-300 px-2 py-1 text-sm"
+            >
+              {library_page_size_options.map((size) => (
+                <option key={size} value={size}>
+                  每頁 {size}
+                </option>
+              ))}
+              {!library_page_size_options.includes(filter.pageSize) && (
+                <option value={filter.pageSize}>每頁 {filter.pageSize}</option>
+              )}
+            </select>
+          </div>
+        </div>
+      )}
+
+      {selected.size > 0 && (
+        <div
+          role="region"
+          aria-label="批次操作"
+          className="sticky -bottom-2 z-20 mt-4 md:-bottom-4 flex flex-wrap items-center gap-2 rounded-lg border border-gray-300 bg-white p-3 shadow-lg"
+        >
+          <span
+            className="mr-auto text-sm font-medium text-gray-900"
+            data-testid="library-selection-count"
+          >
+            已選 {selected.size}／篩選 {total}
+          </span>
+          {batchBusy && <span className="text-sm text-gray-600">處理中…</span>}
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={() => setBatchEditOpen(true)}
+            className="btn"
+            data-testid="library-batch-edit"
+          >
+            編輯資料
+          </button>
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={() =>
+              void runBatch("批量刮削", {
+                enableScrape: true,
+                enableMove: false,
+                enablePreview: false,
+              })
+            }
+            className="btn"
+          >
+            刮削
+          </button>
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={() =>
+              void runBatch("批量預覽", {
+                enableScrape: false,
+                enableMove: false,
+                enablePreview: true,
+              })
+            }
+            className="btn"
+          >
+            產生預覽
+          </button>
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={() => {
+              if (
+                !confirm(
+                  `對已選的 ${selected.size} 部影片刮削、搬移並產生預覽？`
+                )
+              ) {
+                return;
+              }
+              void runBatch("批量整理", {
+                enableScrape: true,
+                enableMove: true,
+                enablePreview: true,
+              });
+            }}
+            className="btn"
+          >
+            整理搬移
+          </button>
+          <button
+            type="button"
+            onClick={clearSelection}
+            className="btn px-2"
+            aria-label="清除選取"
+            title="清除選取"
+            data-testid="library-clear-selection"
+          >
+            <Icon name="close" />
+          </button>
         </div>
       )}
 

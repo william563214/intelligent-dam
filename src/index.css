@@ -28,3 +28,15 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-800 enabled:hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white enabled:hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-link {
+    @apply rounded px-1 text-sm text-blue-700 enabled:hover:underline disabled:opacity-50;
+  }
+}

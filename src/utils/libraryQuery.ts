@@ -200,6 +200,105 @@ export function library_filters_active(draft: LibraryFilterDraft): boolean {
   );
 }
 
+export interface LibraryFilterChip {
+  key: string;
+  label: string;
+  /** Patch that removes just this condition */
+  clear: Partial<LibraryFilterDraft>;
+}
+
+/** Applied conditions, except the search text, folder and inbox kind that show elsewhere */
+export function library_filter_chips(
+  draft: LibraryFilterDraft,
+  tags: { id: number; name: string }[]
+): LibraryFilterChip[] {
+  const chips: LibraryFilterChip[] = [];
+  const add = (
+    key: string,
+    label: string,
+    clear: Partial<LibraryFilterDraft>
+  ) => chips.push({ key, label, clear });
+  const option = (options: { value: string; label: string }[], value: string) =>
+    options.find((opt) => opt.value === value)?.label ?? value;
+  const range = (
+    name: string,
+    unit: string,
+    scale: number,
+    min: number | null,
+    max: number | null
+  ) => {
+    const shown = (value: number) => Number((value / scale).toFixed(2));
+    if (min != null && max != null) {
+      return `${name} ${shown(min)}–${shown(max)} ${unit}`;
+    }
+    return min != null
+      ? `${name}至少 ${shown(min)} ${unit}`
+      : `${name}最多 ${shown(max ?? 0)} ${unit}`;
+  };
+
+  if (draft.status) {
+    add("status", option(library_status_options, draft.status), { status: "" });
+  }
+  if (draft.studio) add("studio", draft.studio, { studio: "" });
+  if (draft.hasMetadata) {
+    add("meta", option(library_metadata_options, draft.hasMetadata), {
+      hasMetadata: "",
+    });
+  }
+  for (const id of draft.tagIds) {
+    add(`tag-${id}`, tags.find((tag) => tag.id === id)?.name ?? `標籤 #${id}`, {
+      tagIds: draft.tagIds.filter((other) => other !== id),
+    });
+  }
+  if (draft.unrated) add("unrated", "未評分", { unrated: false });
+  if (draft.minRating != null) {
+    add(
+      "rating",
+      draft.minRating === 5 ? "5 星" : `${draft.minRating} 星以上`,
+      { minRating: null }
+    );
+  }
+  if (draft.minLongSide != null || draft.maxLongSide != null) {
+    const known = library_resolution_options.find(
+      (opt) =>
+        opt.minLongSide === draft.minLongSide &&
+        opt.maxLongSide === draft.maxLongSide
+    );
+    add(
+      "resolution",
+      known?.label ??
+        range("長邊", "px", 1, draft.minLongSide, draft.maxLongSide),
+      { minLongSide: null, maxLongSide: null }
+    );
+  }
+  if (draft.videoCodec) add("codec", draft.videoCodec, { videoCodec: "" });
+  if (draft.played) {
+    add("played", draft.played === "yes" ? "看過" : "沒看過", { played: "" });
+  }
+  if (draft.notPlayedDays != null) {
+    add("notPlayed", `至少 ${draft.notPlayedDays} 天未看`, {
+      notPlayedDays: null,
+    });
+  }
+  if (draft.minDuration != null || draft.maxDuration != null) {
+    add(
+      "duration",
+      range("片長", "分", 60, draft.minDuration, draft.maxDuration),
+      { minDuration: null, maxDuration: null }
+    );
+  }
+  if (draft.minSize != null || draft.maxSize != null) {
+    add("size", range("大小", "GB", 1024 ** 3, draft.minSize, draft.maxSize), {
+      minSize: null,
+      maxSize: null,
+    });
+  }
+  if (draft.health) {
+    add("health", option(library_health_options, draft.health), { health: "" });
+  }
+  return chips;
+}
+
 function yes_no_to_bool(value: "" | "yes" | "no"): boolean | null {
   return value === "" ? null : value === "yes";
 }
@@ -208,7 +307,9 @@ function bool_to_yes_no(value: boolean | null | undefined): "" | "yes" | "no" {
   return value == null ? "" : value ? "yes" : "no";
 }
 
-export function draft_to_library_query(draft: LibraryFilterDraft): LibraryQuery {
+export function draft_to_library_query(
+  draft: LibraryFilterDraft
+): LibraryQuery {
   return {
     titleContains: draft.titleContains.trim() || null,
     status: draft.status || null,
@@ -309,7 +410,7 @@ export function library_pending_chip_class(
   count: number
 ): string {
   if (active) {
-    return "bg-slate-800 text-white border-slate-800";
+    return "bg-blue-600 text-white border-blue-600";
   }
   if (count === 0) {
     return "bg-gray-50 text-gray-400 border-gray-200";
