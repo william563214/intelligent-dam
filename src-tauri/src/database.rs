@@ -442,6 +442,33 @@ fn library_pending_predicate(kind: LibraryPendingKind) -> &'static str {
     }
 }
 
+/// Collection health problems that existing batch tools can fix
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LibraryHealthKind {
+    MissingCover,
+    MissingDetails,
+    MissingPreview,
+    /// ffprobe ran but could not read the file
+    Unreadable,
+}
+
+/// Files that are not on disk are left out: nothing can be fixed until they return
+fn library_health_predicate(kind: LibraryHealthKind) -> String {
+    let problem = match kind {
+        LibraryHealthKind::MissingCover => "TRIM(IFNULL(m.cover_image, '')) = ''".to_string(),
+        LibraryHealthKind::MissingDetails => "TRIM(IFNULL(m.title, '')) = ''".to_string(),
+        LibraryHealthKind::MissingPreview => {
+            "TRIM(IFNULL(m.sprite_sheet_path, '')) = ''".to_string()
+        }
+        LibraryHealthKind::Unreadable => format!(
+            "({}) = '{codec_bucket_probe_failed}'",
+            codec_bucket_sql("video_codec")
+        ),
+    };
+    format!("(f.status != 'missing' AND {problem})")
+}
+
 /// Filter / sort / pagination input for library browser (#99)
 /// Also the foundation for folder tree (#100) and category pages (#101)
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -500,6 +527,8 @@ pub struct LibraryQuery {
     /// Never played, or last played at least this many days ago
     #[serde(default)]
     pub not_played_days: Option<u32>,
+    #[serde(default)]
+    pub health: Option<LibraryHealthKind>,
     #[serde(default)]
     pub sort_by: Option<LibrarySortField>,
     #[serde(default)]
@@ -6016,6 +6045,9 @@ impl Database {
         }
 
         push_library_media_filters(query, &mut where_parts, &mut bind_values);
+        if let Some(kind) = query.health {
+            where_parts.push(library_health_predicate(kind));
+        }
 
         if let Some(raw_prefix) = query
             .path_prefix

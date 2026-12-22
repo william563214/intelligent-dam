@@ -1,5 +1,6 @@
 import {
   default_library_filter_draft,
+  library_health_options,
   numeric_advanced_filters,
   type LibraryFilterDraft,
 } from "./libraryQuery";
@@ -18,7 +19,8 @@ export type AppTab =
   | "studios"
   | "actors"
   | "folders"
-  | "duplicates";
+  | "duplicates"
+  | "health";
 
 export type FileDetailTab = "overview" | "file" | "metadata";
 
@@ -43,6 +45,7 @@ const app_tabs: AppTab[] = [
   "actors",
   "folders",
   "duplicates",
+  "health",
 ];
 const detail_tabs: FileDetailTab[] = ["overview", "file", "metadata"];
 const sort_fields: LibrarySortField[] = [
@@ -69,6 +72,7 @@ export const library_filter_query_keys = [
   "unrated",
   "codec",
   "played",
+  "health",
   "sortBy",
   "sortDir",
   "page",
@@ -158,6 +162,11 @@ export function library_draft_from_search(
   if (codec != null) draft.videoCodec = codec;
   const played = params.get("played");
   if (played != null) draft.played = parse_yes_no(played);
+  const health = params.get("health");
+  if (health != null) {
+    draft.health =
+      library_health_options.find((opt) => opt.value === health)?.value ?? "";
+  }
   const sortBy = params.get("sortBy");
   if (sortBy && is_sort_field(sortBy)) draft.sortBy = sortBy;
   const sortDir = params.get("sortDir");
@@ -212,6 +221,7 @@ export function library_draft_to_search(
   if (draft.unrated) params.set("unrated", "1");
   if (draft.videoCodec?.trim()) params.set("codec", draft.videoCodec.trim());
   if (draft.played) params.set("played", draft.played);
+  if (draft.health) params.set("health", draft.health);
   if (draft.sortBy !== defaults.sortBy) params.set("sortBy", draft.sortBy);
   if (draft.sortDir !== defaults.sortDir) params.set("sortDir", draft.sortDir);
   if (draft.page !== defaults.page) params.set("page", String(draft.page));

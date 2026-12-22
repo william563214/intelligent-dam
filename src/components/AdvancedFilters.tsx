@@ -8,6 +8,7 @@ import {
 import {
   count_advanced_filters,
   default_advanced_filters,
+  library_health_options,
   library_resolution_options,
   type AdvancedFilterDraft,
 } from "../utils/libraryQuery";
@@ -207,6 +208,23 @@ export default function AdvancedFilters({
             <option value="">觀看不限</option>
             <option value="no">沒看過</option>
             <option value="yes">看過</option>
+          </select>
+          <select
+            aria-label="收藏問題"
+            value={filter.health}
+            onChange={(e) =>
+              onChange({
+                health: e.target.value as AdvancedFilterDraft["health"],
+              })
+            }
+            className={field_class}
+          >
+            <option value="">收藏問題不限</option>
+            {library_health_options.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
           </select>
           <NumberField
             label="至少未看"

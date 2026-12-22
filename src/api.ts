@@ -23,6 +23,7 @@ import type {
   FieldProvenance,
   FileDetail,
   FileWithMetadata,
+  HealthReport,
   LibraryPendingCounts,
   LibraryQuery,
   LibraryQueryResult,
@@ -271,6 +272,10 @@ export async function resolvePathCollision(
     action,
     confirmed,
   });
+}
+
+export async function getHealthReport(): Promise<HealthReport> {
+  return await invoke("health_report_command");
 }
 
 export async function getDuplicateReport(): Promise<DuplicateReport> {

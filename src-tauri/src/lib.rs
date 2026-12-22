@@ -22,6 +22,7 @@ mod studio_fold;
 mod phash;
 mod name_aliases;
 mod duplicate_reclaim;
+mod library_health;
 mod pipeline;
 mod scraper;
 mod theporndb;
@@ -407,6 +408,7 @@ pub fn run() {
             library_commands::duplicate_report_command,
             library_commands::reclaim_duplicate_command,
             library_commands::reclaim_leftover_command,
+            library_commands::health_report_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

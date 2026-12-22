@@ -136,6 +136,18 @@ export type LibraryPendingKind =
   | "pathCollision"
   | "missing";
 
+export type LibraryHealthKind =
+  | "missingCover"
+  | "missingDetails"
+  | "missingPreview"
+  | "unreadable";
+
+export interface HealthReport {
+  total: number;
+  /** Opening `query` in the library lists exactly `count` files */
+  items: { key: string; count: number; query: LibraryQuery }[];
+}
+
 /** #99 filter / sort / pagination input */
 export interface LibraryQuery {
   tagIds?: number[];
@@ -161,6 +173,7 @@ export interface LibraryQuery {
   played?: boolean | null;
   /** Never played, or last played at least this many days ago */
   notPlayedDays?: number | null;
+  health?: LibraryHealthKind | null;
   sortBy?: LibrarySortField | null;
   sortDir?: LibrarySortDir | null;
   page?: number | null;

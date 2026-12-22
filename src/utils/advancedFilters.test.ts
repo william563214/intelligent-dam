@@ -28,6 +28,7 @@ const full: LibraryFilterDraft = {
   maxSize: 9,
   played: "no",
   notPlayedDays: 30,
+  health: "missingCover",
   sortBy: "rating",
   sortDir: "asc",
 };

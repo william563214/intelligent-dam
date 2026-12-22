@@ -1,4 +1,5 @@
 import type {
+  LibraryHealthKind,
   LibraryPendingCounts,
   LibraryPendingKind,
   LibraryQuery,
@@ -82,7 +83,18 @@ export interface AdvancedFilterDraft {
   maxSize: number | null;
   played: "" | "yes" | "no";
   notPlayedDays: number | null;
+  health: LibraryHealthKind | "";
 }
+
+export const library_health_options: {
+  value: LibraryHealthKind;
+  label: string;
+}[] = [
+  { value: "missingCover", label: "缺封面" },
+  { value: "missingDetails", label: "缺影片資料" },
+  { value: "missingPreview", label: "缺預覽圖" },
+  { value: "unreadable", label: "無法讀取影音資訊" },
+];
 
 export const numeric_advanced_filters = [
   "minRating",
@@ -108,6 +120,7 @@ export function default_advanced_filters(): AdvancedFilterDraft {
     maxSize: null,
     played: "",
     notPlayedDays: null,
+    health: "",
   };
 }
 
@@ -121,7 +134,8 @@ export function count_advanced_filters(
     numeric +
     Number(Boolean(draft.unrated)) +
     Number(Boolean(draft.videoCodec?.trim())) +
-    Number(Boolean(draft.played))
+    Number(Boolean(draft.played)) +
+    Number(Boolean(draft.health))
   );
 }
 
@@ -214,6 +228,7 @@ export function draft_to_library_query(draft: LibraryFilterDraft): LibraryQuery 
     maxSize: draft.maxSize,
     played: yes_no_to_bool(draft.played),
     notPlayedDays: draft.notPlayedDays,
+    health: draft.health || null,
     sortBy: draft.sortBy,
     sortDir: draft.sortDir,
     page: draft.page,
@@ -247,6 +262,7 @@ export function library_query_to_draft(
     maxSize: query.maxSize ?? null,
     played: bool_to_yes_no(query.played),
     notPlayedDays: query.notPlayedDays ?? null,
+    health: query.health ?? "",
     sortBy: query.sortBy ?? base.sortBy,
     sortDir: query.sortDir ?? base.sortDir,
   };

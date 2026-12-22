@@ -3,6 +3,7 @@
 use crate::database::{Database, LibraryQuery};
 use crate::commands::{enqueue_pipeline_jobs, get_settings};
 use crate::duplicate_reclaim::{check_disk, move_to_trash, DiskState, DuplicateReport};
+use crate::library_health::HealthReport;
 use crate::name_aliases::{NameKind, NameMerge, NameMergeUndo};
 use crate::smart_lists::{SmartList, ORIGIN_USER};
 use crate::pipeline::PipelineOptions;
@@ -175,4 +176,15 @@ pub async fn reclaim_leftover_command(
     db: State<'_, ManagedDatabase>,
 ) -> Result<(), String> {
     with_db(db, move |db| db.reclaim_leftover(tombstone_id, seen, move_to_trash)).await
+}
+
+#[tauri::command]
+pub async fn health_report_command(
+    db: State<'_, ManagedDatabase>,
+) -> Result<HealthReport, String> {
+    with_db(db, |db| {
+        db.health_report()
+            .map_err(|e| format!("讀取健康報告失敗: {e}"))
+    })
+    .await
 }
