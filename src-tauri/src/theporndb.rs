@@ -181,27 +181,6 @@ async fn get_json(
     Ok((status, text))
 }
 
-fn jav_code_regex() -> &'static Regex {
-    #[allow(non_upper_case_globals)]
-    static re: OnceLock<Regex> = OnceLock::new();
-    // Allow trailing _suffix (e.g. SSNI-644_hd); do not require a word boundary after digits
-    re.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])([A-Z]{2,10})[-_ ]?(\d{2,5})").expect("jav regex")
-    })
-}
-
-/// Detect a JAV product code in a filename stem (simple regex; #80 can refine later).
-pub fn extract_jav_code(stem: &str) -> Option<String> {
-    let cap = jav_code_regex().captures(stem)?;
-    let maker = cap.get(1)?.as_str().to_uppercase();
-    let num = cap.get(2)?.as_str();
-    Some(format!("{maker}-{num}"))
-}
-
-pub fn looks_like_jav(stem: &str) -> bool {
-    extract_jav_code(stem).is_some()
-}
-
 fn json_string<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     value
         .get(key)
@@ -634,8 +613,8 @@ pub async fn scrape_with_theporndb(
     }
 
     let stem = file_stem(file_path);
-    let jav = looks_like_jav(&stem);
-    let primary_kind = if jav { "jav" } else { "scenes" };
+    let number = crate::number_rules::extract_number(&stem, &settings.number_rules);
+    let primary_kind = if number.is_some() { "jav" } else { "scenes" };
 
     if let Some(hash) = phash.map(str::trim).filter(|s| !s.is_empty()) {
         match fetch_by_hash(settings, probe, primary_kind, hash, &mut prior_requests).await {
@@ -672,7 +651,7 @@ pub async fn scrape_with_theporndb(
     }
 
     // Primary kind may use extracted JAV code; alternate kind uses the original stem
-    let parse_query = extract_jav_code(&stem).unwrap_or_else(|| stem.clone());
+    let parse_query = number.unwrap_or_else(|| stem.clone());
     match fetch_by_parse(
         settings,
         probe,
@@ -685,7 +664,7 @@ pub async fn scrape_with_theporndb(
         Ok(outcome) => Ok(outcome),
         Err(e) if is_hard_degrade(&e) => Err(e),
         Err(e) if is_soft_miss(&e) => {
-            // Filenames like "Part 12" may look like JAV; retry the other kind with stem
+            // Filenames like "Take-12" may look like JAV; retry the other kind with stem
             let alt = other_kind(primary_kind);
             match fetch_by_parse(settings, probe, alt, &stem, &mut prior_requests).await {
                 Ok(outcome) => Ok(outcome),
@@ -790,16 +769,6 @@ mod tests {
             }
             _ => panic!("expected candidates"),
         }
-    }
-
-    #[test]
-    fn extract_jav_code_from_filename() {
-        assert_eq!(
-            extract_jav_code("SSNI-644_hd"),
-            Some("SSNI-644".to_string())
-        );
-        assert_eq!(extract_jav_code("ssni644"), Some("SSNI-644".to_string()));
-        assert!(extract_jav_code("vacation_beach").is_none());
     }
 
     #[test]
@@ -1046,7 +1015,7 @@ mod tests {
         settings.theporndb_source.request_interval_ms = 0;
         let outcome = rt
             .block_on(scrape_with_theporndb(
-                Path::new("/library/Part 12.mp4"),
+                Path::new("/library/Take-12.mp4"),
                 None,
                 &settings,
                 &probe,
@@ -1062,17 +1031,17 @@ mod tests {
         let captured = urls.lock().unwrap();
         assert!(captured
             .iter()
-            .any(|u| u.contains("/jav?") && u.contains("parse=PART-12")));
+            .any(|u| u.contains("/jav?") && u.contains("parse=TAKE-12")));
         let scenes = captured
             .iter()
             .find(|u| u.contains("/scenes?"))
             .expect("expected /scenes fallback");
         assert!(
-            scenes.contains("parse=Part+12") && scenes.contains("q=Part+12"),
+            scenes.contains("parse=Take-12") && scenes.contains("q=Take-12"),
             "scenes fallback must use original stem, got {scenes}"
         );
         assert!(
-            !scenes.contains("PART-12"),
+            !scenes.contains("TAKE-12"),
             "scenes fallback must not reuse extracted JAV code"
         );
     }
@@ -1107,7 +1076,7 @@ mod tests {
         settings.theporndb_source.request_interval_ms = 0;
         let outcome = rt
             .block_on(scrape_with_theporndb(
-                Path::new("/library/Part 12.mp4"),
+                Path::new("/library/Take-12.mp4"),
                 Some("deadbeef"),
                 &settings,
                 &probe,

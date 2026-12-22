@@ -1570,6 +1570,9 @@ pub fn save_settings_with_secret_opts(
     }
     settings.normalize_for_save();
     validate_organize_absolute_paths(&settings)?;
+    if let Some(error) = crate::number_rules::first_rule_error(&settings.number_rules) {
+        return Err(error);
+    }
     if !settings.output_template.trim().is_empty() {
         path_template::validate_output_template(&settings.output_template)
             .map_err(|e| format!("{e:#}"))?;
@@ -1983,6 +1986,15 @@ pub fn preview_output_template_command(
     preview_output_template(&template, base_dir.as_deref())
 }
 
+/// Validate number rules and try them on a file name (#80)
+#[tauri::command]
+pub fn test_number_rules_command(
+    rules: Vec<crate::number_rules::NumberRule>,
+    file_name: String,
+) -> crate::number_rules::NumberRuleTest {
+    crate::number_rules::test_rules(&rules, &file_name)
+}
+
 #[tauri::command]
 pub fn resolve_path_collision_command(
     file_id: i64,
@@ -2069,7 +2081,11 @@ pub async fn save_settings_command(
     )?;
 
     // #122: warn when theporndb_url is non-https outside loopback (never log tokens)
-    persist_theporndb_insecure_url_warning(&db, &settings.theporndb_url);
+    if let Some(message) =
+        crate::settings::theporndb_url_insecure_scheme_warning(&settings.theporndb_url)
+    {
+        persist_settings_warning(&db, message);
+    }
 
     // Apply queue concurrency / max attempts immediately (#96)
     queue
@@ -2090,12 +2106,8 @@ pub async fn save_settings_command(
     Ok(())
 }
 
-/// Persist settings-time theporndb insecure URL warn to app_log + ErrorLog (#122)
-fn persist_theporndb_insecure_url_warning(db: &Arc<Mutex<Database>>, theporndb_url: &str) {
-    let Some(message) = crate::settings::theporndb_url_insecure_scheme_warning(theporndb_url)
-    else {
-        return;
-    };
+/// Write a settings problem to app_log + ErrorLog once (#122)
+pub(crate) fn persist_settings_warning(db: &Arc<Mutex<Database>>, message: &str) {
     crate::app_log::warn(message);
     let Ok(guard) = db.lock() else {
         return;
@@ -3500,6 +3512,15 @@ mod path_tests {
         settings.organize_exclude_paths = vec![dir.join("games").to_string_lossy().to_string()];
         let saved = save_settings(&store, settings).expect("absolute ok");
         assert!(!saved.organize_output_root.is_empty());
+
+        // #80: a broken number rule must not reach settings.json
+        let mut settings = AppSettings::default();
+        settings.number_rules = vec![crate::number_rules::NumberRule {
+            pattern: "(".into(),
+            format: String::new(),
+        }];
+        let err = save_settings(&store, settings).expect_err("reject broken rule");
+        assert!(err.contains("第 1 條"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

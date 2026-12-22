@@ -4,6 +4,7 @@
 
 use crate::database::Database;
 use crate::metadata_merge;
+use crate::number_rules;
 use crate::path_template;
 use crate::settings::AppSettings;
 use crate::studio_fold::studio_segment_compare_key as key;
@@ -23,7 +24,7 @@ pub fn folder_tag_names(
         return Ok(Vec::new());
     }
     let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let number = path_template::extract_number(stem);
+    let number = number_rules::extract_number(stem, &settings.number_rules);
     let studios = db.studio_canonical_map()?;
     let studio = db.get_metadata(file_id)?.and_then(|m| m.studio);
     let actors: Vec<String> = db
@@ -41,7 +42,8 @@ pub fn folder_tag_names(
                 || studios.contains_key(&k)
                 || actors.contains(&k);
             let release_folder =
-                number.is_some() && path_template::extract_number(name) == number;
+                number.is_some()
+                    && number_rules::extract_number(name, &settings.number_rules) == number;
             // Years / dates / counters are not a classification
             name.chars().any(char::is_alphabetic) && !generated && !release_folder
         })
@@ -135,6 +137,18 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn release_folder_follows_custom_number_rules() {
+        let path = "/videos/收藏/XQ 77 特典/xq77.mp4";
+        let (db, id, mut settings) = seeded(path);
+        settings.number_rules = vec![number_rules::NumberRule {
+            pattern: r"(?i)(xq)\s?(\d{2})".into(),
+            format: "$1-$2".into(),
+        }];
+        let names = folder_tag_names(&db, id, Path::new(path), &settings).expect("names");
+        assert_eq!(names, ["收藏"]);
     }
 
     #[test]

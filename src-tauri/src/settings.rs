@@ -641,6 +641,25 @@ where
     })
 }
 
+/// A malformed entry becomes a blank rule: it is skipped and reported by
+/// `first_rule_error` instead of resetting every setting
+fn deserialize_number_rules<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::number_rules::NumberRule>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items = match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Null => Vec::new(),
+        other => vec![other],
+    };
+    Ok(items
+        .into_iter()
+        .map(|item| serde_json::from_value(item).unwrap_or_default())
+        .collect())
+}
+
 /// Per-source enable / priority / throttle (#97).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -751,6 +770,9 @@ pub struct AppSettings {
     /// Write application logs under app_data/logs/ (#98)
     #[serde(default = "default_log_to_file")]
     pub log_to_file: bool,
+    /// User number rules, tried in order before the built-in ones (#80)
+    #[serde(default, deserialize_with = "deserialize_number_rules")]
+    pub number_rules: Vec<crate::number_rules::NumberRule>,
     /// Let AI assistants on this computer use the MCP interface (default off)
     #[serde(default)]
     pub ai_access_enabled: bool,
@@ -789,6 +811,7 @@ impl Default for AppSettings {
             default_page_size: default_page_size_value,
             log_level: LogLevel::Info,
             log_to_file: false,
+            number_rules: Vec::new(),
             ai_access_enabled: false,
         }
     }
@@ -860,6 +883,10 @@ impl AppSettings {
             .collect();
         self.scan_exclude_patterns.sort();
         self.scan_exclude_patterns.dedup();
+        for rule in &mut self.number_rules {
+            rule.pattern = rule.pattern.trim().to_string();
+            rule.format = rule.format.trim().to_string();
+        }
         self.default_page_size = clamp_default_page_size(self.default_page_size);
         self.log_level = clamp_log_level(self.log_level);
         self.min_free_disk_mb = clamp_min_free_disk_mb(self.min_free_disk_mb);
@@ -1044,6 +1071,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn malformed_number_rules_keep_other_settings() {
+        let dir = unique_temp_dir("number_rules");
+        let store = SettingsStore::new(&dir);
+        let raw = r#"{"scanDirectories":["/media"],"avdcPath":"","stashdbUrl":"",
+            "outputTemplate":"{{number}}.{{ext}}",
+            "numberRules":[{"pattern":"A(\\d+)","format":"$1"},{"pattern":5}]}"#;
+        fs::write(dir.join(settings_filename), raw).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.scan_directories, vec!["/media".to_string()]);
+        assert_eq!(loaded.number_rules.len(), 2);
+        assert_eq!(loaded.number_rules[0].format, "$1");
+        let error = crate::number_rules::first_rule_error(&loaded.number_rules).unwrap();
+        assert!(error.contains("第 2 條"), "{error}");
+        store.save(&loaded).unwrap();
+        assert_eq!(store.load().unwrap().number_rules, loaded.number_rules);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

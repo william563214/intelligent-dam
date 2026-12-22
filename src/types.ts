@@ -460,8 +460,24 @@ export interface AppSettings {
   logLevel: AppLogLevelSetting;
   /** Write application logs under app data logs/ (#98) */
   logToFile: boolean;
+  /** User number rules, tried before the built-in ones (#80) */
+  numberRules: NumberRule[];
   /** Let AI assistants on this computer use the MCP interface */
   aiAccessEnabled: boolean;
+}
+
+export interface NumberRule {
+  /** Regex, case-insensitive */
+  pattern: string;
+  /** e.g. `$1-$2`; empty keeps the whole match */
+  format: string;
+}
+
+export interface NumberRuleTest {
+  /** One entry per rule; null when valid */
+  errors: (string | null)[];
+  number: string | null;
+  rule: string | null;
 }
 
 export interface BackupFileInfo {

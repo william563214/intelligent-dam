@@ -237,6 +237,7 @@ pub fn destination_equals_source(
         meta.as_ref().and_then(|m| m.release_date.as_deref()),
         meta.as_ref().and_then(|m| m.title.as_deref()),
         first_actor,
+        &settings.number_rules,
     );
     let desired = render_output_path(template, &ctx, &base_dir)?;
     if path_template::paths_equal(&source, &desired) {
@@ -253,6 +254,7 @@ pub fn destination_equals_source(
             meta.as_ref().and_then(|m| m.release_date.as_deref()),
             meta.as_ref().and_then(|m| m.title.as_deref()),
             first_actor,
+            &settings.number_rules,
         )?
     {
         return Ok(true);
@@ -285,6 +287,7 @@ pub fn destination_equals_source(
                     meta.as_ref().and_then(|m| m.release_date.as_deref()),
                     meta.as_ref().and_then(|m| m.title.as_deref()),
                     first_actor,
+                    &settings.number_rules,
                 );
                 let relative_raw = render_output_path(template, &ctx_raw, Path::new(""))?;
                 if !relative_raw.as_os_str().is_empty()
@@ -1476,6 +1479,7 @@ fn step_move(
             meta.as_ref().and_then(|m| m.release_date.as_deref()),
             meta.as_ref().and_then(|m| m.title.as_deref()),
             first_actor,
+            &settings.number_rules,
         );
         (source, ctx, base_dir)
     };
@@ -2204,6 +2208,7 @@ mod tests {
                     Some("2024-06-01"),
                     Some("Demo"),
                     None,
+                    &[],
                 ),
                 src.parent().unwrap(),
             )
@@ -3106,6 +3111,7 @@ mod tests {
             Some("2021-01-01"),
             Some("Title"),
             Some("Actor"),
+            &[],
         );
         let dest = render_output_path(
             "{{studio}}/{{actor}}/{{number}}_{{title}}.{{ext}}",
