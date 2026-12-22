@@ -255,7 +255,9 @@ mod tests {
             db.read_user_version().unwrap(),
             crate::database::current_schema_user_version()
         );
-        assert_eq!(db.get_file_by_id(id).unwrap().path, "/v/keep.mp4");
+        // Windows stores the path with backslashes
+        let kept = db.get_file_by_id(id).unwrap().path.replace('\\', "/");
+        assert_eq!(kept, "/v/keep.mp4");
         assert!(db.list_smart_lists().unwrap().is_empty());
     }
 }
