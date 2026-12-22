@@ -8,7 +8,8 @@
 
 use anyhow::{Context, Result};
 use handlebars::{
-    Context as HbContext, Handlebars, Helper, HelperResult, Output, RenderContext,
+    Context as HbContext, Handlebars, Helper, HelperResult, Output, RenderContext, RenderError,
+    RenderErrorReason,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -25,6 +26,9 @@ const unknown_studio: &str = "Unknown";
 #[allow(non_upper_case_globals)]
 const undated: &str = "undated";
 
+/// Private-use char standing in for the source file name in layout checks
+const SOURCE_NAME_MARK: char = '\u{E000}';
+
 /// POSIX / common FS single-component byte limit
 #[allow(non_upper_case_globals)]
 const max_path_segment_bytes: usize = 255;
@@ -39,6 +43,9 @@ pub struct TemplateContext {
     pub filename: String,
     pub ext: String,
     pub actor: String,
+    /// Multi-part marker found in the source name e.g. `CD1` (not a template field)
+    #[serde(skip)]
+    pub part: String,
 }
 
 impl TemplateContext {
@@ -95,6 +102,7 @@ impl TemplateContext {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(""),
             ),
+            part: sanitize_segment(&extract_part(&stem).unwrap_or_default()),
         }
     }
 
@@ -108,6 +116,7 @@ impl TemplateContext {
             filename: "ABC-123.mp4".to_string(),
             ext: "mp4".to_string(),
             actor: "Alice".to_string(),
+            part: String::new(),
         }
     }
 }
@@ -254,12 +263,27 @@ fn cap_filename_utf8_bytes(raw: &str, max_bytes: usize) -> String {
 }
 
 /// Extract a release-style code from a stem e.g. `ABC-123` or `abc_123`
+/// A leading site tag (`site.com@` / `[site.com]`) is not part of the code
 pub fn extract_number(stem: &str) -> Option<String> {
+    let site = Regex::new(
+        r"(?i)^\s*(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+@|[\[【(][a-z0-9-]+(?:\.[a-z0-9-]+)+[\]】)])",
+    )
+    .ok()?;
+    let stem = &site.replace(stem, "");
     let re = Regex::new(r"(?i)([A-Z]{2,10})[-_\s]?(\d{2,5})").ok()?;
     let caps = re.captures(stem)?;
     let prefix = caps.get(1)?.as_str().to_uppercase();
     let digits = caps.get(2)?.as_str();
     Some(format!("{}-{}", prefix, digits))
+}
+
+/// Multi-part marker (`CD1` / `disc 2` / `part.3`) as written in the file name
+pub fn extract_part(stem: &str) -> Option<String> {
+    let re = Regex::new(
+        r"(?i)(?:^|[-_ .\[(])((?:cd|disc|part|pt)[-_ .]?\d{1,2})(?:$|[^0-9a-z])",
+    )
+    .ok()?;
+    Some(re.captures(stem)?.get(1)?.as_str().to_string())
 }
 
 /// Title-case words separated by whitespace
@@ -317,10 +341,15 @@ pub fn truncate_chars(raw: &str, max: usize, ellipsis: &str) -> String {
     format!("{}{}", head, ellipsis)
 }
 
-fn helper_str_param<'a>(h: &'a Helper<'a>, idx: usize) -> &'a str {
-    h.param(idx)
-        .and_then(|p| p.value().as_str())
-        .unwrap_or("")
+fn helper_str_param<'a>(h: &'a Helper<'a>, idx: usize) -> Result<&'a str, RenderError> {
+    let Some(param) = h.param(idx) else {
+        return Ok("");
+    };
+    // Strict mode does not cover helper arguments
+    if param.is_value_missing() {
+        return Err(RenderErrorReason::MissingVariable(param.relative_path().cloned()).into());
+    }
+    Ok(param.value().as_str().unwrap_or(""))
 }
 
 fn helper_u64_param(h: &Helper<'_>, idx: usize, default: u64) -> u64 {
@@ -345,7 +374,7 @@ fn upper_helper(
     _: &mut RenderContext<'_, '_>,
     out: &mut dyn Output,
 ) -> HelperResult {
-    out.write(&helper_str_param(h, 0).to_uppercase())?;
+    out.write(&helper_str_param(h, 0)?.to_uppercase())?;
     Ok(())
 }
 
@@ -356,7 +385,7 @@ fn lower_helper(
     _: &mut RenderContext<'_, '_>,
     out: &mut dyn Output,
 ) -> HelperResult {
-    out.write(&helper_str_param(h, 0).to_lowercase())?;
+    out.write(&helper_str_param(h, 0)?.to_lowercase())?;
     Ok(())
 }
 
@@ -367,7 +396,7 @@ fn titlecase_helper(
     _: &mut RenderContext<'_, '_>,
     out: &mut dyn Output,
 ) -> HelperResult {
-    out.write(&titlecase_words(helper_str_param(h, 0)))?;
+    out.write(&titlecase_words(helper_str_param(h, 0)?))?;
     Ok(())
 }
 
@@ -378,8 +407,8 @@ fn default_helper(
     _: &mut RenderContext<'_, '_>,
     out: &mut dyn Output,
 ) -> HelperResult {
-    let value = helper_str_param(h, 0);
-    let fallback = helper_str_param(h, 1);
+    let value = helper_str_param(h, 0)?;
+    let fallback = helper_str_param(h, 1)?;
     if value.trim().is_empty() {
         out.write(fallback)?;
     } else {
@@ -395,7 +424,7 @@ fn truncate_helper(
     _: &mut RenderContext<'_, '_>,
     out: &mut dyn Output,
 ) -> HelperResult {
-    let value = helper_str_param(h, 0);
+    let value = helper_str_param(h, 0)?;
     let max = helper_u64_param(h, 1, 0) as usize;
     let ellipsis = h
         .param(2)
@@ -412,7 +441,7 @@ fn format_date_helper(
     _: &mut RenderContext<'_, '_>,
     out: &mut dyn Output,
 ) -> HelperResult {
-    let date = helper_str_param(h, 0);
+    let date = helper_str_param(h, 0)?;
     let pattern = h
         .param(1)
         .and_then(|p| p.value().as_str())
@@ -428,7 +457,7 @@ fn sanitize_helper(
     _: &mut RenderContext<'_, '_>,
     out: &mut dyn Output,
 ) -> HelperResult {
-    out.write(&sanitize_segment(helper_str_param(h, 0)))?;
+    out.write(&sanitize_segment(helper_str_param(h, 0)?))?;
     Ok(())
 }
 
@@ -447,10 +476,94 @@ fn register_path_helpers(hb: &mut Handlebars<'_>) {
 fn configured_handlebars() -> Handlebars<'static> {
     let mut hb = Handlebars::new();
     hb.register_escape_fn(handlebars::no_escape);
-    // Strict mode off so missing vars render empty helpers stay available
-    hb.set_strict_mode(false);
+    // Unknown fields must fail: rendering them empty silently changes the destination
+    hb.set_strict_mode(true);
     register_path_helpers(&mut hb);
     hb
+}
+
+/// The rendered file name must keep the source extension and have a name before it
+fn ensure_source_extension(rendered: &str, ext: &str) -> Result<()> {
+    let name = rendered.rsplit('/').next().unwrap_or(rendered);
+    let suffix = format!(".{}", ext.to_lowercase());
+    match name.to_lowercase().strip_suffix(&suffix) {
+        Some(stem) if !stem.trim_matches(|c| c == '.' || c == ' ').is_empty() => Ok(()),
+        Some(_) => anyhow::bail!("輸出模板產生的檔名是空的：{rendered}"),
+        None => anyhow::bail!("輸出模板的檔名必須以 .{{{{ext}}}} 結尾，並保留原副檔名 .{ext}：{rendered}"),
+    }
+}
+
+/// Keep parts of one release apart when the template drops the `CD1` marker
+fn append_part_marker(rendered: &mut String, context: &TemplateContext) {
+    let name = rendered.rsplit('/').next().unwrap_or(rendered);
+    if context.part.is_empty() || name.to_lowercase().contains(&context.part.to_lowercase()) {
+        return;
+    }
+    let at = rendered.len() - context.ext.len() - 1;
+    rendered.insert_str(at, &format!("-{}", context.part));
+}
+
+/// Name directories whose field was empty `Unknown` instead of dropping the level
+fn fill_empty_directories(rendered: &str, template: &str, absolute: bool) -> String {
+    // `//` typed in the template itself is not an empty field
+    if template.trim_start_matches('/').contains("//") {
+        return rendered.to_string();
+    }
+    let body = if absolute { rendered.trim_start_matches('/') } else { rendered };
+    let root = &rendered[..rendered.len() - body.len()];
+    let filled: Vec<&str> = body
+        .split('/')
+        .map(|p| if p.trim().is_empty() { unknown_studio } else { p })
+        .collect();
+    format!("{root}{}", filled.join("/"))
+}
+
+/// Settings check: the template must render a usable path for a sample file
+pub fn validate_output_template(template: &str) -> Result<()> {
+    render_output_path(template, &TemplateContext::sample(), Path::new("")).map(|_| ())
+}
+
+/// True when `source` already has the template layout and only differs in the part
+/// that is derived from its own file name (`undated_<name>`); rendering again would
+/// prefix the name once more. `base_dir` None matches the tail of the path.
+pub fn is_in_template_layout(
+    template: &str,
+    source: &Path,
+    base_dir: Option<&Path>,
+    studio: Option<&str>,
+    release_date: Option<&str>,
+    title: Option<&str>,
+    first_actor: Option<&str>,
+) -> Result<bool> {
+    let ext = source.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let marked = PathBuf::from(format!("{SOURCE_NAME_MARK}.{ext}"));
+    let mut ctx =
+        TemplateContext::from_metadata(&marked, studio, release_date, title, first_actor);
+    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if let Some(number) = extract_number(stem) {
+        ctx.number = number;
+    }
+    let layout = render_output_path(template, &ctx, base_dir.unwrap_or(Path::new("")))?;
+    let layout = normalize_db_path(&layout.to_string_lossy()).to_lowercase();
+    if !layout.contains(SOURCE_NAME_MARK) {
+        return Ok(false);
+    }
+    let source = normalize_db_path(&source.to_string_lossy()).to_lowercase();
+    let want: Vec<_> = Path::new(&layout).components().collect();
+    let have: Vec<_> = Path::new(&source).components().collect();
+    let anchored = base_dir.is_some() || is_absolute_template(template);
+    if have.len() < want.len() || (anchored && have.len() != want.len()) {
+        return Ok(false);
+    }
+    Ok(have[have.len() - want.len()..].iter().zip(&want).all(|(h, w)| {
+        let (h, w) = (h.as_os_str().to_string_lossy(), w.as_os_str().to_string_lossy());
+        match (w.split_once(SOURCE_NAME_MARK), w.rsplit_once(SOURCE_NAME_MARK)) {
+            (Some((head, _)), Some((_, tail))) => {
+                h.len() > head.len() + tail.len() && h.starts_with(head) && h.ends_with(tail)
+            }
+            _ => h == w,
+        }
+    }))
 }
 
 /// Render `template` with `context` into a PathBuf
@@ -474,20 +587,29 @@ pub fn render_output_path(
         filename: sanitize_segment(&context.filename),
         ext: sanitize_segment(&context.ext),
         actor: sanitize_segment(&context.actor),
+        part: sanitize_segment(&context.part),
     };
+    // Before rendering: Handlebars reads `\{{` in a Windows path as an escape
+    let template = trimmed.replace('\\', "/");
 
     let hb = configured_handlebars();
     let rendered = hb
-        .render_template(trimmed, &safe)
-        .with_context(|| format!("Failed to render output_template: {}", trimmed))?;
+        .render_template(&template, &safe)
+        .with_context(|| {
+            format!("輸出模板有誤：{trimmed}（可用欄位：studio date title number filename ext actor）")
+        })?;
 
-    let rendered = rendered.trim().replace('\\', "/");
+    let mut rendered = rendered.trim().replace('\\', "/");
     if rendered.is_empty() {
         anyhow::bail!("Rendered output path is empty");
     }
+    ensure_source_extension(&rendered, &safe.ext)?;
+    append_part_marker(&mut rendered, &safe);
 
-    let absolute = is_absolute_rendered(&rendered);
-    let windows_drive = windows_drive_prefix(&rendered);
+    // Decided by the template: an empty leading field must not turn `/x` into a root path
+    let absolute = is_absolute_template(&template);
+    let windows_drive = windows_drive_prefix(&template);
+    let rendered = fill_empty_directories(&rendered, &template, absolute);
 
     // Sanitize each path component after rendering last segment keeps extension (S3)
     let raw_parts: Vec<&str> = rendered
@@ -1884,6 +2006,58 @@ mod tests {
     }
 
     #[test]
+    fn extract_number_ignores_site_tag() {
+        for stem in ["hhd800.com@ABC-123", "[hhd800.com]ABC-123", "ABC-123.cd1"] {
+            assert_eq!(extract_number(stem), Some("ABC-123".to_string()), "{stem}");
+        }
+    }
+
+    #[test]
+    fn empty_directory_field_stays_under_base() {
+        let ctx = TemplateContext { actor: String::new(), ..TemplateContext::sample() };
+        let base = Path::new("/lib");
+        for (template, expected) in [
+            ("{{actor}}/{{title}}.{{ext}}", "/lib/Unknown/Sample Title.mp4"),
+            ("{{studio}}/{{actor}}/{{title}}.{{ext}}", "/lib/StudioX/Unknown/Sample Title.mp4"),
+            (r"{{studio}}\{{title}}.{{ext}}", "/lib/StudioX/Sample Title.mp4"),
+            ("{{studio}}//{{title}}.{{ext}}", "/lib/StudioX/Sample Title.mp4"),
+        ] {
+            assert_eq!(
+                render_output_path(template, &ctx, base).expect(template),
+                PathBuf::from(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_templates_are_rejected() {
+        for template in [
+            "{{studio}}/{{titel}}.{{ext}}",
+            "{{upper titel}}/{{title}}.{{ext}}",
+            "{{studio}}/{{title}}",
+            "{{studio}}/.{{ext}}",
+            "{{studio}}/{{title",
+        ] {
+            assert!(validate_output_template(template).is_err(), "{template}");
+        }
+        validate_output_template("{{studio}}/{{filename}}").expect("filename has ext");
+        let mkv = TemplateContext { ext: "mkv".into(), ..TemplateContext::sample() };
+        assert!(render_output_path("{{title}}.mp4", &mkv, Path::new("/lib")).is_err());
+    }
+
+    #[test]
+    fn part_marker_is_kept_once() {
+        let render = |name: &str, title: &str| {
+            let ctx = TemplateContext::from_metadata(Path::new(name), Some("S"), None, Some(title), None);
+            render_output_path("{{title}}.{{ext}}", &ctx, Path::new("/lib")).expect("render")
+        };
+        assert_eq!(render("ABC-123-CD1.mp4", "T"), PathBuf::from("/lib/T-CD1.mp4"));
+        assert_eq!(render("ABC-123_cd2_x.mp4", "T"), PathBuf::from("/lib/T-cd2.mp4"));
+        assert_eq!(render("Foo Part 2.mp4", "Foo Part 2"), PathBuf::from("/lib/Foo Part 2.mp4"));
+        assert_eq!(render("ABC-123.mp4", "T"), PathBuf::from("/lib/T.mp4"));
+    }
+
+    #[test]
     fn render_relative_template_joins_base() {
         let ctx = TemplateContext {
             studio: "StudioX".to_string(),
@@ -1893,6 +2067,7 @@ mod tests {
             filename: "ABC-123.mp4".to_string(),
             ext: "mp4".to_string(),
             actor: "Alice".to_string(),
+            part: String::new(),
         };
         let base = PathBuf::from("/library");
         let dest = render_output_path("{{studio}}/{{date}}_{{title}}.{{ext}}", &ctx, &base)
@@ -2011,6 +2186,7 @@ mod tests {
             filename: "f.mp4".to_string(),
             ext: "mp4".to_string(),
             actor: String::new(),
+            part: String::new(),
         };
         let dest =
             render_output_path("{{title}}.mp4", &ctx, Path::new("/out")).expect("render");
@@ -2128,6 +2304,7 @@ mod tests {
             filename: "f.mp4".to_string(),
             ext: "mp4".to_string(),
             actor: String::new(),
+            part: String::new(),
         };
         let dest = render_output_path(
             "{{studio}}/../../etc/{{title}}.{{ext}}",
@@ -2176,6 +2353,7 @@ mod tests {
             filename: "f.mp4".to_string(),
             ext: "mp4".to_string(),
             actor: String::new(),
+            part: String::new(),
         };
         let base = Path::new("/library");
 
@@ -2525,6 +2703,7 @@ mod tests {
             filename: "ABC-1.mp4".to_string(),
             ext: "mp4".to_string(),
             actor: String::new(),
+            part: String::new(),
         };
         let base = PathBuf::from(r"C:\lib");
         let dest = render_output_path("{{studio}}/{{date}}_{{title}}.{{ext}}", &ctx, &base)

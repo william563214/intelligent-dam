@@ -8,6 +8,7 @@ use crate::database::{
     MAX_ORGANIZE_UNDO_ATTEMPTS,
 };
 use crate::file_status;
+use crate::folder_tags;
 use crate::path_suppression::PathSuppression;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, dest_matches_mover_identity};
@@ -252,6 +253,24 @@ fn preview_one(
     }
 
     let meta = guard.get_metadata(file_id)?;
+    let keep = |outcome: &str, detail: String| OrganizePreviewItem {
+        file_id,
+        src_path: file.path.clone(),
+        dst_path: file.path.clone(),
+        size: file.size,
+        phash: file.phash.clone(),
+        outcome: outcome.to_string(),
+        detail: Some(detail),
+        occupant_file_id: None,
+    };
+    if pipeline::lacks_organize_metadata(meta.as_ref()) {
+        return Ok(keep(OUTCOME_BLOCKED, "尚無刮削資料，保留原位".into()));
+    }
+    match pipeline::destination_equals_source(&guard, file_id, settings) {
+        Ok(true) => return Ok(keep(OUTCOME_NOOP, "already at template path".into())),
+        Ok(false) => {}
+        Err(e) => return Ok(keep(OUTCOME_ERROR, format!("{e:#}"))),
+    }
     let tags = guard.get_file_tags(file_id).unwrap_or_default();
     let first_actor = tags
         .iter()
@@ -324,6 +343,7 @@ fn preview_one(
         });
     }
 
+    let folder_tags = folder_tags::folder_tag_names(&guard, file_id, &source, settings)?;
     Ok(OrganizePreviewItem {
         file_id,
         src_path: path_template::normalize_db_path(&file.path),
@@ -331,7 +351,8 @@ fn preview_one(
         size: file.size,
         phash: file.phash.clone(),
         outcome: OUTCOME_MOVE.to_string(),
-        detail: None,
+        detail: (!folder_tags.is_empty())
+            .then(|| format!("將貼上標籤：{}", folder_tags.join("、"))),
         occupant_file_id: None,
     })
 }
@@ -580,6 +601,7 @@ pub fn execute_batch_organize(
                 continue;
             }
             guard.update_organize_batch_item_status(item.id, "moving", None)?;
+            folder_tags::tag_source_folders(&guard, file_id, &source, settings)?;
         }
 
         match pipeline::finalize_move(db, file_id, &source, &dest, suppressions) {
@@ -981,6 +1003,95 @@ mod tests {
 
     fn file_has_organized_at_col(db: &Database, file_id: i64) -> bool {
         db.organized_at_is_set(file_id).expect("organized_at probe")
+    }
+
+    /// Preview + execute again and again: only the first round may move the file
+    fn assert_second_round_is_noop(template: &str, rooted: bool, title: Option<&str>) {
+        let root = temp_root("repeat");
+        let db = open_db(&root);
+        let src = root.join("inbox").join("ABC-123.mp4");
+        fs::create_dir_all(src.parent().unwrap()).expect("mkdir");
+        let id = seed_file(&db, &src, "x");
+        {
+            let guard = db.lock().unwrap();
+            let mut meta = guard.get_metadata(id).unwrap().unwrap();
+            meta.title = title.map(str::to_string);
+            guard.update_metadata(&meta).unwrap();
+        }
+        let mut settings = settings_with_template(template);
+        if rooted {
+            settings.organize_output_root = root.join("lib").to_string_lossy().to_string();
+        }
+        let first = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        assert_eq!(first.items[0].outcome, OUTCOME_MOVE, "{template} {rooted}");
+        execute_batch_organize(&db, &settings, plans_from_preview(&first), None).expect("exec");
+        let second = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        assert_eq!(
+            second.items[0].outcome, OUTCOME_NOOP,
+            "{template} rooted={rooted} title={title:?}: {} -> {}",
+            second.items[0].src_path, second.items[0].dst_path
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn organizing_again_keeps_file_in_place() {
+        for rooted in [true, false] {
+            for title in [Some("Title"), None] {
+                assert_second_round_is_noop("{{studio}}/{{date}}_{{title}}.{{ext}}", rooted, title);
+                assert_second_round_is_noop("{{studio}}/{{date}}_{{filename}}", rooted, title);
+            }
+        }
+    }
+
+    #[test]
+    fn file_without_metadata_stays_in_place() {
+        let root = temp_root("nometa");
+        let db = open_db(&root);
+        let src = root.join("ABC-123.mp4");
+        fs::write(&src, b"x").unwrap();
+        let id = db.lock().unwrap().insert_file(src.to_str().unwrap(), 1, None).unwrap();
+        let mut settings = AppSettings::default();
+        settings.organize_output_root = root.join("lib").to_string_lossy().to_string();
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        assert_eq!(preview.items[0].outcome, OUTCOME_BLOCKED);
+        assert_eq!(preview.move_count, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moved_file_is_tagged_with_its_original_folder() {
+        let root = temp_root("folder-tags");
+        let db = open_db(&root);
+        let src = root.join("videos").join("戶外").join("a.mp4");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let id = seed_file(&db, &src, "T");
+        let mut settings = AppSettings::default();
+        settings.scan_directories = vec![root.join("videos").to_string_lossy().to_string()];
+        settings.organize_output_root = root.join("lib").to_string_lossy().to_string();
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        assert_eq!(preview.items[0].detail.as_deref(), Some("將貼上標籤：戶外"));
+        let names = || -> Vec<String> {
+            let tags = db.lock().unwrap().get_file_tags(id).unwrap();
+            tags.into_iter().map(|t| t.name).collect()
+        };
+        assert!(names().is_empty(), "preview must not write");
+        let exec =
+            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None).expect("exec");
+        assert_eq!(exec.moved, 1);
+        assert_eq!(names(), vec!["戶外".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parts_of_one_release_do_not_collide() {
+        let root = temp_root("parts");
+        let db = open_db(&root);
+        let ids = ["ABC-123-CD1.mp4", "ABC-123-CD2.mp4"].map(|n| seed_file(&db, &root.join(n), "T"));
+        let preview =
+            preview_batch_organize(&db, &AppSettings::default(), Some(ids.to_vec())).expect("preview");
+        assert_eq!(preview.move_count, 2);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
