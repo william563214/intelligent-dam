@@ -25,6 +25,7 @@ mod ai_access;
 mod mcp_server;
 mod name_aliases;
 mod number_rules;
+mod follows;
 mod duplicate_reclaim;
 mod library_health;
 mod pipeline;
@@ -338,6 +339,7 @@ pub fn run() {
                     }
                 }
                 db_backup::spawn_backup_scheduler(Arc::clone(&db), app_data_dir.clone());
+                follows::spawn_follow_scheduler(Arc::clone(&db), app_data_dir.clone());
             }
 
             let db: ManagedDatabase = db;
@@ -432,6 +434,15 @@ pub fn run() {
             library_commands::ai_connection_command,
             library_commands::list_ai_tag_batches_command,
             library_commands::undo_ai_tag_batch_command,
+            library_commands::list_follows_command,
+            library_commands::search_follow_candidates_command,
+            library_commands::follow_command,
+            library_commands::unfollow_command,
+            library_commands::check_follows_command,
+            library_commands::list_releases_command,
+            library_commands::count_new_releases_command,
+            library_commands::set_release_status_command,
+            library_commands::add_wanted_number_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

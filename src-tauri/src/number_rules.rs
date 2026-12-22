@@ -150,26 +150,46 @@ fn compile_rule(rule: &NumberRule) -> Result<Regex, String> {
     Ok(re)
 }
 
-/// Find the number in a filename stem. Invalid user rules are skipped
-pub fn find_number(stem: &str, rules: &[NumberRule]) -> Option<NumberMatch> {
-    for (index, rule) in rules.iter().enumerate() {
-        let Ok(re) = compile_rule(rule) else {
-            continue;
-        };
-        let Some(cap) = re.captures(stem) else {
-            continue;
-        };
-        let mut number = String::new();
-        cap.expand(&normalized_format(&rule.format), &mut number);
-        let number = number.trim().to_uppercase();
-        if !number.is_empty() {
-            return Some(NumberMatch {
-                number,
-                rule: format!("自訂規則 {}", index + 1),
-            });
-        }
+/// Compiled rules, for callers that look at many names. Invalid rules are skipped
+pub struct NumberFinder(Vec<(String, Regex, String)>);
+
+impl NumberFinder {
+    pub fn new(rules: &[NumberRule]) -> Self {
+        Self(
+            rules
+                .iter()
+                .enumerate()
+                .filter_map(|(index, rule)| {
+                    let re = compile_rule(rule).ok()?;
+                    let name = format!("自訂規則 {}", index + 1);
+                    Some((name, re, normalized_format(&rule.format)))
+                })
+                .collect(),
+        )
     }
-    builtin_match(stem)
+
+    pub fn find(&self, stem: &str) -> Option<NumberMatch> {
+        for (rule, re, format) in &self.0 {
+            let Some(cap) = re.captures(stem) else {
+                continue;
+            };
+            let mut number = String::new();
+            cap.expand(format, &mut number);
+            let number = number.trim().to_uppercase();
+            if !number.is_empty() {
+                return Some(NumberMatch {
+                    number,
+                    rule: rule.clone(),
+                });
+            }
+        }
+        builtin_match(stem)
+    }
+}
+
+/// Find the number in one filename stem
+pub fn find_number(stem: &str, rules: &[NumberRule]) -> Option<NumberMatch> {
+    NumberFinder::new(rules).find(stem)
 }
 
 pub fn extract_number(stem: &str, rules: &[NumberRule]) -> Option<String> {

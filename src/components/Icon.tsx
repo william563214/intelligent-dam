@@ -10,6 +10,7 @@ const icon_paths = {
   edit: "M4 20h4L19 9l-4-4L4 16zM13 7l4 4",
   alert: "M12 4l9 16H3zM12 10v4M12 17h.01",
   settings: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4",
+  star: "M12 4l2.5 5 5.5.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-3.9 5.5-.8z",
   theme: "M12 4a8 8 0 100 16zM12 4a8 8 0 010 16",
   search: "M11 18a7 7 0 100-14 7 7 0 000 14zM16 16l4 4",
   filter: "M4 6h16M7 12h10M10 18h4",

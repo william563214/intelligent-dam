@@ -8,6 +8,7 @@ import ManualOrganize from "./components/ManualOrganize";
 import Settings from "./components/Settings";
 import DuplicatesPage from "./components/DuplicatesPage";
 import ErrorLogPanel from "./components/ErrorLogPanel";
+import ReleasesPage from "./components/ReleasesPage";
 import Sidebar from "./components/Sidebar";
 import {
   format_app_route,
@@ -120,6 +121,9 @@ function App() {
           <DuplicatesPage onOpenFile={openFileDetail} />
         )}
         {route.kind === "tab" && route.tab === "health" && <HealthPage />}
+        {route.kind === "tab" && route.tab === "releases" && (
+          <ReleasesPage onOpenFile={openFileDetail} />
+        )}
         {route.kind === "tab" && route.tab === "organize" && (
           <ManualOrganize />
         )}

@@ -460,10 +460,49 @@ export interface AppSettings {
   logLevel: AppLogLevelSetting;
   /** Write application logs under app data logs/ (#98) */
   logToFile: boolean;
+  /** Look for new releases of followed names once a day (default off) */
+  followCheckDaily: boolean;
   /** User number rules, tried before the built-in ones (#80) */
   numberRules: NumberRule[];
   /** Let AI assistants on this computer use the MCP interface */
   aiAccessEnabled: boolean;
+}
+
+/** A person or studio found on StashDB */
+export interface FollowCandidate {
+  remoteId: string;
+  name: string;
+  note: string;
+}
+
+export interface Follow {
+  id: number;
+  kind: NameKind;
+  name: string;
+  remoteId: string;
+  remoteName: string;
+  /** UTC, `YYYY-MM-DD HH:MM:SS` */
+  lastCheckedAt: string | null;
+  lastError: string | null;
+}
+
+export type ReleaseStatus = "new" | "wanted" | "ignored";
+
+export interface Release {
+  id: number;
+  number: string | null;
+  title: string | null;
+  studio: string | null;
+  releaseDate: string | null;
+  followed: string[];
+  url: string | null;
+  ownedFileId: number | null;
+}
+
+export interface FollowCheck {
+  checked: number;
+  failed: number;
+  added: number;
 }
 
 export interface NumberRule {

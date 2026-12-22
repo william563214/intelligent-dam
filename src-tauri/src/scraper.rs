@@ -373,7 +373,7 @@ fn parse_nfo_file(nfo_path: &Path) -> Result<ScrapedMetadata> {
     Ok(metadata)
 }
 
-fn normalize_stashdb_graphql_url(api_url: &str) -> String {
+pub(crate) fn normalize_stashdb_graphql_url(api_url: &str) -> String {
     let trimmed = api_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return "https://stashdb.org/graphql".to_string();
@@ -564,6 +564,22 @@ async fn stashdb_post(
         .with_status(status));
     }
     Ok((status, text))
+}
+
+/// Send one GraphQL query and return its `data` object
+pub(crate) async fn stashdb_graphql(
+    settings: &AppSettings,
+    probe: &JsonPostProbe,
+    query: &str,
+    variables: serde_json::Value,
+) -> Result<serde_json::Value, SourceFailure> {
+    let body = serde_json::json!({ "query": query, "variables": variables }).to_string();
+    let (_status, text) = stashdb_post(settings, probe, body).await?;
+    let mut json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        SourceFailure::new("stashdb", format!("Failed to parse StashDB GraphQL JSON: {e}"), true)
+    })?;
+    stashdb_graphql_errors(&json)?;
+    Ok(json["data"].take())
 }
 
 /// Prefer known StashDB scene id when present (#108); otherwise phash match.

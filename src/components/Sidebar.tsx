@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { listSmartLists, queryLibraryPendingCounts } from "../api";
+import { countNewReleases, listSmartLists, queryLibraryPendingCounts } from "../api";
 import type { LibraryPendingCounts, SmartList } from "../types";
 import {
   library_condition_key,
@@ -77,6 +77,7 @@ export default function Sidebar({ route }: { route: AppRoute }) {
   const [counts, setCounts] = useState<LibraryPendingCounts>(
     empty_library_pending_counts
   );
+  const [releases, setReleases] = useState(0);
   const [theme, setTheme] = useState(read_theme);
   const tab = route.kind === "tab" ? route.tab : null;
 
@@ -91,6 +92,9 @@ export default function Sidebar({ route }: { route: AppRoute }) {
       )
         .then((next) => !cancelled && setCounts(next))
         .catch((err) => console.error("Failed to load pending counts:", err));
+      countNewReleases()
+        .then((next) => !cancelled && setReleases(next))
+        .catch((err) => console.error("Failed to count releases:", err));
     };
     load();
     const stop = on_library_changed(load);
@@ -153,6 +157,7 @@ export default function Sidebar({ route }: { route: AppRoute }) {
             }
           />
           {browse_tabs.map(([name, label, icon]) => item(name, label, icon))}
+          {item("releases", "新作", "star", releases)}
         </NavGroup>
         {lists.length > 0 && (
           <NavGroup title="智慧片單">

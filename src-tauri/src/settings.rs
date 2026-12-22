@@ -770,6 +770,9 @@ pub struct AppSettings {
     /// Write application logs under app_data/logs/ (#98)
     #[serde(default = "default_log_to_file")]
     pub log_to_file: bool,
+    /// Look for new releases of followed names once a day (default off) (#78)
+    #[serde(default)]
+    pub follow_check_daily: bool,
     /// User number rules, tried in order before the built-in ones (#80)
     #[serde(default, deserialize_with = "deserialize_number_rules")]
     pub number_rules: Vec<crate::number_rules::NumberRule>,
@@ -811,6 +814,7 @@ impl Default for AppSettings {
             default_page_size: default_page_size_value,
             log_level: LogLevel::Info,
             log_to_file: false,
+            follow_check_daily: false,
             number_rules: Vec::new(),
             ai_access_enabled: false,
         }

@@ -4,6 +4,7 @@ use crate::database::{Database, LibraryQuery};
 use crate::ai_access::AiTagBatch;
 use crate::commands::{enqueue_pipeline_jobs, get_settings};
 use crate::duplicate_reclaim::{check_disk, move_to_trash, DiskState, DuplicateReport};
+use crate::follows::{self, Follow, FollowCandidate, FollowCheck, Release, ReleaseStatus};
 use crate::library_health::HealthReport;
 use crate::name_aliases::{NameKind, NameMerge, NameMergeUndo};
 use crate::smart_lists::{SmartList, ORIGIN_USER};
@@ -243,4 +244,105 @@ pub async fn undo_ai_tag_batch_command(
     db: State<'_, ManagedDatabase>,
 ) -> Result<usize, String> {
     with_db(db, move |db| db.undo_ai_tag_batch(batch_id)).await
+}
+
+fn follow_probe() -> Result<crate::scraper::JsonPostProbe, String> {
+    crate::scraper::reqwest_json_post_probe(std::time::Duration::from_secs(30))
+}
+
+#[tauri::command]
+pub async fn list_follows_command(db: State<'_, ManagedDatabase>) -> Result<Vec<Follow>, String> {
+    with_db(db, |db| {
+        db.list_follows().map_err(|e| format!("讀取追蹤清單失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn search_follow_candidates_command(
+    kind: NameKind,
+    name: String,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<Vec<FollowCandidate>, String> {
+    let settings = get_settings(&settings_store)?;
+    follows::search_candidates(kind, &name, &settings, &follow_probe()?).await
+}
+
+#[tauri::command]
+pub async fn follow_command(
+    kind: NameKind,
+    name: String,
+    candidate: FollowCandidate,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+    db: State<'_, ManagedDatabase>,
+) -> Result<Follow, String> {
+    let settings = get_settings(&settings_store)?;
+    follows::follow_candidate(&db, kind, &name, &candidate, &settings, &follow_probe()?).await
+}
+
+#[tauri::command]
+pub async fn unfollow_command(id: i64, db: State<'_, ManagedDatabase>) -> Result<bool, String> {
+    with_db(db, move |db| {
+        db.remove_follow(id).map_err(|e| format!("取消追蹤失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn check_follows_command(
+    settings_store: State<'_, Mutex<SettingsStore>>,
+    db: State<'_, ManagedDatabase>,
+) -> Result<FollowCheck, String> {
+    let settings = get_settings(&settings_store)?;
+    follows::check_follows(&db, &settings, &follow_probe()?).await
+}
+
+#[tauri::command]
+pub async fn list_releases_command(
+    status: ReleaseStatus,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+    db: State<'_, ManagedDatabase>,
+) -> Result<Vec<Release>, String> {
+    let rules = get_settings(&settings_store)?.number_rules;
+    with_db(db, move |db| {
+        db.list_releases(status, &rules)
+            .map_err(|e| format!("讀取新作失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn count_new_releases_command(
+    settings_store: State<'_, Mutex<SettingsStore>>,
+    db: State<'_, ManagedDatabase>,
+) -> Result<usize, String> {
+    let rules = get_settings(&settings_store)?.number_rules;
+    with_db(db, move |db| {
+        db.count_new_releases(&rules)
+            .map_err(|e| format!("讀取新作數量失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_release_status_command(
+    ids: Vec<i64>,
+    status: ReleaseStatus,
+    db: State<'_, ManagedDatabase>,
+) -> Result<usize, String> {
+    with_db(db, move |db| {
+        db.set_release_status(&ids, status)
+            .map_err(|e| format!("更新新作失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn add_wanted_number_command(
+    number: String,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+    db: State<'_, ManagedDatabase>,
+) -> Result<String, String> {
+    let rules = get_settings(&settings_store)?.number_rules;
+    with_db(db, move |db| db.add_wanted_number(&number, &rules)).await
 }
