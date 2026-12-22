@@ -18,7 +18,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 | （發行） | **v0.1.0** ✅ | tag `v0.1.0` @ `6d19ef9`（[#29](https://github.com/william563214/intelligent-dam/pull/29) merge commit）；Linux + Windows 安裝包已上架（見下方） |
 | （README／SPEC 未單列） | **v0.2**（Issues #31–#40、#73–#77） | CI、DB／佇列硬化、整合測試、Watcher／Windows／phash 強化、Handlebars／碰撞 UI（macOS 發行已取消） |
 | （peach 概念） | **Phase 4**（Issues #78–#87） | 追更／想要清單、番號規則、口味分析、播放牆、字幕、跨站關注、瀏覽器加入、MCP／CLI、遙測、人臉偵測 |
-| **第三階段** AI 整合 | **Deferred / Later**（#13） | ONNX / CLIP、語意搜尋 — **現階段不要開工**（即時轉碼已改列「明確不做」） |
+| **第三階段** 開放 AI 接口 | **收藏工具與 AI 接口**（#87） | 本機 MCP，讓 AI 助手協助分類與查找；ONNX／CLIP、向量搜尋改列「明確不做」 |
 
 ---
 
@@ -35,7 +35,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
   - **Linux**：`.deb`／`.rpm`／`.AppImage`（校驗：`SHA256SUMS`）；後續 CI 仍在 `ubuntu-latest` 建置／測試，正式產品目標為 Windows
   - **Windows**：MSI／NSIS（經 PR [#30](https://github.com/william563214/intelligent-dam/pull/30) `release-windows.yml` 上傳至既有 Release；**未簽章**，安裝時可能觸發 SmartScreen；校驗：`SHA256SUMS-windows.txt`）
   - **macOS**：已取消支援（Owner decision 2026-12-07）；`release-macos.yml` 與 macOS CI job 已移除，不再發佈 `.dmg`
-- **明確延後（第三階段 / #13）**：ONNX / CLIP、語意搜尋（即時轉碼見「明確不做」）。
+- **不做**：內建 ONNX／CLIP、向量搜尋；改為開放本機 MCP 接口給使用者自選的 AI 助手。
 
 ---
 
@@ -155,25 +155,26 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 - [ ] **85. 跨站關注** — Issue [#85](https://github.com/william563214/intelligent-dam/issues/85)：只彙整使用者提供的 RSS／網址，同作品合一卡；不代登入、不用 cookie
 - [ ] **83. 播放牆挑片** — Issue [#83](https://github.com/william563214/intelligent-dam/issues/83)：全螢幕可拖動封面牆、原位播放、版本／分卷切換（前置 #80）
 - [ ] **84. 播放器字幕** — Issue [#84](https://github.com/william563214/intelligent-dam/issues/84)：本地 SRT／ASS、樣式可調；SubtitleCat 為可關閉外掛來源並標示可能機翻
-- [ ] **87. MCP 與 CLI 操控** — Issue [#87](https://github.com/william563214/intelligent-dam/issues/87)：`idam-core` → CLI／MCP（stdio、僅本機）；設計見 [ADR 0001](./docs/adr/0001-mcp-cli.md)（Proposed，並行方案待威廉決定）
+- [ ] **87. MCP 與 CLI 操控**（MCP 初版完成於 `feat/library-tools`，未合併；CLI 未做） — Issue [#87](https://github.com/william563214/intelligent-dam/issues/87)：`idam-core` → CLI／MCP（stdio、僅本機）；設計見 [ADR 0001](./docs/adr/0001-mcp-cli.md)（MCP 初版採並行方案 A）
 - [ ] **81. Sentry 遙測** — Issue [#81](https://github.com/william563214/intelligent-dam/issues/81)：預設關閉、自選開啟、遮蔽檔案路徑
 - [ ] **82. 人臉偵測（ONNX）**（排最後）— Issue [#82](https://github.com/william563214/intelligent-dam/issues/82)：需先確認模型授權；與 #13 協調
 
 > 播放牆（#83）與字幕（#84）放 Phase 4 而非 v0.2：兩者都是新增 UI 功能而非既有流程的安全／正確性修補，且 #83 依賴 #80 番號規則、#84 含外部來源外掛，規模超出 v0.2「小到中」範圍。
 
+### 收藏工具與 AI 接口（分支 `feat/library-tools`，尚未合併）
+
+- [x] **進階篩選與智慧片單** — schema v18
+- [x] **演員／片商別名合併** — schema v19，可逐次還原
+- [x] **重複檔比較與空間回收** — 只移到資源回收筒；Windows 行為待實機驗證
+- [x] **收藏健康報告**
+- [x] **AI 接口（MCP）** — schema v20，預設關閉，見 [ADR 0001](./docs/adr/0001-mcp-cli.md)
+
 ### 明確不做 (Out of scope)
 
+- 內建 AI 模型（ONNX Runtime、CLIP）與向量搜尋（原 Issue [#13](https://github.com/william563214/intelligent-dam/issues/13)）
 - 手機與 Web 存取（MCP 也僅 stdio 本機，不開網路埠）
 - 即時轉碼
 - 網盤與磁力下載（追更／想要清單／瀏覽器加入都只記錄與通知，不下載）
-
-### Deferred / Later（第三階段 / Issue #13 — 明確延後，現階段不要開工）
-
-- [ ] ONNX Runtime + CLIP
-- [ ] 語意搜尋／向量（sqlite-vss 等）
-- [ ] ~~即時轉碼（例如 H.265 → H.264 串流）~~ — 已改列「明確不做」
-
-追蹤：Issue [#13](https://github.com/william563214/intelligent-dam/issues/13)。
 
 ---
 
