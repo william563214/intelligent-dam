@@ -44,7 +44,7 @@ describe("libraryQuery helpers", () => {
     draft.page = 2;
     draft.pageSize = 20;
 
-    expect(draft_to_library_query(draft)).toEqual({
+    expect(draft_to_library_query(draft)).toMatchObject({
       titleContains: "hello",
       status: "ready",
       studio: "StudioX",

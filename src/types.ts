@@ -146,10 +146,35 @@ export interface LibraryQuery {
   titleContains?: string | null;
   /** #134 pending-attention filter */
   pendingKind?: LibraryPendingKind | null;
+  minRating?: number | null;
+  unrated?: boolean | null;
+  /** Longer video side in px: inclusive min, exclusive max */
+  minLongSide?: number | null;
+  maxLongSide?: number | null;
+  videoCodec?: string | null;
+  /** Seconds */
+  minDuration?: number | null;
+  maxDuration?: number | null;
+  /** Bytes */
+  minSize?: number | null;
+  maxSize?: number | null;
+  played?: boolean | null;
+  /** Never played, or last played at least this many days ago */
+  notPlayedDays?: number | null;
   sortBy?: LibrarySortField | null;
   sortDir?: LibrarySortDir | null;
   page?: number | null;
   pageSize?: number | null;
+}
+
+/** Saved library query, evaluated live */
+export interface SmartList {
+  id: number;
+  name: string;
+  query: LibraryQuery;
+  origin: "user" | "ai";
+  createdAt: string;
+  updatedAt: string;
 }
 
 /** #99 paginated library result */

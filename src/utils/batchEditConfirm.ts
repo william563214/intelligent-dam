@@ -1,3 +1,4 @@
+import { default_advanced_filters, type AdvancedFilterDraft } from "./libraryQuery";
 import type {
   BatchEditFilesMetadataRequest,
   CollectionEditMode,
@@ -113,7 +114,7 @@ export function library_selection_scope_key(draft: {
   hasMetadata: string;
   tagIds: number[];
   pendingKind: string | null;
-}): string {
+} & Partial<AdvancedFilterDraft>): string {
   return JSON.stringify({
     titleContains: draft.titleContains,
     status: draft.status,
@@ -122,5 +123,11 @@ export function library_selection_scope_key(draft: {
     hasMetadata: draft.hasMetadata,
     tagIds: [...draft.tagIds].sort((a, b) => a - b),
     pendingKind: draft.pendingKind,
+    ...Object.fromEntries(
+      Object.entries(default_advanced_filters()).map(([key, fallback]) => [
+        key,
+        draft[key as keyof AdvancedFilterDraft] ?? fallback,
+      ])
+    ),
   });
 }

@@ -1,5 +1,6 @@
 import {
   default_library_filter_draft,
+  numeric_advanced_filters,
   type LibraryFilterDraft,
 } from "./libraryQuery";
 import type {
@@ -62,6 +63,10 @@ export const library_filter_query_keys = [
   "meta",
   "tags",
   "pending",
+  ...numeric_advanced_filters,
+  "unrated",
+  "codec",
+  "played",
   "sortBy",
   "sortDir",
   "page",
@@ -107,7 +112,7 @@ function parse_number_list(raw: string | null): number[] {
     .map((n) => Math.trunc(n));
 }
 
-function parse_has_metadata(raw: string | null): "" | "yes" | "no" {
+function parse_yes_no(raw: string | null): "" | "yes" | "no" {
   if (raw === "yes" || raw === "no") return raw;
   return "";
 }
@@ -132,13 +137,25 @@ export function library_draft_from_search(
   const pathPrefix = params.get("path");
   if (pathPrefix != null) draft.pathPrefix = pathPrefix;
   const meta = params.get("meta");
-  if (meta != null) draft.hasMetadata = parse_has_metadata(meta);
+  if (meta != null) draft.hasMetadata = parse_yes_no(meta);
   const tags = params.get("tags");
   if (tags != null) draft.tagIds = parse_number_list(tags);
   const pending = params.get("pending");
   if (pending != null) {
     draft.pendingKind = is_pending_kind(pending) ? pending : null;
   }
+  for (const key of numeric_advanced_filters) {
+    const raw = params.get(key);
+    if (raw == null) continue;
+    const value = Number(raw);
+    draft[key] = raw !== "" && Number.isFinite(value) && value >= 0 ? value : null;
+  }
+  const unrated = params.get("unrated");
+  if (unrated != null) draft.unrated = unrated === "1";
+  const codec = params.get("codec");
+  if (codec != null) draft.videoCodec = codec;
+  const played = params.get("played");
+  if (played != null) draft.played = parse_yes_no(played);
   const sortBy = params.get("sortBy");
   if (sortBy && is_sort_field(sortBy)) draft.sortBy = sortBy;
   const sortDir = params.get("sortDir");
@@ -186,6 +203,13 @@ export function library_draft_to_search(
   if (draft.hasMetadata) params.set("meta", draft.hasMetadata);
   if (draft.tagIds.length > 0) params.set("tags", draft.tagIds.join(","));
   if (draft.pendingKind) params.set("pending", draft.pendingKind);
+  for (const key of numeric_advanced_filters) {
+    const value = draft[key];
+    if (value != null) params.set(key, String(value));
+  }
+  if (draft.unrated) params.set("unrated", "1");
+  if (draft.videoCodec?.trim()) params.set("codec", draft.videoCodec.trim());
+  if (draft.played) params.set("played", draft.played);
   if (draft.sortBy !== defaults.sortBy) params.set("sortBy", draft.sortBy);
   if (draft.sortDir !== defaults.sortDir) params.set("sortDir", draft.sortDir);
   if (draft.page !== defaults.page) params.set("page", String(draft.page));

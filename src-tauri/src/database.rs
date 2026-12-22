@@ -468,6 +468,37 @@ pub struct LibraryQuery {
     /// Pending-attention filter (#134); combines with other filters via AND
     #[serde(default)]
     pub pending_kind: Option<LibraryPendingKind>,
+    /// Star rating at least this value (1..=5)
+    #[serde(default)]
+    pub min_rating: Option<i64>,
+    /// true = only files without a rating
+    #[serde(default)]
+    pub unrated: Option<bool>,
+    /// Longer video side in pixels, inclusive lower bound (cropped 4K still counts as 4K)
+    #[serde(default)]
+    pub min_long_side: Option<i64>,
+    /// Longer video side in pixels, exclusive upper bound
+    #[serde(default)]
+    pub max_long_side: Option<i64>,
+    /// Exact video codec name (case-insensitive)
+    #[serde(default)]
+    pub video_codec: Option<String>,
+    /// Duration bounds in seconds (inclusive)
+    #[serde(default)]
+    pub min_duration: Option<f64>,
+    #[serde(default)]
+    pub max_duration: Option<f64>,
+    /// File size bounds in bytes (inclusive)
+    #[serde(default)]
+    pub min_size: Option<i64>,
+    #[serde(default)]
+    pub max_size: Option<i64>,
+    /// true = opened at least once from DAM, false = never opened
+    #[serde(default)]
+    pub played: Option<bool>,
+    /// Never played, or last played at least this many days ago
+    #[serde(default)]
+    pub not_played_days: Option<u32>,
     #[serde(default)]
     pub sort_by: Option<LibrarySortField>,
     #[serde(default)]
@@ -477,6 +508,57 @@ pub struct LibraryQuery {
     pub page: Option<u32>,
     #[serde(default)]
     pub page_size: Option<u32>,
+}
+
+/// Rating / resolution / codec / duration / size / watch-history predicates
+fn push_library_media_filters(
+    query: &LibraryQuery,
+    where_parts: &mut Vec<String>,
+    bind_values: &mut Vec<Value>,
+) {
+    if query.unrated == Some(true) {
+        where_parts.push("f.rating IS NULL".into());
+    }
+    match query.played {
+        Some(true) => where_parts.push("f.play_count > 0".into()),
+        Some(false) => where_parts.push("f.play_count = 0".into()),
+        None => {}
+    }
+    let mut push = |sql: &str, value: Option<Value>| {
+        if let Some(value) = value {
+            where_parts.push(sql.into());
+            bind_values.push(value);
+        }
+    };
+    // Unknown (NULL) media info never matches a bound
+    push("f.rating >= ?", query.min_rating.map(Value::Integer));
+    push(
+        "MAX(f.width, f.height) >= ?",
+        query.min_long_side.map(Value::Integer),
+    );
+    push(
+        "MAX(f.width, f.height) < ?",
+        query.max_long_side.map(Value::Integer),
+    );
+    push("f.duration >= ?", query.min_duration.map(Value::Real));
+    push("f.duration <= ?", query.max_duration.map(Value::Real));
+    push("f.size >= ?", query.min_size.map(Value::Integer));
+    push("f.size <= ?", query.max_size.map(Value::Integer));
+    push(
+        "LOWER(TRIM(f.video_codec)) = ?",
+        query
+            .video_codec
+            .as_ref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .map(Value::Text),
+    );
+    push(
+        "(f.last_played_at IS NULL OR f.last_played_at <= datetime('now', ?))",
+        query
+            .not_played_days
+            .map(|days| Value::Text(format!("-{days} days"))),
+    );
 }
 
 /// Paginated library query result (#99)
@@ -915,7 +997,7 @@ pub struct NewJobRow<'a> {
 }
 
 pub struct Database {
-    conn: Connection,
+    pub(crate) conn: Connection,
     /// On-disk path (`:memory:` for in-memory DBs)
     path: PathBuf,
 }
@@ -938,7 +1020,8 @@ pub struct Database {
 /// 15 = #98 ErrorLog.level for severity filter
 /// 16 = #76 library_fts FTS5 trigram full-text search
 /// 17 = #72 Files.path_lookup_key NFC query key (storage path unchanged)
-const SCHEMA_USER_VERSION: i32 = 17;
+/// 18 = SmartLists (saved library queries)
+const SCHEMA_USER_VERSION: i32 = 18;
 
 /// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
 pub fn current_schema_user_version() -> i32 {
@@ -1653,6 +1736,7 @@ impl Database {
             15 => self.migration_15_error_log_level(),
             16 => self.migration_16_library_fts(),
             17 => self.migration_17_path_lookup_key(),
+            18 => self.run_migration_in_tx(18, Self::install_smart_lists_schema),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -1665,6 +1749,19 @@ impl Database {
                 ))
             }
         }
+    }
+
+    /// Run one schema step plus its version stamp atomically (v18+)
+    fn run_migration_in_tx(
+        &self,
+        version: i32,
+        install: fn(&Self) -> SqliteResult<()>,
+    ) -> SqliteResult<()> {
+        // Dropping the transaction without commit rolls DDL back
+        let tx = self.conn.unchecked_transaction()?;
+        install(self)?;
+        self.set_user_version(version)?;
+        tx.commit()
     }
 
     /// #38 SuspectedDuplicates（near-phash 疑似重複確認）
@@ -5909,6 +6006,8 @@ impl Database {
         if let Some(kind) = query.pending_kind {
             where_parts.push(library_pending_predicate(kind).to_string());
         }
+
+        push_library_media_filters(query, &mut where_parts, &mut bind_values);
 
         if let Some(raw_prefix) = query
             .path_prefix
@@ -12180,7 +12279,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 17);
+        assert_eq!(SCHEMA_USER_VERSION, 18);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -12564,7 +12663,7 @@ mod tests {
     fn fresh_db_lands_at_schema_v17() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 17);
+        assert_eq!(SCHEMA_USER_VERSION, 18);
         assert!(
             db.table_exists("scrape_choice_pending").expect("scp"),
             "fresh DB must have scrape_choice_pending"
@@ -13165,7 +13264,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 17);
+        assert_eq!(SCHEMA_USER_VERSION, 18);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -13305,7 +13404,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 17);
+        assert_eq!(SCHEMA_USER_VERSION, 18);
 
         for table in [
             "field_provenance",
@@ -17951,7 +18050,7 @@ mod tests {
                     ",
                 )
                 .expect("drop lookup");
-            assert_eq!(db.get_user_version().expect("uv"), 17);
+            assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
         }
         let db = Database::new(path.to_str().expect("utf8")).expect("repair");
         assert!(db.path_lookup_key_ready().expect("ready"));

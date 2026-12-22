@@ -83,7 +83,9 @@ import {
   clamp_default_page_size,
   library_page_size_options,
 } from "../utils/uiSettingsDefaults";
+import AdvancedFilters from "./AdvancedFilters";
 import BatchMetadataEditDialog from "./BatchMetadataEditDialog";
+import SmartListBar from "./SmartListBar";
 import VideoCard from "./VideoCard";
 import VideoListRow from "./VideoListRow";
 import VideoWallTile from "./VideoWallTile";
@@ -500,19 +502,21 @@ export default function FileBrowser({
     }, 250);
   };
 
-  const clearFilters = () => {
-    // Cancel pending title debounce so a stale search cannot overwrite clear (#136 N6)
+  const replaceFilter = (next: LibraryFilterDraft) => {
+    // Cancel pending title debounce so a stale search cannot overwrite this (#136 N6)
     if (search_timer.current) {
       clearTimeout(search_timer.current);
       search_timer.current = null;
     }
-    const next = default_library_filter_draft(filter.pageSize);
-    setTitleInput("");
+    setTitleInput(next.titleContains);
     setFilter(next);
     last_external_library_ref.current = serialize_library_draft(next);
     onLibraryChange?.(next);
     void loadFiles(next);
   };
+
+  const clearFilters = () =>
+    replaceFilter(default_library_filter_draft(filter.pageSize));
 
   const toggleSelect = (fileId: number) => {
     setSelected((prev) => {
@@ -1000,6 +1004,11 @@ export default function FileBrowser({
             清除條件
           </button>
         </div>
+        <AdvancedFilters
+          filter={filter}
+          onChange={(patch) => applyFilterPatch({ ...patch, page: 1 })}
+        />
+        <SmartListBar filter={filter} onOpen={replaceFilter} />
         {availableTags.length > 0 && (
           <div className="flex flex-wrap gap-1">
             {availableTags.map((tag) => {

@@ -17,6 +17,7 @@ mod scanner;
 mod ffmpeg;
 mod path_suppression;
 mod path_template;
+mod smart_lists;
 mod studio_fold;
 mod phash;
 mod pipeline;
@@ -26,6 +27,7 @@ mod settings;
 mod task_queue;
 mod watcher;
 mod commands;
+mod library_commands;
 
 /// Minimal re-exports for `tests/` command-layer integration tests.
 #[cfg(feature = "test-support")]
@@ -392,6 +394,10 @@ pub fn run() {
             commands::get_backup_dir_command,
             commands::check_missing_files_command,
             commands::cleanup_missing_files_command,
+            library_commands::list_smart_lists_command,
+            library_commands::create_smart_list_command,
+            library_commands::update_smart_list_command,
+            library_commands::delete_smart_list_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -38,6 +38,7 @@ import type {
   ResolvePathCollisionOutcome,
   ResolveSuspectedOutcome,
   ScanResult,
+  SmartList,
   ScrapeCandidate,
   ScrapeResult,
   SaveSettingsOptions,
@@ -65,6 +66,33 @@ export async function queryLibrary(
   query: LibraryQuery = {}
 ): Promise<LibraryQueryResult> {
   return await invoke("query_library_command", { query });
+}
+
+export async function listSmartLists(): Promise<SmartList[]> {
+  return await invoke("list_smart_lists_command");
+}
+
+export async function createSmartList(
+  name: string,
+  query: LibraryQuery
+): Promise<SmartList> {
+  return await invoke("create_smart_list_command", { name, query });
+}
+
+/** Omitted fields keep their current value */
+export async function updateSmartList(
+  id: number,
+  patch: { name?: string; query?: LibraryQuery }
+): Promise<SmartList> {
+  return await invoke("update_smart_list_command", {
+    id,
+    name: patch.name ?? null,
+    query: patch.query ?? null,
+  });
+}
+
+export async function deleteSmartList(id: number): Promise<boolean> {
+  return await invoke("delete_smart_list_command", { id });
 }
 
 /** #110 all matching file ids for current filters (ignores pagination) */
