@@ -15,6 +15,8 @@ import type {
   CodecDistribution,
   FolderTreeNode,
   ConnectivityReport,
+  AiConnection,
+  AiTagBatch,
   DiskState,
   DuplicateReport,
   DuplicateTombstone,
@@ -272,6 +274,24 @@ export async function resolvePathCollision(
     action,
     confirmed,
   });
+}
+
+/** Changes only when the AI interface wrote to the library */
+export async function getLibraryDataVersion(): Promise<number> {
+  return await invoke("library_data_version_command");
+}
+
+export async function getAiConnection(): Promise<AiConnection> {
+  return await invoke("ai_connection_command");
+}
+
+export async function listAiTagBatches(): Promise<AiTagBatch[]> {
+  return await invoke("list_ai_tag_batches_command");
+}
+
+/** Returns how many tags were removed */
+export async function undoAiTagBatch(batchId: number): Promise<number> {
+  return await invoke("undo_ai_tag_batch_command", { batchId });
 }
 
 export async function getHealthReport(): Promise<HealthReport> {

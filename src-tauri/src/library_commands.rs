@@ -1,6 +1,7 @@
 //! Tauri commands for smart lists and other library tools
 
 use crate::database::{Database, LibraryQuery};
+use crate::ai_access::AiTagBatch;
 use crate::commands::{enqueue_pipeline_jobs, get_settings};
 use crate::duplicate_reclaim::{check_disk, move_to_trash, DiskState, DuplicateReport};
 use crate::library_health::HealthReport;
@@ -187,4 +188,59 @@ pub async fn health_report_command(
             .map_err(|e| format!("讀取健康報告失敗: {e}"))
     })
     .await
+}
+
+/// Lets the library page notice writes made through the AI interface
+#[tauri::command]
+pub async fn library_data_version_command(
+    db: State<'_, ManagedDatabase>,
+) -> Result<i64, String> {
+    with_db(db, |db| {
+        db.data_version()
+            .map_err(|e| format!("讀取資料版本失敗: {e}"))
+    })
+    .await
+}
+
+/// How an AI assistant starts the interface
+#[derive(serde::Serialize)]
+pub struct AiConnection {
+    command: String,
+    args: Vec<String>,
+}
+
+#[tauri::command]
+pub fn ai_connection_command(
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<AiConnection, String> {
+    let program = std::env::current_exe().map_err(|e| format!("找不到程式位置: {e}"))?;
+    let store = settings_store
+        .lock()
+        .map_err(|e| format!("Settings lock error: {e}"))?;
+    Ok(AiConnection {
+        command: program.to_string_lossy().into_owned(),
+        args: vec![
+            "--mcp".into(),
+            store.app_data_dir().to_string_lossy().into_owned(),
+        ],
+    })
+}
+
+#[tauri::command]
+pub async fn list_ai_tag_batches_command(
+    db: State<'_, ManagedDatabase>,
+) -> Result<Vec<AiTagBatch>, String> {
+    with_db(db, |db| {
+        db.list_ai_tag_batches()
+            .map_err(|e| format!("讀取 AI 標籤紀錄失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn undo_ai_tag_batch_command(
+    batch_id: i64,
+    db: State<'_, ManagedDatabase>,
+) -> Result<usize, String> {
+    with_db(db, move |db| db.undo_ai_tag_batch(batch_id)).await
 }

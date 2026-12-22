@@ -753,6 +753,8 @@ pub struct FileDetail {
     pub last_organize_batch_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_organize_batch_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_tag_ids: Vec<i64>,
 }
 
 /// Pending near-phash suspicion row (SuspectedDuplicates table).
@@ -1055,7 +1057,8 @@ pub struct Database {
 /// 17 = #72 Files.path_lookup_key NFC query key (storage path unchanged)
 /// 18 = SmartLists (saved library queries)
 /// 19 = NameAliases / NameMerges (actor and studio aliases)
-const SCHEMA_USER_VERSION: i32 = 19;
+/// 20 = AiTagBatches / AiTagItems (tags added through the AI interface)
+const SCHEMA_USER_VERSION: i32 = 20;
 
 /// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
 pub fn current_schema_user_version() -> i32 {
@@ -1098,6 +1101,31 @@ impl Database {
         };
         db.init_schema()?;
         Ok(db)
+    }
+
+    /// Second connection beside the running app: never creates or migrates the file
+    pub fn open_existing(path: &Path) -> Result<Self, String> {
+        use rusqlite::OpenFlags;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|_| "找不到片庫資料庫，請先開啟一次應用程式".to_string())?;
+        let db = Database {
+            conn,
+            path: path.to_path_buf(),
+        };
+        db.conn
+            .execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")
+            .and_then(|()| db.get_user_version())
+            .map_err(|e| format!("無法讀取片庫資料庫: {e}"))
+            .and_then(|version| match version {
+                SCHEMA_USER_VERSION => Ok(db),
+                _ => Err("片庫資料庫版本不同，請先開啟同版本的應用程式".into()),
+            })
+    }
+
+    /// Take the write lock up front so another process cannot invalidate our reads
+    pub(crate) fn immediate_tx(&self) -> SqliteResult<rusqlite::Transaction<'_>> {
+        rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
     }
 
     /// Absolute or logical path passed to `Database::new`
@@ -1772,6 +1800,7 @@ impl Database {
             17 => self.migration_17_path_lookup_key(),
             18 => self.run_migration_in_tx(18, Self::install_smart_lists_schema),
             19 => self.run_migration_in_tx(19, Self::install_name_aliases_schema),
+            20 => self.run_migration_in_tx(20, Self::install_ai_access_schema),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -6512,6 +6541,7 @@ impl Database {
                 None => (None, None),
             };
         Ok(Some(FileDetail {
+            ai_tag_ids: self.ai_tag_ids(file_id)?,
             item: FileWithMetadata {
                 file,
                 metadata,
@@ -9112,7 +9142,7 @@ impl Database {
         })
     }
 
-    fn current_scalar_field_value(
+    pub(crate) fn current_scalar_field_value(
         &self,
         file_id: i64,
         field: &str,
@@ -12400,7 +12430,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 19);
+        assert_eq!(SCHEMA_USER_VERSION, 20);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -12784,7 +12814,7 @@ mod tests {
     fn fresh_db_lands_at_schema_v17() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 19);
+        assert_eq!(SCHEMA_USER_VERSION, 20);
         assert!(
             db.table_exists("scrape_choice_pending").expect("scp"),
             "fresh DB must have scrape_choice_pending"
@@ -13385,7 +13415,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 19);
+        assert_eq!(SCHEMA_USER_VERSION, 20);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -13525,7 +13555,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 19);
+        assert_eq!(SCHEMA_USER_VERSION, 20);
 
         for table in [
             "field_provenance",

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[allow(non_upper_case_globals)]
-const settings_filename: &str = "settings.json";
+pub(crate) const settings_filename: &str = "settings.json";
 
 #[allow(non_upper_case_globals)]
 const settings_temp_extension: &str = "json.tmp";
@@ -751,6 +751,9 @@ pub struct AppSettings {
     /// Write application logs under app_data/logs/ (#98)
     #[serde(default = "default_log_to_file")]
     pub log_to_file: bool,
+    /// Let AI assistants on this computer use the MCP interface (default off)
+    #[serde(default)]
+    pub ai_access_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -786,6 +789,7 @@ impl Default for AppSettings {
             default_page_size: default_page_size_value,
             log_level: LogLevel::Info,
             log_to_file: false,
+            ai_access_enabled: false,
         }
     }
 }

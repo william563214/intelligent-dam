@@ -300,6 +300,21 @@ export interface FolderTreeNode {
 export interface FileDetail extends FileWithMetadata {
   lastOrganizeBatchId?: number | null;
   lastOrganizeBatchAt?: string | null;
+  /** Tags on this file that were added through the AI interface */
+  aiTagIds?: number[];
+}
+
+/** How an AI assistant starts the interface */
+export interface AiConnection {
+  command: string;
+  args: string[];
+}
+
+export interface AiTagBatch {
+  id: number;
+  createdAt: string;
+  fileCount: number;
+  tagNames: string[];
 }
 
 export interface ScanResult {
@@ -445,6 +460,8 @@ export interface AppSettings {
   logLevel: AppLogLevelSetting;
   /** Write application logs under app data logs/ (#98) */
   logToFile: boolean;
+  /** Let AI assistants on this computer use the MCP interface */
+  aiAccessEnabled: boolean;
 }
 
 export interface BackupFileInfo {

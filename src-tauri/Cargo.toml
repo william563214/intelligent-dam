@@ -90,6 +90,11 @@ name = "watcher_e2e"
 path = "tests/watcher_e2e.rs"
 required-features = ["test-support"]
 
+[[test]]
+name = "mcp_stdio"
+path = "tests/mcp_stdio.rs"
+required-features = ["test-support"]
+
 # Cross-process writer for paused_then_resumed watcher_e2e (#93)
 [[bin]]
 name = "idam_pause_writer"

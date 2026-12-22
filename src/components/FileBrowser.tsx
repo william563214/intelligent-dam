@@ -12,6 +12,7 @@ import {
   organizeEligibleFiles,
   previewBatchOrganize,
   queryLibrary,
+  getLibraryDataVersion,
   queryLibraryPendingCounts,
   undoLastOrganizeBatch,
 } from "../api";
@@ -294,6 +295,22 @@ export default function FileBrowser({
     [applyLibraryResult, loadPendingCounts]
   );
   loadFiles_ref.current = loadFiles;
+
+  // Pick up changes an AI assistant made through the interface
+  useEffect(() => {
+    let last: number | null = null;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      getLibraryDataVersion()
+        .then((version) => {
+          const changed = last !== null && version !== last;
+          last = version;
+          if (changed) void loadFiles_ref.current(filter_ref.current);
+        })
+        .catch((err) => console.error("Failed to check for changes:", err));
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     void loadFiles(filter_ref.current);

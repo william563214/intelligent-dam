@@ -182,7 +182,7 @@ impl Database {
         names: &[String],
         canonical: &str,
     ) -> Result<NameMerge, String> {
-        let _rolled_back_on_drop = self.conn.unchecked_transaction().map_err(db_error)?;
+        let _rolled_back_on_drop = self.immediate_tx().map_err(db_error)?;
         self.merge_names_in_tx(kind, names, canonical)
     }
 
@@ -192,7 +192,7 @@ impl Database {
         names: &[String],
         canonical: &str,
     ) -> Result<NameMerge, String> {
-        let tx = self.conn.unchecked_transaction().map_err(db_error)?;
+        let tx = self.immediate_tx().map_err(db_error)?;
         let merge = self.merge_names_in_tx(kind, names, canonical)?;
         tx.commit().map_err(db_error)?;
         Ok(merge)
@@ -439,7 +439,7 @@ impl Database {
 
     /// Undo newest first so alias chains unwind in order
     pub fn undo_name_merge(&self, kind: NameKind, id: i64) -> Result<NameMergeUndo, String> {
-        let tx = self.conn.unchecked_transaction().map_err(db_error)?;
+        let tx = self.immediate_tx().map_err(db_error)?;
         if self.last_name_merge(kind).map_err(db_error)?.map(|m| m.id) != Some(id) {
             return Err("只能還原最近一次合併".into());
         }

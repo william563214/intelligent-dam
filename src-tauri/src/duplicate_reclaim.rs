@@ -9,7 +9,7 @@ use crate::file_status;
 use crate::metadata_merge::{self, actor_category};
 use crate::path_template::is_same_file_identity;
 use crate::phash::hex_hamming_distance;
-use rusqlite::{params, OptionalExtension, Result as SqliteResult};
+use rusqlite::{params, Result as SqliteResult};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -197,12 +197,6 @@ impl Database {
         Ok(DuplicateReport { pairs, leftovers })
     }
 
-    fn library_path(&self, file_id: Option<i64>) -> SqliteResult<Option<String>> {
-        self.conn
-            .query_row("SELECT path FROM Files WHERE id = ?1", params![file_id], |row| row.get(0))
-            .optional()
-    }
-
     fn duplicate_side(&self, file_id: i64) -> SqliteResult<DuplicateSide> {
         let metadata = self.get_metadata(file_id)?;
         Ok(DuplicateSide {
@@ -252,7 +246,7 @@ impl Database {
             return Err("兩個路徑其實是同一個檔案，不能移除".into());
         }
 
-        let tx = self.conn.unchecked_transaction().map_err(db_error)?;
+        let tx = self.immediate_tx().map_err(db_error)?;
         self.fold_into_kept(&keep, &remove).map_err(db_error)?;
         trash(remove_path)?;
         tx.commit()

@@ -89,6 +89,7 @@ import {
   refresh_tombstone_list,
   remove_tombstone_and_refresh,
 } from "../utils/tombstoneSettings";
+import AiAccessPanel from "./AiAccessPanel";
 import {
   clamp_min_free_disk_mb,
   default_min_free_disk_mb,
@@ -143,6 +144,7 @@ const default_settings: AppSettings = {
   defaultPageSize: 40,
   logLevel: "info",
   logToFile: false,
+  aiAccessEnabled: false,
 };
 
 const legacy_settings_key = "intelligent_dam_settings";
@@ -206,6 +208,7 @@ function settings_from_response(loaded: AppSettings): AppSettings {
     ),
     logLevel: parse_app_log_level(loaded.logLevel) as AppLogLevelSetting,
     logToFile: Boolean(loaded.logToFile),
+    aiAccessEnabled: Boolean(loaded.aiAccessEnabled),
   };
 }
 
@@ -2869,6 +2872,13 @@ export default function Settings() {
             </div>
           </div>
         </div>
+
+        <AiAccessPanel
+          enabled={settings.aiAccessEnabled}
+          onChange={(aiAccessEnabled) =>
+            setSettings({ ...settings, aiAccessEnabled })
+          }
+        />
 
         <div className="pt-4 border-t">
           <button

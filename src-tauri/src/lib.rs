@@ -20,6 +20,8 @@ mod path_template;
 mod smart_lists;
 mod studio_fold;
 mod phash;
+mod ai_access;
+mod mcp_server;
 mod name_aliases;
 mod duplicate_reclaim;
 mod library_health;
@@ -128,6 +130,11 @@ fn show_database_init_error_and_exit(db_path: &Path, err: &impl std::fmt::Displa
     eprintln!("error: {message}");
     show_blocking_error_dialog(database_error_dialog_title, &message);
     std::process::exit(1);
+}
+
+/// Serve AI assistants over stdio instead of opening the window
+pub fn run_mcp(data_dir: std::path::PathBuf) -> std::io::Result<()> {
+    mcp_server::run(data_dir)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -409,6 +416,10 @@ pub fn run() {
             library_commands::reclaim_duplicate_command,
             library_commands::reclaim_leftover_command,
             library_commands::health_report_command,
+            library_commands::library_data_version_command,
+            library_commands::ai_connection_command,
+            library_commands::list_ai_tag_batches_command,
+            library_commands::undo_ai_tag_batch_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

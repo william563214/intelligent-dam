@@ -474,7 +474,9 @@ export default function FileDetailPage({
                 <div className="flex flex-wrap gap-1">
                   {otherTags.map((tag) =>
                     renderClickableTag(
-                      tag,
+                      detail.aiTagIds?.includes(tag.id)
+                        ? { ...tag, name: `${tag.name}（AI）` }
+                        : tag,
                       () =>
                         goLibrary({
                           ...default_library_filter_draft(library.pageSize),
