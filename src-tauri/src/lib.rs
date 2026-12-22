@@ -23,6 +23,7 @@ mod phash;
 mod ai_access;
 mod mcp_server;
 mod name_aliases;
+mod number_rules;
 mod duplicate_reclaim;
 mod library_health;
 mod pipeline;
@@ -164,6 +165,15 @@ pub fn run() {
 
             // Arc so Watcher ingest worker can share the same mutex
             let db = Arc::new(Mutex::new(db));
+
+            // #80: a hand-edited broken rule is skipped, so tell the user why
+            if let Some(message) = settings_store
+                .load()
+                .ok()
+                .and_then(|s| number_rules::first_rule_error(&s.number_rules))
+            {
+                commands::persist_settings_warning(&db, &message);
+            }
 
             // #66: finish durable pending_move_to intents left by a mid-move crash
             match pipeline::recover_pending_moves(&db) {
@@ -384,6 +394,7 @@ pub fn run() {
             commands::list_duplicate_tombstones_command,
             commands::remove_duplicate_tombstone_command,
             commands::preview_output_template_command,
+            commands::test_number_rules_command,
             commands::resolve_path_collision_command,
             commands::preview_batch_organize_command,
             commands::execute_batch_organize_command,

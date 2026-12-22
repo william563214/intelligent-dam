@@ -149,7 +149,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 建議順序：**追更第一**、人臉偵測最後。
 
 - [ ] **78. 追更＋想要清單**（優先第一）— Issue [#78](https://github.com/william563214/intelligent-dam/issues/78)：追蹤創作者／系列／女優，定期刮外站列新作，只通知不下載；**只抓公開頁面、不代登入、不用 cookie、請求頻率限制**；來源可插拔、站台改版可降級；想要清單表
-- [ ] **80. 番號規則（正則＋設定檔）** — Issue [#80](https://github.com/william563214/intelligent-dam/issues/80)：#83／#85／#86 的前置
+- [x] **80. 番號規則（正則＋設定檔）**（完成於 `feat/number-rules`，未合併） — Issue [#80](https://github.com/william563214/intelligent-dam/issues/80)：刮削與輸出模板共用 `number_rules.rs`；#83／#85／#86 的前置
 - [ ] **79. 本機口味分析** — Issue [#79](https://github.com/william563214/intelligent-dam/issues/79)：只用本機觀看與評分紀錄
 - [ ] **86. 瀏覽器一鍵加入** — Issue [#86](https://github.com/william563214/intelligent-dam/issues/86)：擴充或 `idam://`，只加進想要清單、不下載（依賴 #78、#80）
 - [ ] **85. 跨站關注** — Issue [#85](https://github.com/william563214/intelligent-dam/issues/85)：只彙整使用者提供的 RSS／網址，同作品合一卡；不代登入、不用 cookie

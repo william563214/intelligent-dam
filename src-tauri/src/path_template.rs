@@ -10,7 +10,6 @@ use anyhow::{Context, Result};
 use handlebars::{
     Context as HbContext, Handlebars, Helper, HelperResult, Output, RenderContext,
 };
-use regex::Regex;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,6 +48,7 @@ impl TemplateContext {
         release_date: Option<&str>,
         title: Option<&str>,
         first_actor: Option<&str>,
+        number_rules: &[crate::number_rules::NumberRule],
     ) -> Self {
         let filename = source
             .file_name()
@@ -65,7 +65,8 @@ impl TemplateContext {
             .and_then(|s| s.to_str())
             .unwrap_or("mp4")
             .to_string();
-        let number = extract_number(&stem).unwrap_or_else(|| stem.clone());
+        let number = crate::number_rules::extract_number(&stem, number_rules)
+            .unwrap_or_else(|| stem.clone());
 
         Self {
             studio: sanitize_segment(
@@ -251,15 +252,6 @@ fn cap_filename_utf8_bytes(raw: &str, max_bytes: usize) -> String {
     let stem_budget = max_bytes - ext.len();
     let capped_stem = cap_segment_utf8_bytes(stem, stem_budget);
     format!("{capped_stem}{ext}")
-}
-
-/// Extract a release-style code from a stem e.g. `ABC-123` or `abc_123`
-pub fn extract_number(stem: &str) -> Option<String> {
-    let re = Regex::new(r"(?i)([A-Z]{2,10})[-_\s]?(\d{2,5})").ok()?;
-    let caps = re.captures(stem)?;
-    let prefix = caps.get(1)?.as_str().to_uppercase();
-    let digits = caps.get(2)?.as_str();
-    Some(format!("{}-{}", prefix, digits))
 }
 
 /// Title-case words separated by whitespace
@@ -1871,16 +1863,18 @@ mod tests {
     }
 
     #[test]
-    fn extract_number_from_common_stems() {
-        assert_eq!(
-            extract_number("ABC-123_cd1"),
-            Some("ABC-123".to_string())
-        );
-        assert_eq!(
-            extract_number("ssis_001_uncensored"),
-            Some("SSIS-001".to_string())
-        );
-        assert_eq!(extract_number("random"), None);
+    fn context_number_uses_shared_rules_then_falls_back_to_stem() {
+        let number = |path: &str, rules: &[crate::number_rules::NumberRule]| {
+            TemplateContext::from_metadata(Path::new(path), None, None, None, None, rules).number
+        };
+        assert_eq!(number("/m/FC2-PPV-1234567.mp4", &[]), "FC2-PPV-1234567");
+        assert_eq!(number("/m/Holiday 2023.mp4", &[]), "Holiday 2023");
+        let rules = [crate::number_rules::NumberRule {
+            pattern: r"(T28)(\d{3})".into(),
+            format: "$1/$2".into(),
+        }];
+        // A rule cannot smuggle a folder separator into the path
+        assert!(!number("/m/T28567.mp4", &rules).contains('/'));
     }
 
     #[test]
@@ -1991,6 +1985,7 @@ mod tests {
             Some("2020-05-05"),
             Some("T"),
             None,
+            &[],
         );
         let dest = render_output_path(
             "/media/{{studio}}/{{number}}_{{title}}.{{ext}}",
@@ -2110,6 +2105,7 @@ mod tests {
             None,
             None,
             None,
+            &[],
         );
         assert_eq!(ctx.studio, unknown_studio);
         assert_eq!(ctx.date, undated);

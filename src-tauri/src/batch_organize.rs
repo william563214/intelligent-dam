@@ -272,6 +272,7 @@ fn preview_one(
         meta.as_ref().and_then(|m| m.release_date.as_deref()),
         meta.as_ref().and_then(|m| m.title.as_deref()),
         first_actor,
+        &settings.number_rules,
     );
 
     let desired = match path_template::render_output_path(template, &ctx, &base_dir) {

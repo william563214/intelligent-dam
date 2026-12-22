@@ -42,6 +42,8 @@ import type {
   OrganizePreviewResult,
   OrganizeUndoResult,
   PipelineOptionsInput,
+  NumberRule,
+  NumberRuleTest,
   PreviewTemplateResult,
   ResolvePathCollisionOutcome,
   ResolveSuspectedOutcome,
@@ -261,6 +263,14 @@ export async function previewOutputTemplate(
   baseDir?: string
 ): Promise<PreviewTemplateResult> {
   return await invoke("preview_output_template_command", { template, baseDir });
+}
+
+/** Validate number rules and try them on a file name (#80). */
+export async function testNumberRules(
+  rules: NumberRule[],
+  fileName: string
+): Promise<NumberRuleTest> {
+  return await invoke("test_number_rules_command", { rules, fileName });
 }
 
 /** Resolve a template destination collision: suffix / skip / overwrite. */

@@ -90,6 +90,7 @@ import {
   remove_tombstone_and_refresh,
 } from "../utils/tombstoneSettings";
 import AiAccessPanel from "./AiAccessPanel";
+import NumberRulesPanel from "./NumberRulesPanel";
 import {
   clamp_min_free_disk_mb,
   default_min_free_disk_mb,
@@ -144,6 +145,7 @@ const default_settings: AppSettings = {
   defaultPageSize: 40,
   logLevel: "info",
   logToFile: false,
+  numberRules: [],
   aiAccessEnabled: false,
 };
 
@@ -207,6 +209,7 @@ function settings_from_response(loaded: AppSettings): AppSettings {
     ),
     logLevel: parse_app_log_level(loaded.logLevel) as AppLogLevelSetting,
     logToFile: Boolean(loaded.logToFile),
+    numberRules: loaded.numberRules ?? [],
     aiAccessEnabled: Boolean(loaded.aiAccessEnabled),
   };
 }
@@ -215,6 +218,7 @@ const settings_sections = [
   "掃描與產生",
   "目錄監控",
   "刮削來源",
+  "番號規則",
   "輸出位置",
   "排除路徑",
   "輸出模板",
@@ -756,7 +760,7 @@ export default function Settings() {
       }));
       alert("設定已儲存！");
     } catch (e) {
-      alert(`儲存失敗: ${e instanceof Error ? e.message : "未知錯誤"}`);
+      alert(`儲存失敗: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSaving(false);
     }
@@ -2102,6 +2106,15 @@ export default function Settings() {
               </p>
             </div>
           </div>
+        </section>
+
+        <section data-section="番號規則">
+          <NumberRulesPanel
+            rules={settings.numberRules}
+            onChange={(numberRules) =>
+              setSettings({ ...settings, numberRules })
+            }
+          />
         </section>
 
         <section data-section="輸出位置">
