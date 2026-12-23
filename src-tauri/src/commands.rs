@@ -1489,6 +1489,7 @@ fn complete_crashed_overwrite(
             )),
         );
     }
+    pipeline::move_subtitles_along(db, file_id, source, desired);
     let file = reload_file_with_metadata(db, file_id)?;
     Ok(ResolvePathCollisionOutcome::Overwrite {
         file: Box::new(file),

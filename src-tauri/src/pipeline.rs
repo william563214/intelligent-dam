@@ -1219,6 +1219,7 @@ fn heal_move_after_crash(
         }
     }
 
+    move_subtitles_along(db, file_id, source, desired);
     Ok(MoveStepOutcome::Moved(desired.to_path_buf()))
 }
 
@@ -1426,6 +1427,15 @@ fn recover_one_pending_move(
         return Ok(false);
     }
 
+    commit_recovered_move(db, row)?;
+    move_subtitles_along(db, row.file_id, source, dest);
+    Ok(true)
+}
+
+fn commit_recovered_move(
+    db: &Arc<Mutex<Database>>,
+    row: &crate::database::PendingMoveRow,
+) -> Result<()> {
     let guard = db
         .lock()
         .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
@@ -1443,11 +1453,11 @@ fn recover_one_pending_move(
             "completed overwrite from pending_move_to on startup recovery",
             Some(&format!("source={} dest={}", row.path, row.pending_move_to)),
         );
-        return Ok(true);
+        return Ok(());
     }
 
     guard.heal_moved_path(row.file_id, &row.path, &row.pending_move_to)?;
-    Ok(true)
+    Ok(())
 }
 
 /// The interrupted move was the user's "overwrite", not a plain move
@@ -1810,6 +1820,20 @@ pub fn move_subtitles_along(
     }
 }
 
+/// Making a preview takes minutes: a status set by something else meanwhile stays
+fn restore_status_after_preview(
+    db: &Database,
+    file_id: i64,
+    previous: &str,
+    next: &str,
+) -> Result<()> {
+    let now = db.get_file_by_id(file_id)?.status;
+    if now == file_status::processing || now == previous {
+        db.update_file_status(file_id, next)?;
+    }
+    Ok(())
+}
+
 /// Make one preview into `sprite_dir`; a failure goes to ErrorLog
 pub fn generate_preview(
     db: &Arc<Mutex<Database>>,
@@ -1871,7 +1895,8 @@ fn step_preview(
         .and_then(|()| disk_space::ensure_min_free_disk(sprite_dir, media_options.min_free_disk_mb))
     {
         if let Ok(guard) = db.lock() {
-            let _ = guard.update_file_status(file_id, &previous_status);
+            let _ =
+                restore_status_after_preview(&guard, file_id, &previous_status, &previous_status);
         }
         anyhow::bail!("{msg}");
     }
@@ -1888,7 +1913,8 @@ fn step_preview(
             let guard = db.lock().map_err(|lock_err| {
                 anyhow::anyhow!("preview failed ({}); lock: {}", e, lock_err)
             })?;
-            let _ = guard.update_file_status(file_id, &previous_status);
+            let _ =
+                restore_status_after_preview(&guard, file_id, &previous_status, &previous_status);
             return Err(e);
         }
     };
@@ -1900,7 +1926,7 @@ fn step_preview(
         let replaced = guard.get_metadata(file_id)?.and_then(|m| m.sprite_sheet_path);
         guard.set_sprite_sheet_path(file_id, &vtt_path_str)?;
         let next = file_status::after_transient_work(&previous_status);
-        guard.update_file_status(file_id, next)?;
+        restore_status_after_preview(&guard, file_id, &previous_status, next)?;
         // Only ever clean up inside our own folder
         let ours = |p: &PathBuf| p.parent() == Some(sprite_dir);
         if let Some(old) = replaced.map(PathBuf::from).filter(ours) {
@@ -2516,6 +2542,7 @@ mod tests {
         fs::create_dir_all(desired.parent().unwrap()).unwrap();
         // Crash mid-move: bytes already at dest, DB still points at source
         fs::rename(&src, &desired).unwrap();
+        fs::write(dir.join("ABC-100.srt"), "text").unwrap();
         assert!(!src.exists());
         assert!(desired.exists());
 
@@ -2528,6 +2555,7 @@ mod tests {
         assert!(desired.exists(), "must not re-move or delete dest");
         assert!(!src.exists());
         assert_eq!(fs::read(&desired).unwrap(), payload);
+        assert!(desired.with_extension("srt").exists());
 
         let guard = arc.lock().unwrap();
         let file = guard.get_file_by_id(file_id).unwrap();
@@ -3272,6 +3300,7 @@ mod tests {
         let dest = dir.join("StudioA").join("2024-06-01_Demo.mp4");
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::rename(&src, &dest).unwrap();
+        fs::write(dir.join("ABC-100.zh.srt"), "text").unwrap();
         let dest_id = path_template::read_fs_file_id(&dest)
             .unwrap()
             .expect("dest id");
@@ -3288,8 +3317,32 @@ mod tests {
             dest.as_path()
         );
         assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert!(dest.with_file_name("2024-06-01_Demo.zh.srt").exists());
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The user can resolve a card, or a scan can flag the file, while the preview is made
+    #[test]
+    fn a_finished_preview_keeps_a_newer_status() {
+        use file_status::{missing, path_collision, processing, ready, scrape_failed};
+        for (before, meanwhile, after) in [
+            (ready, processing, ready),
+            (scrape_failed, processing, scrape_failed),
+            (path_collision, path_collision, path_collision),
+            (missing, missing, ready),
+            (path_collision, ready, ready),
+            (ready, path_collision, path_collision),
+            (scrape_failed, missing, missing),
+        ] {
+            let db = open_db();
+            let id = db.insert_file("/tmp/idam-newer-status.mp4", 1, None).unwrap();
+            db.update_file_status(id, meanwhile).unwrap();
+            restore_status_after_preview(&db, id, before, file_status::after_transient_work(before))
+                .unwrap();
+            let now = db.get_file_by_id(id).unwrap().status;
+            assert_eq!(now, after, "{before}, meanwhile {meanwhile}");
+        }
     }
 
     #[test]

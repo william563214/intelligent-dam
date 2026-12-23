@@ -820,6 +820,10 @@ fn undo_one_item(
     }
 
     let dest = Path::new(&item.dst_path);
+    if !pipeline::source_parent_reachable(dest) {
+        undo_later(db, item, drive_missing)?;
+        return Ok(false);
+    }
     if !dest.is_file() {
         refuse_undo(
             db,
@@ -834,19 +838,7 @@ fn undo_one_item(
     if !dest_matches_mover_identity(dest, item.size, item.phash.as_deref())? {
         let dest_size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
         if dest_size == item.size && crate::phash::calculate_video_phash(dest).is_err() {
-            // No FFmpeg says nothing about the file, so this try does not count
-            let reason = "無法計算影片指紋來核對，請確認 FFmpeg 可用後再試一次";
-            let guard = db
-                .lock()
-                .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-            guard.update_organize_batch_item_status(item.id, "undo_refused", Some(reason))?;
-            let _ = guard.insert_error_log(
-                "batch_undo",
-                item.file_id,
-                Some(&item.dst_path),
-                reason,
-                None,
-            );
+            undo_later(db, item, "無法計算影片指紋來核對，請確認 FFmpeg 可用後再試一次")?;
             return Ok(false);
         }
         refuse_undo(
@@ -898,8 +890,14 @@ fn undo_one_item(
     }
 
     let organized = OrganizedAtWrite::Restore(item.src_organized_at.clone());
-    pipeline::finalize_move_with_organized(db, file_id, dest, src, suppressions, organized)
-        .with_context(|| format!("undo move {} → {}", item.dst_path, item.src_path))?;
+    let moved =
+        pipeline::finalize_move_with_organized(db, file_id, dest, src, suppressions, organized);
+    // Moving creates the original folder, unless its drive is not there
+    if moved.is_err() && dest.is_file() && !pipeline::source_parent_reachable(src) {
+        undo_later(db, item, drive_missing)?;
+        return Ok(false);
+    }
+    moved.with_context(|| format!("undo move {} → {}", item.dst_path, item.src_path))?;
 
     {
         let guard = db
@@ -916,6 +914,25 @@ fn undo_one_item(
         guard.update_organize_batch_item_status(item.id, "undone", None)?;
     }
     Ok(true)
+}
+
+#[allow(non_upper_case_globals)]
+const drive_missing: &str = "找不到檔案所在的資料夾，請確認硬碟已接上後再試一次";
+
+/// The reason says nothing about the file itself, so this try does not count
+fn undo_later(db: &Arc<Mutex<Database>>, item: &OrganizeBatchItem, reason: &str) -> Result<()> {
+    let guard = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+    guard.update_organize_batch_item_status(item.id, "undo_refused", Some(reason))?;
+    let _ = guard.insert_error_log(
+        "batch_undo",
+        item.file_id,
+        Some(&item.dst_path),
+        reason,
+        None,
+    );
+    Ok(())
 }
 
 fn refuse_undo(
@@ -2126,6 +2143,40 @@ mod tests {
         }
         pipeline::heal_identity_override::arm_dest_phash(hash);
         assert_eq!(undo_last_organize_batch(&db, None).expect("undo").undone, 1);
+        assert!(src.is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An unplugged drive says nothing about the files on it
+    #[test]
+    fn undo_waits_for_an_unplugged_drive() {
+        let root = temp_root("undo-unplugged");
+        let db = open_db(&root);
+        let (from, to) = (root.join("from"), root.join("to"));
+        let src = from.join("inbox").join("one.mp4");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let id = seed_file(&db, &src, "One");
+        let mut settings = settings_with_template("lib/{{title}}.{{ext}}");
+        settings.organize_output_root = to.to_string_lossy().to_string();
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).unwrap();
+        execute_batch_organize(&db, &settings, plans_from_preview(&preview), None).unwrap();
+        assert!(!src.exists());
+
+        let away = root.join("away");
+        for drive in [&to, &from] {
+            fs::rename(drive, &away).unwrap();
+            // Nothing can be created where the drive was
+            fs::write(drive, "").unwrap();
+            for _ in 0..=MAX_ORGANIZE_UNDO_ATTEMPTS {
+                let undo = undo_last_organize_batch(&db, None).unwrap();
+                assert_eq!((undo.undone, undo.refused), (0, 1));
+                assert!(undo.can_retry, "{drive:?} {:?}", undo.items);
+                assert!(undo.items[0].error.as_deref().unwrap().contains("硬碟"));
+            }
+            fs::remove_file(drive).unwrap();
+            fs::rename(&away, drive).unwrap();
+        }
+        assert_eq!(undo_last_organize_batch(&db, None).unwrap().undone, 1);
         assert!(src.is_file());
         let _ = fs::remove_dir_all(&root);
     }

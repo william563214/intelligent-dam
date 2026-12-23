@@ -1528,6 +1528,7 @@ fn path_collision_overwrite_crash_before_commit_recovers_on_restart() {
     let bak = media.join("Demo.mp4.idam-bak");
     fs::rename(&occupied, &bak).expect("bak");
     fs::rename(&incoming, &occupied).expect("mover to dest");
+    fs::write(media.join("incoming.srt"), "text").expect("subtitle");
     {
         let db = fx.db.lock().expect("lock");
         let dest_id = read_fs_file_id(&occupied).unwrap().expect("dest id");
@@ -1550,6 +1551,7 @@ fn path_collision_overwrite_crash_before_commit_recovers_on_restart() {
     }
     assert!(bak.exists(), "bak must be kept for manual cleanup (B1)");
     assert_eq!(fs::read(&bak).unwrap(), b"old-bytes");
+    assert!(media.join("Demo.srt").exists(), "subtitle must follow the video");
     let db = fx.db.lock().expect("lock");
     let mover = db.get_file_by_id(file_id).expect("mover");
     assert_eq!(Path::new(&mover.path), occupied.as_path());
