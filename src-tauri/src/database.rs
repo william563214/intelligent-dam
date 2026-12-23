@@ -1606,11 +1606,12 @@ impl Database {
             }
             found
         };
-        if !has_organized_at {
-            self.conn
-                .execute("ALTER TABLE Files ADD COLUMN organized_at DATETIME", [])?;
+        // Only once: later on, found data or tags do not mean the file was moved
+        if has_organized_at {
+            return Ok(());
         }
-        // Backfill semantics unchanged (#54 tracks rule changes separately).
+        self.conn
+            .execute("ALTER TABLE Files ADD COLUMN organized_at DATETIME", [])?;
         // Jobs may be absent on incomplete mid-flight DBs — guard the subquery.
         let jobs_clause = if self.table_exists("Jobs")? {
             "
@@ -4232,10 +4233,8 @@ impl Database {
             .transpose()
     }
 
-    /// Organized = Files.organized_at set, or Metadata / FileTags still present.
-    ///
-    /// `organized_at` is the durable signal (survives Jobs prune). Metadata/FileTags
-    /// remain as live signals for rows organized before the column existed.
+    /// Files.organized_at set (moved into place), or Metadata / FileTags present:
+    /// automatic clean-up must leave the file alone in all of these cases.
     pub fn is_organized_file(&self, file_id: i64) -> SqliteResult<bool> {
         if self.file_has_organized_at(file_id)? {
             return Ok(true);
@@ -4264,7 +4263,7 @@ impl Database {
         self.file_has_organized_at(file_id)
     }
 
-    /// Persist organized marker (scrape/move success). Idempotent.
+    /// Persist organized marker (the file was moved into place). Idempotent.
     pub fn mark_file_organized(&self, file_id: i64) -> SqliteResult<()> {
         self.conn.execute(
             "UPDATE Files SET organized_at = COALESCE(organized_at, CURRENT_TIMESTAMP)
@@ -9517,7 +9516,6 @@ impl Database {
             }
 
             self.update_file_status(file_id, request.status)?;
-            self.mark_file_organized(file_id)?;
             let tags = self.get_file_tags(file_id)?;
             Ok(ScrapeMergePersistResult {
                 metadata: plan.metadata.clone(),
@@ -9541,7 +9539,7 @@ impl Database {
         }
     }
 
-    /// 刮削成功後在同一交易寫入 metadata tags、status 與 organized_at
+    /// 刮削成功後在同一交易寫入 metadata tags 與 status
     ///
     /// Legacy helper used by older tests; production scrape path uses
     /// [`Self::plan_and_persist_scrape_merge`] (ADR 0002).
@@ -9566,7 +9564,6 @@ impl Database {
                 self.upsert_scrape_source_id(metadata.file_id, source, remote_id)?;
             }
             self.update_file_status(metadata.file_id, status)?;
-            self.mark_file_organized(metadata.file_id)?;
             self.get_file_tags(metadata.file_id)
         })();
         match outcome {
@@ -12225,7 +12222,7 @@ mod tests {
         assert_eq!(tags.len(), 1);
         assert!(
             db.is_organized_file(1).expect("organized"),
-            "scrape success marks organized_at"
+            "scraped data protects the file"
         );
         let _ = std::fs::remove_file(&path);
     }

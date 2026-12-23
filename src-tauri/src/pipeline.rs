@@ -2855,6 +2855,62 @@ mod tests {
         }
     }
 
+    /// Found data used to count as organized, so the user's folders never became tags
+    #[test]
+    fn only_a_move_marks_a_file_organized_and_its_folders_become_tags() {
+        let dir = unique_temp_dir("scraped_then_moved");
+        let src = dir.join("in").join("戶外").join("a.mp4");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, b"video").unwrap();
+        let db_path = dir.join("t.db");
+        let open = || Database::new(db_path.to_str().unwrap()).unwrap();
+
+        let db = open();
+        let file_id = db.insert_file(src.to_str().unwrap(), 5, None).unwrap();
+        db.plan_and_persist_scrape_merge(crate::database::ScrapeMergePersistRequest {
+            file_id,
+            scraped: crate::metadata_merge::ScrapeMergeInput {
+                title: Some("Demo".into()),
+                studio: Some("StudioA".into()),
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec!["found".into()],
+                actors: vec![],
+                proposed_source: "scraped".into(),
+                source_type: "scraped".into(),
+                existing_sprite: None,
+            },
+            source_remote: None,
+            scrape_round_id: "r",
+            status: file_status::ready,
+        })
+        .unwrap();
+        assert_eq!(db.get_file_organized_at(file_id).unwrap(), None, "still where it was");
+        assert!(!db.may_auto_act_on_self(file_id).unwrap(), "kept safe all the same");
+        drop(db);
+
+        let db = open();
+        assert_eq!(db.get_file_organized_at(file_id).unwrap(), None, "after a restart too");
+        let settings = AppSettings {
+            output_template: "{{studio}}/{{title}}.{{ext}}".to_string(),
+            organize_output_root: dir.join("out").to_str().unwrap().to_string(),
+            scan_directories: vec![dir.join("in").to_str().unwrap().to_string()],
+            ..AppSettings::default()
+        };
+        let arc = Arc::new(Mutex::new(db));
+        let outcome = step_move(&arc, file_id, &settings, None).unwrap();
+        assert!(matches!(outcome, MoveStepOutcome::Moved(_)), "{outcome:?}");
+        let guard = arc.lock().unwrap();
+        assert!(guard.get_file_organized_at(file_id).unwrap().is_some());
+        let mut tags: Vec<_> =
+            guard.get_file_tags(file_id).unwrap().into_iter().map(|t| t.name).collect();
+        tags.sort();
+        assert_eq!(tags, ["found", "戶外"]);
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn step_move_heal_refuses_occupant_row() {
         let dir = unique_temp_dir("heal_occ");
