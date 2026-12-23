@@ -789,23 +789,20 @@ fn undo_one_item(
         return Ok(false);
     };
 
-    let current = {
-        let guard = db
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        match guard.get_file_by_id(file_id) {
-            Ok(f) => f,
-            Err(_) => {
-                refuse_undo(
-                    db,
-                    item,
-                    true,
-                    "undo refused: file row deleted",
-                    &format!("file_id={file_id}"),
-                )?;
-                return Ok(false);
-            }
-        }
+    // refuse_undo locks the database itself: never call it with the guard held
+    let found = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?
+        .get_file_by_id(file_id);
+    let Ok(current) = found else {
+        refuse_undo(
+            db,
+            item,
+            true,
+            "undo refused: file row deleted",
+            &format!("file_id={file_id}"),
+        )?;
+        return Ok(false);
     };
     let current_path = path_template::normalize_db_path(&current.path);
     let expected_dst = path_template::normalize_db_path(&item.dst_path);
@@ -861,21 +858,25 @@ fn undo_one_item(
         return Ok(false);
     }
 
-    {
+    let occupant = {
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        if let Some(occupant) = guard.find_file_occupying_path(&expected_src, file_id)? {
-            refuse_undo(
-                db,
-                item,
-                false,
-                "undo refused: source path occupied by another Files row",
-                &format!("occupant_id={} path={}", occupant.id, occupant.path),
-            )?;
-            return Ok(false);
+        let occupant = guard.find_file_occupying_path(&expected_src, file_id)?;
+        if occupant.is_none() {
+            guard.update_organize_batch_item_status(item.id, "undoing", None)?;
         }
-        guard.update_organize_batch_item_status(item.id, "undoing", None)?;
+        occupant
+    };
+    if let Some(occupant) = occupant {
+        refuse_undo(
+            db,
+            item,
+            false,
+            "undo refused: source path occupied by another Files row",
+            &format!("occupant_id={} path={}", occupant.id, occupant.path),
+        )?;
+        return Ok(false);
     }
 
     let organized = OrganizedAtWrite::Restore(item.src_organized_at.clone());
@@ -1585,6 +1586,57 @@ mod tests {
                 "undo must clear when pre-batch organized_at was null"
             );
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Undo on its own thread: a lock taken twice would hang the test run
+    fn undo_or_panic_when_stuck(db: &Arc<Mutex<Database>>) -> OrganizeUndoResult {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let db = Arc::clone(db);
+        std::thread::spawn(move || {
+            let _ = tx.send(undo_last_organize_batch(&db, None));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("undo is stuck")
+            .expect("undo")
+    }
+
+    fn organize_one(label: &str) -> (PathBuf, Arc<Mutex<Database>>, PathBuf, i64) {
+        let root = temp_root(label);
+        let db = open_db(&root);
+        let src = root.join("inbox").join("a.mp4");
+        fs::create_dir_all(src.parent().unwrap()).expect("mkdir");
+        let id = seed_file(&db, &src, "Alpha");
+        let settings = settings_with_template("lib/{{title}}.{{ext}}");
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
+        assert_eq!(exec.moved, 1);
+        (root, db, src, id)
+    }
+
+    #[test]
+    fn undo_is_refused_when_another_row_holds_the_original_path() {
+        let (root, db, src, _) = organize_one("undo-occupied-row");
+        // Imported later under the old name, then deleted in Explorer: only the row is left
+        db.lock().unwrap().insert_file(src.to_str().unwrap(), 5, None).expect("insert");
+        let undo = undo_or_panic_when_stuck(&db);
+        assert_eq!(undo.undone, 0);
+        assert!(!src.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_is_refused_when_the_file_row_is_gone() {
+        let (root, db, _, id) = organize_one("undo-row-gone");
+        db.lock()
+            .unwrap()
+            .conn
+            .execute_batch(&format!(
+                "PRAGMA foreign_keys = OFF; DELETE FROM Files WHERE id = {id};"
+            ))
+            .unwrap();
+        assert_eq!(undo_or_panic_when_stuck(&db).undone, 0);
         let _ = fs::remove_dir_all(&root);
     }
 

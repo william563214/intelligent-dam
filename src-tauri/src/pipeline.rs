@@ -1322,11 +1322,19 @@ fn recover_one_pending_move(
         return Ok(false);
     }
 
-    // Pre-FS crash: source still here → abandon intent
+    // Crash before the source was gone → abandon intent and tidy up after it
     if source.is_file() {
+        path_template::discard_unfinished_copies(dest);
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+        if is_pending_overwrite(&guard, row)? {
+            if !source_parent_reachable(dest) {
+                // The original waits on an offline drive: look again next time
+                return Ok(false);
+            }
+            restore_original_after_crash(&guard, row)?;
+        }
         guard.clear_pending_move_to_logged(row.file_id, Some(&row.path))?;
         return Ok(true);
     }
@@ -1382,25 +1390,10 @@ fn recover_one_pending_move(
         return Ok(false);
     }
 
-    let pending_collision = {
-        let guard = db
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        guard.get_pending_path_collision(row.file_id)?
-    };
-    let is_overwrite = pending_collision
-        .as_ref()
-        .map(|c| {
-            path_template::normalize_db_path(&c.desired_path)
-                == path_template::normalize_db_path(&row.pending_move_to)
-                && row.status == file_status::path_collision
-        })
-        .unwrap_or(false);
-
-    if is_overwrite {
-        let guard = db
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+    let guard = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+    if is_pending_overwrite(&guard, row)? {
         guard.commit_path_collision_overwrite(
             row.file_id,
             &row.path,
@@ -1417,11 +1410,48 @@ fn recover_one_pending_move(
         return Ok(true);
     }
 
-    let guard = db
-        .lock()
-        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
     guard.heal_moved_path(row.file_id, &row.path, &row.pending_move_to)?;
     Ok(true)
+}
+
+/// The interrupted move was the user's "overwrite", not a plain move
+fn is_pending_overwrite(guard: &Database, row: &crate::database::PendingMoveRow) -> Result<bool> {
+    let collision = guard.get_pending_path_collision(row.file_id)?;
+    Ok(row.status == file_status::path_collision
+        && collision.is_some_and(|c| {
+            path_template::normalize_db_path(&c.desired_path)
+                == path_template::normalize_db_path(&row.pending_move_to)
+        }))
+}
+
+/// The overwrite never happened, so the file it set aside goes back to its place
+fn restore_original_after_crash(
+    guard: &Database,
+    row: &crate::database::PendingMoveRow,
+) -> Result<()> {
+    let dest = Path::new(&row.pending_move_to);
+    if dest.exists() {
+        return Ok(());
+    }
+    let (message, detail) = match path_template::lookup_occupant_bak(dest) {
+        path_template::OccupantBakLookup::Missing => return Ok(()),
+        path_template::OccupantBakLookup::Primary(bak) => {
+            move_file(&bak, dest)?;
+            ("restored the original after an interrupted overwrite", bak.display().to_string())
+        }
+        path_template::OccupantBakLookup::Ambiguous { extras } => (
+            "interrupted overwrite: the original is one of several .idam-bak files, rename it back",
+            format!("{extras:?}"),
+        ),
+    };
+    let _ = guard.insert_error_log(
+        "path_collision",
+        Some(row.file_id),
+        Some(&row.pending_move_to),
+        message,
+        Some(&detail),
+    );
+    Ok(())
 }
 
 /// Render template move on disk then update Files.path
@@ -2901,6 +2931,69 @@ mod tests {
         assert!(src.exists());
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_removes_the_half_copy_of_an_interrupted_move() {
+        let dir = unique_temp_dir("pending_mid_copy");
+        let src = dir.join("ABC-100.mp4");
+        fs::write(&src, b"whole-video").unwrap();
+        let dest = dir.join("StudioA").join("out.mp4");
+        let db = open_db();
+        let file_id = db.insert_file(src.to_str().unwrap(), 11, None).expect("insert");
+        db.set_pending_move_to(file_id, dest.to_str().unwrap(), None).expect("pending");
+        path_template::copy_fault::arm_crash_mid_copy();
+        path_template::move_file_via_copy(&src, &dest).expect_err("crash");
+        // Another move's temp file beside it is not ours to delete
+        let other = dest.with_file_name(".idam-tmp-1-2");
+        fs::write(&other, b"x").unwrap();
+
+        let arc = Arc::new(Mutex::new(db));
+        assert_eq!(recover_pending_moves(&arc).expect("recover"), 1);
+        let left: Vec<_> = fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(left, vec![other]);
+        assert_eq!(fs::read(&src).unwrap(), b"whole-video");
+        assert_eq!(arc.lock().unwrap().get_pending_move_to(file_id).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Crash after the occupant became `.idam-bak`, before the new file was in place
+    fn recover_with_only_a_backup(label: &str, overwrite: bool) -> (PathBuf, PathBuf) {
+        let dir = unique_temp_dir(label);
+        let src = dir.join("incoming.mp4");
+        let dest = dir.join("Demo.mp4");
+        let bak = path_template::primary_idam_bak_path(&dest);
+        fs::write(&src, b"new").unwrap();
+        fs::write(&bak, b"old").unwrap();
+        let db = open_db();
+        let file_id = db.insert_file(src.to_str().unwrap(), 3, None).expect("insert");
+        if overwrite {
+            db.mark_path_collision_atomic(file_id, dest.to_str().unwrap(), None).expect("mark");
+        }
+        db.set_pending_move_to(file_id, dest.to_str().unwrap(), None).expect("pending");
+        let arc = Arc::new(Mutex::new(db));
+        assert_eq!(recover_pending_moves(&arc).expect("recover"), 1);
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        (dest, bak)
+    }
+
+    #[test]
+    fn recovery_puts_the_original_back_after_an_interrupted_overwrite() {
+        let (dest, bak) = recover_with_only_a_backup("bak_restore", true);
+        assert_eq!(fs::read(&dest).expect("original is back"), b"old");
+        assert!(!bak.exists());
+        let _ = fs::remove_dir_all(dest.parent().unwrap());
+    }
+
+    #[test]
+    fn recovery_of_a_plain_move_leaves_old_backups_alone() {
+        let (dest, bak) = recover_with_only_a_backup("bak_keep", false);
+        assert!(!dest.exists());
+        assert_eq!(fs::read(&bak).unwrap(), b"old");
+        let _ = fs::remove_dir_all(dest.parent().unwrap());
     }
 
     #[test]

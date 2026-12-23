@@ -1039,7 +1039,7 @@ pub fn resolve_path_collision(
 
     let suppressions = queue.path_suppressions().ok();
 
-    let (source, desired, source_path_str, mover_size, mover_phash) = {
+    let (source, desired, source_path_str, mover_size, mover_phash, shown_occupant) = {
         let guard = db
             .lock()
             .map_err(|e| format!("Database lock error: {}", e))?;
@@ -1063,6 +1063,7 @@ pub fn resolve_path_collision(
             file.path.clone(),
             file.size,
             file.phash.clone(),
+            pending.occupant_file_id,
         )
     };
 
@@ -1158,6 +1159,24 @@ pub fn resolve_path_collision(
             // #66: durable intent + optional source fs id before overwrite FS ops
             if !source.is_file() {
                 return Err(format!("Source is not a file: {source_path_str}"));
+            }
+            // Overwriting deletes the file there for good: it must be the one the user saw
+            {
+                let guard = db
+                    .lock()
+                    .map_err(|e| format!("Database lock error: {}", e))?;
+                let occupant = guard
+                    .find_file_occupying_path(&desired_str, file_id)
+                    .map_err(|e| format!("Failed to read destination: {e}"))?;
+                if let Some(now) = occupant.filter(|f| Some(f.id) != shown_occupant) {
+                    guard
+                        .mark_path_collision_atomic(file_id, &desired_str, Some(now.id))
+                        .map_err(|e| format!("Failed to update path collision: {e}"))?;
+                    return Err(format!(
+                        "目的地的檔案已換成媒體庫 #{}（{}），尚未覆蓋。確認要取代它再按一次「覆蓋」",
+                        now.id, now.path
+                    ));
+                }
             }
             // Windows: missing index → None (size/phash only)
             let source_fs_id = path_template::read_fs_file_id(&source).unwrap_or_else(|e| {

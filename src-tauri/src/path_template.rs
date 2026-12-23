@@ -1490,6 +1490,25 @@ pub fn move_file_via_copy(source: &Path, dest: &Path) -> Result<()> {
     move_file_inner(source, dest, true)
 }
 
+/// Test-only: stop a copy half way and leave its files, like a power cut would
+#[cfg(test)]
+pub mod copy_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static crash_mid_copy: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn arm_crash_mid_copy() {
+        crash_mid_copy.with(|f| f.set(true));
+    }
+
+    pub fn take_crash_mid_copy() -> bool {
+        crash_mid_copy.with(|f| f.replace(false))
+    }
+}
+
 /// Test helper force cross-volume overwrite path (backup + temp copy + sync)
 #[cfg(any(test, feature = "test-support"))]
 pub fn move_file_overwrite_via_copy(
@@ -1571,6 +1590,15 @@ fn allocate_backup_path(dest: &Path) -> PathBuf {
     primary
 }
 
+/// Start of every temp name used for copies to `dest`, so recovery can find its own
+fn temp_name_prefix(dest: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    normalize_db_path(&name).hash(&mut hasher);
+    format!("{idam_tmp_prefix}{:016x}-", hasher.finish())
+}
+
 fn allocate_temp_path(dest: &Path) -> PathBuf {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let nanos = std::time::SystemTime::now()
@@ -1578,10 +1606,27 @@ fn allocate_temp_path(dest: &Path) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     parent.join(format!(
-        "{idam_tmp_prefix}{}-{}",
+        "{}{}-{}",
+        temp_name_prefix(dest),
         std::process::id(),
         nanos
     ))
+}
+
+/// Delete half copies left by an interrupted move to `dest`
+/// Only call while the source file is still in place
+pub fn discard_unfinished_copies(dest: &Path) {
+    let prefix = temp_name_prefix(dest);
+    let Some(Ok(entries)) = dest.parent().map(fs::read_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            if let Err(e) = fs::remove_file(entry.path()) {
+                eprintln!("warn: unfinished copy {} not removed: {e}", entry.path().display());
+            }
+        }
+    }
 }
 
 fn move_file_overwrite_inner(
@@ -1778,7 +1823,9 @@ fn move_file_inner(source: &Path, dest: &Path, force_copy: bool) -> Result<()> {
     copy_then_remove(source, dest, None)
 }
 
-/// Cross-device (or forced) copy that never overwrites: open dest with create_new
+/// Cross-device (or forced) copy that never overwrites
+///
+/// Copies to a temp name first: `dest` only ever shows a complete file
 fn copy_then_remove(
     source: &Path,
     dest: &Path,
@@ -1786,6 +1833,17 @@ fn copy_then_remove(
 ) -> Result<()> {
     use std::io::{Read, Write};
 
+    let refuse_existing = || {
+        anyhow::anyhow!(
+            "Destination already exists (refusing to overwrite): {}",
+            dest.display()
+        )
+    };
+    // Checked again by the final rename; this one saves a pointless copy
+    if dest.exists() {
+        return Err(refuse_existing());
+    }
+    let tmp = allocate_temp_path(dest);
     let mut src_file = fs::File::open(source).with_context(|| {
         if let Some(ref err) = rename_err {
             format!(
@@ -1802,22 +1860,23 @@ fn copy_then_remove(
     let mut dest_file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dest)
+        .open(&tmp)
         .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                anyhow::anyhow!(
-                    "Destination already exists (refusing to overwrite): {}",
-                    dest.display()
-                )
-            } else if let Some(ref err) = rename_err {
+            if let Some(ref err) = rename_err {
                 anyhow::anyhow!(
                     "Rename failed ({err}) and create_new {} also failed: {e}",
-                    dest.display()
+                    tmp.display()
                 )
             } else {
-                anyhow::anyhow!("create_new {} failed: {e}", dest.display())
+                anyhow::anyhow!("create_new {} failed: {e}", tmp.display())
             }
         })?;
+
+    #[cfg(test)]
+    if copy_fault::take_crash_mid_copy() {
+        dest_file.write_all(b"half")?;
+        anyhow::bail!("injected crash mid-copy");
+    }
 
     let mut buf = [0u8; 64 * 1024];
     let copy_result = (|| -> Result<()> {
@@ -1855,13 +1914,26 @@ fn copy_then_remove(
         Ok(())
     })();
 
-    if let Err(e) = copy_result {
-        let _ = fs::remove_file(dest);
-        return Err(e);
-    }
-    // Close handles before unlink so Windows does not leave a pending-delete source
+    // Close handles first: Windows cannot rename or unlink open files
     drop(dest_file);
     drop(src_file);
+    let placed = copy_result.and_then(|()| {
+        rename_noreplace(&tmp, dest).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                refuse_existing()
+            } else {
+                anyhow::Error::new(e).context(format!(
+                    "Failed to rename temp {} → {}",
+                    tmp.display(),
+                    dest.display()
+                ))
+            }
+        })
+    });
+    if let Err(e) = placed {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
 
     if let Err(remove_err) = fs::remove_file(source) {
         let _ = fs::remove_file(dest);
@@ -2339,6 +2411,23 @@ mod tests {
         move_file_via_copy(&src, &dest).expect("copy move");
         assert!(!src.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"cross-device-sim");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_copy_never_shows_a_half_file_under_the_real_name() {
+        let dir = unique_temp_dir("copycrash");
+        let src = dir.join("a.mp4");
+        let dest = dir.join("b").join("c.mp4");
+        fs::write(&src, b"whole-video").unwrap();
+        copy_fault::arm_crash_mid_copy();
+        move_file_via_copy(&src, &dest).expect_err("crash");
+        assert!(!dest.exists(), "half copy must not use the final name");
+        assert_eq!(fs::read(&src).unwrap(), b"whole-video");
+        // The next try is not blocked by what the crash left behind
+        move_file_via_copy(&src, &dest).expect("retry");
+        assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+        assert!(!src.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

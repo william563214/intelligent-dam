@@ -1322,6 +1322,48 @@ fn path_collision_overwrite_requeries_when_occupant_already_moved() {
 }
 
 #[test]
+fn path_collision_overwrite_refuses_a_file_the_user_was_not_shown() {
+    let fx = Fixture::new();
+    let media = fx.temp().join("other_occ");
+    fs::create_dir_all(&media).expect("mkdir");
+    let occupied = media.join("Demo.mp4");
+    let incoming = media.join("incoming.mp4");
+    let moved_away = media.join("elsewhere.mp4");
+    fs::write(&incoming, b"new-bytes").expect("write incoming");
+    fs::write(&moved_away, b"shown").expect("write shown");
+
+    let (file_id, newcomer) = {
+        let db = fx.db.lock().expect("lock");
+        let (shown, _) = db
+            .upsert_file(occupied.to_str().expect("utf8"), 5, None)
+            .expect("shown");
+        let (id, _) = db
+            .upsert_file(incoming.to_str().expect("utf8"), 9, None)
+            .expect("incoming");
+        db.mark_path_collision_atomic(id, occupied.to_str().expect("utf8"), Some(shown))
+            .expect("mark");
+        // The shown file moved away and another one was organized to the same place
+        db.update_file_path(shown, moved_away.to_str().expect("utf8"))
+            .expect("move shown");
+        fs::write(&occupied, b"newcomer").expect("write newcomer");
+        let (newcomer, _) = db
+            .upsert_file(occupied.to_str().expect("utf8"), 8, None)
+            .expect("newcomer");
+        (id, newcomer)
+    };
+
+    let err = resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true)
+        .expect_err("must refuse");
+    assert!(err.contains(&format!("#{newcomer}")), "{err}");
+    assert_eq!(fs::read(&occupied).unwrap(), b"newcomer");
+    assert_eq!(fs::read(&incoming).unwrap(), b"new-bytes");
+
+    // The user has now been told which file it is
+    resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true).expect("overwrite");
+    assert_eq!(fs::read(&occupied).unwrap(), b"new-bytes");
+}
+
+#[test]
 fn path_collision_overwrite_via_copy_helper_roundtrip() {
     // Unit-level cross-volume path exercised through public test helper
     let dir = tempfile::tempdir().expect("temp");
