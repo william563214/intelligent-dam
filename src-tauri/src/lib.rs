@@ -26,6 +26,7 @@ mod mcp_server;
 mod name_aliases;
 mod number_rules;
 mod follows;
+mod subtitles;
 mod taste;
 mod play_wall;
 mod duplicate_reclaim;
@@ -436,6 +437,9 @@ pub fn run() {
             library_commands::play_wall_command,
             library_commands::prepare_playback_command,
             library_commands::record_play_command,
+            library_commands::list_subtitles_command,
+            library_commands::load_subtitle_command,
+            library_commands::choose_subtitle_command,
             library_commands::library_data_version_command,
             library_commands::ai_connection_command,
             library_commands::list_ai_tag_batches_command,

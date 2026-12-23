@@ -181,7 +181,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 - [ ] **86. 瀏覽器一鍵加入** — Issue [#86](https://github.com/william563214/intelligent-dam/issues/86)：擴充或 `idam://`，只加進想要清單、不下載（依賴 #78、#80）；若採瀏覽器擴充，建議以 [download_classify](https://github.com/william563214/download_classify) 為基礎，與 unified-downloader 共用
 - [ ] **85. 跨站關注** — Issue [#85](https://github.com/william563214/intelligent-dam/issues/85)：只彙整使用者提供的 RSS／網址，同作品合一卡；不代登入、不用 cookie
 - [x] **83. 播放牆挑片**（完成於 `feat/play-wall`） — Issue [#83](https://github.com/william563214/intelligent-dam/issues/83)：全螢幕可拖動封面牆、原位播放、版本／分卷切換（前置 #80）
-- [ ] **84. 播放器字幕** — Issue [#84](https://github.com/william563214/intelligent-dam/issues/84)：本地 SRT／ASS、樣式可調；SubtitleCat 為可關閉外掛來源並標示可能機翻
+- [ ] **84. 播放器字幕** — Issue [#84](https://github.com/william563214/intelligent-dam/issues/84)：本地 SRT／ASS 與樣式已完成於 `feat/local-subtitles`；SubtitleCat 可關閉外掛來源（標示可能機翻）未做
 - [ ] **87. MCP 與 CLI 操控**（MCP 初版完成於 `feat/library-tools`；CLI 未做） — Issue [#87](https://github.com/william563214/intelligent-dam/issues/87)：`idam-core` → CLI／MCP（stdio、僅本機）；設計見 [ADR 0001](./docs/adr/0001-mcp-cli.md)（MCP 初版採並行方案 A）
 - [ ] **81. Sentry 遙測** — Issue [#81](https://github.com/william563214/intelligent-dam/issues/81)：預設關閉、自選開啟、遮蔽檔案路徑
 - [ ] **82. 人臉偵測（ONNX）**（排最後）— Issue [#82](https://github.com/william563214/intelligent-dam/issues/82)：需先確認模型授權；與 #13 協調

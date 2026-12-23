@@ -5,6 +5,7 @@ import { default_library_filter_draft } from "../utils/libraryQuery";
 
 const api = vi.hoisted(() => ({
   getPlayWall: vi.fn(),
+  listSubtitles: vi.fn(async () => []),
   openWithDefaultPlayer: vi.fn(async () => {}),
   preparePlayback: vi.fn(),
   recordPlay: vi.fn(async () => {}),

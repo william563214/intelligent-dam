@@ -13,10 +13,12 @@ use crate::pipeline::PipelineOptions;
 use crate::play_wall::WallItem;
 use crate::settings::SettingsStore;
 use crate::task_queue::TaskQueue;
+use crate::subtitles::{self, Subtitle};
 use crate::taste::TasteProfile;
 use crate::ManagedDatabase;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 
 /// Run DB work off the UI thread while holding the shared connection
 async fn with_db<T, F>(db: State<'_, ManagedDatabase>, work: F) -> Result<T, String>
@@ -243,6 +245,74 @@ pub async fn record_play_command(
     with_db(db, move |db| {
         db.record_file_play(file_id)
             .map_err(|e| format!("更新播放紀錄失敗：{e}"))
+    })
+    .await
+}
+
+/// Read files next to a library video without holding the database
+async fn beside_video<T, F>(
+    db: State<'_, ManagedDatabase>,
+    file_id: i64,
+    work: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
+{
+    let video = with_db(db, move |db| resolve_existing_library_path(db, file_id)).await?;
+    tokio::task::spawn_blocking(move || work(&video))
+        .await
+        .map_err(|e| format!("subtitle task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_subtitles_command(
+    file_id: i64,
+    db: State<'_, ManagedDatabase>,
+) -> Result<Vec<String>, String> {
+    beside_video(db, file_id, |video| {
+        let found = subtitles::subtitles_beside(video)?;
+        Ok(found.iter().map(|path| subtitles::file_name(path)).collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn load_subtitle_command(
+    file_id: i64,
+    name: String,
+    db: State<'_, ManagedDatabase>,
+) -> Result<Subtitle, String> {
+    beside_video(db, file_id, move |video| {
+        subtitles::load_beside(video, &name)
+    })
+    .await
+}
+
+/// The file dialog runs here, so the page never sends a path to read
+#[tauri::command]
+pub async fn choose_subtitle_command(
+    file_id: i64,
+    window: tauri::WebviewWindow,
+    db: State<'_, ManagedDatabase>,
+) -> Result<Option<Subtitle>, String> {
+    beside_video(db, file_id, move |video| {
+        let mut dialog = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("選擇字幕檔")
+            .add_filter("字幕", &subtitles::subtitle_extensions);
+        if let Some(folder) = video.parent() {
+            dialog = dialog.set_directory(folder);
+        }
+        let Some(picked) = dialog.blocking_pick_file() else {
+            return Ok(None);
+        };
+        let path = picked
+            .into_path()
+            .map_err(|e| format!("無法讀取字幕檔：{e}"))?;
+        subtitles::load_file(&path).map(Some)
     })
     .await
 }

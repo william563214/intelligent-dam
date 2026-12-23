@@ -477,6 +477,12 @@ export interface WallVersion {
   height: number | null;
 }
 
+/** A subtitle file converted to WebVTT */
+export interface Subtitle {
+  name: string;
+  vtt: string;
+}
+
 /** One release on the play wall */
 export interface WallItem {
   number: string | null;

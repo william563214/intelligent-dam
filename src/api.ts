@@ -64,6 +64,7 @@ import type {
   TaskQueueStatus,
   TasteProfile,
   WallItem,
+  Subtitle,
 } from "./types";
 
 export async function scanDirectory(path: string): Promise<ScanResult> {
@@ -323,6 +324,23 @@ export async function preparePlayback(fileId: number): Promise<string> {
 
 export async function recordPlay(fileId: number): Promise<void> {
   await invoke("record_play_command", { fileId });
+}
+
+/** Names of the subtitle files named after this video, best match first (#84) */
+export async function listSubtitles(fileId: number): Promise<string[]> {
+  return await invoke("list_subtitles_command", { fileId });
+}
+
+export async function loadSubtitle(
+  fileId: number,
+  name: string
+): Promise<Subtitle> {
+  return await invoke("load_subtitle_command", { fileId, name });
+}
+
+/** Opens a file dialog; null when it was cancelled */
+export async function chooseSubtitle(fileId: number): Promise<Subtitle | null> {
+  return await invoke("choose_subtitle_command", { fileId });
 }
 
 /** Computed locally from ratings and plays (#79) */
