@@ -1718,7 +1718,30 @@ fn finalize_move_inner(
         return Err(e).context("DB path update failed file rolled back to original location");
     }
 
+    move_subtitles_along(db, file_id, source, dest);
     Ok(())
+}
+
+/// The video is already in place, so a subtitle left behind is logged, not an error
+pub fn move_subtitles_along(
+    db: &Arc<Mutex<Database>>,
+    file_id: i64,
+    source: &Path,
+    dest: &Path,
+) {
+    for (path, reason) in crate::subtitles::follow_video(source, dest) {
+        let Ok(guard) = db.lock() else { return };
+        if let Err(e) = guard.insert_error_log_with_level(
+            "move",
+            Some(file_id),
+            path.to_str(),
+            "字幕檔沒有跟著影片搬移",
+            Some(&reason),
+            "warn",
+        ) {
+            eprintln!("pipeline: failed to write ErrorLog: {e}");
+        }
+    }
 }
 
 fn step_preview(db: &Arc<Mutex<Database>>, file_id: i64, settings: &AppSettings) -> Result<String> {

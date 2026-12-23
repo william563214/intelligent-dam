@@ -1,5 +1,7 @@
 //! Subtitle files next to a video, converted to WebVTT for the in-app player (#84)
 
+use crate::path_template::move_file;
+use crate::scanner::is_video_path;
 use encoding_rs::{Encoding, BIG5, GB18030, SHIFT_JIS, UTF_8, WINDOWS_1252};
 use regex::Regex;
 use serde::Serialize;
@@ -45,13 +47,27 @@ pub fn subtitles_beside(video: &Path) -> Result<Vec<PathBuf>, String> {
     let folder = video.parent().ok_or("找不到影片所在的資料夾")?;
     let stem = lower_stem(video);
     let with_language = format!("{stem}.");
-    let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
+    let entries: Vec<PathBuf> = std::fs::read_dir(folder)
         .map_err(|e| format!("無法讀取影片所在的資料夾：{e}"))?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    // `movie.part2.srt` belongs to `movie.part2.mp4`, not to `movie.mp4`
+    let longer_names: Vec<String> = entries
+        .iter()
+        .filter(|path| is_video_path(path))
+        .map(|path| lower_stem(path))
+        .filter(|name| name.starts_with(&with_language))
+        .collect();
+    let mut found: Vec<PathBuf> = entries
+        .into_iter()
         .filter(|path| {
             let name = lower_stem(path);
             is_subtitle(path)
                 && (name == stem || name.starts_with(&with_language))
+                && !longer_names.iter().any(|other| {
+                    name.strip_prefix(other.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
                 && path.is_file()
         })
         .collect();
@@ -63,6 +79,30 @@ pub fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// After a video went from `from` to `to`, bring its subtitles along under the new
+/// name. Moving back the same way undoes it. Existing files are never replaced;
+/// returns what could not be moved, with the reason.
+pub fn follow_video(from: &Path, to: &Path) -> Vec<(PathBuf, String)> {
+    let found = match subtitles_beside(from) {
+        Ok(found) => found,
+        Err(e) => return vec![(from.to_path_buf(), e)],
+    };
+    let old_length = lower_stem(from).chars().count();
+    let new_stem = to
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut failed = Vec::new();
+    for path in found {
+        let rest: String = file_name(&path).chars().skip(old_length).collect();
+        let target = to.with_file_name(format!("{new_stem}{rest}"));
+        if let Err(e) = move_file(&path, &target) {
+            failed.push((path, format!("{e:#}")));
+        }
+    }
+    failed
 }
 
 /// Only names listed by [`subtitles_beside`] are read
@@ -368,6 +408,9 @@ mod tests {
             "ABC-1234.srt",
             "ABC-123.txt",
             "other.srt",
+            "ABC-123.part2.mp4",
+            "ABC-123.part2.srt",
+            "ABC-123.part2.zh.srt",
         ] {
             std::fs::write(dir.path().join(name), line).unwrap();
         }
@@ -386,5 +429,34 @@ mod tests {
         assert!(load_beside(&video, "other.srt").is_err());
         assert!(load_beside(&video, "../secret.srt").is_err());
         assert!(load_file(&dir.path().join("ABC-123.txt")).is_err());
+    }
+
+    #[test]
+    fn follows_a_moved_video_and_back_without_replacing_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("in/abc 123.mp4");
+        let new = dir.path().join("lib/Studio/ABC-123 Title.v2.mp4");
+        for folder in [&old, &new] {
+            std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        }
+        let write = |name: &str| std::fs::write(old.with_file_name(name), name).unwrap();
+        write("ABC 123.SRT");
+        write("abc 123.zh.ass");
+        write("abc 1234.srt");
+        let taken = new.with_file_name("ABC-123 Title.v2.zh.ass");
+        std::fs::write(&taken, "already here").unwrap();
+
+        let failed = follow_video(&old, &new);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, old.with_file_name("abc 123.zh.ass"));
+        let moved = new.with_file_name("ABC-123 Title.v2.SRT");
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "ABC 123.SRT");
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "already here");
+        assert!(old.with_file_name("abc 1234.srt").is_file());
+
+        std::fs::remove_file(&taken).unwrap();
+        assert!(follow_video(&new, &old).is_empty());
+        assert!(old.with_file_name("abc 123.SRT").is_file());
+        assert!(!moved.exists());
     }
 }

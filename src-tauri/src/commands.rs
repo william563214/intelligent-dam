@@ -1262,6 +1262,7 @@ pub fn resolve_path_collision(
             }
 
             path_template::discard_overwrite_backup(outcome.backup.as_deref());
+            pipeline::move_subtitles_along(db, file_id, &source, &desired);
             let file = reload_file_with_metadata(db, file_id)?;
             Ok(ResolvePathCollisionOutcome::Overwrite {
                 file: Box::new(file),
