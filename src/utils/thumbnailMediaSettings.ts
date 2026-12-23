@@ -35,43 +35,6 @@ export function parse_thumbnail_density(
   return default_thumbnail_density;
 }
 
-export function thumbnail_density_sprite_grid(
-  density: ThumbnailDensity
-): { cols: number; rows: number } {
-  switch (density) {
-    case "low":
-      return { cols: 5, rows: 5 };
-    case "high":
-      return { cols: 10, rows: 15 };
-    case "medium":
-    default:
-      return { cols: 10, rows: 10 };
-  }
-}
-
-export function thumbnail_density_frame_count(
-  density: ThumbnailDensity
-): number {
-  const grid = thumbnail_density_sprite_grid(density);
-  return grid.cols * grid.rows;
-}
-
-export function thumbnail_density_vtt_interval_secs(
-  density: ThumbnailDensity,
-  duration_secs: number
-): number {
-  const frames = thumbnail_density_frame_count(density);
-  if (
-    !Number.isFinite(duration_secs) ||
-    duration_secs <= 0 ||
-    !Number.isFinite(frames) ||
-    frames <= 0
-  ) {
-    return 0;
-  }
-  return duration_secs / frames;
-}
-
 export function clamp_min_free_disk_mb(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return default_min_free_disk_mb;

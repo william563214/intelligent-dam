@@ -13,7 +13,6 @@ import {
   rating_clear_label,
   reveal_in_explorer_label,
 } from "../utils/fileDetail";
-import { file_detail_hash } from "./FileDetailPage";
 import { flush, h, mount } from "../test/domRender";
 import type { FileDetail } from "../types";
 
@@ -69,9 +68,12 @@ describe("FileDetailPage routing surface", () => {
     setFileRating.mockReset();
   });
 
-  it("builds deep-link hashes for a file id", () => {
-    expect(file_detail_hash(12)).toBe("#/files/12");
-    expect(file_detail_hash(12, "metadata")).toBe("#/files/12?tab=metadata");
+  it("builds short links for a file", () => {
+    const library = default_library_filter_draft();
+    const link = (detailTab: "overview" | "metadata") =>
+      format_app_route({ kind: "file", fileId: 12, detailTab, library });
+    expect(link("overview")).toBe("#/files/12");
+    expect(link("metadata")).toBe("#/files/12?tab=metadata");
   });
 
   it("keeps library filters on the detail hash for back navigation", () => {

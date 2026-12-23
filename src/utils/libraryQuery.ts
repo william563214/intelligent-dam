@@ -443,48 +443,6 @@ export function should_apply_library_response(
   return response_id === latest_id;
 }
 
-/** Tracks latest request id + loading for library query races */
-export interface LibraryRequestGate {
-  latest_id: number;
-  loading: boolean;
-}
-
-export function begin_library_request(
-  gate: LibraryRequestGate,
-  set_loading = true
-): { request_id: number; gate: LibraryRequestGate } {
-  const request_id = next_library_request_id(gate.latest_id);
-  return {
-    request_id,
-    gate: {
-      latest_id: request_id,
-      loading: set_loading ? true : gate.loading,
-    },
-  };
-}
-
-/** Apply a successful response; clears loading when this id is still latest */
-export function finish_library_request_success(
-  gate: LibraryRequestGate,
-  response_id: number
-): LibraryRequestGate | null {
-  if (!should_apply_library_response(response_id, gate.latest_id)) {
-    return null;
-  }
-  return { ...gate, loading: false };
-}
-
-/** Apply a failed response; clears loading when this id is still latest */
-export function finish_library_request_failure(
-  gate: LibraryRequestGate,
-  response_id: number
-): LibraryRequestGate | null {
-  if (!should_apply_library_response(response_id, gate.latest_id)) {
-    return null;
-  }
-  return { ...gate, loading: false };
-}
-
 /**
  * Refresh the library when a pipeline run finishes so new covers / sprites appear.
  * Intermediate step events are ignored; `done` is emitted after DB writes.

@@ -172,18 +172,6 @@ export function pending_badge_label(count: number): string {
   return `待複核 ${count}`;
 }
 
-export function group_pending_by_file(
-  items: PendingReviewItem[]
-): Map<number, PendingReviewItem[]> {
-  const map = new Map<number, PendingReviewItem[]>();
-  for (const item of items) {
-    const list = map.get(item.fileId) || [];
-    list.push(item);
-    map.set(item.fileId, list);
-  }
-  return map;
-}
-
 export function provenance_for_field(
   rows: FieldProvenanceView[],
   field: string

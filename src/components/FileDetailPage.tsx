@@ -8,7 +8,6 @@ import {
 import type { FileDetail, FileWithMetadata, Tag } from "../types";
 import {
   file_detail_missing_message,
-  format_app_route,
   navigate_app_route,
   safe_external_href,
   type FileDetailTab,
@@ -626,14 +625,4 @@ export default function FileDetailPage({
       )}
     </div>
   );
-}
-
-/** Exported for static markup tests */
-export function file_detail_hash(fileId: number, tab?: FileDetailTab): string {
-  return format_app_route({
-    kind: "file",
-    fileId,
-    detailTab: tab || "overview",
-    library: default_library_filter_draft(),
-  });
 }

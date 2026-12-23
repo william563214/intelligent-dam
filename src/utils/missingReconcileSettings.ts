@@ -1,6 +1,5 @@
 import type {
   MissingCleanupOptions,
-  MissingReconcileReport,
   MissingReconcileSummary,
 } from "../types";
 
@@ -20,20 +19,6 @@ export function format_orphan_cache_bytes(bytes: number): string {
     return `${(bytes / 1024).toFixed(1)} KB`;
   }
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-export function summarize_missing_report(
-  report: MissingReconcileReport | null
-): MissingReconcileSummary {
-  if (!report) {
-    return {
-      missingWithPersonalDataCount: 0,
-      missingWithoutPersonalDataCount: 0,
-      orphanCacheCount: 0,
-      orphanCacheBytes: 0,
-    };
-  }
-  return report.summary;
 }
 
 export function confirm_missing_cleanup_message(
