@@ -69,6 +69,7 @@ pub struct TasteProfile {
 /// Tags and actors by tag id, studios by their case-folded spelling
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum NameKey {
+    Actor(i64),
     Tag(i64),
     Studio(String),
 }
@@ -77,7 +78,8 @@ struct TasteFile {
     id: i64,
     rating: Option<i64>,
     plays: i64,
-    missing: bool,
+    /// On disk and not waiting for a duplicate decision
+    pickable: bool,
     names: Vec<NameKey>,
 }
 
@@ -128,7 +130,7 @@ impl Database {
             .into_iter()
             .map(|(key, name)| {
                 let query = match &key {
-                    NameKey::Tag(id) => LibraryQuery {
+                    NameKey::Actor(id) | NameKey::Tag(id) => LibraryQuery {
                         tag_ids: vec![*id],
                         ..Default::default()
                     },
@@ -175,7 +177,7 @@ impl Database {
     ) -> SqliteResult<Vec<TastePick>> {
         let mut ranked: Vec<(f64, &TasteFile, Vec<&TasteName>)> = files
             .iter()
-            .filter(|f| !f.is_sample() && !f.missing)
+            .filter(|f| !f.is_sample() && f.pickable)
             .filter_map(|file| {
                 let mut known: Vec<&TasteName> =
                     file.names.iter().filter_map(|key| names.get(key)).collect();
@@ -205,7 +207,7 @@ impl Database {
                 .names
                 .iter()
                 .filter_map(|key| match key {
-                    NameKey::Tag(id) if names.get(key)?.kind == TasteKind::Actor => Some(*id),
+                    NameKey::Actor(id) => Some(*id),
                     _ => None,
                 })
                 .collect();
@@ -255,13 +257,13 @@ impl Database {
         )?;
         let mut rows = stmt.query(params![actor_category, tag_category])?;
         while let Some(row) = rows.next()? {
-            let key = NameKey::Tag(row.get(1)?);
+            let id = row.get(1)?;
+            let (kind, key) = if row.get::<_, String>(3)? == actor_category {
+                (TasteKind::Actor, NameKey::Actor(id))
+            } else {
+                (TasteKind::Tag, NameKey::Tag(id))
+            };
             if !names.contains_key(&key) {
-                let kind = if row.get::<_, String>(3)? == actor_category {
-                    TasteKind::Actor
-                } else {
-                    TasteKind::Tag
-                };
                 names.insert(key.clone(), NameTotals::new(kind, row.get(2)?));
             }
             by_file.entry(row.get(0)?).or_default().push(key);
@@ -291,7 +293,10 @@ impl Database {
                 id,
                 rating: row.get(1)?,
                 plays: row.get(2)?,
-                missing: row.get::<_, Option<String>>(3)?.as_deref() == Some(file_status::missing),
+                pickable: !matches!(
+                    row.get::<_, Option<String>>(3)?.as_deref(),
+                    Some(file_status::missing | file_status::suspected_duplicate)
+                ),
                 names: keys,
             });
         }
@@ -428,6 +433,9 @@ mod tests {
         add(&db, "unknown", "", &["New"], &[]);
         let gone = add(&db, "gone", "", &["Ada"], &[]);
         db.update_file_status(gone, file_status::missing).unwrap();
+        let copy = add(&db, "copy", "", &["Ada"], &[]);
+        db.update_file_status(copy, file_status::suspected_duplicate)
+            .unwrap();
 
         let profile = db.taste_profile().unwrap();
         assert_eq!(picked(&profile), [best, some]);
@@ -449,6 +457,17 @@ mod tests {
         for i in 0..5 {
             rated(&db, &format!("a{i}"), "Ada", 5);
             add(&db, &format!("n{i}"), "", &["Ada"], &[]);
+        }
+        assert_eq!(db.taste_profile().unwrap().picks.len(), 3);
+    }
+
+    #[test]
+    fn actor_without_records_is_capped_too() {
+        let db = open();
+        for i in 0..5 {
+            let id = add(&db, &format!("a{i}"), "", &["Ada"], &["Outdoor"]);
+            db.set_file_rating(id, Some(5)).unwrap();
+            add(&db, &format!("n{i}"), "", &["New"], &["Outdoor"]);
         }
         assert_eq!(db.taste_profile().unwrap().picks.len(), 3);
     }
