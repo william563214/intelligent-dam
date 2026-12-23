@@ -266,10 +266,8 @@ fn find_nfo_file(output_dir: &Path, file_stem: &str, rules: &[NumberRule]) -> Re
     };
     let wanted = number_of(file_stem);
     let mut same_number = None;
-    for entry in WalkDir::new(output_dir).max_depth(2) {
-        let path = entry
-            .with_context(|| format!("Failed to read output directory: {:?}", output_dir))?
-            .into_path();
+    for entry in WalkDir::new(output_dir).max_depth(2).into_iter().flatten() {
+        let path = entry.into_path();
         if path.extension().and_then(|e| e.to_str()) != Some("nfo") {
             continue;
         }

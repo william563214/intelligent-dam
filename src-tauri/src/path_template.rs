@@ -1917,8 +1917,15 @@ fn copy_then_remove(
     // Close handles first: Windows cannot rename or unlink open files
     drop(dest_file);
     drop(src_file);
+    let place = || match rename_noreplace(&tmp, dest) {
+        // Windows: its raw call rejects paths over 260 characters, std's does not
+        Err(e) if cfg!(windows) && e.kind() != std::io::ErrorKind::AlreadyExists && !dest.exists() => {
+            fs::rename(&tmp, dest)
+        }
+        other => other,
+    };
     let placed = copy_result.and_then(|()| {
-        rename_noreplace(&tmp, dest).map_err(|e| {
+        place().map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 refuse_existing()
             } else {
@@ -2426,6 +2433,19 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), b"whole-video");
         // The next try is not blocked by what the crash left behind
         move_file_via_copy(&src, &dest).expect("retry");
+        assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+        assert!(!src.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_reaches_paths_over_260_characters() {
+        let dir = unique_temp_dir("longpath");
+        let src = dir.join("a.mp4");
+        fs::write(&src, b"whole-video").unwrap();
+        let dest = dir.join("x".repeat(120)).join("y".repeat(120)).join("c.mp4");
+        move_file_via_copy(&src, &dest).expect("move");
         assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
         assert!(!src.exists());
         let _ = fs::remove_dir_all(&dir);
