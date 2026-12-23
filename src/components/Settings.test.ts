@@ -177,6 +177,20 @@ describe("Settings buttons that save on their own", () => {
     expect(text).toContain("有工作正在執行，這次沒有清快取");
   });
 
+  it("warns when the StashDB key would travel in the clear", async () => {
+    const url = section("刮削來源").querySelector(
+      'input[placeholder="https://stashdb.org/graphql"]'
+    ) as HTMLInputElement;
+    await type_into(url, "http://box.example");
+    expect(section("刮削來源").textContent).toContain(
+      "StashDB URL 未使用 https"
+    );
+    await type_into(url, "https://box.example");
+    expect(section("刮削來源").textContent).not.toContain(
+      "StashDB URL 未使用 https"
+    );
+  });
+
   it("starting the watcher applies the exclude rules on screen", async () => {
     const excludes = Array.from(el.querySelectorAll("textarea")).find((node) =>
       node.value.includes(".part")

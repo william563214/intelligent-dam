@@ -375,19 +375,16 @@ pub(crate) fn normalize_stashdb_graphql_url(api_url: &str) -> String {
     if trimmed.is_empty() {
         return "https://stashdb.org/graphql".to_string();
     }
-    if trimmed.eq_ignore_ascii_case("https://stashdb.org")
-        || trimmed.eq_ignore_ascii_case("http://stashdb.org")
-    {
-        return format!("{}/graphql", trimmed);
+    // Every request carries the API key, so never go there in the clear
+    let url = match trimmed.strip_prefix("http://stashdb.org") {
+        Some(rest) => format!("https://stashdb.org{rest}"),
+        None => trimmed.to_string(),
+    };
+    // Custom stash-box hosts expect /graphql too
+    if url.contains("/graphql") {
+        return url;
     }
-    if trimmed.ends_with("/graphql") {
-        return trimmed.to_string();
-    }
-    // Custom stash-box hosts still expect /graphql
-    if !trimmed.contains("/graphql") {
-        return format!("{}/graphql", trimmed);
-    }
-    trimmed.to_string()
+    format!("{url}/graphql")
 }
 
 fn stashdb_graphql_errors(json: &serde_json::Value) -> Result<(), SourceFailure> {
@@ -858,6 +855,22 @@ mod tests {
             normalize_stashdb_graphql_url("https://stashdb.org/graphql"),
             "https://stashdb.org/graphql"
         );
+        assert_eq!(
+            normalize_stashdb_graphql_url("http://my-box:9999/"),
+            "http://my-box:9999/graphql"
+        );
+    }
+
+    /// The API key goes along with every request
+    #[test]
+    fn stashdb_itself_is_never_reached_without_https() {
+        for url in ["http://stashdb.org", "http://stashdb.org/", "http://stashdb.org/graphql"] {
+            assert_eq!(
+                normalize_stashdb_graphql_url(url),
+                "https://stashdb.org/graphql",
+                "{url}"
+            );
+        }
     }
 
     #[test]

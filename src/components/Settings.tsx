@@ -2008,6 +2008,11 @@ export default function Settings() {
                 placeholder="https://stashdb.org/graphql"
                 className="w-full px-3 py-2 border border-gray-300 rounded-md mb-2"
               />
+              {theporndb_url_insecure_scheme_warning(settings.stashdbUrl) && (
+                <p className="mb-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                  StashDB URL 未使用 https，API key 可能以明文傳送
+                </p>
+              )}
               <div className="flex flex-wrap items-center gap-2 mb-1">
                 <label className="block text-xs text-gray-600">API key</label>
                 <span className="text-xs text-gray-500">

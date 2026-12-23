@@ -165,6 +165,21 @@ mod tests {
         assert_eq!(release_count(&db), 0);
     }
 
+    /// Settings with keys, the database and its backups sit in the same folder
+    #[test]
+    fn the_page_can_only_read_pictures_the_app_made() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(
+            config["app"]["security"]["assetProtocol"]["scope"],
+            serde_json::json!([
+                "$TEMP/intelligent_dam/**",
+                "$APPDATA/covers/**",
+                "$APPDATA/sprites/**"
+            ])
+        );
+    }
+
     #[test]
     fn only_the_idam_scheme_is_registered() {
         let config: serde_json::Value =
