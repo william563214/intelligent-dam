@@ -1,6 +1,6 @@
 # Intelligent DAM — Roadmap
 
-本文件整理 **第一階段 MVP** 完成後的缺口與建議實作順序，並反映 **`main` @ `e8d97ba`**（2026-12-13）與 **v0.1.1 已發布** 現況。規格細節見 [SPECIFICATION.md](./SPECIFICATION.md)；安裝與使用見 [README.md](./README.md)。
+本文件整理 **第一階段 MVP** 完成後的缺口與建議實作順序，並反映 **`main` @ `01c2bce`**（2026-12-22）與 **v0.1.1 已發布** 現況。規格細節見 [SPECIFICATION.md](./SPECIFICATION.md)；安裝與使用見 [README.md](./README.md)。
 
 > 實作變更請透過 Pull Request 送審，**請勿直接 merge 到 main**（合併請威廉明確指示）。細項以 GitHub Issues 為準。
 
@@ -23,19 +23,20 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 
 ---
 
-## 建議下一步（2026-12-22 審視）
+## 建議下一步（2026-12-23 審視）
 
-1. 發布 **v0.2.0**（v0.2 項目已全部合入，使用者目前只能安裝 v0.1.1）
-2. [#80](https://github.com/william563214/intelligent-dam/issues/80) 番號規則
-3. [#78](https://github.com/william563214/intelligent-dam/issues/78) 追更＋想要清單；[#79](https://github.com/william563214/intelligent-dam/issues/79) 口味分析可並行
-4. [#87](https://github.com/william563214/intelligent-dam/issues/87) MCP／CLI：開工前需先決定 [ADR 0001](./docs/adr/0001-mcp-cli.md) 的並行方案
-5. 更新 README／SPECIFICATION 的階段與限制說明
+1. 合併 [#174](https://github.com/william563214/intelligent-dam/pull/174)（測試修正）與 [#175](https://github.com/william563214/intelligent-dam/pull/175)（口味分析，[#79](https://github.com/william563214/intelligent-dam/issues/79)）
+2. `fix/stability-probe-race` 開 PR 並合入：修正可能以舊的檔案大小判定寫入完成的漏洞，應趕上 v0.2.0
+3. 在 Windows 實機測試後發布 **v0.2.0**（使用者目前只能安裝 v0.1.1）
+4. 下一版：播放牆（[#83](https://github.com/william563214/intelligent-dam/issues/83)）→ 本機字幕（[#84](https://github.com/william563214/intelligent-dam/issues/84)）→ 瀏覽器一鍵加入（[#86](https://github.com/william563214/intelligent-dam/issues/86)）。三者的分支依序疊在 [#175](https://github.com/william563214/intelligent-dam/pull/175) 上，需照順序合併，合併前先在 Windows 實測
+5. 之後：[#85](https://github.com/william563214/intelligent-dam/issues/85) 跨站關注 → [#87](https://github.com/william563214/intelligent-dam/issues/87) CLI → [#81](https://github.com/william563214/intelligent-dam/issues/81) 遙測；[#78](https://github.com/william563214/intelligent-dam/issues/78) 的 ThePornDB 來源與 [#84](https://github.com/william563214/intelligent-dam/issues/84) 的 SubtitleCat 來源，待確認外部服務可用再做
+6. 更新 README／SPECIFICATION 的階段與限制說明
 
 ---
 
 ## 專案現況 (Status)
 
-基準：**`main` @ `e8d97ba`**，schema `user_version` 為 17。
+基準：**`main` @ `01c2bce`**，schema `user_version` 為 21。
 
 - **第一階段 MVP + wrap-up：已完成**（Issues #1–#5 對應 PR #15–#19）。
 - **第二階段 Automation core：已完成**（Issues #6–#11 對應 PR #21–#25）。
@@ -47,20 +48,24 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
   - **Windows**：MSI／NSIS（經 PR [#30](https://github.com/william563214/intelligent-dam/pull/30) `release-windows.yml` 上傳至既有 Release；**未簽章**，安裝時可能觸發 SmartScreen；校驗：`SHA256SUMS-windows.txt`）
   - **macOS**：已取消支援（Owner decision 2026-12-07）；`release-macos.yml` 與 macOS CI job 已移除，不再發佈 `.dmg`
 - **v0.1.1：已發布**（2026-12-02）— tag [`v0.1.1`](https://github.com/william563214/intelligent-dam/releases/tag/v0.1.1)，附 MSI／NSIS 與校驗檔；另含 macOS `.dmg`，早於 2026-12-07 取消 macOS 支援的決定，之後不再提供。對應 Issue [#125](https://github.com/william563214/intelligent-dam/issues/125)（安裝檔已上架，issue 待關閉）。
-- **v0.2：Issues 已全部完成，尚未發布** — v0.1.1 之後 `main` 已累積 32 個 commit。
+- **v0.2：Issues 已全部完成，尚未發布** — v0.1.1 之後 `main` 已累積 47 個 commit（不含合併）。
+- **收藏工具與 AI 接口（MCP）、介面改版：已合入** — PR [#170](https://github.com/william563214/intelligent-dam/pull/170)、[#171](https://github.com/william563214/intelligent-dam/pull/171)。
+- **Phase 4：進行中** — 番號規則（[#80](https://github.com/william563214/intelligent-dam/issues/80)，PR [#172](https://github.com/william563214/intelligent-dam/pull/172)）已合入；追更與想要清單（[#78](https://github.com/william563214/intelligent-dam/issues/78)，PR [#173](https://github.com/william563214/intelligent-dam/pull/173)）與 MCP（[#87](https://github.com/william563214/intelligent-dam/issues/87)，PR [#170](https://github.com/william563214/intelligent-dam/pull/170)）部分合入，其餘見下方 checklist。
 - **不做**：內建 ONNX／CLIP、向量搜尋；改為開放本機 MCP 接口給使用者自選的 AI 助手。
 
 ---
 
 ## 已知缺口 (Known Gaps)
 
-以下為 `main` @ `e8d97ba` 確認的剩餘缺口。舊版所列缺口（佇列持久化、near-phash 閾值、CI、整合測試、Watcher E2E、Windows 寫入完成偵測、schema 版本化、`ON CONFLICT`）皆已隨 v0.2 完成。
+以下為 `main` @ `01c2bce` 確認的剩餘缺口。舊版所列缺口（佇列持久化、near-phash 閾值、CI、整合測試、Watcher E2E、Windows 寫入完成偵測、schema 版本化、`ON CONFLICT`）皆已隨 v0.2 完成；番號規則寫死已由 #80 解決。
 
 | 缺口 | 現況 | 備註 |
 |------|------|------|
-| v0.2 尚未發布 | 最新 Release 為 v0.1.1 | 見「建議下一步」 |
-| 番號規則寫死 | `theporndb.rs` 的 `extract_jav_code` 為單一正則，不可設定 | Issue [#80](https://github.com/william563214/intelligent-dam/issues/80) |
-| MCP／CLI 並行方案未定 | ADR 0001 狀態為 Proposed | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
+| v0.2 尚未發布 | 最新 Release 為 v0.1.1；尚待 Windows 實機測試 | 見「建議下一步」 |
+| 寫入完成可能誤判 | 檢查寫入者期間檔案若剛好有變動，會以舊的大小判定完成 | 修正於 `fix/stability-probe-race`，未合入 |
+| 追更只有 StashDB 來源 | ThePornDB 來源查不到 API 文件，暫時擱置 | Issue [#78](https://github.com/william563214/intelligent-dam/issues/78) |
+| 只有 MCP，沒有 CLI | ADR 0001 部分採用；CLI、`idam-core` 拆分與高風險工具仍為 Proposed | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
+| 人臉偵測與「明確不做」衝突 | #82 需要 ONNX Runtime，但本檔已將內建 ONNX 列為不做 | 待決定是否關閉 [#82](https://github.com/william563214/intelligent-dam/issues/82)、[#13](https://github.com/william563214/intelligent-dam/issues/13) |
 | 無 tauri-driver E2E | 已有 command 層與 Watcher 整合測試；未涵蓋真實視窗操作 | 於 [#35](https://github.com/william563214/intelligent-dam/issues/35) 決定延後 |
 | README／SPECIFICATION 過期 | README 仍寫不含自動監控；SPECIFICATION 仍列即時轉碼 | 需另開 PR 更新 |
 
@@ -188,7 +193,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 
 > 播放牆（#83）與字幕（#84）放 Phase 4 而非 v0.2：兩者都是新增 UI 功能而非既有流程的安全／正確性修補，且 #83 依賴 #80 番號規則、#84 含外部來源外掛，規模超出 v0.2「小到中」範圍。
 
-### 收藏工具與 AI 接口（分支 `feat/library-tools`）
+### 收藏工具與 AI 接口（PR [#170](https://github.com/william563214/intelligent-dam/pull/170)）— DONE
 
 - [x] **進階篩選與智慧片單** — schema v18
 - [x] **演員／片商別名合併** — schema v19，可逐次還原
