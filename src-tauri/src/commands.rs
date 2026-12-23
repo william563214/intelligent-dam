@@ -167,6 +167,7 @@ fn scan_walk_options_from_settings(settings: &AppSettings) -> ScanWalkOptions {
 /// Scan one directory and ingest into the shared DB (phash best-effort).
 ///
 /// Pass `Some(app)` to emit `scan-phash-progress` events during batched writes.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn scan_directory(
     path: String,
     db: &Arc<Mutex<Database>>,
@@ -1727,18 +1728,6 @@ pub fn clear_error_logs(db: &Arc<Mutex<Database>>) -> Result<usize, String> {
 }
 
 #[tauri::command]
-pub async fn scan_directory_command(
-    path: String,
-    db: State<'_, Arc<Mutex<Database>>>,
-    queue: State<'_, Arc<TaskQueue>>,
-    settings_store: State<'_, Mutex<SettingsStore>>,
-    app: AppHandle,
-) -> Result<ScanResult, String> {
-    let settings = get_settings(&settings_store)?;
-    scan_directory(path, &db, &queue, &settings, Some(&app)).await
-}
-
-#[tauri::command]
 pub async fn scan_multiple_directories_command(
     paths: Vec<String>,
     db: State<'_, Arc<Mutex<Database>>>,
@@ -2864,48 +2853,6 @@ pub async fn list_field_provenance_command(
 }
 
 #[tauri::command]
-pub async fn get_field_provenance_command(
-    file_id: i64,
-    field: String,
-    db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<Option<crate::database::FieldProvenanceRow>, String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {}", e))?;
-    db.get_field_provenance(file_id, &field)
-        .map_err(|e| format!("Failed to read field provenance: {}", e))
-}
-
-/// A1: undo the latest applied metadata change batch (fill-empty / review apply)
-#[tauri::command]
-pub async fn undo_last_metadata_change_batch_command(
-    db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<i64, String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {}", e))?;
-    let batch = db
-        .latest_undoable_metadata_change_batch()
-        .map_err(|e| format!("Failed to load metadata change batch: {}", e))?
-        .ok_or_else(|| "no undoable metadata change batch".to_string())?;
-    db.undo_metadata_change_batch(batch.id)
-        .map_err(|e| format!("Failed to undo metadata change batch: {}", e))?;
-    Ok(batch.id)
-}
-
-#[tauri::command]
-pub async fn undo_metadata_change_batch_command(
-    batch_id: i64,
-    db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<(), String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {}", e))?;
-    db.undo_metadata_change_batch(batch_id)
-        .map_err(|e| format!("Failed to undo metadata change batch: {}", e))
-}
-
-#[tauri::command]
 pub async fn undo_metadata_change_batch_for_file_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
@@ -3046,57 +2993,6 @@ pub async fn generate_preview_command(
     }
 
     Ok(vtt_path_str)
-}
-
-#[tauri::command]
-pub async fn generate_thumbnail_command(
-    file_id: i64,
-    timestamp: Option<f64>,
-    db: State<'_, Arc<Mutex<Database>>>,
-    settings_store: State<'_, Mutex<SettingsStore>>,
-) -> Result<String, String> {
-    let media_options = MediaGenOptions::from(&get_settings(&settings_store)?);
-    // 獲取檔案資訊（在 await 之前完成）
-    let file_path = {
-        let db = db
-            .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        let file = db
-            .get_file_by_id(file_id)
-            .map_err(|e| format!("File not found: {}", e))?;
-        PathBuf::from(&file.path)
-    };
-
-    // 生成輸出路徑
-    let output_dir = std::env::temp_dir().join("intelligent_dam");
-    std::fs::create_dir_all(&output_dir)
-        .map_err(|e| format!("Failed to create output directory: {}", e))?;
-
-    let thumbnail_path = output_dir.join(format!("thumb_{}.jpg", file_id));
-
-    if let Err(msg) = disk_space::ensure_min_free_disk(&output_dir, media_options.min_free_disk_mb)
-    {
-        let db = db
-            .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        let _ = db.insert_error_log_with_level(
-            disk_space_error_category,
-            Some(file_id),
-            Some(&file_path.to_string_lossy()),
-            &msg,
-            None,
-            "warn",
-        );
-        return Err(msg);
-    }
-
-    // 生成縮圖（不需要持有鎖）
-    if let Err(e) = ffmpeg::generate_thumbnail(&file_path, &thumbnail_path, timestamp).await {
-        let _ = std::fs::remove_file(&thumbnail_path);
-        return Err(format!("Failed to generate thumbnail: {}", e));
-    }
-
-    Ok(thumbnail_path.to_str().unwrap().to_string())
 }
 
 #[tauri::command(async)]

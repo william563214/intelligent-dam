@@ -8986,6 +8986,7 @@ impl Database {
         rows.collect()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn latest_undoable_metadata_change_batch(
         &self,
     ) -> SqliteResult<Option<MetadataChangeBatch>> {

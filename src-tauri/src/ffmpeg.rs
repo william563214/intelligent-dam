@@ -165,15 +165,6 @@ struct FfprobeFormat {
     bit_rate: Option<serde_json::Value>,
 }
 
-
-pub async fn generate_thumbnail(
-    video_path: &Path,
-    output_path: &Path,
-    timestamp: Option<f64>,
-) -> Result<()> {
-    generate_thumbnail_blocking(video_path, output_path, timestamp)
-}
-
 /// Preferred seek for a scan cover frame: `min(1.0, duration * 0.1)`.
 /// Unknown / non-positive duration falls back to `0.0`.
 pub fn cover_seek_timestamp(duration: Option<f64>) -> f64 {
@@ -762,7 +753,7 @@ mod tests {
             "sprite must not inherit the 30s cover timeout"
         );
         // generate_sprite_sheet_blocking must pass ffmpeg_sprite_timeout
-        // generate_thumbnail / get_video_duration must pass ffmpeg_short_timeout
+        // generate_thumbnail_blocking / get_video_duration must pass ffmpeg_short_timeout
         assert_ne!(
             ffmpeg_sprite_timeout, ffmpeg_short_timeout,
             "sprite and cover timeouts must stay distinct"

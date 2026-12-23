@@ -68,10 +68,6 @@ import type {
   LinkNotice,
 } from "./types";
 
-export async function scanDirectory(path: string): Promise<ScanResult> {
-  return await invoke("scan_directory_command", { path });
-}
-
 export async function scanMultipleDirectories(paths: string[]): Promise<ScanResult> {
   return await invoke("scan_multiple_directories_command", { paths });
 }
@@ -462,21 +458,6 @@ export async function listFieldProvenance(
   return await invoke("list_field_provenance_command", { fileId });
 }
 
-export async function getFieldProvenance(
-  fileId: number,
-  field: string
-): Promise<FieldProvenance | null> {
-  return await invoke("get_field_provenance_command", { fileId, field });
-}
-
-export async function undoLastMetadataChangeBatch(): Promise<number> {
-  return await invoke("undo_last_metadata_change_batch_command");
-}
-
-export async function undoMetadataChangeBatch(batchId: number): Promise<void> {
-  return await invoke("undo_metadata_change_batch_command", { batchId });
-}
-
 export async function undoMetadataChangeBatchForFile(
   fileId: number
 ): Promise<number> {
@@ -487,13 +468,6 @@ export async function undoMetadataChangeBatchForFile(
 
 export async function generatePreview(fileId: number): Promise<string> {
   return await invoke("generate_preview_command", { fileId });
-}
-
-export async function generateThumbnail(
-  fileId: number,
-  timestamp?: number
-): Promise<string> {
-  return await invoke("generate_thumbnail_command", { fileId, timestamp });
 }
 
 export async function checkFFmpegAvailable(): Promise<boolean> {
