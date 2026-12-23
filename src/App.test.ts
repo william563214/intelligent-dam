@@ -23,6 +23,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 vi.mock("./api", () => ({
+  takeLinkNotices: vi.fn(async () => []),
   countNewReleases: async () => 0,
   listFollows: async () => [],
   listSmartLists: async () => [],

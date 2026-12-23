@@ -65,6 +65,7 @@ import type {
   TasteProfile,
   WallItem,
   Subtitle,
+  LinkNotice,
 } from "./types";
 
 export async function scanDirectory(path: string): Promise<ScanResult> {
@@ -324,6 +325,11 @@ export async function preparePlayback(fileId: number): Promise<string> {
 
 export async function recordPlay(fileId: number): Promise<void> {
   await invoke("record_play_command", { fileId });
+}
+
+/** Results of browser links not shown yet; each is returned once (#86) */
+export async function takeLinkNotices(): Promise<LinkNotice[]> {
+  return await invoke("take_link_notices_command");
 }
 
 /** Names of the subtitle files named after this video, best match first (#84) */

@@ -477,6 +477,12 @@ export interface WallVersion {
   height: number | null;
 }
 
+/** What came of an `idam://` link opened in the browser */
+export interface LinkNotice {
+  ok: boolean;
+  message: string;
+}
+
 /** A subtitle file converted to WebVTT */
 export interface Subtitle {
   name: string;

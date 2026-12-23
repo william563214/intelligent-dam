@@ -3,6 +3,7 @@ import CategoryBrowser from "./components/CategoryBrowser";
 import FileBrowser from "./components/FileBrowser";
 import FileDetailPage from "./components/FileDetailPage";
 import FolderBrowser from "./components/FolderBrowser";
+import LinkNotices from "./components/LinkNotices";
 import HealthPage from "./components/HealthPage";
 import ManualOrganize from "./components/ManualOrganize";
 import Settings from "./components/Settings";
@@ -103,6 +104,7 @@ function App() {
       {!(route.kind === "tab" && route.tab === "wall") && (
         <Sidebar route={route} />
       )}
+      <LinkNotices />
       <main ref={main_ref} className="min-w-0 flex-1 overflow-y-auto p-4 md:p-6">
         {route.kind === "file" && (
           <FileDetailPage
