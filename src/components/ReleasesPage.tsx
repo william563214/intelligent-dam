@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   addWantedNumber,
   checkFollows,
+  followFeed,
   listFollows,
   listReleases,
   setReleaseStatus,
@@ -24,9 +25,10 @@ const views: [View, string][] = [
 ];
 
 const empty_texts: Record<View, string> = {
-  new: "目前沒有新作。在演員或廠商頁按「追蹤」後，之後出現的作品會列在這裡。",
+  new: "目前沒有新作。追蹤演員、廠商或 RSS 網址後，之後出現的作品會列在這裡。",
   wanted: "想要清單是空的。可從新作加入，或在上方輸入番號。",
-  follows: "還沒有追蹤對象。請到演員或廠商頁按「追蹤」。",
+  follows:
+    "還沒有追蹤對象。請到演員或廠商頁按「追蹤」，或在上方加入 RSS 網址。",
 };
 
 const error_text = (err: unknown) =>
@@ -43,6 +45,7 @@ export default function ReleasesPage({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [number, setNumber] = useState("");
+  const [feed_url, setFeedUrl] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const request = useRef(0);
@@ -183,6 +186,37 @@ export default function ReleasesPage({
       )}
       {view === "wanted" && <BrowserAddHelp />}
 
+      {view === "follows" && (
+        <form
+          className="flex flex-wrap gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run(async () => {
+              const added = await followFeed(feed_url);
+              setFeedUrl("");
+              return `已加入「${added.name}」，之後出現的作品會列在新作`;
+            });
+          }}
+        >
+          <input
+            type="text"
+            inputMode="url"
+            value={feed_url}
+            onChange={(e) => setFeedUrl(e.target.value)}
+            aria-label="要追蹤的 RSS 或 Atom 網址"
+            placeholder="RSS 或 Atom 網址，例如 https://example.com/rss"
+            className="min-w-[16rem] flex-1 rounded-md border border-gray-300 px-3 py-1.5 text-sm"
+          />
+          <button
+            type="submit"
+            className="btn"
+            disabled={busy || !feed_url.trim()}
+          >
+            加入網址
+          </button>
+        </form>
+      )}
+
       {view === "new" && releases.length > 1 && (
         <button
           type="button"
@@ -218,11 +252,20 @@ export default function ReleasesPage({
                 <p className="font-medium text-gray-900">
                   {follow.name}
                   <span className="ml-2 text-xs font-normal text-gray-500">
-                    {follow.kind === "actor" ? "演員" : "廠商"}
+                    {follow.feed
+                      ? "RSS"
+                      : follow.kind === "actor"
+                        ? "演員"
+                        : "廠商"}
                     {follow.remoteName !== follow.name &&
                       `・StashDB：${follow.remoteName}`}
                   </span>
                 </p>
+                {follow.feed && (
+                  <p className="break-all text-xs text-gray-500">
+                    {follow.remoteId}
+                  </p>
+                )}
                 {follow.lastError ? (
                   <p className="text-xs text-red-700">
                     檢查失敗：{follow.lastError}
@@ -265,7 +308,6 @@ export default function ReleasesPage({
         <ul className="divide-y divide-gray-100 rounded-lg bg-white shadow">
           {releases.map((release) => {
             const label = release.number ?? release.title ?? "未命名";
-            const href = safe_external_href(release.url);
             const owned = release.ownedFileId;
             return (
               <li
@@ -300,17 +342,23 @@ export default function ReleasesPage({
                     已入庫
                   </button>
                 )}
-                {href && (
-                  <a
-                    href={href}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="btn-link"
-                    aria-label={`在 StashDB 查看 ${label}`}
-                  >
-                    查看
-                  </a>
-                )}
+                {release.links.map(({ name, url }) => {
+                  const href = safe_external_href(url);
+                  return (
+                    href && (
+                      <a
+                        key={url}
+                        href={href}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn-link"
+                        aria-label={`在 ${name} 查看 ${label}`}
+                      >
+                        {name}
+                      </a>
+                    )
+                  );
+                })}
                 {view === "new" && (
                   <button
                     type="button"
@@ -338,8 +386,8 @@ export default function ReleasesPage({
       )}
 
       <p className="text-xs text-gray-500">
-        檢查時會把追蹤對象的 ID 傳到你設定的
-        StashDB。這裡只列出與記錄作品，不會下載影片。
+        檢查時會把追蹤對象的 ID 傳到你設定的 StashDB，並讀取你加入的
+        RSS 網址。這裡只列出與記錄作品，不會下載影片。
       </p>
     </div>
   );

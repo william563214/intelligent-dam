@@ -654,6 +654,11 @@ export async function checkFollows(): Promise<FollowCheck> {
   return await invoke("check_follows_command");
 }
 
+/** Follow a public RSS or Atom address */
+export async function followFeed(url: string): Promise<Follow> {
+  return await invoke("follow_feed_command", { url });
+}
+
 export async function listReleases(status: ReleaseStatus): Promise<Release[]> {
   return await invoke("list_releases_command", { status });
 }

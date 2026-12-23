@@ -1,19 +1,22 @@
 //! Follow actors / studios, list their new releases and keep a wanted list (#78)
 //!
 //! Only reads public catalogue data through the user's own StashDB-compatible
-//! API key. Nothing here downloads a video or touches files on disk.
+//! API key, and the public RSS / Atom feeds the user adds (#85). Nothing here
+//! downloads a video or touches files on disk.
 
 use crate::database::{scrape_source_public_url, Database};
+use crate::feeds;
 use crate::name_aliases::NameKind;
 use crate::number_rules::{NumberFinder, NumberRule};
 use crate::scraper::{
     normalize_stashdb_graphql_url, stashdb_graphql, JsonPostProbe, SourceFailure,
 };
 use crate::settings::AppSettings;
+use crate::theporndb::JsonGetProbe;
 use rusqlite::{params, OptionalExtension, Result as SqliteResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +25,10 @@ use std::time::Duration;
 const source_stashdb: &str = "stashdb";
 #[allow(non_upper_case_globals)]
 const source_manual: &str = "manual";
+/// A feed is a studio follow with this endpoint and its address as remote id;
+/// its releases use this source and their own address as remote id
+#[allow(non_upper_case_globals)]
+const source_feed: &str = "feed";
 #[allow(non_upper_case_globals)]
 const page_size: usize = 50;
 #[allow(non_upper_case_globals)]
@@ -44,6 +51,8 @@ pub struct FollowCandidate {
 pub struct Follow {
     pub id: i64,
     pub kind: NameKind,
+    /// An RSS or Atom address, not a person or studio
+    pub feed: bool,
     /// Name in this library
     pub name: String,
     pub remote_id: String,
@@ -85,9 +94,31 @@ pub struct Release {
     pub release_date: Option<String>,
     /// Followed names this release came from
     pub followed: Vec<String>,
-    pub url: Option<String>,
+    pub links: Vec<ReleaseLink>,
     /// Library file that already is this release
     pub owned_file_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseLink {
+    /// `StashDB` or the site's host name
+    pub name: String,
+    pub url: String,
+}
+
+fn release_link(source: &str, remote_id: &str) -> Option<ReleaseLink> {
+    if source == source_feed {
+        let url = reqwest::Url::parse(remote_id).ok()?;
+        return Some(ReleaseLink {
+            name: url.host_str()?.trim_start_matches("www.").to_string(),
+            url: remote_id.to_string(),
+        });
+    }
+    scrape_source_public_url(source, remote_id).map(|url| ReleaseLink {
+        name: "StashDB".into(),
+        url,
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
@@ -167,8 +198,10 @@ impl Database {
                  FROM Follows ORDER BY name COLLATE NOCASE, id",
             )?
             .query_map([], |row| {
+                let endpoint: String = row.get(7)?;
                 Ok(Follow {
                     id: row.get(0)?,
+                    feed: endpoint == source_feed,
                     kind: match row.get::<_, String>(1)?.as_str() {
                         "studio" => NameKind::Studio,
                         _ => NameKind::Actor,
@@ -178,13 +211,13 @@ impl Database {
                     remote_name: row.get(4)?,
                     last_checked_at: row.get(5)?,
                     last_error: row.get(6)?,
-                    endpoint: row.get(7)?,
+                    endpoint,
                     baseline_done: row.get(8)?,
                 })
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
         // A later alias merge renames the person in the library
-        for follow in &mut follows {
+        for follow in follows.iter_mut().filter(|f| !f.feed) {
             follow.name = self.canonical_name(follow.kind, &follow.name)?;
         }
         Ok(follows)
@@ -231,11 +264,21 @@ impl Database {
     /// Save one successful check; returns how many releases are news
     fn store_check(
         &self,
-        follow_id: i64,
+        follow: &Follow,
         scenes: &[RemoteScene],
-        baseline: bool,
+        finder: &NumberFinder,
     ) -> SqliteResult<usize> {
+        let (follow_id, baseline) = (follow.id, !follow.baseline_done);
+        let source = if follow.feed { source_feed } else { source_stashdb };
         let tx = self.conn.unchecked_transaction()?;
+        // The same work from another source keeps what the user decided about it.
+        // What a feed listed when it was added was never shown, so it decides nothing.
+        let mut decided: HashMap<String, String> = HashMap::new();
+        for row in self.numbered_releases(finder)? {
+            if row.source != source_feed || row.status != "baseline" {
+                decided.insert(row.key, row.status);
+            }
+        }
         // Old works that were only catalogued later are not news
         let floor: String = self.conn.query_row(
             "SELECT date(created_at, '-60 days') FROM Follows WHERE id = ?1",
@@ -248,13 +291,21 @@ impl Database {
                 // Partial dates such as `2026` compare on their own length
                 floor.get(..date.len()).is_none_or(|floor| date >= floor)
             });
-            let status = if baseline || !recent { "baseline" } else { "new" };
+            let key = scene.code.as_deref().and_then(|code| finder.find(code));
+            let key = key.map(|m| number_key(&m.number));
+            let known = key.as_ref().and_then(|key| decided.get(key)).cloned();
+            let news = known.is_none() && !baseline && recent;
+            let status = match &known {
+                Some(status) => status.as_str(),
+                None if news => "new",
+                None => "baseline",
+            };
             let inserted = self.conn.execute(
                 "INSERT OR IGNORE INTO Releases
                     (source, remote_id, code, title, studio, release_date, status)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
-                    source_stashdb,
+                    source,
                     scene.remote_id,
                     scene.code,
                     scene.title,
@@ -268,7 +319,7 @@ impl Database {
                     "UPDATE Releases SET code = ?3, title = ?4, studio = ?5, release_date = ?6
                      WHERE source = ?1 AND remote_id = ?2",
                     params![
-                        source_stashdb,
+                        source,
                         scene.remote_id,
                         scene.code,
                         scene.title,
@@ -276,13 +327,17 @@ impl Database {
                         scene.release_date
                     ],
                 )?;
-            } else if status == "new" {
+            } else if news {
                 added += 1;
+                // The next one with this number is the same news
+                if let Some(key) = key {
+                    decided.insert(key, status.to_string());
+                }
             }
             self.conn.execute(
                 "INSERT OR IGNORE INTO ReleaseFollows (release_id, follow_id)
                  SELECT id, ?3 FROM Releases WHERE source = ?1 AND remote_id = ?2",
-                params![source_stashdb, scene.remote_id, follow_id],
+                params![source, scene.remote_id, follow_id],
             )?;
         }
         self.conn.execute(
@@ -292,6 +347,33 @@ impl Database {
         )?;
         tx.commit()?;
         Ok(added)
+    }
+
+    /// Every release with a real number. Studios may use any code, so only those
+    /// and typed-in ones are the same work when they match.
+    fn numbered_releases(&self, finder: &NumberFinder) -> SqliteResult<Vec<NumberedRelease>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, source, code, status FROM Releases WHERE code IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get(3)?))
+        })?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (id, source, code, status): (i64, String, String, String) = row?;
+            let number = match finder.find(&code) {
+                Some(m) => m.number,
+                None if source == source_manual => code,
+                None => continue,
+            };
+            found.push(NumberedRelease {
+                id,
+                source,
+                status,
+                key: number_key(&number),
+            });
+        }
+        Ok(found)
     }
 
     fn store_check_error(&self, follow_id: i64, message: &str) -> SqliteResult<()> {
@@ -366,10 +448,11 @@ impl Database {
             }
         }
 
+        // Feeds last: they tell when something was posted, not when it was released
         let mut stmt = self.conn.prepare(
             "SELECT id, source, remote_id, code, title, studio, release_date
              FROM Releases WHERE status = ?1
-             ORDER BY release_date DESC, id DESC",
+             ORDER BY source = 'feed', release_date DESC, id DESC",
         )?;
         let rows = stmt
             .query_map([status.as_str()], |row| {
@@ -389,8 +472,9 @@ impl Database {
         }
         let finder = NumberFinder::new(rules);
         let owned = self.owned_index(&finder)?;
-        Ok(rows
-            .into_iter()
+        let mut cards: Vec<Release> = Vec::new();
+        let mut card_of: HashMap<String, usize> = HashMap::new();
+        rows.into_iter()
             .map(|(id, source, remote_id, code, title, studio, release_date)| {
                 let manual = source == source_manual;
                 // Studios may use any code, so only real numbers match by name
@@ -402,18 +486,42 @@ impl Database {
                 let owned_file_id = owned.remote.get(&remote_id).copied().or_else(|| {
                     owned.numbers.get(&number_key(number.as_deref()?)).copied()
                 });
-                Release {
+                let key = number.as_deref().map(number_key);
+                let release = Release {
                     id,
                     number: number.or(code),
                     title,
                     studio,
                     release_date,
                     followed: followed.remove(&id).unwrap_or_default(),
-                    url: scrape_source_public_url(&source, &remote_id),
+                    links: release_link(&source, &remote_id).into_iter().collect(),
                     owned_file_id,
-                }
+                };
+                (key, release)
             })
-            .collect())
+            // One card for each work, whatever the number of sources
+            .for_each(|(key, release)| {
+                let known = key.as_ref().and_then(|key| card_of.get(key));
+                if let Some(card) = known.map(|&at| &mut cards[at]) {
+                    card.title = card.title.take().or(release.title);
+                    card.studio = card.studio.take().or(release.studio);
+                    card.release_date = card.release_date.take().or(release.release_date);
+                    card.owned_file_id = card.owned_file_id.or(release.owned_file_id);
+                    for name in release.followed {
+                        if !card.followed.contains(&name) {
+                            card.followed.push(name);
+                        }
+                    }
+                    card.links.extend(release.links);
+                    return;
+                }
+                if let Some(key) = key {
+                    card_of.insert(key, cards.len());
+                }
+                cards.push(release);
+            });
+        cards.sort_by(|a, b| (&b.release_date, b.id).cmp(&(&a.release_date, a.id)));
+        Ok(cards)
     }
 
     /// New releases that are not in the library yet, for the sidebar
@@ -425,8 +533,22 @@ impl Database {
             .count())
     }
 
-    pub fn set_release_status(&self, ids: &[i64], status: ReleaseStatus) -> SqliteResult<usize> {
+    /// Marks these releases and the same works from other sources
+    pub fn set_release_status(
+        &self,
+        ids: &[i64],
+        status: ReleaseStatus,
+        rules: &[NumberRule],
+    ) -> SqliteResult<usize> {
         let tx = self.conn.unchecked_transaction()?;
+        let numbered = self.numbered_releases(&NumberFinder::new(rules))?;
+        let mut ids: HashSet<i64> = ids.iter().copied().collect();
+        let keys: HashSet<&str> = numbered
+            .iter()
+            .filter(|r| ids.contains(&r.id))
+            .map(|r| r.key.as_str())
+            .collect();
+        ids.extend(numbered.iter().filter(|r| keys.contains(r.key.as_str())).map(|r| r.id));
         let mut changed = 0;
         for id in ids {
             // A typed-in number exists only while it is wanted
@@ -476,7 +598,7 @@ impl Database {
             });
         match known {
             Some((id, _)) => self
-                .set_release_status(&[id], ReleaseStatus::Wanted)
+                .set_release_status(&[id], ReleaseStatus::Wanted, rules)
                 .map(|_| ()),
             None => self
                 .conn
@@ -503,6 +625,13 @@ impl Database {
             .optional()?
             .is_some())
     }
+}
+
+struct NumberedRelease {
+    id: i64,
+    source: String,
+    status: String,
+    key: String,
 }
 
 #[derive(Default)]
@@ -667,10 +796,28 @@ async fn check_one(
             break;
         }
     }
+    let finder = NumberFinder::new(&settings.number_rules);
     lock(db)?
-        .store_check(follow.id, &scenes, !follow.baseline_done)
+        .store_check(follow, &scenes, &finder)
         .map(Ok)
         .map_err(db_error)
+}
+
+/// The number of a feed's release is in its title
+fn feed_scenes(feed: feeds::Feed, finder: &NumberFinder) -> Vec<RemoteScene> {
+    feed.items
+        .into_iter()
+        .map(|item| RemoteScene {
+            remote_id: item.link,
+            code: item
+                .title
+                .as_deref()
+                .and_then(|title| Some(finder.find(title)?.number)),
+            title: item.title,
+            studio: None,
+            release_date: item.date,
+        })
+        .collect()
 }
 
 #[allow(non_upper_case_globals)]
@@ -697,11 +844,84 @@ pub async fn check_follows(
     db: &Arc<Mutex<Database>>,
     settings: &AppSettings,
     probe: &JsonPostProbe,
+    get: &JsonGetProbe,
 ) -> Result<FollowCheck, String> {
-    ensure_source_ready(settings)?;
     let _running = CheckGuard::acquire()?;
     let follows = lock(db)?.list_follows().map_err(db_error)?;
-    check_list(db, follows, settings, probe).await
+    let (feeds, follows): (Vec<_>, Vec<_>) = follows.into_iter().partition(|f| f.feed);
+    if feeds.is_empty() {
+        ensure_source_ready(settings)?;
+    }
+    let mut result = check_list(db, follows, settings, probe).await?;
+    let finder = NumberFinder::new(&settings.number_rules);
+    for follow in feeds {
+        match feeds::read(&follow.remote_id, get).await {
+            Ok(feed) => {
+                let scenes = feed_scenes(feed, &finder);
+                let stored = lock(db)?.store_check(&follow, &scenes, &finder);
+                result.checked += 1;
+                result.added += stored.map_err(db_error)?;
+            }
+            Err(message) => {
+                result.failed += 1;
+                record_failure(db, &follow, &message)?;
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Follow an RSS or Atom address; what it lists now is recorded, not shown as new
+pub async fn follow_feed(
+    db: &Arc<Mutex<Database>>,
+    url: &str,
+    settings: &AppSettings,
+    get: &JsonGetProbe,
+) -> Result<Follow, String> {
+    let url = feeds::feed_url(url)?.to_string();
+    let _running = CheckGuard::acquire()?;
+    let known = |guard: &Database| -> Result<Option<Follow>, String> {
+        let follows = guard.list_follows().map_err(db_error)?;
+        Ok(follows.into_iter().find(|f| f.feed && f.remote_id == url))
+    };
+    if let Some(known) = known(&*lock(db)?)? {
+        return Err(format!("已經加入過「{}」", known.name));
+    }
+    let feed = feeds::read(&url, get).await?;
+    let candidate = FollowCandidate {
+        remote_id: url.clone(),
+        name: feed.title.clone(),
+        note: String::new(),
+    };
+    let finder = NumberFinder::new(&settings.number_rules);
+    let guard = lock(db)?;
+    guard
+        .add_follow(NameKind::Studio, &feed.title, source_feed, &candidate)
+        .map_err(db_error)?;
+    let follow = known(&guard)?.ok_or("找不到剛加入的來源")?;
+    guard
+        .store_check(&follow, &feed_scenes(feed, &finder), &finder)
+        .map_err(db_error)?;
+    Ok(known(&guard)?.unwrap_or(follow))
+}
+
+fn record_failure(
+    db: &Arc<Mutex<Database>>,
+    follow: &Follow,
+    message: &str,
+) -> Result<(), String> {
+    let guard = lock(db)?;
+    guard
+        .store_check_error(follow.id, message)
+        .map_err(db_error)?;
+    // Repeating the same failure every day would bury other errors
+    if follow.last_error.as_deref() != Some(message) {
+        let line = format!("檢查「{}」的新作失敗：{message}", follow.name);
+        guard
+            .insert_error_log(error_log_category, None, None, &line, None)
+            .map_err(db_error)?;
+    }
+    Ok(())
 }
 
 async fn check_list(
@@ -713,7 +933,7 @@ async fn check_list(
     let endpoint = normalize_stashdb_graphql_url(&settings.stashdb_url);
     let mut result = FollowCheck::default();
     // Set once the source itself refuses us, so the rest are not tried
-    let mut stopped: Option<String> = None;
+    let mut stopped: Option<String> = ensure_source_ready(settings).err();
     let mut requested = false;
     for follow in follows {
         let outcome = if normalize_stashdb_graphql_url(&follow.endpoint) != endpoint {
@@ -740,17 +960,7 @@ async fn check_list(
             }
             Err(message) => {
                 result.failed += 1;
-                let guard = lock(db)?;
-                guard
-                    .store_check_error(follow.id, &message)
-                    .map_err(db_error)?;
-                // Repeating the same failure every day would bury other errors
-                if follow.last_error.as_deref() != Some(message.as_str()) {
-                    let line = format!("檢查「{}」的新作失敗：{message}", follow.name);
-                    guard
-                        .insert_error_log(error_log_category, None, None, &line, None)
-                        .map_err(db_error)?;
-                }
+                record_failure(db, &follow, &message)?;
             }
         }
     }
@@ -813,7 +1023,8 @@ fn run_daily_check(
         return Ok(());
     }
     let probe = crate::scraper::reqwest_json_post_probe(Duration::from_secs(30))?;
-    tauri::async_runtime::block_on(check_follows(db, &settings, &probe)).map(|_| ())
+    let get = crate::theporndb::reqwest_json_get_probe(Duration::from_secs(30))?;
+    tauri::async_runtime::block_on(check_follows(db, &settings, &probe, &get)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -943,7 +1154,7 @@ mod tests {
         assert_eq!(numbers(&db, ReleaseStatus::New), ["BBB-002"]);
         let releases = db.lock().unwrap().list_releases(ReleaseStatus::New, &[]).unwrap();
         assert_eq!(releases[0].followed, ["Ada"]);
-        assert_eq!(releases[0].url.as_deref(), Some("https://stashdb.org/scenes/b"));
+        assert_eq!(releases[0].links[0].url, "https://stashdb.org/scenes/b");
     }
 
     /// Requests now always use https, also for follows saved before that
@@ -1049,7 +1260,7 @@ mod tests {
         assert_eq!(wanted[0].owned_file_id, None);
 
         guard
-            .set_release_status(&[wanted[0].id], ReleaseStatus::Ignored)
+            .set_release_status(&[wanted[0].id], ReleaseStatus::Ignored, &[])
             .unwrap();
         assert!(guard.list_releases(ReleaseStatus::Ignored, &[]).unwrap().is_empty());
     }
@@ -1075,6 +1286,129 @@ mod tests {
         drop(guard);
         assert_eq!(numbers(&db, ReleaseStatus::Wanted), ["BBB-002"]);
         assert!(numbers(&db, ReleaseStatus::New).is_empty());
+    }
+
+    /// For tests that take the process-wide check guard
+    static TURN: Mutex<()> = Mutex::new(());
+
+    /// Answers with the current text of each address, or fails when it has none
+    fn web(pages: &[(&str, String)]) -> JsonGetProbe {
+        let pages: HashMap<String, String> =
+            pages.iter().map(|(url, body)| (url.to_string(), body.clone())).collect();
+        Box::new(move |url, headers| {
+            assert!(headers.is_empty(), "no login data goes along");
+            let page = pages.get(&url).cloned();
+            Box::pin(async move { page.map(|b| (200, b, None)).ok_or("offline".into()) })
+        })
+    }
+
+    fn rss(name: &str, numbers: &[&str]) -> String {
+        let items: String = numbers
+            .iter()
+            .map(|n| {
+                format!(
+                    "<item><title>{n} from {name}</title><link>https://{name}/{n}</link>\
+                     <pubDate>Sun, 05 Apr 2099 00:00:00 GMT</pubDate></item>"
+                )
+            })
+            .collect();
+        format!("<rss><channel><title>{name}</title>{items}</channel></rss>")
+    }
+
+    #[test]
+    fn a_work_from_several_sources_is_one_card_with_one_decision() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let db = open();
+        let (a, b) = ("https://a.test/rss", "https://b.test/rss");
+        let none = || web(&[(a, rss("a.test", &["OLD-001"])), (b, rss("b.test", &[]))]);
+        for url in [a, b] {
+            let feed = run(follow_feed(&db, url, &settings(), &none())).unwrap();
+            assert!(feed.feed && feed.last_checked_at.is_some());
+        }
+        run(follow_feed(&db, a, &settings(), &none())).unwrap_err();
+        follow(&db, "Ada");
+        let list = |status| db.lock().unwrap().list_releases(status, &[]).unwrap();
+        assert!(list(ReleaseStatus::New).is_empty(), "what was there is not news");
+
+        let check = |stash: &[Value], get: JsonGetProbe| {
+            let (probe, _) = replies(vec![page(stash)]);
+            run(check_follows(&db, &settings(), &probe, &get)).unwrap()
+        };
+        check(&[], none());
+        let both = || {
+            web(&[
+                (a, rss("a.test", &["ABC-123", "XYZ-009", "OLD-001"])),
+                (b, rss("b.test", &["abc-123", "no number"])),
+            ])
+        };
+        // OLD-001 was never shown, so StashDB listing it for Ada is still news
+        let stash = [scene("s", "ABC-123", "2099-02-01"), scene("o", "OLD-001", "2099-01-01")];
+        let result = check(&stash, both());
+        assert_eq!((result.checked, result.failed, result.added), (3, 0, 4));
+        let new = list(ReleaseStatus::New);
+        assert_eq!(new.len(), 4, "{new:?}");
+        let card = new.iter().find(|r| r.number.as_deref() == Some("ABC-123")).unwrap();
+        // The catalogue knows the release date; a feed only when it was posted
+        assert_eq!(card.title.as_deref(), Some("T s"));
+        assert_eq!(card.release_date.as_deref(), Some("2099-02-01"));
+        let mut followed = card.followed.clone();
+        followed.sort();
+        assert_eq!(followed, ["Ada", "a.test", "b.test"]);
+        let mut links: Vec<_> = card.links.iter().map(|l| l.name.as_str()).collect();
+        links.sort_unstable();
+        assert_eq!(links, ["StashDB", "a.test", "b.test"]);
+
+        let mark = |id, status| {
+            db.lock().unwrap().set_release_status(&[id], status, &[]).unwrap();
+        };
+        mark(card.id, ReleaseStatus::Ignored);
+        assert_eq!(list(ReleaseStatus::New).len(), 3, "gone from every source");
+        // A source added or updated later does not bring it back
+        let c = "https://c.test/rss";
+        run(follow_feed(&db, c, &settings(), &web(&[(c, rss("c.test", &[]))]))).unwrap();
+        let later = web(&[(c, rss("c.test", &["ABC-123", "XYZ-009"]))]);
+        let result = check(&[], later);
+        assert_eq!((result.failed, result.added), (2, 0));
+        let new = list(ReleaseStatus::New);
+        assert_eq!(new.len(), 3);
+        let card = new.iter().find(|r| r.number.as_deref() == Some("XYZ-009")).unwrap();
+        assert_eq!(card.links.len(), 2);
+
+        // Wanted works stay when their feeds go
+        mark(card.id, ReleaseStatus::Wanted);
+        let feeds = db.lock().unwrap().list_follows().unwrap();
+        for feed in feeds.iter().filter(|f| f.feed) {
+            db.lock().unwrap().remove_follow(feed.id).unwrap();
+        }
+        assert_eq!(numbers(&db, ReleaseStatus::Wanted), ["XYZ-009"]);
+        assert_eq!(numbers(&db, ReleaseStatus::New), ["OLD-001"], "Ada is still followed");
+    }
+
+    #[test]
+    fn feeds_need_no_stashdb_and_one_bad_source_does_not_stop_the_rest() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let db = open();
+        let bare = AppSettings::default();
+        let (good, bad) = ("https://good.test/rss", "https://bad.test/rss");
+        let start = web(&[(good, rss("good.test", &[])), (bad, rss("bad.test", &[]))]);
+        for url in [bad, good] {
+            run(follow_feed(&db, url, &bare, &start)).unwrap();
+        }
+        let html = "https://page.test/";
+        let page = web(&[(html, "<html></html>".into())]);
+        run(follow_feed(&db, html, &bare, &page)).unwrap_err();
+        follow(&db, "Ada");
+
+        let (probe, sent) = replies(vec![]);
+        let get = web(&[(good, rss("good.test", &["ABC-123"]))]);
+        let result = run(check_follows(&db, &bare, &probe, &get)).unwrap();
+        assert_eq!((result.checked, result.failed, result.added), (1, 2, 1));
+        assert!(sent.lock().unwrap().is_empty(), "StashDB is not set up");
+        let follows = db.lock().unwrap().list_follows().unwrap();
+        assert_eq!(follows.len(), 3, "a page that is no feed is not kept");
+        for f in follows {
+            assert_eq!(f.last_error.is_none(), f.name == "good.test", "{f:?}");
+        }
     }
 
     #[test]

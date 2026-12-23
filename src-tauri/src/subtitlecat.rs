@@ -92,10 +92,20 @@ fn file_url(path: &str) -> Result<String, String> {
         .ok_or_else(|| "SubtitleCat 給的字幕位置不正確".into())
 }
 
-fn unescape(text: &str) -> String {
-    text.replace("&quot;", "\"")
-        .replace("&#039;", "'")
-        .replace("&#39;", "'")
+/// The entities web pages and feeds use
+pub(crate) fn unescape(text: &str) -> String {
+    static CODE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"&#(?:x([0-9a-fA-F]+)|([0-9]+));").expect("entity pattern"));
+    CODE.replace_all(text, |found: &regex::Captures| {
+        let code = match (found.get(1), found.get(2)) {
+            (Some(hex), _) => u32::from_str_radix(hex.as_str(), 16).ok(),
+            (_, number) => number.and_then(|n| n.as_str().parse().ok()),
+        };
+        code.and_then(char::from_u32)
+            .map_or_else(|| found[0].to_string(), String::from)
+    })
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")

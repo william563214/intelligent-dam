@@ -541,6 +541,8 @@ export interface FollowCandidate {
 export interface Follow {
   id: number;
   kind: NameKind;
+  /** An RSS or Atom address (`remoteId`), not a person or studio */
+  feed: boolean;
   name: string;
   remoteId: string;
   remoteName: string;
@@ -558,7 +560,8 @@ export interface Release {
   studio: string | null;
   releaseDate: string | null;
   followed: string[];
-  url: string | null;
+  /** One for each source of the same number */
+  links: { name: string; url: string }[];
   ownedFileId: number | null;
 }
 

@@ -5,6 +5,7 @@ import { flush, h, mount } from "../test/domRender";
 const api = vi.hoisted(() => ({
   addWantedNumber: vi.fn(),
   checkFollows: vi.fn(),
+  followFeed: vi.fn(),
   listFollows: vi.fn(),
   listReleases: vi.fn(),
   setReleaseStatus: vi.fn(),
@@ -21,12 +22,16 @@ const release = {
   studio: "StudioX",
   releaseDate: "2026-12-01",
   followed: ["Ada"],
-  url: "https://stashdb.org/scenes/x",
+  links: [
+    { name: "StashDB", url: "https://stashdb.org/scenes/x" },
+    { name: "a.test", url: "https://a.test/x" },
+  ],
   ownedFileId: null as number | null,
 };
 const follow = {
   id: 1,
   kind: "actor",
+  feed: false,
   name: "Ada",
   remoteId: "r",
   remoteName: "Ada",
@@ -72,6 +77,43 @@ describe("ReleasesPage", () => {
     expect(api.listReleases).toHaveBeenLastCalledWith("wanted");
     await click(el, "已入庫，開啟 ABC-123");
     expect(onOpenFile).toHaveBeenCalledWith(9);
+    await unmount();
+  });
+
+  it("links to every source and follows a feed address", async () => {
+    const feed = {
+      ...follow,
+      id: 2,
+      kind: "studio",
+      feed: true,
+      name: "Site",
+      remoteName: "Site",
+      remoteId: "https://a.test/rss",
+    };
+    api.followFeed.mockResolvedValue(feed);
+    const { el, unmount } = await mount(
+      h(ReleasesPage, { onOpenFile: vi.fn() })
+    );
+    await flush();
+    const links = Array.from(el.querySelectorAll("a")).map((a) => a.href);
+    expect(links).toEqual(release.links.map((l) => l.url));
+
+    await click(el, "追蹤中");
+    const field = el.querySelector("input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(field),
+        "value"
+      )!.set!.call(field, feed.remoteId);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    api.listFollows.mockResolvedValue([follow, feed]);
+    await click(el, "加入網址");
+    expect(api.followFeed).toHaveBeenCalledWith("https://a.test/rss");
+    expect(field.value).toBe("");
+    expect(el.textContent).toContain("已加入「Site」");
+    expect(el.textContent).toContain("https://a.test/rss");
+    expect(el.textContent).not.toContain("SiteRSS・StashDB");
     await unmount();
   });
 

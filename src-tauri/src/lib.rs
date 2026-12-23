@@ -26,6 +26,7 @@ mod ai_access;
 mod mcp_server;
 mod name_aliases;
 mod number_rules;
+mod feeds;
 mod follows;
 mod subtitlecat;
 mod subtitles;
@@ -481,6 +482,7 @@ pub fn run() {
             library_commands::follow_command,
             library_commands::unfollow_command,
             library_commands::check_follows_command,
+            library_commands::follow_feed_command,
             library_commands::list_releases_command,
             library_commands::count_new_releases_command,
             library_commands::set_release_status_command,
