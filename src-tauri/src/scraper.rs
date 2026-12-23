@@ -274,7 +274,7 @@ fn find_nfo_file(output_dir: &Path, file_stem: &str, rules: &[NumberRule]) -> Re
     };
     let wanted = number_of(file_stem);
     let mut same_number = None;
-    for entry in WalkDir::new(output_dir).max_depth(2).into_iter().flatten() {
+    for entry in WalkDir::new(output_dir).into_iter().flatten() {
         let path = entry.into_path();
         if path.extension().and_then(|e| e.to_str()) != Some("nfo") {
             continue;
@@ -1294,6 +1294,9 @@ out.mkdir(parents=True, exist_ok=True)
         }
         assert_eq!(find("XYZ-999"), None);
         assert_eq!(find("holiday"), None);
+        // AVDC can be set to sort by any levels, such as actor/number
+        let nested = add("Actor/Series/DEF-456", "DEF-456");
+        assert_eq!(find("DEF-456"), Some(nested));
     }
 
     #[test]

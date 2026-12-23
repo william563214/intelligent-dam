@@ -232,13 +232,6 @@ fn extract_single_frame(video_path: &Path, output_path: &Path, timestamp: f64) -
     Ok(())
 }
 
-pub async fn generate_sprite_sheet(
-    video_path: &Path,
-    output_path: &Path,
-    grid_size: (u32, u32),
-) -> Result<String> {
-    generate_sprite_sheet_blocking(video_path, output_path, grid_size)
-}
 
 /// Sync sprite sheet generation for watcher / pipeline worker threads
 pub fn generate_sprite_sheet_blocking(

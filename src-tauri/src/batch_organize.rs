@@ -834,6 +834,22 @@ fn undo_one_item(
 
     if !dest_matches_mover_identity(dest, item.size, item.phash.as_deref())? {
         let dest_size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        if dest_size == item.size && crate::phash::calculate_video_phash(dest).is_err() {
+            // No FFmpeg says nothing about the file, so this try does not count
+            let reason = "無法計算影片指紋來核對，請確認 FFmpeg 可用後再試一次";
+            let guard = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+            guard.update_organize_batch_item_status(item.id, "undo_refused", Some(reason))?;
+            let _ = guard.insert_error_log(
+                "batch_undo",
+                item.file_id,
+                Some(&item.dst_path),
+                reason,
+                None,
+            );
+            return Ok(false);
+        }
         refuse_undo(
             db,
             item,
@@ -2012,6 +2028,32 @@ mod tests {
         assert_eq!(undo.refused, 0);
         assert!(src_ok.is_file());
         assert!(src_bad.is_file(), "skipped item must stay put");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Without FFmpeg the file cannot be compared, which says nothing about it
+    #[test]
+    fn undo_that_cannot_compare_fingerprints_can_always_be_retried() {
+        let root = temp_root("undo-no-ffmpeg");
+        let db = open_db(&root);
+        let src = root.join("inbox").join("one.mp4");
+        fs::create_dir_all(src.parent().unwrap()).expect("mkdir");
+        let id = seed_file(&db, &src, "One");
+        let hash = "0123456789abcdef";
+        db.lock().unwrap().update_file_phash(id, hash).expect("phash");
+        let settings = settings_with_template("lib/{{title}}.{{ext}}");
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        execute_batch_organize(&db, &settings, plans_from_preview(&preview), None).expect("exec");
+        assert!(!src.exists());
+
+        for _ in 0..=MAX_ORGANIZE_UNDO_ATTEMPTS {
+            let undo = undo_last_organize_batch(&db, None).expect("undo");
+            assert_eq!((undo.undone, undo.refused), (0, 1));
+            assert!(undo.can_retry, "{:?}", undo.items);
+        }
+        pipeline::heal_identity_override::arm_dest_phash(hash);
+        assert_eq!(undo_last_organize_batch(&db, None).expect("undo").undone, 1);
+        assert!(src.is_file());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -15,7 +15,6 @@ use crate::scanner::{
     ScanPhashProgressEvent, ScanSpriteProgressEvent, ScanWalkOptions,
 };
 use crate::scraper::{avdc_work_dir, scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
-use crate::disk_space::{self, disk_space_error_category};
 use crate::settings::{
     merge_secret_fields_on_save, parse_env_queue_concurrency, parse_env_queue_max_attempts,
     public_settings_snapshot, sanitize_error_message, settings_secrets, AppSettings,
@@ -1599,22 +1598,17 @@ pub fn save_settings_with_secret_opts(
         // Keep server-side last_auto_backup_at_ms so a stale frontend value
         // cannot wipe the scheduler watermark (#111)
         // Empty key fields mean "keep existing" so the UI can omit secrets (#97)
-        if let Ok(existing) = store.load() {
-            settings.last_auto_backup_at_ms = existing.last_auto_backup_at_ms;
-            merge_secret_fields_on_save(
-                &mut settings,
-                &existing,
-                clear_stashdb_api_key,
-                clear_theporndb_api_token,
-            );
-        } else {
-            if clear_stashdb_api_key {
-                settings.stashdb_api_key.clear();
-            }
-            if clear_theporndb_api_token {
-                settings.theporndb_api_token.clear();
-            }
-        }
+        // Not being able to read them must stop the save, or they are gone
+        let existing = store
+            .load()
+            .map_err(|e| format!("Failed to load settings: {e:#}"))?;
+        settings.last_auto_backup_at_ms = existing.last_auto_backup_at_ms;
+        merge_secret_fields_on_save(
+            &mut settings,
+            &existing,
+            clear_stashdb_api_key,
+            clear_theporndb_api_token,
+        );
         store
             .save(&settings)
             .map_err(|e| format!("Failed to save settings: {}", e))?;
@@ -2875,124 +2869,20 @@ pub async fn generate_preview_command(
     db: State<'_, Arc<Mutex<Database>>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<String, String> {
-    let media_options = MediaGenOptions::from(&get_settings(&settings_store)?);
-    // 獲取檔案資訊並標為 processing（在 await 之前完成）
-    let (file_path, previous_status) = {
-        let db = db
+    let settings = get_settings(&settings_store)?;
+    let sprite_dir = {
+        let store = settings_store
             .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        let file = db
-            .get_file_by_id(file_id)
-            .map_err(|e| format!("File not found: {}", e))?;
-        if !std::path::Path::new(&file.path).exists() {
-            db.update_file_status(file_id, file_status::missing)
-                .map_err(|e| format!("Failed to mark missing: {}", e))?;
-            return Err(format!("File missing on disk: {}", file.path));
-        }
-        let previous = file.status.clone();
-        db.update_file_status(file_id, file_status::processing)
-            .map_err(|e| format!("Failed to mark processing: {}", e))?;
-        (PathBuf::from(&file.path), previous)
+            .map_err(|e| format!("Settings lock error: {e}"))?;
+        scanner::sprite_output_dir(store.app_data_dir())
     };
-
-    // 生成輸出路徑
-    let output_dir = std::env::temp_dir().join("intelligent_dam");
-    std::fs::create_dir_all(&output_dir)
-        .map_err(|e| format!("Failed to create output directory: {}", e))?;
-
-    let sprite_path = output_dir.join(format!("sprite_{}.jpg", file_id));
-
-    if let Err(msg) = disk_space::ensure_min_free_disk(&output_dir, media_options.min_free_disk_mb)
-    {
-        {
-            let db = db
-                .lock()
-                .map_err(|e| format!("Database lock error: {}", e))?;
-            let _ = db.update_file_status(file_id, &previous_status);
-            let _ = db.insert_error_log_with_level(
-                disk_space_error_category,
-                Some(file_id),
-                Some(&file_path.to_string_lossy()),
-                &msg,
-                None,
-                "warn",
-            );
-        }
-        return Err(msg);
-    }
-
-    // 生成 Sprite Sheet（不需要持有鎖）
-    let vtt_path_str = match ffmpeg::generate_sprite_sheet(
-        &file_path,
-        &sprite_path,
-        ffmpeg::sprite_grid_from_density(media_options.thumbnail_density),
-    )
+    let db = db.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        pipeline::generate_preview(&db, file_id, &settings, &sprite_dir)
+    })
     .await
-    {
-        Ok(path) => path,
-        Err(e) => {
-            let _ = std::fs::remove_file(&sprite_path);
-            let _ = std::fs::remove_file(sprite_path.with_extension("vtt"));
-            let err_msg = format!("Failed to generate sprite sheet: {}", e);
-            {
-                let db = db.lock().map_err(|lock_err| {
-                    format!(
-                        "Preview failed ({}); also failed to lock DB: {}",
-                        e, lock_err
-                    )
-                })?;
-                db.update_file_status(file_id, &previous_status)
-                    .map_err(|status_err| {
-                        format!(
-                            "Preview failed ({}); also failed to restore status: {}",
-                            e, status_err
-                        )
-                    })?;
-                let _ = db.insert_error_log(
-                    "ffmpeg",
-                    Some(file_id),
-                    Some(&file_path.to_string_lossy()),
-                    &err_msg,
-                    None,
-                );
-            }
-            return Err(err_msg);
-        }
-    };
-
-    // 更新資料庫中的 sprite_sheet_path 並結束 processing
-    {
-        let db = db
-            .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        if let Some(mut metadata) = db
-            .get_metadata(file_id)
-            .map_err(|e| format!("Failed to get metadata: {}", e))?
-        {
-            metadata.sprite_sheet_path = Some(vtt_path_str.clone());
-            db.update_metadata(&metadata)
-                .map_err(|e| format!("Failed to update metadata: {}", e))?;
-        } else {
-            // 創建新的 metadata
-            let new_metadata = Metadata {
-                file_id,
-                title: None,
-                studio: None,
-                release_date: None,
-                summary: None,
-                cover_image: None,
-                sprite_sheet_path: Some(vtt_path_str.clone()),
-                source_type: None,
-            };
-            db.update_metadata(&new_metadata)
-                .map_err(|e| format!("Failed to create metadata: {}", e))?;
-        }
-        let next = file_status::after_transient_work(&previous_status);
-        db.update_file_status(file_id, next)
-            .map_err(|e| format!("Failed to update status after preview: {}", e))?;
-    }
-
-    Ok(vtt_path_str)
+    .map_err(|e| format!("generate_preview join error: {e}"))?
+    .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command(async)]
@@ -3231,22 +3121,25 @@ pub async fn preview_batch_organize_command(
 /// #73: confirm previewed (file_id, dst_path) pairs and execute into schema v8 batch log
 pub fn execute_batch_organize(
     db: &Arc<Mutex<Database>>,
+    queue: &TaskQueue,
     settings: &AppSettings,
     plans: Vec<crate::batch_organize::OrganizeExecutePlanItem>,
 ) -> Result<crate::batch_organize::OrganizeExecuteResult, String> {
-    crate::batch_organize::execute_batch_organize(db, settings, plans, None)
+    let suppressions = queue.path_suppressions()?;
+    crate::batch_organize::execute_batch_organize(db, settings, plans, Some(&suppressions))
         .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 pub async fn execute_batch_organize_command(
     db: State<'_, Arc<Mutex<Database>>>,
+    queue: State<'_, Arc<TaskQueue>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
     plans: Vec<crate::batch_organize::OrganizeExecutePlanItem>,
 ) -> Result<crate::batch_organize::OrganizeExecuteResult, String> {
     let settings = get_settings(&settings_store)?;
-    let db = db.inner().clone();
-    tokio::task::spawn_blocking(move || execute_batch_organize(&db, &settings, plans))
+    let (db, queue) = (db.inner().clone(), queue.inner().clone());
+    tokio::task::spawn_blocking(move || execute_batch_organize(&db, &queue, &settings, plans))
         .await
         .map_err(|e| format!("execute_batch_organize join error: {e}"))?
 }
@@ -3254,16 +3147,20 @@ pub async fn execute_batch_organize_command(
 /// #73: one-click undo of the latest batch that still has moved / undo_refused items
 pub fn undo_last_organize_batch(
     db: &Arc<Mutex<Database>>,
+    queue: &TaskQueue,
 ) -> Result<crate::batch_organize::OrganizeUndoResult, String> {
-    crate::batch_organize::undo_last_organize_batch(db, None).map_err(|e| format!("{e:#}"))
+    let suppressions = queue.path_suppressions()?;
+    crate::batch_organize::undo_last_organize_batch(db, Some(&suppressions))
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 pub async fn undo_last_organize_batch_command(
     db: State<'_, Arc<Mutex<Database>>>,
+    queue: State<'_, Arc<TaskQueue>>,
 ) -> Result<crate::batch_organize::OrganizeUndoResult, String> {
-    let db = db.inner().clone();
-    tokio::task::spawn_blocking(move || undo_last_organize_batch(&db))
+    let (db, queue) = (db.inner().clone(), queue.inner().clone());
+    tokio::task::spawn_blocking(move || undo_last_organize_batch(&db, &queue))
         .await
         .map_err(|e| format!("undo_last_organize_batch join error: {e}"))?
 }
@@ -3393,12 +3290,15 @@ mod media_info_backfill_single_flight_tests {
 #[cfg(test)]
 mod path_tests {
     use super::{
-        canonicalize_user_path, normalize_scan_directories, save_settings,
-        save_settings_with_secret_opts, validate_organize_absolute_paths,
+        canonicalize_user_path, execute_batch_organize, get_settings, normalize_scan_directories,
+        preview_batch_organize, save_settings, save_settings_with_secret_opts,
+        undo_last_organize_batch, validate_organize_absolute_paths,
     };
+    use crate::database::{Database, Metadata};
     use crate::settings::{public_settings_snapshot, AppSettings, SettingsStore};
+    use crate::task_queue::TaskQueue;
     use std::fs;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -3476,6 +3376,61 @@ mod path_tests {
         let err = save_settings(&store, settings).expect_err("reject broken rule");
         assert!(err.contains("第 1 條"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_settings_never_replaces_keys_it_could_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        let store = Mutex::new(SettingsStore::new(dir.path()));
+        let error = save_settings(&store, AppSettings::default()).unwrap_err();
+        assert!(error.contains("settings.json"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
+    }
+
+    /// The watcher would import, and maybe move, a file the app itself just moved
+    #[test]
+    fn batch_organize_and_undo_keep_the_watcher_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path().join("a.db").to_str().unwrap()).unwrap();
+        let src = dir.path().join("one.mp4");
+        fs::write(&src, b"one").unwrap();
+        let file_id = db.insert_file(src.to_str().unwrap(), 3, None).unwrap();
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("One".to_string()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let queue = TaskQueue::with_concurrency(1);
+        let settings = AppSettings {
+            output_template: "lib/{{title}}.{{ext}}".to_string(),
+            ..AppSettings::default()
+        };
+        let preview = preview_batch_organize(&db, &settings, None).unwrap();
+        let dst_path = preview.items[0].dst_path.clone();
+        let plans = vec![crate::batch_organize::OrganizeExecutePlanItem {
+            file_id,
+            dst_path: dst_path.clone(),
+        }];
+        let suppressed = |path: &str| {
+            let paths = queue.path_suppressions().unwrap();
+            paths.is_suppressed(std::path::Path::new(path))
+        };
+
+        let done = execute_batch_organize(&db, &queue, &settings, plans).unwrap();
+        assert_eq!(done.moved, 1);
+        assert!(suppressed(&dst_path));
+        assert!(!suppressed(src.to_str().unwrap()));
+        assert_eq!(undo_last_organize_batch(&db, &queue).unwrap().undone, 1);
+        assert!(suppressed(src.to_str().unwrap()));
     }
 
     #[test]

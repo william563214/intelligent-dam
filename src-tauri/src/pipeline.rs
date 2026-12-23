@@ -651,7 +651,8 @@ pub fn run_for_file(
                 new_path: None,
             },
         );
-        match step_preview(db, file_id, &settings) {
+        let sprite_dir = crate::scanner::sprite_output_dir(&resolve_app_data_dir(app));
+        match generate_preview(db, file_id, &settings, &sprite_dir) {
             Ok(vtt) => {
                 result.preview_path = Some(vtt.clone());
                 emit_progress(
@@ -668,20 +669,7 @@ pub fn run_for_file(
             }
             Err(e) => {
                 let msg = format!("preview: {:#}", e);
-                result.errors.push(msg.clone());
-                let is_disk = msg.contains("磁碟剩餘空間不足");
-                if is_disk {
-                    persist_step_error_with_level(
-                        db,
-                        disk_space_error_category,
-                        file_id,
-                        &path_now,
-                        &msg,
-                        "warn",
-                    );
-                } else {
-                    persist_step_error(db, "ffmpeg", file_id, &path_now, &msg);
-                }
+                result.errors.push(msg);
                 emit_progress(
                     app,
                     PipelineProgressEvent {
@@ -748,16 +736,15 @@ pub(crate) fn load_settings(app: &AppHandle) -> AppSettings {
 }
 
 /// Prefer SettingsStore app_data; fall back to Tauri app_data_dir or temp (#141 N-b)
-fn resolve_pipeline_avdc_work_dir(app: &AppHandle) -> PathBuf {
+fn resolve_app_data_dir(app: &AppHandle) -> PathBuf {
     if let Some(store) = app.try_state::<Mutex<SettingsStore>>() {
         if let Ok(guard) = store.lock() {
-            return avdc_work_dir(guard.app_data_dir());
+            return guard.app_data_dir().to_path_buf();
         }
     }
-    if let Ok(dir) = app.path().app_data_dir() {
-        return avdc_work_dir(&dir);
-    }
-    avdc_work_dir(&std::env::temp_dir().join("intelligent_dam_appdata"))
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("intelligent_dam_appdata"))
 }
 
 fn current_path(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<String> {
@@ -823,7 +810,7 @@ fn step_scrape(
     };
 
     // Explicit AVDC work dir under app data — do not rely on process cwd (#141 N-b)
-    let avdc_dir = resolve_pipeline_avdc_work_dir(app);
+    let avdc_dir = avdc_work_dir(&resolve_app_data_dir(app));
     if let Err(e) = std::fs::create_dir_all(&avdc_dir) {
         eprintln!(
             "warn: failed to create avdc work dir {}: {e}",
@@ -1774,7 +1761,37 @@ pub fn move_subtitles_along(
     }
 }
 
-fn step_preview(db: &Arc<Mutex<Database>>, file_id: i64, settings: &AppSettings) -> Result<String> {
+/// Make one preview into `sprite_dir`; a failure goes to ErrorLog
+pub fn generate_preview(
+    db: &Arc<Mutex<Database>>,
+    file_id: i64,
+    settings: &AppSettings,
+    sprite_dir: &Path,
+) -> Result<String> {
+    step_preview(db, file_id, settings, sprite_dir).inspect_err(|e| {
+        let path = current_path(db, file_id).unwrap_or_default();
+        let msg = format!("preview: {e:#}");
+        if msg.contains("磁碟剩餘空間不足") {
+            persist_step_error_with_level(
+                db,
+                disk_space_error_category,
+                file_id,
+                &path,
+                &msg,
+                "warn",
+            );
+        } else {
+            persist_step_error(db, "ffmpeg", file_id, &path, &msg);
+        }
+    })
+}
+
+fn step_preview(
+    db: &Arc<Mutex<Database>>,
+    file_id: i64,
+    settings: &AppSettings,
+    sprite_dir: &Path,
+) -> Result<String> {
     let media_options = MediaGenOptions::from(settings);
     let (file_path, previous_status) = {
         let guard = db
@@ -1797,11 +1814,12 @@ fn step_preview(db: &Arc<Mutex<Database>>, file_id: i64, settings: &AppSettings)
         (PathBuf::from(&file.path), previous)
     };
 
-    let output_dir = std::env::temp_dir().join("intelligent_dam");
-    fs_create_dir_all(&output_dir)?;
-    let sprite_path = output_dir.join(format!("sprite_{}.jpg", file_id));
+    // A new name each time: a failed try must not remove the preview in use
+    let sprite_path = crate::scanner::unique_sprite_staging_path(sprite_dir, file_id);
 
-    if let Err(msg) = disk_space::ensure_min_free_disk(&output_dir, media_options.min_free_disk_mb)
+    if let Err(msg) = fs_create_dir_all(sprite_dir)
+        .map_err(|e| format!("{e:#}"))
+        .and_then(|()| disk_space::ensure_min_free_disk(sprite_dir, media_options.min_free_disk_mb))
     {
         if let Ok(guard) = db.lock() {
             let _ = guard.update_file_status(file_id, &previous_status);
@@ -1830,24 +1848,16 @@ fn step_preview(db: &Arc<Mutex<Database>>, file_id: i64, settings: &AppSettings)
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        if let Some(mut metadata) = guard.get_metadata(file_id)? {
-            metadata.sprite_sheet_path = Some(vtt_path_str.clone());
-            guard.update_metadata(&metadata)?;
-        } else {
-            let new_metadata = Metadata {
-                file_id,
-                title: None,
-                studio: None,
-                release_date: None,
-                summary: None,
-                cover_image: None,
-                sprite_sheet_path: Some(vtt_path_str.clone()),
-                source_type: None,
-            };
-            guard.update_metadata(&new_metadata)?;
-        }
+        let replaced = guard.get_metadata(file_id)?.and_then(|m| m.sprite_sheet_path);
+        guard.set_sprite_sheet_path(file_id, &vtt_path_str)?;
         let next = file_status::after_transient_work(&previous_status);
         guard.update_file_status(file_id, next)?;
+        // Only ever clean up inside our own folder
+        let ours = |p: &PathBuf| p.parent() == Some(sprite_dir);
+        if let Some(old) = replaced.map(PathBuf::from).filter(ours) {
+            let _ = std::fs::remove_file(old.with_extension("jpg"));
+            let _ = std::fs::remove_file(old);
+        }
     }
 
     Ok(vtt_path_str)
@@ -1899,6 +1909,56 @@ mod tests {
 
     fn open_db() -> Database {
         Database::new(":memory:").expect("db")
+    }
+
+    /// Previews used to go to the system temp folder, which gets wiped
+    #[test]
+    fn preview_goes_to_the_sprite_folder_and_replaces_only_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let sprite_dir = dir.path().join("sprites");
+        let video = dir.path().join("a.mp4");
+        fs::write(&video, b"not a video").unwrap();
+        fs::create_dir_all(&sprite_dir).unwrap();
+        let old = sprite_dir.join("sprite_1.vtt");
+        fs::write(&old, b"old").unwrap();
+        fs::write(old.with_extension("jpg"), b"old").unwrap();
+        let settings = AppSettings {
+            min_free_disk_mb: 0,
+            ..AppSettings::default()
+        };
+
+        let db = open_db();
+        let file_id = db.insert_file(video.to_str().unwrap(), 11, None).unwrap();
+        db.set_sprite_sheet_path(file_id, old.to_str().unwrap()).unwrap();
+        let status = db.get_file_by_id(file_id).unwrap().status;
+        let db = Arc::new(Mutex::new(db));
+        let files = || fs::read_dir(&sprite_dir).unwrap().count();
+
+        generate_preview(&db, file_id, &settings, &sprite_dir).unwrap_err();
+        {
+            let guard = db.lock().unwrap();
+            assert_eq!(guard.get_file_by_id(file_id).unwrap().status, status);
+            assert_eq!(guard.list_error_logs(5).unwrap().len(), 1);
+        }
+        assert!(old.exists() && old.with_extension("jpg").exists());
+        assert_eq!(files(), 2);
+
+        if !ffmpeg::check_ffmpeg_available() {
+            return;
+        }
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc=size=160x120:rate=10", "-t", "2", "-y"])
+            .arg(&video)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let vtt = generate_preview(&db, file_id, &settings, &sprite_dir).unwrap();
+        let guard = db.lock().unwrap();
+        let saved = guard.get_metadata(file_id).unwrap().unwrap();
+        assert_eq!(saved.sprite_sheet_path.as_deref(), Some(vtt.as_str()));
+        assert_eq!(Path::new(&vtt).parent(), Some(sprite_dir.as_path()));
+        assert_eq!(files(), 2, "the replaced preview is gone");
     }
 
     #[test]

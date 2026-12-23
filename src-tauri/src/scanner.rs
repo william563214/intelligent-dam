@@ -1613,7 +1613,7 @@ pub fn sprite_already_present(existing: Option<&str>) -> bool {
     existing.map(|s| !s.trim().is_empty()).unwrap_or(false)
 }
 
-fn unique_sprite_staging_path(sprite_dir: &Path, file_id: i64) -> PathBuf {
+pub(crate) fn unique_sprite_staging_path(sprite_dir: &Path, file_id: i64) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
