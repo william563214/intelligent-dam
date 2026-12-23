@@ -127,7 +127,8 @@ describe("CategoryBrowser", () => {
     expect(el.textContent).toContain("尚無資料");
     await unmount();
 
-    listActorCategories.mockRejectedValueOnce(new Error("boom"));
+    // Commands reject with a plain string
+    listActorCategories.mockRejectedValueOnce("boom");
     const again = await mount(
       h(CategoryBrowser, {
         kind: "actors",

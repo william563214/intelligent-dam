@@ -703,9 +703,7 @@ export default function Settings() {
       );
     } catch (e) {
       console.error("Failed to load settings:", e);
-      const message =
-        e instanceof Error ? e.message : typeof e === "string" ? e : "未知錯誤";
-      setLoadError(message);
+      setLoadError(e instanceof Error ? e.message : String(e));
       // 不把預設值當成已載入成功 避免用空預設覆寫磁碟上的設定
     } finally {
       setLoading(false);
@@ -808,7 +806,7 @@ export default function Settings() {
       setHasStashdbApiKey(false);
       setSettings((prev) => ({ ...prev, stashdbApiKey: "" }));
     } catch (e) {
-      alert(`清除失敗: ${e instanceof Error ? e.message : "未知錯誤"}`);
+      alert(`清除失敗: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSaving(false);
     }
@@ -830,7 +828,7 @@ export default function Settings() {
       setHasTheporndbApiToken(false);
       setSettings((prev) => ({ ...prev, theporndbApiToken: "" }));
     } catch (e) {
-      alert(`清除失敗: ${e instanceof Error ? e.message : "未知錯誤"}`);
+      alert(`清除失敗: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSaving(false);
     }
@@ -1262,7 +1260,7 @@ export default function Settings() {
       setScanResult(`掃描完成！成功匯入 ${result.imported_count} 個檔案。`);
     } catch (err) {
       setScanResult(
-        `掃描失敗: ${err instanceof Error ? err.message : "未知錯誤"}`
+        `掃描失敗: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
       setScanning(false);

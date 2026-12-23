@@ -171,7 +171,7 @@ function MetadataEditor({
         alert(`刮削失敗: ${result.error || "未知錯誤"}`);
       }
     } catch (err) {
-      alert(`刮削錯誤: ${err instanceof Error ? err.message : "未知錯誤"}`);
+      alert(`刮削錯誤: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setScraping(false);
     }
@@ -197,7 +197,7 @@ function MetadataEditor({
         alert(`寫入失敗: ${result.error || "未知錯誤"}`);
       }
     } catch (err) {
-      alert(`寫入錯誤: ${err instanceof Error ? err.message : "未知錯誤"}`);
+      alert(`寫入錯誤: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setScraping(false);
     }
@@ -210,7 +210,7 @@ function MetadataEditor({
       await applyReloaded(selectedFile.file.id);
       alert("預覽生成成功！");
     } catch (err) {
-      alert(`生成預覽錯誤: ${err instanceof Error ? err.message : "未知錯誤"}`);
+      alert(`生成預覽錯誤: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setScraping(false);
     }
@@ -240,7 +240,7 @@ function MetadataEditor({
       setEditing(false);
       setStatusMessage("儲存成功");
     } catch (err) {
-      alert(`儲存錯誤: ${err instanceof Error ? err.message : "未知錯誤"}`);
+      alert(`儲存錯誤: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setScraping(false);
     }

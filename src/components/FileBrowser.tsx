@@ -291,7 +291,7 @@ export default function FileBrowser({
         ) {
           return;
         }
-        setError(err instanceof Error ? err.message : "Failed to load files");
+        setError(err instanceof Error ? err.message : String(err));
       } finally {
         if (should_apply_library_response(request_id, request_id_ref.current)) {
           setLoading(false);

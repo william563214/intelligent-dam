@@ -221,6 +221,15 @@ describe("FileBrowser view modes", () => {
     await unmount();
   });
 
+  it("shows why the library could not be loaded", async () => {
+    queryLibrary.mockRejectedValue("Database lock error");
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    expect(el.textContent).toContain("錯誤: Database lock error");
+    await unmount();
+  });
+
   it("falls back to grid when localStorage holds an invalid mode", async () => {
     localStorage.setItem(library_view_mode_storage_key, "cards");
     const { default: FileBrowser } = await import("./FileBrowser");

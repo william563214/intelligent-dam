@@ -127,6 +127,15 @@ describe("Settings buttons that save on their own", () => {
     expect(still_checked.checked).toBe(true);
   });
 
+  it("shows why a scan or clearing a key failed", async () => {
+    api.scanMultipleDirectories.mockRejectedValue("磁碟離線");
+    await press("掃描與產生", "掃描 1 個目錄");
+    expect(section("掃描與產生").textContent).toContain("掃描失敗: 磁碟離線");
+    api.saveSettings.mockRejectedValue("磁碟已滿");
+    await press("刮削來源", "清除金鑰");
+    expect(window.alert).toHaveBeenLastCalledWith("清除失敗: 磁碟已滿");
+  });
+
   it("starting the watcher applies the exclude rules on screen", async () => {
     const excludes = Array.from(el.querySelectorAll("textarea")).find((node) =>
       node.value.includes(".part")

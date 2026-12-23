@@ -72,7 +72,7 @@ export default function CategoryBrowser({
           return;
         }
         setError(
-          err instanceof Error ? err.message : "載入分類清單失敗"
+          err instanceof Error ? err.message : String(err)
         );
       } finally {
         if (request_id === request_id_ref.current) {
