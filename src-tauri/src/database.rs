@@ -7825,7 +7825,12 @@ impl Database {
     ) -> SqliteResult<Vec<(Option<String>, Option<String>)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT cover_image, sprite_sheet_path FROM Metadata")?;
+            .prepare(
+                "SELECT cover_image, sprite_sheet_path FROM Metadata
+                 UNION ALL
+                 SELECT proposed_value, NULL FROM metadata_merge_pending
+                 WHERE field = 'cover_image'",
+            )?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect()
     }

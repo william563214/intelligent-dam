@@ -633,7 +633,7 @@ where
     S: AsRef<OsStr>,
 {
     let mut cmd = command_for_program(program);
-    cmd.args(args);
+    cmd.args(args).stdin(Stdio::null());
     run_with_timeout(cmd, timeout)
 }
 
@@ -649,7 +649,7 @@ fn read_in_background(
     result
 }
 
-/// [`run_command_with_timeout`] for a command the caller has set up
+/// [`run_command_with_timeout`] for a command the caller has set up, stdin included
 pub(crate) fn run_with_timeout(
     mut cmd: Command,
     timeout: Duration,
@@ -666,7 +666,6 @@ pub(crate) fn run_with_timeout(
         cmd.creation_flags(0x0800_0000);
     }
     let mut child = cmd
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

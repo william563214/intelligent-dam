@@ -54,6 +54,9 @@ sudo yum install ffmpeg      # CentOS/RHEL
 
 1. 下載 [AV_Data_Capture](https://github.com/YEreed/AV_Data_Capture)
 2. 在應用程式的「設定」頁面中配置 AV_Data_Capture 的路徑
+3. 需要自訂時（例如代理伺服器），把 `config.ini` 放在程式資料夾的 `avdc` 子資料夾；`main_mode` 請維持 `1`，輸出資料夾請維持相對路徑
+
+AV_Data_Capture 會搬移並改名收到的影片，所以程式只給它一個同名的空檔案，不會交出原始影片。
 
 ## 環境變數（正式發行亦生效）
 
