@@ -29,10 +29,14 @@ describe("AiAccessPanel", () => {
     const undo = Array.from(on.el.querySelectorAll("button")).find(
       (node) => node.textContent === "還原"
     );
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    // As in the app, where the dialog plugin answers with a Promise
+    let answer = false;
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation((async () => answer) as never);
     await act(async () => undo?.click());
     expect(undoAiTagBatch).not.toHaveBeenCalled();
-    confirm.mockReturnValue(true);
+    answer = true;
     await act(async () => undo?.click());
     await flush();
     expect(undoAiTagBatch).toHaveBeenCalledWith(7);

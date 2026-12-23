@@ -7,6 +7,7 @@ import {
 } from "../api";
 import type { SmartList } from "../types";
 import { library_condition_key } from "../utils/appRoute";
+import { ask } from "../utils/ask";
 import { notify_library_changed } from "../utils/libraryChanged";
 import {
   draft_to_library_query,
@@ -75,8 +76,8 @@ export default function SmartListBar({ filter }: SmartListBarProps) {
       return (await createSmartList(name, draft_to_library_query(filter))).id;
     });
 
-  const remove = (list: SmartList) => {
-    if (!window.confirm(`刪除片單「${list.name}」？影片不會受影響。`)) return;
+  const remove = async (list: SmartList) => {
+    if (!(await ask(`刪除片單「${list.name}」？影片不會受影響。`))) return;
     void run(async () => {
       await deleteSmartList(list.id);
       return null;
@@ -136,7 +137,7 @@ export default function SmartListBar({ filter }: SmartListBarProps) {
             <button
               type="button"
               disabled={busy}
-              onClick={() => remove(opened)}
+              onClick={() => void remove(opened)}
               className="btn-link"
             >
               刪除片單

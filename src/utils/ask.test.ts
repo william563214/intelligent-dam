@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const api = vi.hoisted(() => ({
@@ -28,6 +29,21 @@ describe("ask", () => {
     expect(await ask("?")).toBe(false);
     answer(true);
     expect(await ask("?")).toBe(true);
+  });
+
+  it("is the only way the app asks", () => {
+    const files = import.meta.glob<string>(
+      ["../**/*.{ts,tsx}", "!../**/*.test.ts", "!./ask.ts"],
+      { query: "?raw", import: "default", eager: true }
+    );
+    expect(Object.keys(files).length).toBeGreaterThan(50);
+    // `=> window.confirm(...)` hands the answer to an async caller, which waits
+    const unsafe =
+      /(?<!=>\s*)(?<![\w.])(?:window\.)?confirm\(|(?<!await )(?<![\w.])ask\(/;
+    const found = Object.entries(files)
+      .filter(([, text]) => unsafe.test(text))
+      .map(([path]) => path);
+    expect(found).toEqual([]);
   });
 
   const actions = [

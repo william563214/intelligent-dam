@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { getAiConnection, listAiTagBatches, undoAiTagBatch } from "../api";
 import type { AiConnection, AiTagBatch } from "../types";
+import { ask } from "../utils/ask";
 
 interface AiAccessPanelProps {
   enabled: boolean;
@@ -32,9 +33,9 @@ export default function AiAccessPanel({
   const undo = async (batch: AiTagBatch) => {
     const names = batch.tagNames.join("、");
     if (
-      !window.confirm(
+      !(await ask(
         `移除 AI 這次加入的標籤「${names}」？\n影響 ${batch.fileCount} 部影片，其他標籤不變。`
-      )
+      ))
     ) {
       return;
     }

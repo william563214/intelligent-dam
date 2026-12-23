@@ -35,6 +35,7 @@ import {
   undo_batch_rejected_message,
 } from "../utils/metadataMergeReview";
 import { safe_external_href } from "../utils/appRoute";
+import { ask } from "../utils/ask";
 import { scrape_result_needs_choice } from "../utils/scrapeCandidatePicker";
 import ScrapeCandidatePicker from "./ScrapeCandidatePicker";
 
@@ -257,7 +258,7 @@ function MetadataEditor({
         return;
       }
     }
-    if (!window.confirm(confirm_resolve_message(action, item.field))) {
+    if (!(await ask(confirm_resolve_message(action, item.field)))) {
       return;
     }
     try {

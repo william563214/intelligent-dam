@@ -90,6 +90,7 @@ import {
   refresh_tombstone_list,
   remove_tombstone_and_refresh,
 } from "../utils/tombstoneSettings";
+import { ask } from "../utils/ask";
 import AiAccessPanel from "./AiAccessPanel";
 import NumberRulesPanel from "./NumberRulesPanel";
 import {
@@ -808,7 +809,7 @@ export default function Settings() {
     if (loadError) {
       return;
     }
-    if (!window.confirm("確定清除已儲存的 StashDB API key？")) {
+    if (!(await ask("確定清除已儲存的 StashDB API key？"))) {
       return;
     }
     try {
@@ -827,7 +828,7 @@ export default function Settings() {
     if (loadError) {
       return;
     }
-    if (!window.confirm("確定清除已儲存的 ThePornDB Bearer token？")) {
+    if (!(await ask("確定清除已儲存的 ThePornDB Bearer token？"))) {
       return;
     }
     try {

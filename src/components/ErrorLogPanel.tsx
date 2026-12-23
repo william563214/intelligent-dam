@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { clearErrorLogs, getErrorLogs } from "../api";
 import type { ErrorLogEntry } from "../types";
+import { ask } from "../utils/ask";
 import { error_log_level_filter_options } from "../utils/uiSettingsDefaults";
 
 export default function ErrorLogPanel() {
@@ -38,7 +39,7 @@ export default function ErrorLogPanel() {
   }, [levelFilter, loadLogs]);
 
   const handleClear = async () => {
-    if (!confirm("確定清除全部錯誤日誌？")) {
+    if (!(await ask("確定清除全部錯誤日誌？"))) {
       return;
     }
     try {

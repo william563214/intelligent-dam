@@ -6,6 +6,7 @@ import {
   undoNameMerge,
 } from "../api";
 import type { NameKind, NameMerge } from "../types";
+import { ask } from "../utils/ask";
 
 interface NameMergePanelProps {
   kind: NameKind;
@@ -60,7 +61,7 @@ export default function NameMergePanel({
   const merge = () =>
     run(async () => {
       const preview = await previewNameMerge(kind, picked, main);
-      const ok = window.confirm(
+      const ok = await ask(
         `將「${preview.mergedNames.join("、")}」合併到「${main}」？\n\n` +
           `會更新 ${preview.affectedFiles} 部影片的${label}名稱，之後刮削到舊名稱也會自動歸入。\n` +
           "不會搬移或改名任何影片檔，合併後可以還原。"
@@ -73,9 +74,9 @@ export default function NameMergePanel({
   const undo = (target: NameMerge) =>
     run(async () => {
       if (
-        !window.confirm(
+        !(await ask(
           `還原「${target.mergedNames.join("、")}」→「${target.canonical}」的合併？`
-        )
+        ))
       ) {
         return null;
       }
