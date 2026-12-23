@@ -953,18 +953,8 @@ pub fn resolve_suspected_duplicate_with_enqueue(
         }
     }
 
-    let guard = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {}", e))?;
-    let files = guard
-        .get_files_with_metadata()
-        .map_err(|e| format!("Failed to reload files: {}", e))?;
-    let file = files
-        .into_iter()
-        .find(|f| f.file.id == file_id)
-        .ok_or_else(|| format!("file {} missing after ignore", file_id))?;
     Ok(ResolveSuspectedOutcome::Ignored {
-        file: Box::new(file),
+        file: Box::new(reload_file_with_metadata(db, file_id)?),
         pipeline_enqueued,
     })
 }
@@ -1038,6 +1028,11 @@ pub fn resolve_path_collision(
     if action == "overwrite" && !confirmed {
         return Err("overwrite requires confirmed=true".to_string());
     }
+
+    // One at a time: a second click waits here, then finds the collision already resolved
+    #[allow(non_upper_case_globals)]
+    static resolving: Mutex<()> = Mutex::new(());
+    let _resolving = resolving.lock().unwrap_or_else(|e| e.into_inner());
 
     let suppressions = queue.path_suppressions().ok();
 
@@ -1502,13 +1497,9 @@ fn reload_file_with_metadata(
     let guard = db
         .lock()
         .map_err(|e| format!("Database lock error: {}", e))?;
-    let files = guard
-        .get_files_with_metadata()
-        .map_err(|e| format!("Failed to reload files: {}", e))?;
-    files
-        .into_iter()
-        .find(|f| f.file.id == file_id)
-        .ok_or_else(|| format!("file {file_id} missing after resolve"))
+    guard
+        .get_file_with_metadata(file_id)
+        .map_err(|e| format!("Failed to reload file {file_id}: {e}"))
 }
 
 /// List confirmed-duplicate tombstones (Settings UI).
@@ -1985,14 +1976,14 @@ pub async fn resolve_suspected_duplicate_command(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_duplicate_tombstones_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<crate::database::DuplicateTombstone>, String> {
     list_duplicate_tombstones(&db)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_duplicate_tombstone_command(
     id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
@@ -2018,14 +2009,21 @@ pub fn test_number_rules_command(
 }
 
 #[tauri::command]
-pub fn resolve_path_collision_command(
+pub async fn resolve_path_collision_command(
     file_id: i64,
     action: String,
     confirmed: Option<bool>,
     db: State<'_, Arc<Mutex<Database>>>,
     queue: State<'_, Arc<TaskQueue>>,
 ) -> Result<ResolvePathCollisionOutcome, String> {
-    resolve_path_collision(&db, &queue, file_id, &action, confirmed.unwrap_or(false))
+    let db = db.inner().clone();
+    let queue = queue.inner().clone();
+    // Can copy a whole video to another drive
+    tokio::task::spawn_blocking(move || {
+        resolve_path_collision(&db, &queue, file_id, &action, confirmed.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("resolve_path_collision join error: {e}"))?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2205,10 +2203,9 @@ pub async fn regenerate_assets(
         let guard = db
             .lock()
             .map_err(|e| format!("Database lock error: {}", e))?;
-        let files = guard
-            .get_files_with_metadata()
-            .map_err(|e| format!("Failed to list files: {}", e))?;
-        files.into_iter().map(|f| f.file.id).collect::<Vec<_>>()
+        guard
+            .list_filtered_file_ids(&LibraryQuery::default())
+            .map_err(|e| format!("Failed to list files: {}", e))?
     } else {
         request.file_ids.clone()
     };
@@ -2370,7 +2367,7 @@ pub fn get_backup_dir_command(
 }
 
 /// List backup files in the configured backup directory
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_database_backups_command(
     settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<Vec<crate::db_backup::BackupFileInfo>, String> {
@@ -2509,7 +2506,7 @@ pub fn get_task_queue_status_command(
     queue.status()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn retry_task_command(job_id: u64, queue: State<'_, Arc<TaskQueue>>) -> Result<u64, String> {
     queue.retry(job_id)
 }
@@ -3102,7 +3099,7 @@ pub async fn generate_thumbnail_command(
     Ok(thumbnail_path.to_str().unwrap().to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn check_ffmpeg_available_command() -> bool {
     ffmpeg::check_ffmpeg_available()
 }
@@ -3122,12 +3119,12 @@ pub async fn test_connectivity_command(
     Ok(connectivity::check_all(&settings).await)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn canonicalize_path_command(path: String) -> String {
     canonicalize_user_path(&path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_error_logs_command(
     limit: Option<i64>,
     level: Option<String>,
@@ -3144,13 +3141,13 @@ pub fn get_error_logs_command(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_error_logs_command(db: State<'_, Arc<Mutex<Database>>>) -> Result<usize, String> {
     clear_error_logs(&db)
 }
 
 /// Enqueue pipeline jobs for selected files through the existing task queue
-#[tauri::command]
+#[tauri::command(async)]
 pub fn enqueue_pipeline_jobs_command(
     file_ids: Vec<i64>,
     options: Option<PipelineOptionsInput>,
@@ -3171,7 +3168,7 @@ pub fn enqueue_pipeline_jobs_command(
 }
 
 /// One-click organize: enqueue full pipeline for all non-missing library files
-#[tauri::command]
+#[tauri::command(async)]
 pub fn organize_eligible_files_command(
     app: AppHandle,
     db: State<'_, Arc<Mutex<Database>>>,

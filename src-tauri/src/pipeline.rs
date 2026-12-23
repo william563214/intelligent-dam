@@ -2160,6 +2160,50 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Going offline replaces path_collision with missing, then ready
+    #[test]
+    fn a_collision_that_solved_itself_is_not_left_pending() {
+        let dir = unique_temp_dir("collide_gone");
+        let src = dir.join("incoming.mp4");
+        let occupied = dir.join("StudioA").join("2024-06-01_Demo.mp4");
+        fs::create_dir_all(occupied.parent().unwrap()).unwrap();
+        fs::write(&src, b"new").unwrap();
+        fs::write(&occupied, b"old").unwrap();
+        let db = open_db();
+        let file_id = db.insert_file(src.to_str().unwrap(), 3, None).unwrap();
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("Demo".to_string()),
+            studio: Some("StudioA".to_string()),
+            release_date: Some("2024-06-01".to_string()),
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: Some("test".to_string()),
+        })
+        .unwrap();
+        let settings = AppSettings {
+            output_template: "{{studio}}/{{date}}_{{title}}.{{ext}}".to_string(),
+            ..AppSettings::default()
+        };
+        let arc = Arc::new(Mutex::new(db));
+        let first = step_move(&arc, file_id, &settings, None).expect("collision");
+        assert!(matches!(first, MoveStepOutcome::CollisionPending { .. }));
+        {
+            let guard = arc.lock().unwrap();
+            guard.update_file_status(file_id, file_status::missing).unwrap();
+            assert!(guard.reconcile_file_missing_status(file_id).unwrap());
+        }
+        fs::remove_file(&occupied).unwrap();
+
+        let second = step_move(&arc, file_id, &settings, None).expect("move");
+        assert_eq!(second, MoveStepOutcome::Moved(occupied));
+        let guard = arc.lock().unwrap();
+        assert!(guard.get_pending_path_collision(file_id).unwrap().is_none());
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn step_move_skips_same_desired_after_user_skip() {
         // #59: after skip, re-running move must not re-enter path_collision

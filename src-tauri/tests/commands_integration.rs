@@ -842,6 +842,53 @@ fn resolve_suspected_confirm_ignore_and_errors() {
     let _ = keeper2;
 }
 
+/// A plain `pub fn` command runs on the UI thread and freezes the window while it waits
+#[test]
+fn commands_waiting_for_the_database_stay_off_the_ui_thread() {
+    let source = include_str!("../src/commands.rs").replace("\r\n", "\n");
+    let signatures: Vec<&str> = source
+        .split("#[tauri::command]\npub fn ")
+        .skip(1)
+        .filter_map(|rest| rest.split('{').next())
+        .collect();
+    assert!(!signatures.is_empty());
+    for signature in signatures {
+        assert!(!signature.contains("Mutex<Database>"), "{signature}");
+    }
+}
+
+/// Commands run side by side, so a second click can arrive while the first one still moves
+#[test]
+fn resolving_one_collision_twice_at_once_moves_the_file_once() {
+    for _ in 0..20 {
+        let fx = Fixture::new();
+        let src = fx.temp().join("new.mp4");
+        let taken = fx.temp().join("taken.mp4");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&taken, b"old").unwrap();
+        let id = {
+            let db = fx.db.lock().unwrap();
+            let (id, _) = db.upsert_file(src.to_str().unwrap(), 3, None).unwrap();
+            db.mark_path_collision_atomic(id, taken.to_str().unwrap(), None).unwrap();
+            id
+        };
+        let start = std::sync::Barrier::new(2);
+        let resolve = || {
+            start.wait();
+            resolve_path_collision(&fx.db, &fx.queue, id, "suffix", false)
+        };
+        let results = std::thread::scope(|s| {
+            let other = s.spawn(resolve);
+            [resolve(), other.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        let refused = results.into_iter().find_map(Result::err).unwrap();
+        assert!(refused.contains("is not path_collision"), "{refused}");
+        let path = fx.db.lock().unwrap().get_file_by_id(id).unwrap().path;
+        assert!(Path::new(&path).is_file(), "{path}");
+    }
+}
+
 /// An offline drive turns the status into missing, and back into ready on return
 #[test]
 fn a_suspicion_can_still_be_ignored_after_the_drive_was_offline() {

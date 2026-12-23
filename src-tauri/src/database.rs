@@ -2845,6 +2845,12 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_file_tags_tag_id ON FileTags(tag_id);
             ",
         )?;
+        // The UNIQUE index on path is case-sensitive, find_file_occupying_path is not
+        #[cfg(any(windows, target_os = "macos"))]
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_files_path_nocase ON Files(path COLLATE NOCASE)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -4199,45 +4205,31 @@ impl Database {
             None => return Ok(None),
         };
 
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {file_select_columns} FROM Files
-             WHERE id != ?1 AND phash IS NOT NULL AND TRIM(phash) != ''
-             ORDER BY id ASC"
-        ))?;
-        let rows = stmt.query_map(params![exclude_file_id], map_file_record)?;
-
-        let mut best: Option<(FileRecord, u32)> = None;
-        for row in rows {
-            let file = row?;
-            // #74 B2: missing rows are reattach candidates, not dedup keepers
-            if file.status == file_status::missing {
-                continue;
-            }
-            // Skip rows already suspected-of this file (reverse link)
-            if self.is_suspected_of(file.id, exclude_file_id)? {
-                continue;
-            }
-            let Some(ref hex) = file.phash else {
-                continue;
-            };
-            let Some(other) = phash::parse_phash_hex(hex) else {
+        // #74 B2: missing rows are reattach candidates, not dedup keepers
+        let mut stmt = self.conn.prepare(
+            "SELECT id, phash FROM Files
+             WHERE id != ?1 AND status != ?2 AND phash IS NOT NULL
+             ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query(params![exclude_file_id, file_status::missing])?;
+        let mut best: Option<(i64, u32)> = None;
+        while let Some(row) = rows.next()? {
+            let Some(other) = phash::parse_phash_hex(row.get_ref(1)?.as_str()?) else {
                 continue;
             };
             let dist = phash::hamming_distance(probe, other);
-            if dist > max_distance {
+            // Ids ascend, so the oldest row keeps a tie
+            if dist > max_distance || best.is_some_and(|(_, best_dist)| dist >= best_dist) {
                 continue;
             }
-            let replace = match &best {
-                None => true,
-                Some((keeper, best_dist)) => {
-                    dist < *best_dist || (dist == *best_dist && file.id < keeper.id)
-                }
-            };
-            if replace {
-                best = Some((file, dist));
+            let id = row.get(0)?;
+            // Skip rows already suspected-of this file (reverse link)
+            if !self.is_suspected_of(id, exclude_file_id)? {
+                best = Some((id, dist));
             }
         }
-        Ok(best)
+        best.map(|(id, dist)| Ok((self.get_file_by_id(id)?, dist)))
+            .transpose()
     }
 
     /// Organized = Files.organized_at set, or Metadata / FileTags still present.
@@ -4795,6 +4787,15 @@ impl Database {
     ) -> SqliteResult<Option<FileRecord>> {
         let path = normalize_db_path(path);
         let lookup = path_lookup_key(&path);
+        let mut stmt = self.conn.prepare(&Self::occupying_path_sql())?;
+        let mut rows = stmt.query(params![exclude_id, lookup, path])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(map_file_record(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn occupying_path_sql() -> String {
         #[cfg(any(windows, target_os = "macos"))]
         let sql = format!(
             "SELECT {file_select_columns} FROM Files
@@ -4815,13 +4816,7 @@ impl Database {
              ORDER BY (path = ?3) DESC, id ASC
              LIMIT 1"
         );
-
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = stmt.query(params![exclude_id, lookup, path])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(map_file_record(row)?)),
-            None => Ok(None),
-        }
+        sql
     }
 
     /// #50 / #66: after crash mid-move, atomically repair Files.path when FS already moved
@@ -4909,6 +4904,13 @@ impl Database {
                  WHERE id = ?3",
                 params![new_path, lookup, file_id],
             )?;
+            // Its status was replaced (offline drive), so nobody else closes the solved collision
+            if current.status != file_status::path_collision {
+                self.conn.execute(
+                    "DELETE FROM PathCollisions WHERE file_id = ?1 AND resolution = 'pending'",
+                    params![file_id],
+                )?;
+            }
             match &organized {
                 OrganizedAtWrite::MarkNow => {
                     self.mark_file_organized(file_id)?;
@@ -6580,6 +6582,21 @@ impl Database {
         Ok(items)
     }
 
+    /// One row as [`Self::get_files_with_metadata`] lists it
+    pub fn get_file_with_metadata(&self, file_id: i64) -> SqliteResult<FileWithMetadata> {
+        Ok(FileWithMetadata {
+            file: self.get_file_by_id(file_id)?,
+            metadata: self.get_metadata(file_id)?,
+            tags: self.get_file_tags(file_id)?,
+            source_ids: self.get_scrape_source_ids(file_id)?,
+            suspected_duplicate: self.load_pending_suspected_map()?.remove(&file_id),
+            path_collision: self.load_pending_path_collision_map()?.remove(&file_id),
+            organized_at: self.get_file_organized_at(file_id)?,
+            metadata_merge_pending: self.file_has_metadata_merge_pending(file_id)?,
+            scrape_choice_pending: self.has_scrape_choice_pending(file_id)?,
+        })
+    }
+
     /// Load one library row with metadata tags and organize info (#132)
     /// Returns None when the file id does not exist
     pub fn get_file_detail(&self, file_id: i64) -> SqliteResult<Option<FileDetail>> {
@@ -6588,18 +6605,6 @@ impl Database {
         if !self.file_row_exists(file_id)? {
             return Ok(None);
         }
-        let file = self.get_file_by_id(file_id)?;
-        let metadata = self.get_metadata(file_id)?;
-        let tags = self.get_file_tags(file_id)?;
-        let source_ids = self.get_scrape_source_ids(file_id)?;
-        let suspected_duplicate = self.load_pending_suspected_map()?.get(&file_id).cloned();
-        let path_collision = self
-            .load_pending_path_collision_map()?
-            .get(&file_id)
-            .cloned();
-        let organized_at = self.get_file_organized_at(file_id)?;
-        let metadata_merge_pending = self.file_has_metadata_merge_pending(file_id)?;
-        let scrape_choice_pending = self.has_scrape_choice_pending(file_id)?;
         let (last_organize_batch_id, last_organize_batch_at) =
             match self.latest_organize_batch_for_file(file_id)? {
                 Some((id, created_at)) => (Some(id), Some(created_at)),
@@ -6607,17 +6612,7 @@ impl Database {
             };
         Ok(Some(FileDetail {
             ai_tag_ids: self.ai_tag_ids(file_id)?,
-            item: FileWithMetadata {
-                file,
-                metadata,
-                tags,
-                source_ids,
-                suspected_duplicate,
-                path_collision,
-                organized_at,
-                metadata_merge_pending,
-                scrape_choice_pending,
-            },
+            item: self.get_file_with_metadata(file_id)?,
             last_organize_batch_id,
             last_organize_batch_at,
         }))
@@ -15705,6 +15700,70 @@ mod tests {
             db.get_pending_suspected_duplicate(near).unwrap().is_some(),
             "still listed, so the user can try again"
         );
+    }
+
+    #[test]
+    fn looking_up_an_occupied_path_does_not_read_the_whole_library() {
+        let db = open_memory_db();
+        let sql = format!("EXPLAIN QUERY PLAN {}", Database::occupying_path_sql());
+        let mut stmt = db.conn.prepare(&sql).unwrap();
+        let plan = stmt
+            .query_map(params![1, "/v/a.mp4", "/v/a.mp4"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<SqliteResult<Vec<_>>>()
+            .unwrap()
+            .join(" | ");
+        assert!(!plan.contains("SCAN"), "{plan}");
+    }
+
+    #[test]
+    fn one_row_is_read_exactly_as_the_list_shows_it() {
+        let db = open_memory_db();
+        let add = |name: &str| {
+            db.insert_file(&format!("/v/{name}.mp4"), 1, Some("0f".repeat(8))).unwrap()
+        };
+        let (keeper, near, collided) = (add("keeper"), add("near"), add("collided"));
+        db.mark_suspected_duplicate_atomic(near, keeper, 4, None).unwrap();
+        db.mark_path_collision_atomic(collided, "/v/taken.mp4", Some(keeper)).unwrap();
+        db.mark_file_organized(keeper).unwrap();
+        db.apply_scraped_tags(keeper, &["演員".into()], &["標籤".into()]).unwrap();
+        let listed = db.get_files_with_metadata().unwrap();
+        assert_eq!(listed.len(), 3);
+        for item in listed {
+            let one = db.get_file_with_metadata(item.file.id).unwrap();
+            assert_eq!(
+                serde_json::to_value(&one).unwrap(),
+                serde_json::to_value(&item).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn near_duplicate_search_picks_the_closest_eligible_file() {
+        let db = open_memory_db();
+        let add = |name: &str, phash: &str| {
+            db.insert_file(&format!("/v/{name}.mp4"), 1, Some(phash.into())).unwrap()
+        };
+        let probe = add("probe", "0000000000000000");
+        let far = add("far", "000000000000000f");
+        let near_a = add("near-a", "0000000000000003");
+        let near_b = add("near-b", "0000000000000005");
+        let gone = add("gone", "0000000000000000");
+        db.update_file_status(gone, file_status::missing).unwrap();
+        let reverse = add("reverse", "0000000000000001");
+        db.mark_suspected_duplicate_atomic(reverse, probe, 1, None).unwrap();
+        add("broken", "not-a-hash");
+
+        let find = |max| {
+            db.find_near_phash_duplicate(probe, "0000000000000000", max)
+                .unwrap()
+                .map(|(file, distance)| (file.id, distance))
+        };
+        assert_eq!(find(8), Some((near_a, 2)), "ties go to the oldest row");
+        assert_eq!(find(1), None, "missing and already-suspected files never count");
+        db.delete_file_record(near_a).unwrap();
+        db.delete_file_record(near_b).unwrap();
+        assert_eq!(find(8), Some((far, 4)));
     }
 
     #[test]

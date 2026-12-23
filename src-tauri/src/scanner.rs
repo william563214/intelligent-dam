@@ -7,7 +7,7 @@ use crate::file_status;
 use crate::path_suppression::PathSuppression;
 use crate::phash;
 use crate::settings::MediaGenOptions;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -236,8 +236,13 @@ pub fn scan_directory_with_options<P: AsRef<Path>>(
         }
 
         if is_video_path(path) {
-            let metadata = std::fs::metadata(path)
-                .with_context(|| format!("Failed to read metadata for {:?}", path))?;
+            let metadata = match std::fs::metadata(path) {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    eprintln!("scan: skipped unreadable file {}: {e}", path.display());
+                    continue;
+                }
+            };
 
             let mtime = metadata
                 .modified()
@@ -2234,6 +2239,31 @@ mod tests {
         assert!(names.contains(&"keep.mp4"));
         assert!(!names.iter().any(|n| *n == "x.mp4"));
         assert!(!names.iter().any(|n| *n == "wip.tmp.mp4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_unreadable_file_does_not_drop_the_whole_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_cover_dir("unreadable");
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(dir.join("a.mp4"), b"a").unwrap();
+        fs::write(locked.join("b.mp4"), b"b").unwrap();
+        fs::write(dir.join("z.mp4"), b"z").unwrap();
+        // Listable, but nothing inside can be read
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        let files = scan_directory(&dir);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let names: Vec<_> = files
+            .expect("the folder itself is fine")
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        for good in ["a.mp4", "z.mp4"] {
+            assert!(names.iter().any(|n| n == good), "{good} missing from {names:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
