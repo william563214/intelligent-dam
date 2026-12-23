@@ -969,17 +969,18 @@ impl SettingsStore {
         Ok(())
     }
 
+    /// Never deletes the current file: a failed save must leave the old settings
     fn replace_atomically(&self, temp_path: &Path) -> Result<()> {
-        match fs::rename(temp_path, &self.path) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                // Windows cannot rename over an existing file
-                let _ = fs::remove_file(&self.path);
-                fs::rename(temp_path, &self.path).with_context(|| {
-                    format!("Failed to replace settings at {}", self.path.display())
-                })
+        let mut renamed = fs::rename(temp_path, &self.path);
+        for _ in 0..5 {
+            if renamed.is_ok() {
+                break;
             }
+            // Windows: an antivirus scan can hold the file open for a moment
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            renamed = fs::rename(temp_path, &self.path);
         }
+        renamed.with_context(|| format!("Failed to replace settings at {}", self.path.display()))
     }
 
     pub fn load(&self) -> Result<AppSettings> {
@@ -1202,6 +1203,18 @@ mod tests {
         assert!(!temp_path.exists());
         let loaded = store.load().unwrap();
         assert_eq!(loaded.avdc_path, "/atomic/avdc2.py");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_replace_keeps_the_current_settings() {
+        let dir = unique_temp_dir("replace_fails");
+        let store = SettingsStore::new(&dir);
+        store.save(&AppSettings::default()).unwrap();
+        store
+            .replace_atomically(&dir.join("never-written.tmp"))
+            .expect_err("nothing to move into place");
+        assert!(dir.join(settings_filename).is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 

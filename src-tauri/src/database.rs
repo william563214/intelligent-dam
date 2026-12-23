@@ -1192,7 +1192,8 @@ impl Database {
         let mut dst = Connection::open(dest)?;
         {
             let backup = Backup::new(&src, &mut dst)?;
-            backup.run_to_completion(100, Duration::from_millis(5), None)?;
+            // All pages in one step: any write between steps starts the copy over
+            backup.run_to_completion(i32::MAX, Duration::from_millis(5), None)?;
         }
         let _ = dst.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())

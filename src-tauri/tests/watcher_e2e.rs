@@ -566,6 +566,43 @@ fn queue_recovers_after_restart_following_watcher_enqueue() {
     );
 }
 
+fn job_status_after_drain(fx: &Fixture) -> String {
+    let job_id = fx.db.lock().expect("lock").list_jobs_with_status(&["queued"]).expect("jobs")[0].id;
+    fx.queue.drain_for_test().expect("drain");
+    fx.db.lock().expect("lock").get_job(job_id).expect("row").status
+}
+
+#[test]
+fn changing_the_watched_folders_keeps_queued_work() {
+    let fx = Fixture::new("reload");
+    fs::write(fx.path("waiting.mp4"), b"waiting-stub-payload").expect("write");
+    assert!(wait_until(ingest_timeout, || fx.queued_job_count() >= 1));
+
+    let added = fx.temp.path().join("added");
+    fs::create_dir_all(&added).expect("mkdir");
+    fx.watcher
+        .start_for_test(
+            vec![fx.watch_dir.clone(), added.clone()],
+            Arc::clone(&fx.db),
+            Arc::clone(&fx.queue),
+            WatcherOptions::for_tests(),
+        )
+        .expect("reload");
+    // What saving settings asks before it restarts anything
+    assert!(fx.watcher.is_watching(&[fx.watch_dir.clone(), added]));
+    assert!(!fx.watcher.is_watching(&[fx.watch_dir.clone()]));
+    assert_ne!(job_status_after_drain(&fx), "cancelled");
+}
+
+#[test]
+fn stopping_the_watcher_still_cancels_queued_work() {
+    let fx = Fixture::new("stop_cancels");
+    fs::write(fx.path("waiting.mp4"), b"waiting-stub-payload").expect("write");
+    assert!(wait_until(ingest_timeout, || fx.queued_job_count() >= 1));
+    fx.watcher.stop().expect("stop");
+    assert_eq!(job_status_after_drain(&fx), "cancelled");
+}
+
 /// B1 + THE RULE: organized keeper K; drop exact + near copies with auto pipeline on.
 /// New rows are deleted/flagged; K unchanged; queued pipelines soft-skip (succeeded, not Failed).
 #[test]

@@ -1,4 +1,5 @@
 use crate::metadata_merge::{origin_from_scrape_source, ScrapeMergeInput};
+use crate::number_rules::NumberRule;
 use crate::settings::{sanitize_error_message, settings_secrets, AppSettings};
 use crate::theporndb::{
     self, reqwest_json_get_probe, JsonGetProbe, ScrapeCandidate, ThePornDbOutcome,
@@ -12,6 +13,7 @@ use std::process::Command;
 use std::fs;
 use std::time::Duration;
 use regex::Regex;
+use walkdir::WalkDir;
 
 /// Result of trying enabled scrape sources in priority order.
 #[derive(Debug, Clone)]
@@ -214,6 +216,7 @@ pub async fn scrape_with_avdc(
     file_path: &Path,
     avdc_path: Option<&str>,
     work_dir: Option<&Path>,
+    number_rules: &[NumberRule],
 ) -> Result<ScrapedMetadata> {
     // 確定 AV_Data_Capture 路徑 尚未設定時不猜測 由呼叫端從 Settings 提供
     let avdc_script = avdc_path
@@ -244,7 +247,7 @@ pub async fn scrape_with_avdc(
         .unwrap_or("unknown");
 
     // 查找對應的 NFO 檔案
-    let nfo_path = find_nfo_file(&output_dir, file_stem)?;
+    let nfo_path = find_nfo_file(&output_dir, file_stem, number_rules)?;
 
     // 解析 NFO 檔案
     let mut metadata = parse_nfo_file(&nfo_path)?;
@@ -252,45 +255,33 @@ pub async fn scrape_with_avdc(
     Ok(metadata)
 }
 
-fn find_nfo_file(output_dir: &Path, file_stem: &str) -> Result<PathBuf> {
-    // 在輸出目錄中查找 NFO 檔案
-    // AV_Data_Capture 通常會創建以番號或檔名命名的目錄
-    for entry in fs::read_dir(output_dir)
-        .with_context(|| format!("Failed to read output directory: {:?}", output_dir))?
-    {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_dir() {
-            // 在子目錄中查找 NFO
-            let nfo_path = path.join(format!("{}.nfo", file_stem));
-            if nfo_path.exists() {
-                return Ok(nfo_path);
-            }
-
-            // 或者查找目錄中第一個 NFO 檔案
-            if let Ok(entries) = fs::read_dir(&path) {
-                for nfo_entry in entries.flatten() {
-                    let nfo_path = nfo_entry.path();
-                    if nfo_path.extension().and_then(|e| e.to_str()) == Some("nfo") {
-                        return Ok(nfo_path);
-                    }
-                }
-            }
-        } else if path.extension().and_then(|e| e.to_str()) == Some("nfo") {
-            // 直接在輸出目錄中的 NFO
-            if path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .contains(file_stem)
-            {
-                return Ok(path);
-            }
+/// Find this video's NFO in AVDC's output, which holds every earlier video too
+/// AVDC names files by number, so the stem or the number must match
+fn find_nfo_file(output_dir: &Path, file_stem: &str, rules: &[NumberRule]) -> Result<PathBuf> {
+    // `abc00123` and `ABC-123` are the same number
+    let number_of = |stem: &str| {
+        let number = crate::number_rules::extract_number(stem, rules)?;
+        let parts: Vec<_> = number.split('-').map(|p| p.trim_start_matches('0')).collect();
+        Some(parts.join("-"))
+    };
+    let wanted = number_of(file_stem);
+    let mut same_number = None;
+    for entry in WalkDir::new(output_dir).max_depth(2) {
+        let path = entry
+            .with_context(|| format!("Failed to read output directory: {:?}", output_dir))?
+            .into_path();
+        if path.extension().and_then(|e| e.to_str()) != Some("nfo") {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem == file_stem {
+            return Ok(path);
+        }
+        if same_number.is_none() && wanted.is_some() && number_of(stem) == wanted {
+            same_number = Some(path);
         }
     }
-
-    anyhow::bail!("NFO file not found for {}", file_stem)
+    same_number.with_context(|| format!("NFO file not found for {}", file_stem))
 }
 
 fn parse_nfo_content(content: &str) -> ScrapedMetadata {
@@ -708,7 +699,7 @@ pub async fn scrape_metadata_with_probes(
                         Some(t)
                     }
                 };
-                match scrape_with_avdc(file_path, avdc, avdc_work_dir).await {
+                match scrape_with_avdc(file_path, avdc, avdc_work_dir, &settings.number_rules).await {
                     Ok(metadata) => {
                         return Ok(ScrapeRunResult::Matched {
                             metadata,
@@ -1227,6 +1218,7 @@ out.mkdir(parents=True, exist_ok=True)
                 &video,
                 Some(avdc.to_str().expect("utf8")),
                 Some(dir.path()),
+                &[],
             ))
             .expect("avdc scrape");
         assert_eq!(avdc_meta.title.as_deref(), Some("FromAVDC"));
@@ -1252,6 +1244,33 @@ out.mkdir(parents=True, exist_ok=True)
             }
             other => panic!("expected AVDC match, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn nfo_lookup_never_takes_another_videos_nfo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let add = |folder: &str, stem: &str| {
+            let folder = dir.path().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            let nfo = folder.join(format!("{stem}.nfo"));
+            fs::write(&nfo, "<movie/>").unwrap();
+            nfo
+        };
+        for n in 100..110 {
+            add(&format!("OLD-{n}"), &format!("OLD-{n}"));
+        }
+        let abc = add("ABC-123", "ABC-123");
+        let exact = add("zzz", "abc-123-C");
+        let find = |stem: &str| find_nfo_file(dir.path(), stem, &[]).ok();
+
+        assert_eq!(find("abc-123-C"), Some(exact));
+        // AVDC names the file by its number, not by the video's own name
+        fs::remove_dir_all(dir.path().join("zzz")).unwrap();
+        for stem in ["hhd800.com@ABC-123", "abc123", "abc00123hd"] {
+            assert_eq!(find(stem), Some(abc.clone()), "{stem}");
+        }
+        assert_eq!(find("XYZ-999"), None);
+        assert_eq!(find("holiday"), None);
     }
 
     #[test]

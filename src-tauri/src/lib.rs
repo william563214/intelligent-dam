@@ -356,7 +356,7 @@ pub fn run() {
                         }
                     }
                 }
-                db_backup::spawn_backup_scheduler(Arc::clone(&db), app_data_dir.clone());
+                db_backup::spawn_backup_scheduler(Arc::clone(&db), app.handle().clone());
                 follows::spawn_follow_scheduler(Arc::clone(&db), app_data_dir.clone());
             }
 

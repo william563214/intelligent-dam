@@ -2113,9 +2113,9 @@ pub async fn save_settings_command(
         .map_err(|e| format!("Failed to apply queue options: {e}"))?;
 
     // Running watcher picks up new scan directories; join off the async runtime
-    if watcher.is_running() {
-        let paths = watcher::resolve_watch_paths(&settings.scan_directories);
-        join_detached_worker(watcher.request_stop()).await?;
+    let paths = watcher::resolve_watch_paths(&settings.scan_directories);
+    if watcher.is_running() && !watcher.is_watching(&paths) {
+        join_detached_worker(watcher.request_restart()).await?;
         if !paths.is_empty() {
             watcher
                 .start(paths, app, Arc::clone(&db), Arc::clone(&queue))
@@ -2478,7 +2478,7 @@ pub async fn start_watcher_command(
     }
 
     // Stop prior session without blocking the async runtime on a long join
-    join_detached_worker(watcher.request_stop()).await?;
+    join_detached_worker(watcher.request_restart()).await?;
 
     watcher
         .start(paths, app, Arc::clone(&db), Arc::clone(&queue))
