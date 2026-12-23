@@ -9,6 +9,7 @@ import Settings from "./components/Settings";
 import DuplicatesPage from "./components/DuplicatesPage";
 import ErrorLogPanel from "./components/ErrorLogPanel";
 import ReleasesPage from "./components/ReleasesPage";
+import TastePage from "./components/TastePage";
 import Sidebar from "./components/Sidebar";
 import {
   format_app_route,
@@ -123,6 +124,9 @@ function App() {
         {route.kind === "tab" && route.tab === "health" && <HealthPage />}
         {route.kind === "tab" && route.tab === "releases" && (
           <ReleasesPage onOpenFile={openFileDetail} />
+        )}
+        {route.kind === "tab" && route.tab === "taste" && (
+          <TastePage onOpenFile={openFileDetail} />
         )}
         {route.kind === "tab" && route.tab === "organize" && (
           <ManualOrganize />

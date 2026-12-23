@@ -468,6 +468,29 @@ export interface AppSettings {
   aiAccessEnabled: boolean;
 }
 
+export type TasteKind = "actor" | "studio" | "tag";
+
+export interface TasteName {
+  kind: TasteKind;
+  name: string;
+  played: number;
+  rated: number;
+  averageRating: number | null;
+  /** Lists every library file with this name */
+  query: LibraryQuery;
+}
+
+export interface TasteProfile {
+  /** Files with a rating or at least one play */
+  samples: number;
+  required: number;
+  names: TasteName[];
+  picks: {
+    file: FileWithMetadata;
+    reasons: { kind: TasteKind; name: string }[];
+  }[];
+}
+
 /** A person or studio found on StashDB */
 export interface FollowCandidate {
   remoteId: string;

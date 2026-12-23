@@ -26,6 +26,7 @@ mod mcp_server;
 mod name_aliases;
 mod number_rules;
 mod follows;
+mod taste;
 mod duplicate_reclaim;
 mod library_health;
 mod pipeline;
@@ -430,6 +431,7 @@ pub fn run() {
             library_commands::reclaim_duplicate_command,
             library_commands::reclaim_leftover_command,
             library_commands::health_report_command,
+            library_commands::taste_profile_command,
             library_commands::library_data_version_command,
             library_commands::ai_connection_command,
             library_commands::list_ai_tag_batches_command,

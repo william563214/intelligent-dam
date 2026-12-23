@@ -11,6 +11,7 @@ use crate::smart_lists::{SmartList, ORIGIN_USER};
 use crate::pipeline::PipelineOptions;
 use crate::settings::SettingsStore;
 use crate::task_queue::TaskQueue;
+use crate::taste::TasteProfile;
 use crate::ManagedDatabase;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, State};
@@ -187,6 +188,17 @@ pub async fn health_report_command(
     with_db(db, |db| {
         db.health_report()
             .map_err(|e| format!("讀取健康報告失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn taste_profile_command(
+    db: State<'_, ManagedDatabase>,
+) -> Result<TasteProfile, String> {
+    with_db(db, |db| {
+        db.taste_profile()
+            .map_err(|e| format!("分析口味失敗: {e}"))
     })
     .await
 }
