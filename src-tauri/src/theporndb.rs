@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 #[allow(non_upper_case_globals)]
@@ -52,10 +52,41 @@ pub fn reqwest_json_get_probe(timeout: Duration) -> Result<JsonGetProbe, String>
             let resp = req.send().await.map_err(|e| e.to_string())?;
             let status = resp.status().as_u16();
             let retry_after = parse_retry_after_header(resp.headers().get("retry-after"));
-            let text = resp.text().await.map_err(|e| e.to_string())?;
+            let text = read_answer(resp).await?;
             Ok((status, text, retry_after))
         })
     }))
+}
+
+/// Far above any real answer: a wrong address must not fill the memory
+#[allow(non_upper_case_globals)]
+const max_answer_mb: usize = 32;
+
+/// The body as text, in the encoding named by its header or XML declaration
+pub(crate) async fn read_answer(mut resp: reqwest::Response) -> Result<String, String> {
+    #[allow(non_upper_case_globals)]
+    static charset: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:charset|^\s*<\?xml[^>]*\sencoding)\s*=\s*["']?([\w-]+)"#)
+            .expect("charset pattern")
+    });
+    let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok());
+    let kind = kind.unwrap_or_default().to_string();
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > max_answer_mb << 20 {
+            return Err(format!("回應超過 {max_answer_mb} MB，已停止讀取"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let start = String::from_utf8_lossy(&body[..body.len().min(200)]);
+    let named = charset.captures(&kind).or_else(|| {
+        // Only a declaration at the very start counts, not a page that mentions one
+        start.trim_start().starts_with("<?xml").then(|| charset.captures(&start))?
+    });
+    let encoding = named
+        .and_then(|found| encoding_rs::Encoding::for_label(found[1].as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    Ok(encoding.decode(&body).0.into_owned())
 }
 
 fn parse_retry_after_header(value: Option<&reqwest::header::HeaderValue>) -> Option<u64> {

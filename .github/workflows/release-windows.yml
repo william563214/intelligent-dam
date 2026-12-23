@@ -28,12 +28,14 @@ jobs:
     env:
       # workflow_dispatch uses inputs.tag release published uses the release tag
       RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # Required before checkout so gh can target this repo without a local git remote
       GH_REPO: ${{ github.repository }}
     steps:
+      # Only the steps that call gh get the token, not npm or build scripts
       - name: Verify target release exists
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           echo "Target tag: ${RELEASE_TAG}"
@@ -84,6 +86,8 @@ jobs:
 
       - name: Upload installers and SHA256SUMS-windows.txt
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path .temp/windows-release | Out-Null
