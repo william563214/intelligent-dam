@@ -335,7 +335,7 @@ pub struct FileWithMetadata {
     pub file: FileRecord,
     pub metadata: Option<Metadata>,
     pub tags: Vec<Tag>,
-    #[serde(default)]
+    #[serde(default, rename = "sourceIds")]
     pub source_ids: Vec<ScrapeSourceId>,
     #[serde(
         default,
@@ -8541,6 +8541,16 @@ impl Database {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let outcome = (|| -> SqliteResult<()> {
             let previous = self.get_metadata(metadata.file_id)?;
+            let prev = previous.unwrap_or(Metadata {
+                file_id: metadata.file_id,
+                title: None,
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                sprite_sheet_path: None,
+                source_type: None,
+            });
             // Persist empty strings as NULL so DB matches compare-key emptiness
             let normalized = Metadata {
                 file_id: metadata.file_id,
@@ -8552,20 +8562,11 @@ impl Database {
                 release_date: Self::normalize_optional_scalar(metadata.release_date.as_deref()),
                 summary: Self::normalize_optional_scalar(metadata.summary.as_deref()),
                 cover_image: Self::normalize_optional_scalar(metadata.cover_image.as_deref()),
-                sprite_sheet_path: metadata.sprite_sheet_path.clone(),
-                source_type: metadata.source_type.clone(),
+                // Not editable by hand: the form may predate the current values
+                sprite_sheet_path: prev.sprite_sheet_path.clone(),
+                source_type: prev.source_type.clone(),
             };
             self.update_metadata(&normalized)?;
-            let prev = previous.unwrap_or(Metadata {
-                file_id: metadata.file_id,
-                title: None,
-                studio: None,
-                release_date: None,
-                summary: None,
-                cover_image: None,
-                sprite_sheet_path: None,
-                source_type: None,
-            });
             let pairs = [
                 (
                     metadata_merge::field_title,
@@ -14784,6 +14785,35 @@ mod tests {
             .expect("b")
             .expect("present");
         assert_eq!(batch.status, "applied");
+    }
+
+    #[test]
+    fn manual_edit_never_changes_preview_sheet_or_source() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/manual-keeps-sprite.mp4");
+        let stored = Metadata {
+            file_id,
+            title: Some("Old".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: Some("/cache/sprite_1.jpg".into()),
+            source_type: Some("scraped_avdc".into()),
+        };
+        db.update_metadata(&stored).expect("seed");
+        // The editor was opened before the preview and the scrape finished
+        db.update_metadata_manual(&Metadata {
+            title: Some("Edited".into()),
+            sprite_sheet_path: None,
+            source_type: None,
+            ..stored.clone()
+        })
+        .expect("manual");
+        let meta = db.get_metadata(file_id).expect("m").expect("p");
+        assert_eq!(meta.title.as_deref(), Some("Edited"));
+        assert_eq!(meta.sprite_sheet_path, stored.sprite_sheet_path);
+        assert_eq!(meta.source_type, stored.source_type);
     }
 
     #[test]

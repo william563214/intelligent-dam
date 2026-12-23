@@ -175,4 +175,112 @@ describe("ManualOrganize", () => {
     expect(el.textContent).not.toContain("待複核");
     await unmount();
   });
+
+  const button = (el: HTMLElement, text: string) =>
+    Array.from(el.querySelectorAll("button")).find((node) =>
+      (node.textContent || "").includes(text)
+    )!;
+  const press = async (el: HTMLElement, text: string) => {
+    await act(async () => {
+      button(el, text).click();
+    });
+    await flush();
+    await flush();
+    await flush();
+  };
+  const title_input = (el: HTMLElement) =>
+    el.querySelector("input[type=text]") as HTMLInputElement;
+  const type_title = async (el: HTMLElement, value: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value"
+      )!.set!.call(title_input(el), value);
+      title_input(el).dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  const open_alpha = async () => {
+    const { default: ManualOrganize } = await import("./ManualOrganize");
+    const mounted = await mount(h(ManualOrganize));
+    await flush();
+    await press(mounted.el, "Alpha");
+    return mounted;
+  };
+
+  it("saves only the edited field over what the library holds now", async () => {
+    updateFileMetadata.mockReset().mockResolvedValue(undefined);
+    const { el, unmount } = await open_alpha();
+    await press(el, "編輯");
+    await type_title(el, "New title");
+
+    // A background scrape filled the rest after the editor opened
+    const scraped = sample_file(1, "Alpha");
+    Object.assign(scraped.metadata!, {
+      studio: "Studio",
+      summary: "Story",
+      cover_image: "C:/covers/1.jpg",
+    });
+    getAllFiles.mockResolvedValue([scraped, sample_file(2, "Beta")]);
+    await press(el, "儲存");
+
+    expect(updateFileMetadata).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({
+        title: "New title",
+        studio: "Studio",
+        summary: "Story",
+        cover_image: "C:/covers/1.jpg",
+      })
+    );
+    await unmount();
+  });
+
+  it("keeps unsaved edits when the same file is refreshed", async () => {
+    lockMetadataField.mockResolvedValue(undefined);
+    getAllFiles.mockImplementation(async () => [
+      sample_file(1, "Alpha"),
+      sample_file(2, "Beta"),
+    ]);
+    const { el, unmount } = await open_alpha();
+    await press(el, "編輯");
+    await type_title(el, "Half typed");
+    await act(async () => {
+      Array.from(el.querySelectorAll("button"))
+        .find((node) => node.textContent === "鎖定")!
+        .click();
+    });
+    await flush();
+    await flush();
+    await flush();
+
+    expect(lockMetadataField).toHaveBeenCalledWith(1, "title");
+    expect(title_input(el).value).toBe("Half typed");
+    await press(el, "取消");
+    expect(title_input(el).value).toBe("Alpha");
+    await unmount();
+  });
+
+  it("stays on the file picked while an earlier save is still finishing", async () => {
+    let finish_save = () => {};
+    updateFileMetadata.mockReset().mockReturnValue(
+      new Promise<void>((resolve) => {
+        finish_save = resolve;
+      })
+    );
+    const { el, unmount } = await open_alpha();
+    await press(el, "編輯");
+    await type_title(el, "New title");
+    await press(el, "儲存");
+    await press(el, "Beta");
+    await act(async () => {
+      finish_save();
+    });
+    await flush();
+    await flush();
+    await flush();
+
+    expect(title_input(el).value).toBe("Beta");
+    expect(el.textContent).not.toContain("儲存成功");
+    await unmount();
+  });
 });

@@ -367,6 +367,42 @@ describe("FileBrowser view modes", () => {
     await unmount();
   });
 
+  it("drops a select-all answer that arrives after the filter changed", async () => {
+    let answer = (_ids: number[]) => {};
+    listFilteredFileIds.mockReturnValue(
+      new Promise<number[]>((resolve) => {
+        answer = resolve;
+      })
+    );
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    await act(async () => {
+      (
+        el.querySelector(
+          "[data-testid=library-select-filtered]"
+        ) as HTMLButtonElement
+      ).click();
+    });
+
+    const status_select = Array.from(el.querySelectorAll("select")).find(
+      (node) => Array.from(node.options).some((opt) => opt.value === "ready")
+    )!;
+    await act(async () => {
+      status_select.value = "ready";
+      status_select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle_browser();
+    await act(async () => {
+      answer([1, 2, 3]);
+    });
+    await settle_browser();
+
+    expect(el.textContent).not.toContain("已選 3");
+    expect(el.textContent).toContain("篩選已變更");
+    await unmount();
+  });
+
   it("shows folder path filter chip and clears it (#100)", async () => {
     const library = default_library_filter_draft();
     library.pathPrefix = "/videos/movies";

@@ -37,6 +37,7 @@ import type {
   MissingCleanupOptions,
   MissingReconcileReport,
   PipelineProgressEvent,
+  SaveSettingsOptions,
   ScanMediaInfoProgressEvent,
   ScanPhashProgressEvent,
   TaskQueueProgressEvent,
@@ -371,8 +372,8 @@ export default function Settings() {
       setBackupMessage(null);
       // Persist current backup settings before creating so path/retention apply
       if (!loadError) {
-        await saveSettings({
-          ...settings,
+        await save_only({
+          backupDir: settings.backupDir,
           backupRetentionCount: clamp_backup_retention_count(
             settings.backupRetentionCount
           ),
@@ -734,6 +735,31 @@ export default function Settings() {
     minFreeDiskMb: clamp_min_free_disk_mb(settings.minFreeDiskMb),
   });
 
+  /** Save only what a button needs: other unsaved edits wait for 儲存設定 */
+  const save_only = async (
+    patch: Partial<AppSettings>,
+    options?: SaveSettingsOptions
+  ) =>
+    saveSettings(
+      { ...settings_from_response(await getSettings()), ...patch },
+      options
+    );
+
+  /** What the scan and the folder watcher read */
+  const scan_settings = () => {
+    const next = settings_with_normalized_excludes();
+    return {
+      scanDirectories: next.scanDirectories,
+      scanExcludePatterns: next.scanExcludePatterns,
+      scanComputePhash: next.scanComputePhash,
+      scanGenerateCover: next.scanGenerateCover,
+      scanGenerateSprite: next.scanGenerateSprite,
+      scanForceRescan: next.scanForceRescan,
+      thumbnailDensity: next.thumbnailDensity,
+      minFreeDiskMb: next.minFreeDiskMb,
+    };
+  };
+
   const handleSaveSettings = async () => {
     if (loadError) {
       return;
@@ -778,11 +804,7 @@ export default function Settings() {
     }
     try {
       setSaving(true);
-      const next = settings_with_normalized_excludes();
-      await saveSettings(
-        { ...next, stashdbApiKey: "" },
-        { clearStashdbApiKey: true }
-      );
+      await save_only({ stashdbApiKey: "" }, { clearStashdbApiKey: true });
       setHasStashdbApiKey(false);
       setSettings((prev) => ({ ...prev, stashdbApiKey: "" }));
     } catch (e) {
@@ -801,9 +823,8 @@ export default function Settings() {
     }
     try {
       setSaving(true);
-      const next = settings_with_normalized_excludes();
-      await saveSettings(
-        { ...next, theporndbApiToken: "" },
+      await save_only(
+        { theporndbApiToken: "" },
         { clearTheporndbApiToken: true }
       );
       setHasTheporndbApiToken(false);
@@ -956,13 +977,10 @@ export default function Settings() {
       alert("請先添加至少一個掃描目錄");
       return;
     }
-    if (!assertOrganizePathsAbsolute()) {
-      return;
-    }
     try {
       setWatcherBusy(true);
       setWatcherMessage(null);
-      await saveSettings(settings);
+      await save_only(scan_settings());
       const status = await startWatcher();
       setWatcherStatus(status);
       setWatcherMessage(`監控已啟動 (${status.watchedPaths.length} 個目錄)`);
@@ -1082,12 +1100,18 @@ export default function Settings() {
   const handleTestConnectivity = async () => {
     try {
       setConnectivityBusy(true);
-      // 先把目前表單寫入 讓測試讀到最新路徑／URL／金鑰（空金鑰欄維持既有）
+      // 先寫入刮削來源 讓測試讀到最新路徑／URL／金鑰（空金鑰欄維持既有）
       if (!loadError) {
-        if (!assertOrganizePathsAbsolute()) {
-          return;
-        }
-        await saveSettings(settings);
+        await save_only({
+          avdcPath: settings.avdcPath,
+          avdcSource: settings.avdcSource,
+          stashdbUrl: settings.stashdbUrl,
+          stashdbApiKey: settings.stashdbApiKey,
+          stashdbSource: settings.stashdbSource,
+          theporndbUrl: settings.theporndbUrl,
+          theporndbApiToken: settings.theporndbApiToken,
+          theporndbSource: settings.theporndbSource,
+        });
         const reloaded = await getSettings();
         setHasStashdbApiKey(Boolean(reloaded.hasStashdbApiKey));
         setHasTheporndbApiToken(Boolean(reloaded.hasTheporndbApiToken));
@@ -1227,17 +1251,13 @@ export default function Settings() {
       alert("請先添加至少一個掃描目錄");
       return;
     }
-    if (!assertOrganizePathsAbsolute()) {
-      return;
-    }
 
     try {
       setScanning(true);
       setScanResult(null);
       setScanPhashProgress(null);
-      const next = settings_with_normalized_excludes();
-      setSettings(next);
-      await saveSettings(next);
+      const next = scan_settings();
+      await save_only(next);
       const result = await scanMultipleDirectories(next.scanDirectories);
       setScanResult(`掃描完成！成功匯入 ${result.imported_count} 個檔案。`);
     } catch (err) {

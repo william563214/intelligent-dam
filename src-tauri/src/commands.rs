@@ -859,7 +859,7 @@ pub fn query_codec_distribution(db: &Arc<Mutex<Database>>) -> Result<CodecDistri
 
 /// Outcome of confirming or ignoring a near-phash suspicion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ResolveSuspectedOutcome {
     /// DB record removed; disk file left in place; permanent tombstone written.
     Confirmed { file_id: i64 },
@@ -1002,7 +1002,7 @@ pub fn preview_output_template(
 
 /// Outcome of resolving a template path collision (#40).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ResolvePathCollisionOutcome {
     Suffix {
         file: Box<FileWithMetadata>,
@@ -3391,6 +3391,43 @@ pub async fn get_last_undoable_organize_batch_command(
     tokio::task::spawn_blocking(move || get_last_undoable_organize_batch(&db))
         .await
         .map_err(|e| format!("get_last_undoable_organize_batch join error: {e}"))?
+}
+
+#[cfg(test)]
+mod json_name_tests {
+    use super::{ResolvePathCollisionOutcome, ResolveSuspectedOutcome};
+    use crate::database::Database;
+
+    /// The names `src/types.ts` reads
+    #[test]
+    fn resolve_results_and_source_ids_use_the_names_the_ui_reads() {
+        let db = Database::new(":memory:").unwrap();
+        db.insert_file("/videos/a.mp4", 1, None).unwrap();
+        let file = Box::new(db.get_files_with_metadata().unwrap().remove(0));
+        let new_path = String::from("/videos/a-1.mp4");
+        let cases = [
+            (serde_json::to_value(&file), "sourceIds"),
+            (
+                serde_json::to_value(ResolveSuspectedOutcome::Confirmed { file_id: 1 }),
+                "fileId",
+            ),
+            (
+                serde_json::to_value(ResolveSuspectedOutcome::Ignored {
+                    file: file.clone(),
+                    pipeline_enqueued: true,
+                }),
+                "pipelineEnqueued",
+            ),
+            (
+                serde_json::to_value(ResolvePathCollisionOutcome::Suffix { file, new_path }),
+                "newPath",
+            ),
+        ];
+        for (json, key) in cases {
+            let json = json.unwrap();
+            assert!(json.get(key).is_some(), "{key} missing in {json}");
+        }
+    }
 }
 
 #[cfg(test)]

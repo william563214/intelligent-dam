@@ -1,0 +1,163 @@
+import { act } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flush, h, mount } from "../test/domRender";
+
+const api = vi.hoisted(() => ({
+  getSettings: vi.fn(),
+  saveSettings: vi.fn(),
+  startWatcher: vi.fn(),
+  createDatabaseBackup: vi.fn(),
+  testConnectivity: vi.fn(),
+  scanMultipleDirectories: vi.fn(),
+  checkFFmpegAvailable: vi.fn(async () => true),
+  getWatcherStatus: vi.fn(async () => ({ running: false, watchedPaths: [] })),
+  getTaskQueueStatus: vi.fn(async () => null),
+  listDuplicateTombstones: vi.fn(async () => []),
+  getBackupDir: vi.fn(async () => "C:/backups"),
+  listDatabaseBackups: vi.fn(async () => []),
+  queryCodecDistribution: vi.fn(async () => ({
+    videoCodecs: [],
+    audioCodecs: [],
+    containers: [],
+  })),
+  getAiConnection: vi.fn(async () => null),
+  listAiTagBatches: vi.fn(async () => []),
+}));
+
+vi.mock("../api", () => api);
+vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+
+const on_disk = {
+  scanDirectories: ["C:/videos"],
+  avdcPath: "C:/avdc.py",
+  backupDir: "C:/backups",
+  scanExcludePatterns: [".part"],
+  followCheckDaily: false,
+  hasStashdbApiKey: true,
+  hasTheporndbApiToken: true,
+};
+
+describe("Settings buttons that save on their own", () => {
+  let el: HTMLElement;
+  let unmount: () => Promise<void>;
+
+  const section = (name: string) =>
+    el.querySelector(`[data-section="${name}"]`) as HTMLElement;
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await flush();
+  };
+  const press = async (name: string, text: string) => {
+    const target = Array.from(section(name).querySelectorAll("button")).find(
+      (node) => (node.textContent || "").includes(text)
+    );
+    expect(target, `${name}: ${text}`).toBeTruthy();
+    await act(async () => {
+      target!.click();
+    });
+    await settle();
+  };
+  const type_into = async (
+    field: HTMLInputElement | HTMLTextAreaElement,
+    value: string
+  ) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(field),
+        "value"
+      )!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  const saved = () => api.saveSettings.mock.lastCall![0];
+
+  beforeEach(async () => {
+    localStorage.clear();
+    api.getSettings.mockReset().mockResolvedValue(on_disk);
+    api.saveSettings.mockReset().mockResolvedValue(undefined);
+    api.startWatcher
+      .mockReset()
+      .mockResolvedValue({ running: true, watchedPaths: [] });
+    api.createDatabaseBackup
+      .mockReset()
+      .mockResolvedValue({ fileName: "a.db", sizeBytes: 1 });
+    api.testConnectivity.mockReset().mockRejectedValue(new Error("offline"));
+    api.scanMultipleDirectories
+      .mockReset()
+      .mockResolvedValue({ imported_count: 0 });
+    vi.spyOn(window, "alert").mockImplementation(() => {});
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    const { default: Settings } = await import("./Settings");
+    ({ el, unmount } = await mount(h(Settings)));
+    await settle();
+    // Two edits the user has not saved: AI access and the daily check
+    for (const name of ["AI 接口", "新作檢查"]) {
+      await act(async () => {
+        (
+          section(name).querySelector("input[type=checkbox]") as HTMLElement
+        ).click();
+      });
+    }
+  });
+
+  afterEach(async () => {
+    await unmount();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["備份與還原", "立即備份"],
+    ["目錄監控", "開始監控"],
+    ["連線測試", "測試 FFmpeg"],
+    ["掃描與產生", "掃描 1 個目錄"],
+    ["刮削來源", "清除金鑰"],
+  ])("%s: %s leaves other unsaved edits alone", async (name, text) => {
+    await press(name, text);
+    expect(api.saveSettings).toHaveBeenCalledTimes(1);
+    expect(saved()).toMatchObject({
+      aiAccessEnabled: false,
+      followCheckDaily: false,
+      scanDirectories: ["C:/videos"],
+      avdcPath: "C:/avdc.py",
+    });
+    const still_checked = section("AI 接口").querySelector(
+      "input[type=checkbox]"
+    ) as HTMLInputElement;
+    expect(still_checked.checked).toBe(true);
+  });
+
+  it("starting the watcher applies the exclude rules on screen", async () => {
+    const excludes = Array.from(el.querySelectorAll("textarea")).find((node) =>
+      node.value.includes(".part")
+    )!;
+    await type_into(excludes, ".part\n.tmp");
+    await press("目錄監控", "開始監控");
+    expect(saved().scanExcludePatterns).toEqual([".part", ".tmp"]);
+  });
+
+  it("testing connections uses the path on screen", async () => {
+    const path = Array.from(
+      section("刮削來源").querySelectorAll("input")
+    ).find((node) => node.value === "C:/avdc.py")!;
+    await type_into(path, "D:/new.py");
+    await press("連線測試", "測試 FFmpeg");
+    expect(saved()).toMatchObject({
+      avdcPath: "D:/new.py",
+      aiAccessEnabled: false,
+    });
+  });
+
+  it("the save button still saves everything", async () => {
+    await act(async () => {
+      Array.from(el.querySelectorAll("button"))
+        .find((node) => node.textContent === "儲存設定")!
+        .click();
+    });
+    await settle();
+    expect(saved()).toMatchObject({
+      aiAccessEnabled: true,
+      followCheckDaily: true,
+    });
+  });
+});

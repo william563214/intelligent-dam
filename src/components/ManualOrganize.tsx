@@ -51,7 +51,10 @@ export default function ManualOrganize() {
     setFiles(data);
     await refreshPending();
     const refreshed = data.find((f) => f.file.id === fileId) || null;
-    setSelectedFile(refreshed);
+    // The user may have picked another file while this was loading
+    setSelectedFile((current) =>
+      current?.file.id === fileId ? refreshed : current
+    );
     return refreshed;
   };
 
