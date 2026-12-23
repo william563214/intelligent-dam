@@ -212,6 +212,21 @@ describe("Settings buttons that save on their own", () => {
     });
   });
 
+  it("a number can be cleared and typed again", async () => {
+    const queue = section("目錄監控").querySelector(
+      'input[type=number][max="16"]'
+    ) as HTMLInputElement;
+    await type_into(queue, "");
+    expect(queue.value).toBe("");
+    await type_into(queue, "8");
+    expect(queue.value).toBe("8");
+    await type_into(queue, "80");
+    await act(async () => {
+      queue.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    });
+    expect(queue.value, "corrected when done").toBe("16");
+  });
+
   it("the save button still saves everything", async () => {
     await act(async () => {
       section("線上字幕").querySelector("input")!.click();

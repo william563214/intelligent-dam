@@ -27,6 +27,9 @@ vi.mock("../api", () => ({
   openWithDefaultPlayer: (...args: unknown[]) => openWithDefaultPlayer(...args),
   revealInExplorer: (...args: unknown[]) => revealInExplorer(...args),
   setFileRating: (...args: unknown[]) => setFileRating(...args),
+  getScrapeChoicePending: async () => null,
+  listFieldProvenance: async () => [],
+  listMetadataMergePending: async () => [],
 }));
 
 const sample_detail: FileDetail = {
@@ -222,6 +225,48 @@ describe("FileDetailPage routing surface", () => {
       await unmount();
     }
   );
+
+  it("keeps unsaved edits while looking at another tab", async () => {
+    getFileDetail.mockImplementation(async (id: number) => ({
+      ...sample_detail,
+      file: { ...sample_detail.file, id },
+    }));
+    const { default: FileDetailPage } = await import("./FileDetailPage");
+    const page = (detailTab: string, fileId = 42) =>
+      h(FileDetailPage, {
+        fileId,
+        detailTab,
+        library: default_library_filter_draft(),
+      });
+    const { el, root, unmount } = await mount(page("metadata"));
+    const show = async (tab: string, fileId?: number) => {
+      await act(async () => root.render(page(tab, fileId)));
+      await flush();
+      await flush();
+    };
+    await flush();
+    const title = () => el.querySelector("input[type=text]") as HTMLInputElement;
+    await act(async () => {
+      Array.from(el.querySelectorAll("button"))
+        .find((b) => b.textContent === "編輯")!
+        .click();
+    });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value"
+      )!.set!.call(title(), "Half written");
+      title().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await show("overview");
+    expect(title().closest("[hidden]")).toBeTruthy();
+    await show("metadata");
+    expect(title().value).toBe("Half written");
+    expect(title().closest("[hidden]")).toBeNull();
+    await show("overview", 43);
+    expect(title(), "another file starts without an editor").toBeNull();
+    await unmount();
+  });
 
   it("sets rating from star buttons (#109)", async () => {
     getFileDetail.mockResolvedValue({

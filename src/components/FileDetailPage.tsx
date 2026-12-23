@@ -63,6 +63,9 @@ export default function FileDetailPage({
   const detail_request_id = useRef(0);
   const shown_id = useRef(fileId);
   shown_id.current = fileId;
+  // Once opened, the editor stays so unsaved edits survive a look at another tab
+  const edited_id = useRef<number | null>(null);
+  if (detailTab === "metadata") edited_id.current = fileId;
 
   const loadDetail = useCallback(async () => {
     const request_id = detail_request_id.current + 1;
@@ -608,16 +611,18 @@ export default function FileDetailPage({
         </div>
       )}
 
-      {detailTab === "metadata" && editor_file && (
-        <MetadataEditorPanel
-          file={editor_file}
-          reloadFile={reloadFile}
-          onReloaded={(item) => {
-            setDetail((prev) =>
-              prev?.file.id === item.file.id ? { ...prev, ...item } : prev
-            );
-          }}
-        />
+      {edited_id.current === fileId && editor_file && (
+        <div hidden={detailTab !== "metadata"}>
+          <MetadataEditorPanel
+            file={editor_file}
+            reloadFile={reloadFile}
+            onReloaded={(item) => {
+              setDetail((prev) =>
+                prev?.file.id === item.file.id ? { ...prev, ...item } : prev
+              );
+            }}
+          />
+        </div>
       )}
     </div>
   );
