@@ -18,7 +18,7 @@ describe("ErrorLogPanel level filter", () => {
     getErrorLogs.mockResolvedValue([
       {
         id: 1,
-        createdAt: "2024-01-01",
+        createdAt: "2024-01-02 03:04:05",
         category: "scrape",
         fileId: null,
         path: null,
@@ -35,7 +35,7 @@ describe("ErrorLogPanel level filter", () => {
 
   it("loads logs and refetches when level filter changes", async () => {
     const { default: ErrorLogPanel } = await import("./ErrorLogPanel");
-    mount(h(ErrorLogPanel));
+    await mount(h(ErrorLogPanel));
     await flush();
     await flush();
     expect(getErrorLogs).toHaveBeenCalledWith(100, null);
@@ -49,5 +49,9 @@ describe("ErrorLogPanel level filter", () => {
     await flush();
     await flush();
     expect(getErrorLogs).toHaveBeenCalledWith(100, "warn");
+    await flush();
+    expect(document.body.textContent).toContain(
+      new Date(Date.UTC(2024, 0, 2, 3, 4, 5)).toLocaleString()
+    );
   });
 });

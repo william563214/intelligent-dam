@@ -63,7 +63,23 @@ sprite_9.jpg#xywh=320,0,160,90
       "asset://sprite"
     );
     expect(String(style.backgroundSize)).toMatch(/1000%/);
-    expect(String(style.backgroundPosition)).toMatch(/-/);
+    // CSS percentages: 0% shows the first cell and 100% the last one
+    const cell = (col: number, row: number) =>
+      scrub_background_style(
+        fallback,
+        { ...fallback.cues[0], x: col * 160, y: row * 90 },
+        "asset://sprite"
+      ).backgroundPosition;
+    expect(cell(0, 0)).toBe("0% 0%");
+    expect(cell(9, 9)).toBe("100% 100%");
+    const [x, y] = String(cell(3, 6)).split(" ").map(parseFloat);
+    expect(x).toBeCloseTo((3 / 9) * 100);
+    expect(y).toBeCloseTo((6 / 9) * 100);
+    const strip = { ...fallback, cols: 3, rows: 1 };
+    const last = { ...fallback.cues[0], x: 320 };
+    expect(scrub_background_style(strip, last, "a").backgroundPosition).toBe(
+      "100% 0%"
+    );
   });
 
   it("loads sprite preview only after first hover", () => {

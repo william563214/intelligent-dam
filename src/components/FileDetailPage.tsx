@@ -22,6 +22,7 @@ import {
   format_file_size,
   format_last_played_at,
   format_play_count,
+  local_time,
   open_with_default_player_label,
   open_with_default_player_title,
   organize_batch_label,
@@ -567,11 +568,17 @@ export default function FileDetailPage({
             </div>
             <div>
               <div className="text-gray-500">匯入時間</div>
-              <div>{detail.file.created_at || "—"}</div>
+              <div>
+                {detail.file.created_at
+                  ? local_time(detail.file.created_at)
+                  : "—"}
+              </div>
             </div>
             <div>
               <div className="text-gray-500">整理時間</div>
-              <div>{detail.organizedAt || "—"}</div>
+              <div>
+                {detail.organizedAt ? local_time(detail.organizedAt) : "—"}
+              </div>
             </div>
             <div>
               <div className="text-gray-500">整理批次</div>

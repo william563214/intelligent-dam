@@ -6,6 +6,7 @@ import {
   file_detail_tab_options,
   format_file_size,
   format_last_played_at,
+  local_time,
   format_play_count,
   open_with_default_player_label,
   organize_batch_label,
@@ -97,9 +98,10 @@ describe("fileDetail helpers", () => {
     expect(format_play_count(undefined)).toBe("0");
     expect(format_play_count(7)).toBe("7");
     expect(format_last_played_at(null)).toBe("尚未觀看");
-    expect(format_last_played_at("2024-01-02 03:04:05")).toBe(
-      "2024-01-02 03:04:05"
-    );
+    const local = new Date(Date.UTC(2024, 0, 2, 3, 4, 5)).toLocaleString();
+    expect(format_last_played_at("2024-01-02 03:04:05")).toBe(local);
+    expect(organize_batch_label(3, "2024-01-02 03:04:05")).toContain(local);
+    expect(local_time("not a time")).toBe("not a time");
     expect(rating_clear_label).toContain("清除");
   });
 });

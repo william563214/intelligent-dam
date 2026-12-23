@@ -278,10 +278,13 @@ export function scrub_background_style(
 ): CSSProperties {
   const col = preview.cell_width > 0 ? Math.round(cue.x / preview.cell_width) : 0;
   const row = preview.cell_height > 0 ? Math.round(cue.y / preview.cell_height) : 0;
+  // A percentage places the sheet relative to the room left: 100% is the last cell
+  const at = (index: number, count: number) =>
+    count > 1 ? (index / (count - 1)) * 100 : 0;
   return {
     backgroundImage: css_url(sprite_url),
     backgroundRepeat: "no-repeat",
     backgroundSize: `${preview.cols * 100}% ${preview.rows * 100}%`,
-    backgroundPosition: `-${col * 100}% -${row * 100}%`,
+    backgroundPosition: `${at(col, preview.cols)}% ${at(row, preview.rows)}%`,
   };
 }

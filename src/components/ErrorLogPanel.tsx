@@ -3,6 +3,7 @@ import { clearErrorLogs, getErrorLogs } from "../api";
 import type { ErrorLogEntry } from "../types";
 import { ask } from "../utils/ask";
 import { error_log_level_filter_options } from "../utils/uiSettingsDefaults";
+import { local_time } from "../utils/fileDetail";
 
 export default function ErrorLogPanel() {
   const [logs, setLogs] = useState<ErrorLogEntry[]>([]);
@@ -118,7 +119,7 @@ export default function ErrorLogPanel() {
               {logs.map((row) => (
                 <tr key={row.id} className="border-t align-top">
                   <td className="px-3 py-2 whitespace-nowrap text-gray-500">
-                    {row.createdAt}
+                    {local_time(row.createdAt)}
                   </td>
                   <td className="px-3 py-2">
                     <span className="inline-block rounded bg-slate-100 px-2 py-0.5 text-slate-800 uppercase text-xs">

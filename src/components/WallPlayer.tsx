@@ -153,8 +153,14 @@ export default function WallPlayer({
     setIndex(next);
   };
 
-  const count_play = () => {
+  /** Counts what was really played: jumping ahead or to the end is not watching */
+  const count_play = ({ played, duration }: HTMLVideoElement) => {
     if (counted.current.has(version.fileId)) return;
+    let watched = 0;
+    for (let i = 0; i < played.length; i++) {
+      watched += played.end(i) - played.start(i);
+    }
+    if (watched < Math.min(counted_seconds, duration * 0.9)) return;
     counted.current.add(version.fileId);
     recordPlay(version.fileId).catch((err) =>
       console.error("Failed to record play:", err)
@@ -184,11 +190,9 @@ export default function WallPlayer({
               }
               start_at.current = 0;
             }}
-            onTimeUpdate={(e) => {
-              if (e.currentTarget.currentTime >= counted_seconds) count_play();
-            }}
-            onEnded={() => {
-              count_play();
+            onTimeUpdate={(e) => count_play(e.currentTarget)}
+            onEnded={(e) => {
+              count_play(e.currentTarget);
               const next = next_part_index(item.versions, index);
               if (next >= 0) switch_to(next);
             }}

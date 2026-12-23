@@ -133,7 +133,9 @@ describe("FileDetailPage routing surface", () => {
     await flush();
 
     expect(el.textContent).toContain("播放次數：2");
-    expect(el.textContent).toContain("上次觀看：2024-04-01 12:00:00");
+    expect(el.textContent).toContain(
+      `上次觀看：${new Date(Date.UTC(2024, 3, 1, 12)).toLocaleString()}`
+    );
     expect(el.textContent).toContain(rating_clear_label);
 
     const buttons = Array.from(el.querySelectorAll("button"));
@@ -164,7 +166,9 @@ describe("FileDetailPage routing surface", () => {
     await flush();
     expect(openWithDefaultPlayer).toHaveBeenCalledWith(42);
     expect(el.textContent).toContain("播放次數：3");
-    expect(el.textContent).toContain("上次觀看：2024-04-02 08:00:00");
+    expect(el.textContent).toContain(
+      `上次觀看：${new Date(Date.UTC(2024, 3, 2, 8)).toLocaleString()}`
+    );
 
     await act(async () => {
       revealBtn!.click();
