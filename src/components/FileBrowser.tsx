@@ -39,6 +39,7 @@ import {
   collision_success_message,
   handle_resolve_path_collision,
 } from "../utils/resolvePathCollision";
+import { ask } from "../utils/ask";
 import {
   handle_confirm_batch_organize,
   handle_confirm_batch_undo,
@@ -696,9 +697,9 @@ export default function FileBrowser({
 
   const handleOneClickOrganize = async () => {
     if (
-      !confirm(
+      !(await ask(
         "對媒體庫中所有可整理檔案執行刮削 → 模板搬運 → 預覽？已完成步驟會自動略過。"
-      )
+      ))
     ) {
       return;
     }
@@ -1396,11 +1397,11 @@ export default function FileBrowser({
           <button
             type="button"
             disabled={batchBusy}
-            onClick={() => {
+            onClick={async () => {
               if (
-                !confirm(
+                !(await ask(
                   `對已選的 ${selected.size} 部影片刮削、搬移並產生預覽？`
-                )
+                ))
               ) {
                 return;
               }

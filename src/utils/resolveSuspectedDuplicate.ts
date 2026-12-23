@@ -1,5 +1,6 @@
 import { resolveSuspectedDuplicate } from "../api";
 import type { ResolveSuspectedOutcome } from "../types";
+import { ask } from "./ask";
 
 export type resolve_action = "confirm" | "ignore";
 
@@ -27,10 +28,9 @@ export function resolve_success_message(
 export async function handle_resolve_suspected(
   fileId: number,
   action: resolve_action,
-  confirmFn: (message: string) => boolean = (msg) =>
-    typeof window !== "undefined" ? window.confirm(msg) : true
+  confirmFn: (message: string) => boolean | Promise<boolean> = ask
 ): Promise<{ ok: true; outcome: ResolveSuspectedOutcome } | { ok: false; error: string }> {
-  if (action === "confirm" && !confirmFn(confirm_duplicate_message())) {
+  if (action === "confirm" && !(await confirmFn(confirm_duplicate_message()))) {
     return { ok: false, error: "已取消確認" };
   }
   try {

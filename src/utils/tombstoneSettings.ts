@@ -3,6 +3,7 @@ import {
   removeDuplicateTombstone,
 } from "../api";
 import type { DuplicateTombstone } from "../types";
+import { ask } from "./ask";
 
 export type tombstone_remove_result =
   | { ok: true; tombstones: DuplicateTombstone[] }
@@ -15,11 +16,12 @@ export async function refresh_tombstone_list(): Promise<DuplicateTombstone[]> {
 /** Remove a tombstone; always re-lists. If remove returned false, notify via message. */
 export async function remove_tombstone_and_refresh(
   id: number,
-  confirmFn: (message: string) => boolean = (msg) =>
-    typeof window !== "undefined" ? window.confirm(msg) : true
+  confirmFn: (message: string) => boolean | Promise<boolean> = ask
 ): Promise<tombstone_remove_result> {
   if (
-    !confirmFn("移除此確認重複墓碑？之後同路徑／phash 可能再次被匯入。")
+    !(await confirmFn(
+      "移除此確認重複墓碑？之後同路徑／phash 可能再次被匯入。"
+    ))
   ) {
     const tombstones = await refresh_tombstone_list().catch(() => []);
     return { ok: false, error: "已取消", tombstones };

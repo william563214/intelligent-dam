@@ -10,6 +10,8 @@ const queryLibraryPendingCounts = vi.fn();
 const listFilteredFileIds = vi.fn();
 const batchEditFilesMetadata = vi.fn();
 const previewBatchOrganize = vi.fn();
+const enqueuePipelineJobs = vi.fn();
+const organizeEligibleFiles = vi.fn();
 const listTags = vi.fn(
   async (): Promise<{ id: number; name: string; category: string }[]> => []
 );
@@ -41,9 +43,9 @@ vi.mock("../api", () => ({
   getLibraryDataVersion: async () => 1,
   getSettings: () => getSettings(),
   getLastUndoableOrganizeBatch: () => getLastUndoableOrganizeBatch(),
-  enqueuePipelineJobs: vi.fn(),
+  enqueuePipelineJobs: (...args: unknown[]) => enqueuePipelineJobs(...args),
   executeBatchOrganize: vi.fn(),
-  organizeEligibleFiles: vi.fn(),
+  organizeEligibleFiles: () => organizeEligibleFiles(),
   previewBatchOrganize: () => previewBatchOrganize(),
   undoLastOrganizeBatch: vi.fn(),
 }));
@@ -325,6 +327,43 @@ describe("FileBrowser view modes", () => {
     await flush();
     expect(queryLibrary.mock.calls.length).toBe(calls_before);
     expect(el.querySelector("[data-testid=library-view-wall]")).toBeTruthy();
+    await unmount();
+  });
+
+  it("organizes nothing until the user says yes", async () => {
+    let answer = false;
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation((async () => answer) as never);
+    enqueuePipelineJobs.mockResolvedValue({ enqueued: 1, skipped: 0 });
+    organizeEligibleFiles.mockResolvedValue({ enqueued: 2, skipped: 0 });
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const click = async (text: string) => {
+      await act(async () =>
+        Array.from(el.querySelectorAll("button"))
+          .find((node) => node.textContent?.trim().startsWith(text))!
+          .click()
+      );
+      await settle_browser();
+    };
+    await act(async () =>
+      el
+        .querySelector<HTMLInputElement>(
+          "[data-testid=library-view-grid] input[type=checkbox]"
+        )!
+        .click()
+    );
+    for (answer of [false, true]) {
+      await click("整理搬移");
+      expect(enqueuePipelineJobs).toHaveBeenCalledTimes(answer ? 1 : 0);
+      await click("整理");
+      await click("一鍵整理");
+      expect(organizeEligibleFiles).toHaveBeenCalledTimes(answer ? 1 : 0);
+    }
+    expect(confirm).toHaveBeenCalledTimes(4);
+    confirm.mockRestore();
     await unmount();
   });
 

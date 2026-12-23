@@ -1,5 +1,6 @@
 import { resolvePathCollision } from "../api";
 import type { ResolvePathCollisionOutcome } from "../types";
+import { ask } from "./ask";
 
 export type path_collision_action = "suffix" | "skip" | "overwrite";
 
@@ -28,15 +29,14 @@ export async function handle_resolve_path_collision(
   fileId: number,
   action: path_collision_action,
   desiredPath: string,
-  confirmFn: (message: string) => boolean = (msg) =>
-    typeof window !== "undefined" ? window.confirm(msg) : true
+  confirmFn: (message: string) => boolean | Promise<boolean> = ask
 ): Promise<
   | { ok: true; outcome: ResolvePathCollisionOutcome }
   | { ok: false; error: string }
 > {
   let confirmed = false;
   if (action === "overwrite") {
-    if (!confirmFn(confirm_overwrite_message(desiredPath))) {
+    if (!(await confirmFn(confirm_overwrite_message(desiredPath)))) {
       return { ok: false, error: "已取消覆蓋" };
     }
     confirmed = true;

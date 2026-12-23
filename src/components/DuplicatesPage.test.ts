@@ -43,7 +43,11 @@ describe("DuplicatesPage", () => {
       ],
       leftovers: [],
     });
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    // As in the app, where the dialog plugin answers with a Promise
+    let answer = false;
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation((async () => answer) as never);
     const { default: DuplicatesPage } = await import("./DuplicatesPage");
     const { el, unmount } = await mount(
       h(DuplicatesPage, { onOpenFile: () => undefined })
@@ -55,7 +59,7 @@ describe("DuplicatesPage", () => {
     expect(text.indexOf("/v/keeper.mp4")).toBeLessThan(text.indexOf("/v/suspect.mp4"));
     expect(reclaimDuplicate).not.toHaveBeenCalled();
 
-    confirm.mockReturnValue(true);
+    answer = true;
     await act(async () => keep_suspect().click());
     await flush();
     expect(reclaimDuplicate).toHaveBeenCalledWith(
