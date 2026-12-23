@@ -352,10 +352,23 @@ struct FileSample {
 pub fn wait_until_stable<F>(
     path: &Path,
     options: &StabilityOptions,
-    mut should_abort: F,
+    should_abort: F,
 ) -> Result<StableOutcome, StabilityError>
 where
     F: FnMut() -> bool,
+{
+    wait_until_stable_with(path, options, should_abort, try_confirm_ready)
+}
+
+fn wait_until_stable_with<F, P>(
+    path: &Path,
+    options: &StabilityOptions,
+    mut should_abort: F,
+    mut probe: P,
+) -> Result<StableOutcome, StabilityError>
+where
+    F: FnMut() -> bool,
+    P: FnMut(&Path) -> LockProbe,
 {
     let path_label = path.display().to_string();
     let started = Instant::now();
@@ -414,12 +427,16 @@ where
                 }
 
                 if stable_count >= required {
-                    match try_confirm_ready(path) {
-                        LockProbe::Free => {
-                            return Ok(StableOutcome {
-                                size: sample.size,
-                                held_degraded: false,
-                            });
+                    match probe(path) {
+                        LockProbe::Free | LockProbe::Unavailable => {
+                            // The probe takes time: a writer may have added more and
+                            // left meanwhile. The next sample then starts over.
+                            if matches!(sample_file(path), Ok(Some(now)) if now == sample) {
+                                return Ok(StableOutcome {
+                                    size: sample.size,
+                                    held_degraded: false,
+                                });
+                            }
                         }
                         LockProbe::Held => {
                             let now = Instant::now();
@@ -456,12 +473,6 @@ where
                             last_sample = None;
                             stable_count = 0;
                             probe_held_since = None;
-                        }
-                        LockProbe::Unavailable => {
-                            return Ok(StableOutcome {
-                                size: sample.size,
-                                held_degraded: false,
-                            });
                         }
                     }
                 }
@@ -799,6 +810,33 @@ mod tests {
         assert_eq!(outcome.size, 8 * 64);
         assert!(!outcome.held_degraded);
         assert_eq!(fs::metadata(&path).unwrap().len(), 8 * 64);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn file_that_changed_during_the_probe_is_not_stable_yet() {
+        let path = unique_temp_file("probe_race");
+        fs::write(&path, [0; 64]).unwrap();
+        let opts = StabilityOptions {
+            poll_interval: Duration::from_millis(1),
+            stable_checks: 2,
+            timeout: Duration::from_secs(8),
+            missing_grace: Duration::from_secs(1),
+            held_degrade_after: Duration::ZERO,
+        };
+        let mut probes = 0;
+        let outcome = wait_until_stable_with(&path, &opts, || false, |path| {
+            probes += 1;
+            if probes == 1 {
+                // The writer finishes and closes the file while the probe runs
+                fs::write(path, [0; 512]).unwrap();
+            }
+            LockProbe::Free
+        })
+        .expect("eventually stable");
+        assert_eq!(outcome.size, 512);
+        assert_eq!(probes, 2);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
