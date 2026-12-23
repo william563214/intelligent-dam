@@ -161,6 +161,37 @@ async fn scan_skips_excluded_and_unchanged_without_force() {
     assert_eq!(forced.imported_count, 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_library_stays_usable_during_a_large_scan() {
+    let fx = Fixture::new();
+    let media = fx.temp().join("large");
+    fs::create_dir_all(&media).expect("mkdir");
+    let total = 1000;
+    for i in 0..total {
+        fs::write(media.join(format!("video-{i}.mp4")), b"x").expect("write");
+    }
+    let mut settings = AppSettings::default();
+    settings.scan_compute_phash = false;
+    settings.scan_generate_cover = false;
+    settings.scan_generate_sprite = false;
+
+    let db = Arc::clone(&fx.db);
+    let reader = std::thread::spawn(move || loop {
+        let count = db.lock().expect("lock").list_indexed_file_paths().expect("list").len();
+        if count > 0 {
+            return count;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    });
+    let media = media.to_string_lossy().to_string();
+    let scan = scan_directory(media, &fx.db, &fx.queue, &settings, None)
+        .await
+        .expect("scan");
+    assert_eq!(scan.imported_count, total);
+    let first_seen = reader.join().expect("reader");
+    assert!(first_seen < total, "waited for all {first_seen} files");
+}
+
 #[tokio::test]
 async fn scan_restores_missing_file_when_only_new() {
     // External drive unplug/replug: missing row must return to ready (#96 B3)

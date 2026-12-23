@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
-import { getAllFiles, listMetadataMergePending } from "../api";
+import { getAllFiles, getFileDetail, listMetadataMergePending } from "../api";
 import type { FileWithMetadata, MetadataMergePending } from "../types";
+import { file_detail_as_with_metadata } from "../utils/fileDetail";
 import { status_badge_class, status_label } from "../utils/fileStatus";
 import { pending_badge_label } from "../utils/metadataMergeReview";
 import MetadataEditorPanel from "./MetadataEditorPanel";
@@ -47,10 +48,14 @@ export default function ManualOrganize() {
   const reloadFile = async (
     fileId: number
   ): Promise<FileWithMetadata | null> => {
-    const data = await getAllFiles();
-    setFiles(data);
+    const row = await getFileDetail(fileId);
+    const refreshed = row && file_detail_as_with_metadata(row);
+    setFiles((prev) =>
+      refreshed
+        ? prev.map((f) => (f.file.id === fileId ? refreshed : f))
+        : prev.filter((f) => f.file.id !== fileId)
+    );
     await refreshPending();
-    const refreshed = data.find((f) => f.file.id === fileId) || null;
     // The user may have picked another file while this was loading
     setSelectedFile((current) =>
       current?.file.id === fileId ? refreshed : current

@@ -2938,6 +2938,8 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_metadata_change_items_batch
                 ON MetadataChangeItems(batch_id);
+            CREATE INDEX IF NOT EXISTS idx_metadata_change_items_file
+                ON MetadataChangeItems(file_id);
             CREATE INDEX IF NOT EXISTS idx_metadata_change_batches_created
                 ON MetadataChangeBatches(created_at DESC);
             ",
@@ -3036,6 +3038,8 @@ impl Database {
                 "
                 CREATE INDEX IF NOT EXISTS idx_organize_batch_items_batch
                     ON OrganizeBatchItems(batch_id);
+                CREATE INDEX IF NOT EXISTS idx_organize_batch_items_file
+                    ON OrganizeBatchItems(file_id);
                 CREATE INDEX IF NOT EXISTS idx_organize_batches_created
                     ON OrganizeBatches(created_at DESC);
                 ",
@@ -3123,6 +3127,8 @@ impl Database {
             "
             CREATE INDEX IF NOT EXISTS idx_organize_batch_items_batch
                 ON OrganizeBatchItems(batch_id);
+            CREATE INDEX IF NOT EXISTS idx_organize_batch_items_file
+                ON OrganizeBatchItems(file_id);
             CREATE INDEX IF NOT EXISTS idx_organize_batches_created
                 ON OrganizeBatches(created_at DESC);
             ",
@@ -7674,26 +7680,10 @@ impl Database {
         Ok(cleared)
     }
 
-    /// 依磁碟路徑存在與否調整 missing / ready
-    /// 不覆寫 processing 或 scrape_failed 除非路徑已消失
-    pub fn reconcile_missing_files(&self) -> SqliteResult<usize> {
+    pub fn list_file_paths_and_status(&self) -> SqliteResult<Vec<(i64, String, String)>> {
         let mut stmt = self.conn.prepare("SELECT id, path, status FROM Files")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-
-        let mut changed = 0usize;
-        for row in rows {
-            let (id, path, status) = row?;
-            if self.apply_missing_status(id, &path, &status)? {
-                changed += 1;
-            }
-        }
-        Ok(changed)
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect()
     }
 
     /// Reconcile missing/ready for a single file id (detail page; S4)
@@ -7711,6 +7701,8 @@ impl Database {
         self.apply_missing_status(file_id, &row.0, &row.1)
     }
 
+    /// 依磁碟路徑存在與否調整 missing / ready
+    /// 不覆寫 processing 或 scrape_failed 除非路徑已消失
     fn apply_missing_status(&self, id: i64, path: &str, status: &str) -> SqliteResult<bool> {
         let exists = Path::new(path).exists();
         if !exists && status != file_status::missing {
@@ -11573,6 +11565,33 @@ mod tests {
         assert_eq!(file.status, file_status::scrape_failed);
     }
 
+    /// Without these, removing one file reads the whole history of all files
+    #[test]
+    fn file_history_is_found_by_file() {
+        let path = temp_db_path("history-index");
+        let plans = |db: &Database| {
+            ["MetadataChangeItems", "OrganizeBatchItems"].map(|table| {
+                let sql = format!("EXPLAIN QUERY PLAN SELECT id FROM {table} WHERE file_id = 1");
+                db.conn.query_row(&sql, [], |row| row.get::<_, String>(3)).unwrap()
+            })
+        };
+        let all_indexed = |plans: [String; 2]| plans.iter().all(|p| p.contains("USING"));
+        let db = Database::new(path.to_str().unwrap()).unwrap();
+        assert!(all_indexed(plans(&db)), "{:?}", plans(&db));
+        // A library from an earlier version gets them on the next start
+        db.conn
+            .execute_batch(
+                "DROP INDEX idx_metadata_change_items_file;
+                 DROP INDEX idx_organize_batch_items_file;",
+            )
+            .unwrap();
+        drop(db);
+        let db = Database::new(path.to_str().unwrap()).unwrap();
+        assert!(all_indexed(plans(&db)), "{:?}", plans(&db));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn reconcile_marks_absent_path_missing_and_restores_ready() {
         let db = open_memory_db();
@@ -11595,16 +11614,14 @@ mod tests {
         );
 
         std::fs::remove_file(&path).expect("unlink");
-        let changed = db.reconcile_missing_files().expect("reconcile");
-        assert_eq!(changed, 1);
+        assert!(db.reconcile_file_missing_status(file_id).expect("reconcile"));
         assert_eq!(
             db.get_file_by_id(file_id).unwrap().status,
             file_status::missing
         );
 
         std::fs::write(&path, b"x").expect("restore");
-        let changed = db.reconcile_missing_files().expect("reconcile again");
-        assert_eq!(changed, 1);
+        assert!(db.reconcile_file_missing_status(file_id).expect("again"));
         assert_eq!(
             db.get_file_by_id(file_id).unwrap().status,
             file_status::ready
@@ -11621,8 +11638,7 @@ mod tests {
             .expect("insert");
         db.update_file_status(file_id, file_status::processing)
             .expect("processing");
-        let changed = db.reconcile_missing_files().expect("reconcile");
-        assert_eq!(changed, 1);
+        assert!(db.reconcile_file_missing_status(file_id).expect("reconcile"));
         assert_eq!(
             db.get_file_by_id(file_id).unwrap().status,
             file_status::missing

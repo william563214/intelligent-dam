@@ -2764,8 +2764,7 @@ mod tests {
         fs::create_dir_all(desired.parent().unwrap()).unwrap();
         fs::rename(&src, &desired).unwrap();
 
-        let n = db.reconcile_missing_files().expect("reconcile");
-        assert!(n >= 1);
+        assert!(db.reconcile_file_missing_status(file_id).expect("reconcile"));
         assert_eq!(
             db.get_file_by_id(file_id).unwrap().status,
             file_status::missing

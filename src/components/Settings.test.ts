@@ -27,7 +27,15 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("../api", () => api);
-vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+const heard = vi.hoisted(
+  () => new Map<string, (event: { payload: unknown }) => void>()
+);
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, handler: (e: { payload: unknown }) => void) => {
+    heard.set(name, handler);
+    return () => {};
+  },
+}));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
 const on_disk = {
@@ -210,6 +218,21 @@ describe("Settings buttons that save on their own", () => {
       avdcPath: "D:/new.py",
       aiAccessEnabled: false,
     });
+  });
+
+  it("reads the queue once for a burst of progress", async () => {
+    const before = api.getTaskQueueStatus.mock.calls.length;
+    vi.useFakeTimers();
+    await act(async () => {
+      for (let jobId = 0; jobId < 50; jobId++) {
+        heard.get("task-queue-progress")!({
+          payload: { jobId, fileId: jobId, kind: "phash", state: "succeeded" },
+        });
+      }
+      vi.advanceTimersByTime(1000);
+    });
+    vi.useRealTimers();
+    expect(api.getTaskQueueStatus.mock.calls.length - before).toBe(1);
   });
 
   it("a number can be cleared and typed again", async () => {

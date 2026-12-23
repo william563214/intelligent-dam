@@ -4,6 +4,7 @@ import type { FileWithMetadata, MetadataMergePending } from "../types";
 import { flush, h, mount } from "../test/domRender";
 
 const getAllFiles = vi.fn();
+const getFileDetail = vi.fn();
 const listMetadataMergePending = vi.fn();
 const listFieldProvenance = vi.fn();
 const getScrapeChoicePending = vi.fn();
@@ -18,6 +19,7 @@ const generatePreview = vi.fn();
 
 vi.mock("../api", () => ({
   getAllFiles: () => getAllFiles(),
+  getFileDetail: (fileId: number) => getFileDetail(fileId),
   listMetadataMergePending: (fileId?: number | null) =>
     listMetadataMergePending(fileId),
   listFieldProvenance: (fileId: number) => listFieldProvenance(fileId),
@@ -86,6 +88,11 @@ describe("ManualOrganize", () => {
   beforeEach(() => {
     document.body.innerHTML = "";
     getAllFiles.mockReset();
+    getFileDetail
+      .mockReset()
+      .mockImplementation(async (id: number) =>
+        sample_file(id, id === 1 ? "Alpha" : "Beta")
+      );
     listMetadataMergePending.mockReset();
     listFieldProvenance.mockReset();
     getScrapeChoicePending.mockReset();
@@ -220,7 +227,7 @@ describe("ManualOrganize", () => {
       summary: "Story",
       cover_image: "C:/covers/1.jpg",
     });
-    getAllFiles.mockResolvedValue([scraped, sample_file(2, "Beta")]);
+    getFileDetail.mockResolvedValue(scraped);
     await press(el, "儲存");
 
     expect(updateFileMetadata).toHaveBeenCalledWith(
@@ -235,12 +242,21 @@ describe("ManualOrganize", () => {
     await unmount();
   });
 
+  it("reads only the changed file again, not the whole library", async () => {
+    updateFileMetadata.mockReset().mockResolvedValue(undefined);
+    const { el, unmount } = await open_alpha();
+    await press(el, "編輯");
+    await type_title(el, "Gamma");
+    getFileDetail.mockResolvedValue(sample_file(1, "Gamma"));
+    await press(el, "儲存");
+    expect(getAllFiles).toHaveBeenCalledTimes(1);
+    expect(button(el, "Gamma"), "the list shows the new title").toBeTruthy();
+    expect(button(el, "Beta")).toBeTruthy();
+    await unmount();
+  });
+
   it("keeps unsaved edits when the same file is refreshed", async () => {
     lockMetadataField.mockResolvedValue(undefined);
-    getAllFiles.mockImplementation(async () => [
-      sample_file(1, "Alpha"),
-      sample_file(2, "Beta"),
-    ]);
     const { el, unmount } = await open_alpha();
     await press(el, "編輯");
     await type_title(el, "Half typed");

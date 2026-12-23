@@ -542,6 +542,7 @@ export default function Settings() {
     let unlistenQueue: (() => void) | undefined;
     let unlistenScan: (() => void) | undefined;
     let unlistenMediaBackfill: (() => void) | undefined;
+    let queue_timer: ReturnType<typeof setTimeout> | undefined;
 
     listen<WatcherFileEvent>("watcher-file-detected", (event) => {
       const payload = event.payload;
@@ -589,7 +590,11 @@ export default function Settings() {
       setQueueMessage(
         `佇列 job #${p.jobId} file #${p.fileId} [${p.kind}/${p.state}] attempt ${p.attempt}${detail}${failHint}`
       );
-      void refreshQueueStatus();
+      // Every status lists all jobs, and a long queue sends many events
+      queue_timer ??= setTimeout(() => {
+        queue_timer = undefined;
+        void refreshQueueStatus();
+      }, 500);
     })
       .then((fn) => {
         settle_listen_promise(cancelled, fn, (u) => {
@@ -635,6 +640,7 @@ export default function Settings() {
 
     return () => {
       cancelled = true;
+      clearTimeout(queue_timer);
       if (unlistenFile) {
         unlistenFile();
       }
