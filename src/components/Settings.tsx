@@ -147,6 +147,7 @@ const default_settings: AppSettings = {
   logLevel: "info",
   logToFile: false,
   followCheckDaily: false,
+  subtitlecatEnabled: false,
   numberRules: [],
   aiAccessEnabled: false,
 };
@@ -212,6 +213,7 @@ function settings_from_response(loaded: AppSettings): AppSettings {
     logLevel: parse_app_log_level(loaded.logLevel) as AppLogLevelSetting,
     logToFile: Boolean(loaded.logToFile),
     followCheckDaily: Boolean(loaded.followCheckDaily),
+    subtitlecatEnabled: Boolean(loaded.subtitlecatEnabled),
     numberRules: loaded.numberRules ?? [],
     aiAccessEnabled: Boolean(loaded.aiAccessEnabled),
   };
@@ -223,6 +225,7 @@ const settings_sections = [
   "刮削來源",
   "番號規則",
   "新作檢查",
+  "線上字幕",
   "輸出位置",
   "排除路徑",
   "輸出模板",
@@ -2173,6 +2176,29 @@ export default function Settings() {
           <p className="mt-1 text-xs text-gray-500">
             程式開啟時才會檢查，並把追蹤對象的 ID 傳到上方設定的
             StashDB。只列出新作，不會下載影片。
+          </p>
+        </section>
+
+        <section data-section="線上字幕">
+          <h3 className="mb-2 text-base font-semibold text-gray-900">
+            線上字幕
+          </h3>
+          <label className="flex items-center gap-2 text-sm text-gray-700">
+            <input
+              type="checkbox"
+              checked={settings.subtitlecatEnabled}
+              onChange={(e) =>
+                setSettings({
+                  ...settings,
+                  subtitlecatEnabled: e.target.checked,
+                })
+              }
+            />
+            播放時可以到 SubtitleCat 找字幕
+          </label>
+          <p className="mt-1 text-xs text-gray-500">
+            按下「線上找字幕」時，才會把影片的番號傳到
+            subtitlecat.com。字幕可能為機器翻譯。
           </p>
         </section>
 

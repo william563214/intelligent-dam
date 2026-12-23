@@ -41,6 +41,7 @@ const base_settings: AppSettings = {
   logLevel: "info",
   logToFile: false,
   followCheckDaily: false,
+  subtitlecatEnabled: false,
   numberRules: [],
   aiAccessEnabled: false,
 };

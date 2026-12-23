@@ -27,6 +27,7 @@ mod mcp_server;
 mod name_aliases;
 mod number_rules;
 mod follows;
+mod subtitlecat;
 mod subtitles;
 mod taste;
 mod play_wall;
@@ -469,6 +470,8 @@ pub fn run() {
             library_commands::list_subtitles_command,
             library_commands::load_subtitle_command,
             library_commands::choose_subtitle_command,
+            library_commands::find_online_subtitles_command,
+            library_commands::download_online_subtitle_command,
             library_commands::library_data_version_command,
             library_commands::ai_connection_command,
             library_commands::list_ai_tag_batches_command,

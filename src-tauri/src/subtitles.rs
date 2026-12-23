@@ -129,6 +129,31 @@ pub fn load_file(path: &Path) -> Result<Subtitle, String> {
     })
 }
 
+/// Keep a subtitle from elsewhere next to the video, as `movie.zh-TW.srt`.
+/// Existing files are never replaced; returns the name it got.
+pub fn save_beside(video: &Path, language: &str, text: &str) -> Result<String, String> {
+    // An error page or an empty file is not worth keeping
+    to_vtt(text)?;
+    let stem = video.file_stem().unwrap_or_default().to_string_lossy();
+    for n in 1..100 {
+        let copy = if n == 1 { String::new() } else { format!(".{n}") };
+        let path = video.with_file_name(format!("{stem}.{language}{copy}.srt"));
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                return std::io::Write::write_all(&mut file, text.as_bytes())
+                    .map(|()| file_name(&path))
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&path);
+                        format!("無法把字幕存在影片旁：{e}")
+                    });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("無法把字幕存在影片旁：{e}")),
+        }
+    }
+    Err("影片旁的字幕檔太多了".into())
+}
+
 fn decode(bytes: &[u8]) -> String {
     if let Some((encoding, _)) = Encoding::for_bom(bytes) {
         return encoding.decode(bytes).0.into_owned();
@@ -341,6 +366,23 @@ fn parse_ass(text: &str) -> Vec<Cue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_subtitle_belongs_to_the_video_and_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("ABC-123.v1.mp4");
+        std::fs::write(&video, b"v").unwrap();
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\n你好\n";
+
+        save_beside(&video, "zh-TW", "<html>busy</html>").unwrap_err();
+        assert!(subtitles_beside(&video).unwrap().is_empty());
+        assert_eq!(save_beside(&video, "zh-TW", srt).unwrap(), "ABC-123.v1.zh-TW.srt");
+        let second = srt.replace("你好", "再見");
+        assert_eq!(save_beside(&video, "zh-TW", &second).unwrap(), "ABC-123.v1.zh-TW.2.srt");
+        for (name, line) in [("ABC-123.v1.zh-TW.srt", "你好"), ("ABC-123.v1.zh-TW.2.srt", "再見")] {
+            assert!(load_beside(&video, name).unwrap().vtt.contains(line), "{name}");
+        }
+    }
 
     #[test]
     fn srt_becomes_vtt_with_only_safe_tags() {

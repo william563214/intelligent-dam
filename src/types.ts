@@ -464,6 +464,8 @@ export interface AppSettings {
   logToFile: boolean;
   /** Look for new releases of followed names once a day (default off) */
   followCheckDaily: boolean;
+  /** Ask subtitlecat.com for subtitles from the player */
+  subtitlecatEnabled: boolean;
   /** User number rules, tried before the built-in ones (#80) */
   numberRules: NumberRule[];
   /** Let AI assistants on this computer use the MCP interface */
@@ -483,6 +485,13 @@ export interface WallVersion {
 export interface LinkNotice {
   ok: boolean;
   message: string;
+}
+
+/** One search result on SubtitleCat */
+export interface OnlineSubtitle {
+  title: string;
+  original: string | null;
+  page: string;
 }
 
 /** A subtitle file converted to WebVTT */

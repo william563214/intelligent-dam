@@ -4,6 +4,8 @@ import { flush, h, mount } from "../test/domRender";
 
 const api = vi.hoisted(() => ({
   chooseSubtitle: vi.fn(),
+  downloadOnlineSubtitle: vi.fn(),
+  findOnlineSubtitles: vi.fn(),
   listSubtitles: vi.fn(),
   loadSubtitle: vi.fn(),
   openWithDefaultPlayer: vi.fn(async () => {}),
@@ -124,6 +126,59 @@ describe("WallPlayer subtitles", () => {
     await click(button(el, "選擇其他字幕檔"));
     expect(api.chooseSubtitle).toHaveBeenLastCalledWith(1);
     expect(track_label(el)).toBe("x.ass");
+    await unmount();
+  });
+
+  it("saves an online subtitle next to the video and shows it", async () => {
+    api.listSubtitles.mockResolvedValue([]);
+    const { el, unmount } = await open_player();
+    await click(button(el, "字幕"));
+    api.findOnlineSubtitles.mockRejectedValueOnce("線上找字幕目前關閉");
+    await click(button(el, "線上找字幕"));
+    expect(el.querySelector("[role=alert]")?.textContent).toBe(
+      "線上找字幕目前關閉"
+    );
+    expect(el.textContent).not.toContain("讀取失敗");
+
+    api.findOnlineSubtitles.mockResolvedValueOnce([
+      { title: "ABC-123", original: "Japanese", page: "subs/7/ABC-123.html" },
+    ]);
+    await click(button(el, "線上找字幕"));
+    expect(el.querySelector("[role=alert]")).toBeNull();
+    expect(el.textContent).toContain("可能為機器翻譯");
+    api.downloadOnlineSubtitle.mockResolvedValueOnce("1.zh-TW.srt");
+    await click(button(el, "譯自 Japanese"));
+    expect(api.downloadOnlineSubtitle).toHaveBeenLastCalledWith(
+      1,
+      "subs/7/ABC-123.html"
+    );
+    expect(track_label(el)).toBe("1.zh-TW.srt");
+    // Listed from now on, so it can be turned off and on again
+    await pick(el, "字幕檔", "");
+    await pick(el, "字幕檔", "1.zh-TW.srt");
+    expect(track_label(el)).toBe("1.zh-TW.srt");
+    await unmount();
+  });
+
+  it("does not show an online subtitle on another part", async () => {
+    const { el, unmount } = await open_player();
+    await click(button(el, "字幕"));
+    api.findOnlineSubtitles.mockResolvedValueOnce([
+      { title: "ABC-123", original: null, page: "subs/7/ABC-123.html" },
+    ]);
+    await click(button(el, "線上找字幕"));
+    let finish: (name: string) => void = () => {};
+    api.downloadOnlineSubtitle.mockImplementationOnce(
+      () => new Promise((resolve) => (finish = resolve))
+    );
+    const panel = el.querySelector("#subtitle-panel") as HTMLElement;
+    await click(button(panel, "ABC-123"));
+    await click(button(el, "CD2"));
+    expect(el.textContent).not.toContain("可能為機器翻譯");
+    await act(async () => finish("1.zh-TW.srt"));
+    await flush();
+    expect(track_label(el)).toBe("2.srt");
+    expect(el.textContent).not.toContain("1.zh-TW.srt");
     await unmount();
   });
 

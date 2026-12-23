@@ -13,6 +13,7 @@ use crate::pipeline::PipelineOptions;
 use crate::play_wall::WallItem;
 use crate::settings::SettingsStore;
 use crate::task_queue::TaskQueue;
+use crate::subtitlecat::{self, OnlineSubtitle};
 use crate::subtitles::{self, Subtitle};
 use crate::taste::TasteProfile;
 use crate::ManagedDatabase;
@@ -313,6 +314,37 @@ pub async fn choose_subtitle_command(
             .into_path()
             .map_err(|e| format!("無法讀取字幕檔：{e}"))?;
         subtitles::load_file(&path).map(Some)
+    })
+    .await
+}
+
+fn web_get() -> Result<crate::theporndb::JsonGetProbe, String> {
+    crate::theporndb::reqwest_json_get_probe(std::time::Duration::from_secs(20))
+}
+
+#[tauri::command]
+pub async fn find_online_subtitles_command(
+    file_id: i64,
+    db: State<'_, ManagedDatabase>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<Vec<OnlineSubtitle>, String> {
+    let settings = get_settings(&settings_store)?;
+    let video = beside_video(db, file_id, |video| Ok(video.to_path_buf())).await?;
+    subtitlecat::search(&video, &settings, &web_get()?).await
+}
+
+/// Saves the file next to the video and returns its name
+#[tauri::command]
+pub async fn download_online_subtitle_command(
+    file_id: i64,
+    page: String,
+    db: State<'_, ManagedDatabase>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<String, String> {
+    let settings = get_settings(&settings_store)?;
+    let (language, text) = subtitlecat::download(&page, &settings, &web_get()?).await?;
+    beside_video(db, file_id, move |video| {
+        subtitles::save_beside(video, language, &text)
     })
     .await
 }

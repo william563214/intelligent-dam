@@ -64,6 +64,7 @@ import type {
   TaskQueueStatus,
   TasteProfile,
   WallItem,
+  OnlineSubtitle,
   Subtitle,
   LinkNotice,
 } from "./types";
@@ -343,6 +344,20 @@ export async function loadSubtitle(
 /** Opens a file dialog; null when it was cancelled */
 export async function chooseSubtitle(fileId: number): Promise<Subtitle | null> {
   return await invoke("choose_subtitle_command", { fileId });
+}
+
+export async function findOnlineSubtitles(
+  fileId: number
+): Promise<OnlineSubtitle[]> {
+  return await invoke("find_online_subtitles_command", { fileId });
+}
+
+/** Saves the Chinese file next to the video and returns its name */
+export async function downloadOnlineSubtitle(
+  fileId: number,
+  page: string
+): Promise<string> {
+  return await invoke("download_online_subtitle_command", { fileId, page });
 }
 
 /** Computed locally from ratings and plays (#79) */
