@@ -205,7 +205,6 @@ fn preview_one(
     studio_canon: &HashMap<String, String>,
     batch_studio: &mut HashMap<String, String>,
 ) -> Result<OrganizePreviewItem> {
-    let template = settings.output_template.trim();
     let guard = db
         .lock()
         .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
@@ -294,7 +293,7 @@ fn preview_one(
         &settings.number_rules,
     );
 
-    let desired = match path_template::render_output_path(template, &ctx, &base_dir) {
+    let desired = match pipeline::template_destination(settings, &ctx, &source, &base_dir) {
         Ok(p) => p,
         Err(e) => {
             return Ok(OrganizePreviewItem {
@@ -1062,6 +1061,80 @@ mod tests {
                 assert_second_round_is_noop("{{studio}}/{{date}}_{{title}}.{{ext}}", rooted, title);
                 assert_second_round_is_noop("{{studio}}/{{date}}_{{filename}}", rooted, title);
             }
+        }
+    }
+
+    #[test]
+    fn a_new_title_renames_the_file_without_nesting_folders() {
+        for rooted in [true, false] {
+            let root = temp_root("retitle");
+            let db = open_db(&root);
+            let src = root.join("inbox").join("a.mp4");
+            fs::create_dir_all(src.parent().unwrap()).unwrap();
+            let id = seed_file(&db, &src, "Old");
+            let mut settings = AppSettings::default();
+            if rooted {
+                settings.organize_output_root = root.join("lib").to_string_lossy().to_string();
+            }
+            let folder = root.join(if rooted { "lib" } else { "inbox" }).join("Studio");
+            for title in ["Old", "New", "Newer"] {
+                {
+                    let guard = db.lock().unwrap();
+                    let mut meta = guard.get_metadata(id).unwrap().unwrap();
+                    meta.title = Some(title.into());
+                    guard.update_metadata(&meta).unwrap();
+                }
+                let preview = preview_batch_organize(&db, &settings, Some(vec![id])).unwrap();
+                execute_batch_organize(&db, &settings, plans_from_preview(&preview), None).unwrap();
+                let path = db.lock().unwrap().get_file_by_id(id).unwrap().path;
+                let want = folder.join(format!("2024-01-01_{title}.mp4"));
+                assert!(path_template::paths_equal(Path::new(&path), &want), "{rooted}: {path}");
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Another file has the plain name, so the user chose `_2` for this one
+    #[test]
+    fn a_numbered_name_the_user_chose_is_in_place() {
+        for rooted in [true, false] {
+            let root = temp_root("numbered");
+            let db = open_db(&root);
+            let folder = root.join("lib").join("Studio");
+            fs::create_dir_all(&folder).unwrap();
+            let plain = folder.join("2024-01-01_T.mp4");
+            seed_file(&db, &plain, "T");
+            let id = seed_file(&db, &folder.join("2024-01-01_T_2.mp4"), "T");
+            let mut settings = AppSettings::default();
+            if rooted {
+                settings.organize_output_root = root.join("lib").to_string_lossy().to_string();
+            }
+            let outcome = || {
+                let preview = preview_batch_organize(&db, &settings, Some(vec![id])).unwrap();
+                preview.items[0].outcome.clone()
+            };
+            assert_eq!(outcome(), OUTCOME_COLLISION, "a number alone says nothing");
+            {
+                let guard = db.lock().unwrap();
+                guard.mark_path_collision_atomic(id, plain.to_str().unwrap(), None).unwrap();
+                guard.resolve_path_collision(id, "suffix").unwrap();
+            }
+            assert_eq!(outcome(), OUTCOME_NOOP, "{rooted}");
+            {
+                let guard = db.lock().unwrap();
+                let (old, new) = (guard.get_file_by_id(id).unwrap().path, folder.join("x.mp4"));
+                fs::rename(&old, &new).unwrap();
+                guard.heal_moved_path(id, &old, new.to_str().unwrap()).unwrap();
+            }
+            assert_eq!(outcome(), OUTCOME_COLLISION, "another name is not the chosen one");
+            {
+                let guard = db.lock().unwrap();
+                let mut meta = guard.get_metadata(id).unwrap().unwrap();
+                meta.title = Some("New".into());
+                guard.update_metadata(&meta).unwrap();
+            }
+            assert_eq!(outcome(), OUTCOME_MOVE, "a new title still renames it");
+            let _ = fs::remove_dir_all(&root);
         }
     }
 

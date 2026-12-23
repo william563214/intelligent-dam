@@ -480,14 +480,17 @@ fn ensure_source_extension(rendered: &str, ext: &str) -> Result<()> {
     }
 }
 
-/// Keep parts of one release apart when the template drops the `CD1` marker
+/// Keep parts of one release apart when the template or the length limit drops the `CD1` marker
 fn append_part_marker(rendered: &mut String, context: &TemplateContext) {
-    let name = rendered.rsplit('/').next().unwrap_or(rendered);
+    let start = rendered.rfind('/').map_or(0, |i| i + 1);
+    let name = cap_filename_utf8_bytes(&rendered[start..], max_path_segment_bytes);
     if context.part.is_empty() || name.to_lowercase().contains(&context.part.to_lowercase()) {
         return;
     }
-    let at = rendered.len() - context.ext.len() - 1;
-    rendered.insert_str(at, &format!("-{}", context.part));
+    let end = format!("-{}.{}", context.part, context.ext);
+    let stem = &rendered[start..rendered.len() - context.ext.len() - 1];
+    let stem = cap_segment_utf8_bytes(stem, max_path_segment_bytes.saturating_sub(end.len()));
+    rendered.replace_range(start.., &format!("{stem}{end}"));
 }
 
 /// Name directories whose field was empty `Unknown` instead of dropping the level
@@ -2131,6 +2134,35 @@ mod tests {
         assert_eq!(render("ABC-123_cd2_x.mp4", "T"), PathBuf::from("/lib/T-cd2.mp4"));
         assert_eq!(render("Foo Part 2.mp4", "Foo Part 2"), PathBuf::from("/lib/Foo Part 2.mp4"));
         assert_eq!(render("ABC-123.mp4", "T"), PathBuf::from("/lib/T.mp4"));
+    }
+
+    #[test]
+    fn parts_stay_apart_whatever_the_title_length() {
+        for template in ["{{date}}_{{title}}.{{ext}}", "{{title}}_{{filename}}"] {
+            for length in 0..100 {
+                let title = "あ".repeat(length);
+                let names: Vec<String> = ["CD1", "CD2"]
+                    .iter()
+                    .map(|part| {
+                        let source = format!("ABC-123-{part}.mp4");
+                        let ctx = TemplateContext::from_metadata(
+                            Path::new(&source),
+                            None,
+                            Some("2024-01-01"),
+                            Some(&title),
+                            None,
+                            &[],
+                        );
+                        let path = render_output_path(template, &ctx, Path::new("/lib")).unwrap();
+                        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+                        assert!(name.len() <= max_path_segment_bytes, "{length}: {name}");
+                        assert!(name.ends_with(&format!("{part}.mp4")), "{length}: {name}");
+                        name
+                    })
+                    .collect();
+                assert_ne!(names[0], names[1]);
+            }
+        }
     }
 
     #[test]

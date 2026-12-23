@@ -194,6 +194,54 @@ pub fn lacks_organize_metadata(meta: Option<&Metadata>) -> bool {
     })
 }
 
+fn is_rootless(settings: &AppSettings) -> bool {
+    settings.organize_output_root.trim().is_empty()
+        && !path_template::is_absolute_template(settings.output_template.trim())
+}
+
+/// Where the template puts this file. Without an output root the folders are made next to
+/// the file, so one that is already inside them only gets its new name.
+pub fn template_destination(
+    settings: &AppSettings,
+    ctx: &TemplateContext,
+    source: &Path,
+    base_dir: &Path,
+) -> Result<PathBuf> {
+    let template = settings.output_template.trim();
+    if is_rootless(settings) {
+        let relative = render_output_path(template, ctx, Path::new(""))?;
+        if let (Some(folders), Some(name), Some(current)) =
+            (relative.parent(), relative.file_name(), source.parent())
+        {
+            if path_ends_with_folded(current, folders) {
+                return Ok(current.join(name));
+            }
+        }
+    }
+    render_output_path(template, ctx, base_dir)
+}
+
+/// `T_2.mp4` stands for `T.mp4` when the user chose the numbered name over a collision
+fn is_chosen_numbered_name(
+    db: &Database,
+    file_id: i64,
+    source: &Path,
+    desired: &Path,
+) -> Result<bool> {
+    let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
+    let (Some(folder), Some(name), Some(plain)) = (source.parent(), stem(source), stem(desired))
+    else {
+        return Ok(false);
+    };
+    let numbered = name
+        .strip_prefix(&plain)
+        .and_then(|rest| rest.strip_prefix('_'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    Ok(numbered
+        && desired.parent().is_some_and(|d| path_template::paths_equal(folder, d))
+        && db.has_resolved_path_collision(file_id, &desired.to_string_lossy(), "suffix")?)
+}
+
 /// True when template render already equals the file's current path (move no-op)
 ///
 /// Absolute templates compare full paths Relative templates also treat a path
@@ -239,12 +287,13 @@ pub fn destination_equals_source(
         first_actor,
         &settings.number_rules,
     );
-    let desired = render_output_path(template, &ctx, &base_dir)?;
-    if path_template::paths_equal(&source, &desired) {
+    let desired = template_destination(settings, &ctx, &source, &base_dir)?;
+    if path_template::paths_equal(&source, &desired)
+        || is_chosen_numbered_name(db, file_id, &source, &desired)?
+    {
         return Ok(true);
     }
-    let rootless = settings.organize_output_root.trim().is_empty()
-        && !path_template::is_absolute_template(template);
+    let rootless = is_rootless(settings);
     if !lacks_organize_metadata(meta.as_ref())
         && path_template::is_in_template_layout(
             template,
@@ -1501,7 +1550,7 @@ fn step_move(
         (source, ctx, base_dir)
     };
 
-    let desired = render_output_path(template, &ctx, &base_dir)?;
+    let desired = template_destination(settings, &ctx, &source, &base_dir)?;
     // If rendered path is the source itself skip (no collision / no move)
     if path_template::paths_equal(&source, &desired) {
         if source.is_file() {

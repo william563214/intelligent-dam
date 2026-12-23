@@ -4624,14 +4624,24 @@ impl Database {
         file_id: i64,
         desired_path: &str,
     ) -> SqliteResult<bool> {
+        self.has_resolved_path_collision(file_id, desired_path, "skip")
+    }
+
+    /// What the user last chose for this file, if it was about the same desired path
+    pub fn has_resolved_path_collision(
+        &self,
+        file_id: i64,
+        desired_path: &str,
+        resolution: &str,
+    ) -> SqliteResult<bool> {
         let desired_path = normalize_db_path(desired_path);
         let mut stmt = self.conn.prepare(
             "SELECT 1 FROM PathCollisions
-             WHERE file_id = ?1 AND resolution = 'skip' AND desired_path = ?2
+             WHERE file_id = ?1 AND resolution = ?3 AND desired_path = ?2
              LIMIT 1",
         )?;
         let found = stmt
-            .query_row(params![file_id, desired_path], |_| Ok(()))
+            .query_row(params![file_id, desired_path, resolution], |_| Ok(()))
             .optional()?;
         Ok(found.is_some())
     }
