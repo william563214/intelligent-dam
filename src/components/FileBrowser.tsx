@@ -49,6 +49,7 @@ import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   library_filter_storage_key,
   load_remembered_library_draft,
+  navigate_app_route,
   resolve_library_draft_from_hash,
   serialize_library_draft,
 } from "../utils/appRoute";
@@ -897,6 +898,17 @@ export default function FileBrowser({
               </button>
             ))}
           </div>
+          <button
+            type="button"
+            onClick={() =>
+              navigate_app_route({ kind: "tab", tab: "wall", library: filter })
+            }
+            className="btn"
+            title="用全螢幕封面牆瀏覽並播放目前篩選的影片"
+          >
+            <Icon name="play" />
+            播放牆
+          </button>
           <Menu
             label="整理"
             items={[

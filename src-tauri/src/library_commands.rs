@@ -5,16 +5,18 @@ use crate::ai_access::AiTagBatch;
 use crate::commands::{enqueue_pipeline_jobs, get_settings};
 use crate::duplicate_reclaim::{check_disk, move_to_trash, DiskState, DuplicateReport};
 use crate::follows::{self, Follow, FollowCandidate, FollowCheck, Release, ReleaseStatus};
+use crate::file_open::resolve_existing_library_path;
 use crate::library_health::HealthReport;
 use crate::name_aliases::{NameKind, NameMerge, NameMergeUndo};
 use crate::smart_lists::{SmartList, ORIGIN_USER};
 use crate::pipeline::PipelineOptions;
+use crate::play_wall::WallItem;
 use crate::settings::SettingsStore;
 use crate::task_queue::TaskQueue;
 use crate::taste::TasteProfile;
 use crate::ManagedDatabase;
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 /// Run DB work off the UI thread while holding the shared connection
 async fn with_db<T, F>(db: State<'_, ManagedDatabase>, work: F) -> Result<T, String>
@@ -199,6 +201,48 @@ pub async fn taste_profile_command(
     with_db(db, |db| {
         db.taste_profile()
             .map_err(|e| format!("分析口味失敗: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn play_wall_command(
+    query: LibraryQuery,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+    db: State<'_, ManagedDatabase>,
+) -> Result<Vec<WallItem>, String> {
+    let rules = get_settings(&settings_store)?.number_rules;
+    with_db(db, move |db| {
+        db.play_wall(&query, &rules)
+            .map_err(|e| format!("讀取播放牆失敗: {e}"))
+    })
+    .await
+}
+
+/// Let the page read this one library video and return its path.
+/// The asset scope stays closed for every other file on disk.
+#[tauri::command]
+pub async fn prepare_playback_command(
+    file_id: i64,
+    app: AppHandle,
+    db: State<'_, ManagedDatabase>,
+) -> Result<String, String> {
+    let path = with_db(db, move |db| resolve_existing_library_path(db, file_id)).await?;
+    app.asset_protocol_scope()
+        .allow_file(&path)
+        .map_err(|e| format!("無法讀取影片: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Count a play that happened inside the app
+#[tauri::command]
+pub async fn record_play_command(
+    file_id: i64,
+    db: State<'_, ManagedDatabase>,
+) -> Result<(), String> {
+    with_db(db, move |db| {
+        db.record_file_play(file_id)
+            .map_err(|e| format!("更新播放紀錄失敗：{e}"))
     })
     .await
 }

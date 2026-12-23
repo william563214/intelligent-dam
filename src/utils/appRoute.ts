@@ -22,7 +22,8 @@ export type AppTab =
   | "duplicates"
   | "health"
   | "releases"
-  | "taste";
+  | "taste"
+  | "wall";
 
 export type FileDetailTab = "overview" | "file" | "metadata";
 
@@ -50,6 +51,7 @@ const app_tabs: AppTab[] = [
   "health",
   "releases",
   "taste",
+  "wall",
 ];
 const detail_tabs: FileDetailTab[] = ["overview", "file", "metadata"];
 const sort_fields: LibrarySortField[] = [

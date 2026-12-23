@@ -468,6 +468,23 @@ export interface AppSettings {
   aiAccessEnabled: boolean;
 }
 
+export interface WallVersion {
+  fileId: number;
+  fileName: string;
+  /** `CD1` style marker as written in the file name */
+  part: string | null;
+  width: number | null;
+  height: number | null;
+}
+
+/** One release on the play wall */
+export interface WallItem {
+  number: string | null;
+  title: string;
+  coverImage: string | null;
+  versions: WallVersion[];
+}
+
 export type TasteKind = "actor" | "studio" | "tag";
 
 export interface TasteName {

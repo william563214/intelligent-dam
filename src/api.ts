@@ -63,6 +63,7 @@ import type {
   WatcherStatus,
   TaskQueueStatus,
   TasteProfile,
+  WallItem,
 } from "./types";
 
 export async function scanDirectory(path: string): Promise<ScanResult> {
@@ -308,6 +309,20 @@ export async function listAiTagBatches(): Promise<AiTagBatch[]> {
 /** Returns how many tags were removed */
 export async function undoAiTagBatch(batchId: number): Promise<number> {
   return await invoke("undo_ai_tag_batch_command", { batchId });
+}
+
+/** Every file of the query grouped by release (#83) */
+export async function getPlayWall(query: LibraryQuery): Promise<WallItem[]> {
+  return await invoke("play_wall_command", { query });
+}
+
+/** Lets the page read this one video; returns its path */
+export async function preparePlayback(fileId: number): Promise<string> {
+  return await invoke("prepare_playback_command", { fileId });
+}
+
+export async function recordPlay(fileId: number): Promise<void> {
+  await invoke("record_play_command", { fileId });
 }
 
 /** Computed locally from ratings and plays (#79) */
