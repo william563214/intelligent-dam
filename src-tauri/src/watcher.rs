@@ -481,19 +481,26 @@ fn ingest_worker(
         cancel_jobs,
     } = flags;
     let mut recent: VecDeque<(String, Instant)> = VecDeque::new();
-    // Videos of a folder that arrived as a whole
+    // Videos of a folder that arrived as a whole. Files copied in one by one also
+    // send their own event, which goes first
     let mut in_folder: VecDeque<DetectedPath> = VecDeque::new();
     // Still being written when the wait ended; their next change starts another wait
     let mut unfinished: HashSet<String> = HashSet::new();
 
     while !stop_flag.load(Ordering::SeqCst) {
-        let detected = match in_folder.pop_front() {
-            Some(d) => d,
-            None => match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(d) => d,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
+        let wait = Duration::from_millis(if in_folder.is_empty() { 200 } else { 0 });
+        let detected = match rx.recv_timeout(wait) {
+            Ok(d) => d,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let Some(d) = in_folder.pop_front() else { continue };
+                let key = d.path.to_string_lossy();
+                let known = |guard: &Database| matches!(guard.get_file_by_path(&key), Ok(Some(_)));
+                if db.lock().is_ok_and(|guard| known(&guard)) {
+                    continue;
+                }
+                d
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
         if stop_flag.load(Ordering::SeqCst) {
@@ -1225,6 +1232,32 @@ mod tests {
             attrs: Default::default(),
         };
         assert!(extract_detected_paths(&event).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Copying a folder reports the folder and also each file in it
+    #[test]
+    fn a_copied_folder_takes_each_video_once() {
+        let dir = unique_temp_dir("copied");
+        let folder = dir.join("Album");
+        fs::create_dir_all(&folder).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let send = |path: PathBuf| tx.send(DetectedPath { path, kind: "created" }).unwrap();
+        send(folder.clone());
+        for name in ["a.mp4", "b.mp4"] {
+            fs::write(folder.join(name), name).unwrap();
+            send(folder.join(name));
+        }
+        let started = Instant::now();
+        let names = ingest(&dir, StabilityOptions::for_tests(), rx, |_| {
+            started.elapsed() > Duration::from_secs(1)
+        });
+        assert_eq!(names, ["a.mp4", "b.mp4"]);
+        let db = Database::new(dir.join("library.db").to_str().unwrap()).unwrap();
+        let jobs = db
+            .list_jobs_with_status(&["queued", "running", "completed", "failed", "cancelled"])
+            .unwrap();
+        assert_eq!(jobs.len(), 2, "one fingerprint job per video: {jobs:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

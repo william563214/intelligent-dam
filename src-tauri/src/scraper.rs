@@ -900,10 +900,13 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let xml = "<?xml version=\"1.0\" encoding='Big5'?><rss>影片</rss>";
         let (big5, ..) = encoding_rs::BIG5.encode(xml);
+        let mislabelled = "<?xml version=\"1.0\" encoding=\"utf-16\"?><rss>影片</rss>";
         for (headers, body, want) in [
             ("Content-Type: text/xml\r\n", &big5[..], xml),
             ("Content-Type: text/html; charset=\"big5\"\r\n", &big5[..], xml),
             ("", "影片".as_bytes(), "影片"),
+            // Common mistake of .NET feeds: readable as ASCII, so it is not UTF-16
+            ("", mislabelled.as_bytes(), mislabelled),
         ] {
             let (port, _) = serve(answer("200 OK", headers, body));
             let get = reqwest_json_get_probe(Duration::from_secs(10)).unwrap();

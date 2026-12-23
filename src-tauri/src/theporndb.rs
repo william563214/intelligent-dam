@@ -79,12 +79,16 @@ pub(crate) async fn read_answer(mut resp: reqwest::Response) -> Result<String, S
         body.extend_from_slice(&chunk);
     }
     let start = String::from_utf8_lossy(&body[..body.len().min(200)]);
-    let named = charset.captures(&kind).or_else(|| {
-        // Only a declaration at the very start counts, not a page that mentions one
-        start.trim_start().starts_with("<?xml").then(|| charset.captures(&start))?
-    });
-    let encoding = named
-        .and_then(|found| encoding_rs::Encoding::for_label(found[1].as_bytes()))
+    let named = |text: &str| {
+        encoding_rs::Encoding::for_label(charset.captures(text)?[1].as_bytes())
+    };
+    let encoding = named(&kind)
+        // Only a declaration at the very start counts, not a page that mentions one.
+        // It was readable as ASCII, so `utf-16` there is a mistake for UTF-8
+        .or_else(|| {
+            let declared = start.trim_start().starts_with("<?xml").then(|| named(&start))??;
+            Some(declared.output_encoding())
+        })
         .unwrap_or(encoding_rs::UTF_8);
     Ok(encoding.decode(&body).0.into_owned())
 }
