@@ -977,7 +977,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("idam-batch-{label}-{nanos}"));
+        let dir = crate::test_dir().join(format!("idam-batch-{label}-{nanos}"));
         fs::create_dir_all(&dir).expect("mkdir");
         dir
     }

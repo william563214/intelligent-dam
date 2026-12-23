@@ -1022,14 +1022,12 @@ mod tests {
     static test_counter: AtomicU64 = AtomicU64::new(0);
 
     fn unique_dir(label: &str) -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.temp/tests");
-        let _ = fs::create_dir_all(&root);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let n = test_counter.fetch_add(1, Ordering::Relaxed);
-        let dir = root.join(format!(
+        let dir = crate::test_dir().join(format!(
             "db_backup_{label}_{}_{}_{}",
             std::process::id(),
             nanos,

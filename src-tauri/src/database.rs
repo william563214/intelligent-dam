@@ -10048,18 +10048,8 @@ mod tests {
             .expect("pragma foreign_keys")
     }
 
-    fn ensure_temp_tests_dir() -> PathBuf {
-        // Join components so Windows does not keep literal `/` in the path string
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join(".temp")
-            .join("tests");
-        std::fs::create_dir_all(&dir).expect("mkdir .temp/tests");
-        dir
-    }
-
     fn temp_db_path(label: &str) -> PathBuf {
-        ensure_temp_tests_dir().join(format!(
+        crate::test_dir().join(format!(
             "tags-mig-{label}-{}.db",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -11595,7 +11585,7 @@ mod tests {
     #[test]
     fn reconcile_marks_absent_path_missing_and_restores_ready() {
         let db = open_memory_db();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-status-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -11648,7 +11638,7 @@ mod tests {
     #[test]
     fn insert_conflict_clears_missing_when_rescanned() {
         let db = open_memory_db();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-rescan-status-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -15813,7 +15803,7 @@ mod tests {
 
     #[test]
     fn find_file_occupying_path_matches_native_join_and_rendered() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam_occ_native_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -16121,7 +16111,7 @@ mod tests {
         assert_ne!(nfd.as_bytes(), nfc.as_bytes());
 
         let dir = {
-            let mut d = std::env::temp_dir();
+            let mut d = crate::test_dir();
             d.push(format!(
                 "idam-nfd-{}-{}",
                 std::process::id(),
@@ -16266,7 +16256,7 @@ mod tests {
     #[test]
     fn query_library_filters_sorts_and_paginates() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "lib-query-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -16534,7 +16524,7 @@ mod tests {
     #[test]
     fn category_lists_counts_sort_filter_and_match_query_library() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "cat-list-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -16725,7 +16715,7 @@ mod tests {
     fn studio_filter_and_lists_fold_case_variants() {
         // #128 / #136: vendor filter options and queries are case-insensitive
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "studio-case-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -16831,7 +16821,7 @@ mod tests {
             "v13 scrape_choice_pending must exist on fresh DB"
         );
 
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "lib-pending-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -17402,7 +17392,7 @@ mod tests {
     fn query_library_path_prefix_respects_separator_boundary() {
         // movies/a must not match movies/ab (#100)
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "prefix-bound-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -17457,7 +17447,7 @@ mod tests {
     #[test]
     fn folder_tree_counts_match_query_library_path_prefix() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "folder-tree-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -17538,7 +17528,7 @@ mod tests {
     #[test]
     fn query_library_path_prefix_matches_filesystem_root() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "lib-root-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -19323,7 +19313,7 @@ mod tests {
     fn get_file_detail_reconciles_only_requested_file_id() {
         // #141 N-c: single-file reconcile must not scan the whole library
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "detail-reconcile-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -19379,7 +19369,7 @@ mod tests {
     fn reconcile_file_missing_status_only_touches_one_id() {
         // #141 N-c unit: single-id reconcile marks missing/ready for that row only
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "single-reconcile-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -19429,7 +19419,7 @@ mod tests {
     #[test]
     fn get_file_detail_returns_metadata_and_organize_fields() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "file-detail-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -19513,7 +19503,7 @@ mod tests {
     #[test]
     fn query_library_includes_card_flags_media_and_actors() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "lib-card-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -2025,7 +2025,6 @@ pub fn paths_equal(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -2033,7 +2032,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam_tmpl_{}_{}_{}",
             label,
             std::process::id(),

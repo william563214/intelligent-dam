@@ -92,21 +92,12 @@ mod tests {
         Database::new(":memory:").expect("open memory db")
     }
 
-    fn ensure_temp_tests_dir() -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join(".temp")
-            .join("tests");
-        fs::create_dir_all(&dir).expect("mkdir .temp/tests");
-        dir
-    }
-
     fn unique_temp_file(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        ensure_temp_tests_dir().join(format!(
+        crate::test_dir().join(format!(
             "file-open-{label}-{}-{}.bin",
             std::process::id(),
             nanos
@@ -187,7 +178,7 @@ mod tests {
     #[test]
     fn resolve_rejects_directory_path() {
         let db = open_memory_db();
-        let dir = ensure_temp_tests_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "file-open-dir-{}-{}",
             std::process::id(),
             SystemTime::now()

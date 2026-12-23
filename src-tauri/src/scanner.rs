@@ -2445,7 +2445,7 @@ mod tests {
     }
 
     fn unique_cover_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-cover-{}-{}",
             label,
             std::time::SystemTime::now()
@@ -3230,7 +3230,7 @@ mod tests {
             return;
         }
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-scan-phash-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3412,7 +3412,7 @@ mod tests {
     fn batch_write_error_still_yields_failed_terminal_progress() {
         use std::panic::{catch_unwind, AssertUnwindSafe};
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-batch-fail-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3472,7 +3472,7 @@ mod tests {
     #[cfg(feature = "test-support")]
     #[test]
     fn batched_phash_writes_before_all_jobs_finish() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-batch-phash-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3561,7 +3561,7 @@ mod tests {
     #[cfg(feature = "test-support")]
     #[test]
     fn interrupt_then_rescan_skips_already_written_phash() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-interrupt-phash-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3702,7 +3702,7 @@ mod tests {
     #[cfg(feature = "test-support")]
     #[test]
     fn batched_near_dup_sees_prior_batch_hashes() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-batch-neardup-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3780,7 +3780,7 @@ mod tests {
             return;
         }
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-scan-unlock-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4634,7 +4634,7 @@ mod tests {
 
     #[test]
     fn fill_media_info_failed_probe_stamps_and_does_not_retry() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-media-fail-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4691,7 +4691,7 @@ mod tests {
 
     #[test]
     fn unavailable_ffprobe_does_not_stamp_and_logs_once() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-media-unavail-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4751,7 +4751,7 @@ mod tests {
             eprintln!("skip: ffmpeg/ffprobe unavailable");
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-media-timeout-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4857,7 +4857,7 @@ mod tests {
 
     #[test]
     fn backfill_media_info_skips_stamped_failures_and_continues() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-media-backfill-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4998,7 +4998,7 @@ mod tests {
 
     #[test]
     fn compute_media_info_jobs_respects_cancel_flag_and_emits_cancelled_phase() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-media-cancel-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -5047,7 +5047,7 @@ mod tests {
             eprintln!("skip: ffprobe unavailable for cancel backfill test");
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-media-backfill-cancel-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

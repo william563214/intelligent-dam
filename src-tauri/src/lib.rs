@@ -494,6 +494,20 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
+/// A folder for the running test. Each test has its own thread, and the folder goes
+/// with it, also when the test fails
+#[cfg(test)]
+pub(crate) fn test_dir() -> std::path::PathBuf {
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static folder: tempfile::TempDir = tempfile::Builder::new()
+            .prefix("idam-test-")
+            .tempdir()
+            .expect("tempdir");
+    }
+    folder.with(|dir| dir.path().to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -538,6 +552,16 @@ mod tests {
     }
 
     #[test]
+    fn a_test_leaves_no_files_behind() {
+        let left = std::thread::spawn(|| {
+            let dir = crate::test_dir();
+            std::fs::write(dir.join("clip.mp4"), b"x").expect("write");
+            dir
+        });
+        assert!(!left.join().expect("test thread").exists());
+    }
+
+    #[test]
     fn format_database_init_error_includes_path_and_error() {
         let path = PathBuf::from("/tmp/broken.db");
         let msg = format_database_init_error(&path, &"file is not a database");
@@ -548,9 +572,7 @@ mod tests {
 
     #[test]
     fn database_new_fails_on_garbage_file() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.temp/tests");
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join(format!(
+        let path = crate::test_dir().join(format!(
             "corrupt-{}.db",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
