@@ -840,7 +840,7 @@ fn resolve_suspected_confirm_ignore_and_errors() {
         let (near, _) = db
             .upsert_file(&near_path_str, 2, Some("000000000000000f".into()))
             .expect("near");
-        db.mark_suspected_duplicate_atomic(near, keeper, 4, None)
+        db.mark_suspected_duplicate_atomic(near, keeper, 4)
             .expect("mark");
         (keeper, near)
     };
@@ -884,7 +884,7 @@ fn resolve_suspected_confirm_ignore_and_errors() {
         let (near2, _) = db
             .upsert_file(&near2_path_str, 4, Some("fffffffffffffffc".into()))
             .expect("n2");
-        db.mark_suspected_duplicate_atomic(near2, keeper2, 2, None)
+        db.mark_suspected_duplicate_atomic(near2, keeper2, 2)
             .expect("mark2");
         (keeper2, near2)
     };
@@ -977,7 +977,7 @@ fn a_suspicion_can_still_be_ignored_after_the_drive_was_offline() {
             let (near, _) = db
                 .upsert_file(path.to_str().unwrap(), 2, Some("000000000000000f".into()))
                 .unwrap();
-            db.mark_suspected_duplicate_atomic(near, keeper, 4, None).unwrap();
+            db.mark_suspected_duplicate_atomic(near, keeper, 4).unwrap();
             db.update_file_status(near, "missing").unwrap();
             if back_online {
                 assert!(db.reconcile_file_missing_status(near).unwrap());
@@ -1017,7 +1017,7 @@ fn confirm_failure_rolls_back_to_recoverable_state() {
                 Some("000000000000000f".into()),
             )
             .expect("n");
-        db.mark_suspected_duplicate_atomic(near, keeper, 4, None)
+        db.mark_suspected_duplicate_atomic(near, keeper, 4)
             .expect("mark");
         (keeper, near)
     };
@@ -1089,7 +1089,7 @@ fn ignore_enqueues_pipeline_when_options_enabled() {
                 Some("fffffffffffffffc".into()),
             )
             .expect("n");
-        db.mark_suspected_duplicate_atomic(near, keeper, 2, None)
+        db.mark_suspected_duplicate_atomic(near, keeper, 2)
             .expect("mark");
         near
     };
@@ -1138,7 +1138,7 @@ fn deleting_keeper_restores_flagged_file_to_ready() {
             Some("000000000000000f".into()),
         )
         .expect("near");
-    db.mark_suspected_duplicate_atomic(near, keeper, 4, None)
+    db.mark_suspected_duplicate_atomic(near, keeper, 4)
         .expect("mark");
     assert_eq!(
         db.get_file_by_id(near).unwrap().status,
@@ -2083,16 +2083,11 @@ fn missing_reconcile_check_cleanup_and_reattach_roundtrip() {
     fs::write(&moved, b"rated-bytes").expect("moved");
     {
         let db = fx.db.lock().expect("lock");
-        let id = db
-            .reattach_missing_by_identity(
-                moved.to_str().unwrap(),
-                11,
-                "aabbccdd11223344",
-                None,
-            )
-            .expect("reattach")
-            .expect("matched");
-        assert_eq!(id, rated_id);
+        let (new, _) = db
+            .upsert_file(moved.to_str().unwrap(), 11, Some("aabbccdd11223344".into()))
+            .expect("insert moved");
+        let kept = db.absorb_provisional_into_missing(new).expect("absorb");
+        assert_eq!(kept, Some(rated_id));
         let row = db.get_file_by_id(rated_id).unwrap();
         assert_eq!(row.status, "ready");
         assert_eq!(row.rating, Some(5));

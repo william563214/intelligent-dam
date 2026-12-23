@@ -168,14 +168,9 @@ fn held_degrade_partial_ingest_then_modify_updates_same_row() {
 
     let mid = dest.with_extension("mid");
     let _ = fs::remove_file(&mid);
-    let pause_ms = 1800u64;
     let mut writer = KillChildOnDrop(
         Command::new(env!("CARGO_BIN_EXE_idam_pause_writer"))
-            .args([
-                dest.to_str().expect("utf8 dest"),
-                &half.to_string(),
-                &pause_ms.to_string(),
-            ])
+            .args([dest.to_str().expect("utf8 dest"), &half.to_string()])
             .spawn()
             .expect("spawn pause writer"),
     );
@@ -211,6 +206,7 @@ fn held_degrade_partial_ingest_then_modify_updates_same_row() {
     }
 
     fs::write(&sidecar, final_hash).expect("final sidecar");
+    fs::write(dest.with_extension("go"), b"1").expect("let the writer go on");
 
     let status = writer.0.wait().expect("writer wait");
     assert!(status.success(), "pause writer exit {status}");
@@ -257,14 +253,9 @@ fn paused_then_resumed_write_ingests_only_after_completion() {
     let mid = dest.with_extension("mid");
     let _ = fs::remove_file(&mid);
 
-    let pause_ms = 1800u64;
     let mut writer = KillChildOnDrop(
         Command::new(env!("CARGO_BIN_EXE_idam_pause_writer"))
-            .args([
-                dest.to_str().expect("utf8 dest"),
-                &half.to_string(),
-                &pause_ms.to_string(),
-            ])
+            .args([dest.to_str().expect("utf8 dest"), &half.to_string()])
             .spawn()
             .expect("spawn cross-process pause writer"),
     );
@@ -293,6 +284,7 @@ fn paused_then_resumed_write_ingests_only_after_completion() {
         thread::sleep(poll_interval);
     }
     assert!(samples >= 10, "need enough pause samples, got {samples}");
+    fs::write(dest.with_extension("go"), b"1").expect("let the writer go on");
 
     let status = writer.0.wait().expect("writer wait");
     assert!(status.success(), "pause writer exit {status}");

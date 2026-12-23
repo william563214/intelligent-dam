@@ -653,10 +653,6 @@ fn ingest_worker(
                     continue;
                 }
             };
-            let max_distance = match settings.as_ref() {
-                Some(s) => s.effective_near_phash_max_distance(),
-                None => crate::phash::resolve_near_phash_max_distance(None),
-            };
             let compute_phash = settings
                 .as_ref()
                 .map(|s| s.scan_compute_phash)
@@ -665,7 +661,6 @@ fn ingest_worker(
                 &db_guard,
                 &[scanned],
                 Some(&suppressions),
-                max_distance,
                 compute_phash,
             ) {
                 Ok((entries, jobs)) => (entries.into_iter().next(), jobs),
@@ -897,7 +892,6 @@ where
         ScannedFile {
             path: path.to_path_buf(),
             size,
-            phash: None,
             mtime,
         },
         held_degraded,

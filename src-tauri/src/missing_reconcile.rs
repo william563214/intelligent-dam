@@ -620,6 +620,7 @@ mod tests {
     }
 
     thread_local! {
+        #[allow(non_upper_case_globals)]
         static watched: std::cell::RefCell<Option<Arc<Mutex<Database>>>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -990,53 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn reattach_moved_path_by_size_and_phash_preserves_personal_data() {
-        let tmp = TempDir::new().unwrap();
-        let db = open_db(tmp.path());
-        let old_path = tmp.path().join("old.mp4");
-        let new_path = tmp.path().join("moved").join("new.mp4");
-        write_file(&old_path, b"payload-bytes");
-        let id = db
-            .insert_file(
-                old_path.to_str().unwrap(),
-                13,
-                Some("deadbeefdeadbeef".into()),
-            )
-            .unwrap();
-        db.set_file_rating(id, Some(5)).unwrap();
-        let tag = db
-            .get_or_create_tag("fav", Some(metadata_merge::tag_category.into()))
-            .unwrap();
-        db.add_file_tag(id, tag, 1.0).unwrap();
-        db.lock_metadata_field_manual(id, "title").unwrap();
-        db.update_file_status(id, file_status::missing).unwrap();
-        fs::remove_file(&old_path).unwrap();
-
-        write_file(&new_path, b"payload-bytes");
-        let reattached = db
-            .reattach_missing_by_identity(
-                new_path.to_str().unwrap(),
-                13,
-                "deadbeefdeadbeef",
-                Some(123),
-            )
-            .unwrap();
-        assert_eq!(reattached, Some(id));
-
-        let row = db.get_file_by_id(id).unwrap();
-        assert_eq!(row.status, file_status::ready);
-        assert_eq!(row.rating, Some(5));
-        assert_eq!(
-            normalize_db_path(&row.path),
-            normalize_db_path(new_path.to_str().unwrap())
-        );
-        assert_eq!(db.get_file_tags(id).unwrap().len(), 1);
-        let prov = db.get_field_provenance(id, "title").unwrap().unwrap();
-        assert!(prov.locked);
-    }
-
-    #[test]
-    fn reattach_refuses_zero_size_and_ambiguous_matches() {
+    fn absorb_refuses_zero_size_and_ambiguous_matches() {
         let tmp = TempDir::new().unwrap();
         let db = open_db(tmp.path());
         let a = tmp.path().join("a.mp4");
@@ -1049,25 +1004,31 @@ mod tests {
         let id_b = db
             .insert_file(b.to_str().unwrap(), 10, Some("samehashsamehash".into()))
             .unwrap();
-        db.update_file_status(id_a, file_status::missing).unwrap();
-        db.update_file_status(id_b, file_status::missing).unwrap();
+        // Gone too, and its size is not known
+        let empty = tmp.path().join("empty.mp4");
+        let id_empty = db
+            .insert_file(empty.to_str().unwrap(), 0, Some("emptyhashemptyha".into()))
+            .unwrap();
+        for id in [id_a, id_b, id_empty] {
+            db.update_file_status(id, file_status::missing).unwrap();
+        }
         fs::remove_file(&a).unwrap();
         fs::remove_file(&b).unwrap();
 
         let new_path = tmp.path().join("c.mp4");
         write_file(&new_path, b"z");
-        assert_eq!(
-            db.reattach_missing_by_identity(new_path.to_str().unwrap(), 10, "samehashsamehash", None)
-                .unwrap(),
-            None,
-            "ambiguous missing twins must not reattach"
-        );
-        assert_eq!(
-            db.reattach_missing_by_identity(new_path.to_str().unwrap(), 0, "samehashsamehash", None)
-                .unwrap(),
-            None,
-            "size 0 must not reattach"
-        );
+        let absorb = |size, hash: &str| {
+            let new = db
+                .insert_file(new_path.to_str().unwrap(), size, Some(hash.into()))
+                .unwrap();
+            let survivor = db.absorb_provisional_into_missing(new).unwrap();
+            db.delete_file_record(new).unwrap();
+            survivor
+        };
+        assert_eq!(absorb(10, "samehashsamehash"), None, "ambiguous missing twins");
+        assert_eq!(absorb(0, "emptyhashemptyha"), None, "size 0");
+        db.delete_file_record(id_b).unwrap();
+        assert_eq!(absorb(10, "samehashsamehash"), Some(id_a), "only one left");
     }
 
     #[test]
@@ -1084,6 +1045,11 @@ mod tests {
             )
             .unwrap();
         db.set_file_rating(missing_id, Some(3)).unwrap();
+        let tag = db
+            .get_or_create_tag("fav", Some(metadata_merge::tag_category.into()))
+            .unwrap();
+        db.add_file_tag(missing_id, tag, 1.0).unwrap();
+        db.lock_metadata_field_manual(missing_id, "title").unwrap();
         db.record_file_play(missing_id).unwrap();
         db.update_file_status(missing_id, file_status::missing)
             .unwrap();
@@ -1104,6 +1070,9 @@ mod tests {
         assert_eq!(row.status, file_status::ready);
         assert_eq!(row.rating, Some(3));
         assert!(row.play_count >= 1);
+        assert_eq!(db.get_file_tags(missing_id).unwrap().len(), 1);
+        let title = db.get_field_provenance(missing_id, "title").unwrap().unwrap();
+        assert!(title.locked);
         assert_eq!(
             normalize_db_path(&row.path),
             normalize_db_path(new_path.to_str().unwrap())

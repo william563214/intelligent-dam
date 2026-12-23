@@ -4446,7 +4446,7 @@ impl Database {
         Ok(())
     }
 
-    /// Atomically write phash (optional), upsert pending suspicion, set status.
+    /// Atomically upsert pending suspicion, set status.
     ///
     /// Decision: `scrape_failed` / `missing` are **not** transitioned to
     /// `suspected_duplicate` (keep failure / missing semantics). Near-phash
@@ -4456,7 +4456,6 @@ impl Database {
         file_id: i64,
         keeper_id: i64,
         distance: u32,
-        phash_hex: Option<&str>,
     ) -> SqliteResult<()> {
         let current = self.get_file_by_id(file_id)?.status;
         if current == file_status::scrape_failed || current == file_status::missing {
@@ -4470,12 +4469,6 @@ impl Database {
 
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<()> {
-            if let Some(hash) = phash_hex {
-                self.conn.execute(
-                    "UPDATE Files SET phash = ?1 WHERE id = ?2",
-                    params![hash, file_id],
-                )?;
-            }
             self.upsert_suspected_duplicate(file_id, keeper_id, distance)?;
             // If row is ignored/confirmed, upsert did not reset it — do not flip status
             let resolution: Option<String> = self
@@ -7867,113 +7860,6 @@ impl Database {
             return Ok(false);
         }
         Ok(true)
-    }
-
-    /// Reattach a missing row to a new on-disk path matched by size + phash (#74)
-    ///
-    /// Returns the reattached file id when a unique missing match is found and the
-    /// destination path is free. Preserves rating tags locks and play stats.
-    pub fn reattach_missing_by_identity(
-        &self,
-        new_path: &str,
-        size: u64,
-        phash: &str,
-        mtime: Option<i64>,
-    ) -> SqliteResult<Option<i64>> {
-        let new_path = normalize_db_path(new_path);
-        let phash = phash.trim();
-        if phash.is_empty() || size == 0 {
-            return Ok(None);
-        }
-        if self.get_file_by_path(&new_path)?.is_some() {
-            return Ok(None);
-        }
-
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path FROM Files
-             WHERE status = ?1
-               AND size = ?2
-               AND phash IS NOT NULL AND lower(phash) = lower(?3)
-             ORDER BY id ASC",
-        )?;
-        let matches: Vec<(i64, String)> = stmt
-            .query_map(
-                params![file_status::missing, size as i64, phash],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?
-            .collect::<SqliteResult<Vec<_>>>()?;
-        // Ambiguous multi-match → refuse rather than guess
-        if matches.len() != 1 {
-            return Ok(None);
-        }
-        let (file_id, old_path) = matches[0].clone();
-        // Old path still present → not a moved reappear
-        if Path::new(&old_path).exists() {
-            return Ok(None);
-        }
-
-        self.conn.execute("BEGIN IMMEDIATE", [])?;
-        let tx_result = (|| -> SqliteResult<i64> {
-            if self.get_file_by_path(&new_path)?.is_some() {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "destination path occupied during reattach".into(),
-                ));
-            }
-            let current = self.get_file_by_id(file_id)?;
-            if current.status != file_status::missing {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "reattach target is no longer missing".into(),
-                ));
-            }
-            if Path::new(&current.path).exists() {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "reattach refused: old path exists again".into(),
-                ));
-            }
-            if !file_status::can_transition(file_status::missing, file_status::ready) {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "illegal status transition missing -> ready".into(),
-                ));
-            }
-            let lookup = path_lookup_key(&new_path);
-            self.conn.execute(
-                "UPDATE Files SET path = ?1,
-                     path_lookup_key = ?2,
-                     size = ?3,
-                     phash = COALESCE(?4, phash),
-                     mtime = COALESCE(?5, mtime),
-                     status = ?6,
-                     pending_move_to = NULL,
-                     pending_source_vol = NULL,
-                     pending_source_idx = NULL
-                 WHERE id = ?7",
-                params![
-                    new_path,
-                    lookup,
-                    size as i64,
-                    phash,
-                    mtime,
-                    file_status::ready,
-                    file_id
-                ],
-            )?;
-            self.conn.execute("COMMIT", [])?;
-            Ok(file_id)
-        })();
-
-        match tx_result {
-            Ok(id) => Ok(Some(id)),
-            Err(e) => {
-                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!("warn: ROLLBACK failed after reattach_missing_by_identity: {rb}");
-                }
-                // Occupied / race → soft miss rather than hard error for import path
-                if matches!(&e, rusqlite::Error::InvalidParameterName(_)) {
-                    return Ok(None);
-                }
-                Err(e)
-            }
-        }
     }
 
     /// After a provisional import gains a phash, absorb it into a missing twin (#74)
@@ -15723,7 +15609,7 @@ mod tests {
         let db = Database::new(":memory:").expect("db");
         let (keeper, _) = db.upsert_file("/v/a.mp4", 1, Some("0000000000000000".into())).unwrap();
         let (near, _) = db.upsert_file("/v/b.mp4", 2, Some("000000000000000f".into())).unwrap();
-        db.mark_suspected_duplicate_atomic(near, keeper, 4, None).unwrap();
+        db.mark_suspected_duplicate_atomic(near, keeper, 4).unwrap();
         db.conn
             .execute_batch(
                 "CREATE TRIGGER fail_status BEFORE UPDATE OF status ON Files
@@ -15758,7 +15644,7 @@ mod tests {
             db.insert_file(&format!("/v/{name}.mp4"), 1, Some("0f".repeat(8))).unwrap()
         };
         let (keeper, near, collided) = (add("keeper"), add("near"), add("collided"));
-        db.mark_suspected_duplicate_atomic(near, keeper, 4, None).unwrap();
+        db.mark_suspected_duplicate_atomic(near, keeper, 4).unwrap();
         db.mark_path_collision_atomic(collided, "/v/taken.mp4", Some(keeper)).unwrap();
         db.mark_file_organized(keeper).unwrap();
         db.apply_scraped_tags(keeper, &["演員".into()], &["標籤".into()]).unwrap();
@@ -15786,7 +15672,7 @@ mod tests {
         let gone = add("gone", "0000000000000000");
         db.update_file_status(gone, file_status::missing).unwrap();
         let reverse = add("reverse", "0000000000000001");
-        db.mark_suspected_duplicate_atomic(reverse, probe, 1, None).unwrap();
+        db.mark_suspected_duplicate_atomic(reverse, probe, 1).unwrap();
         add("broken", "not-a-hash");
 
         let find = |max| {
@@ -16969,7 +16855,7 @@ mod tests {
         db.upsert_scrape_choice_pending(both_id, "theporndb", &[candidate])
             .expect("both cand");
 
-        db.mark_suspected_duplicate_atomic(dup_id, dup_keeper, 3, None)
+        db.mark_suspected_duplicate_atomic(dup_id, dup_keeper, 3)
             .expect("dup");
         db.upsert_path_collision(coll_id, &dir.join("occupied.mp4").to_string_lossy(), None)
             .expect("coll");

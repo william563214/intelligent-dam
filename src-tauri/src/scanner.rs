@@ -116,7 +116,6 @@ pub const scan_phash_progress_event: &str = "scan-phash-progress";
 pub struct ScannedFile {
     pub path: PathBuf,
     pub size: u64,
-    pub phash: Option<String>,
     /// Filesystem mtime as unix seconds when known (#130)
     pub mtime: Option<i64>,
 }
@@ -263,7 +262,6 @@ pub fn scan_directories_with_options(paths: &[String], options: &ScanWalkOptions
             found.files.push(ScannedFile {
                 path: path.to_path_buf(),
                 size: metadata.len(),
-                phash: None,
                 mtime,
             });
         }
@@ -350,8 +348,6 @@ fn apply_near_phash_policy(
     phash_hex: &str,
     suppressions: Option<&PathSuppression>,
     max_distance: u32,
-    // When true write phash_hex onto `file_id` before marking/deleting (write_phashes path)
-    write_phash_on_suspected: bool,
     // Phash tombstones only apply to newly imported provisional rows without Metadata
     allow_phash_tombstone: bool,
 ) -> Result<Option<NearPhashDecision>> {
@@ -393,9 +389,7 @@ fn apply_near_phash_policy(
                         file_id,
                         other.id,
                         distance,
-                        phash_hex,
                         suppressions,
-                        write_phash_on_suspected,
                     )
                 }
                 phash::PhashMatchKind::Suspected => {
@@ -404,8 +398,6 @@ fn apply_near_phash_policy(
                         file_id,
                         other.id,
                         distance,
-                        phash_hex,
-                        write_phash_on_suspected,
                     )
                 }
                 phash::PhashMatchKind::Distinct => Ok(None),
@@ -420,9 +412,7 @@ fn apply_exact_dedup(
     file_id: i64,
     other_id: i64,
     distance: u32,
-    phash_hex: &str,
     suppressions: Option<&PathSuppression>,
-    write_phash_on_suspected: bool,
 ) -> Result<Option<NearPhashDecision>> {
     // THE RULE: only the just-phashed row may be deleted; never the matched other.
     if !db.may_auto_act_on_self(file_id)? {
@@ -431,9 +421,6 @@ fn apply_exact_dedup(
              no automatic action",
             file_id, other_id
         );
-        if write_phash_on_suspected {
-            let _ = db.update_file_phash(file_id, phash_hex);
-        }
         return Ok(None);
     }
 
@@ -444,13 +431,7 @@ fn apply_exact_dedup(
             "phash dedup: skip exact delete victim {} keeper {} (already ignored)",
             victim_id, keeper_id
         );
-        if write_phash_on_suspected {
-            let _ = db.update_file_phash(file_id, phash_hex);
-        }
         return Ok(None);
-    }
-    if write_phash_on_suspected {
-        let _ = db.update_file_phash(file_id, phash_hex);
     }
     let orphan_path = db.get_file_by_id(victim_id)?.path;
     eprintln!(
@@ -481,8 +462,6 @@ fn apply_near_suspect(
     file_id: i64,
     other_id: i64,
     distance: u32,
-    phash_hex: &str,
-    write_phash_on_suspected: bool,
 ) -> Result<Option<NearPhashDecision>> {
     // THE RULE: only flag the just-phashed row; never the matched other.
     if !db.may_auto_act_on_self(file_id)? {
@@ -491,9 +470,6 @@ fn apply_near_suspect(
              no automatic action",
             file_id, other_id
         );
-        if write_phash_on_suspected {
-            let _ = db.update_file_phash(file_id, phash_hex);
-        }
         return Ok(None);
     }
 
@@ -505,9 +481,6 @@ fn apply_near_suspect(
             "phash dedup: skip re-flag victim {} keeper {} (already ignored)",
             victim_id, keeper_id
         );
-        if write_phash_on_suspected {
-            let _ = db.update_file_phash(file_id, phash_hex);
-        }
         return Ok(None);
     }
 
@@ -517,9 +490,6 @@ fn apply_near_suspect(
             "phash dedup: skip suspected mark for victim {} status={}",
             victim_id, victim_status
         );
-        if write_phash_on_suspected {
-            let _ = db.update_file_phash(file_id, phash_hex);
-        }
         return Ok(None);
     }
 
@@ -528,12 +498,7 @@ fn apply_near_suspect(
          keeping row as suspected_duplicate — no auto-handle",
         victim_id, keeper_id, distance
     );
-    if write_phash_on_suspected {
-        let _ = db.update_file_phash(file_id, phash_hex);
-        db.mark_suspected_duplicate_atomic(victim_id, keeper_id, distance, Some(phash_hex))?;
-    } else {
-        db.mark_suspected_duplicate_atomic(victim_id, keeper_id, distance, None)?;
-    }
+    db.mark_suspected_duplicate_atomic(victim_id, keeper_id, distance)?;
     Ok(Some(NearPhashDecision::Suspected {
         victim_id,
         keeper_id,
@@ -547,7 +512,6 @@ fn apply_near_suspect(
 /// Path policy: upsert by UNIQUE path - same path never double-inserts.
 /// Known path with no phash job (`!is_new` and empty jobs for that ingest):
 /// Watcher must not enqueue pipeline (path-dedup skip).
-/// Phash policy: exact → delete provisional + PathSuppress; near → suspected_duplicate.
 /// Paths already in PathSuppression (TTL) are skipped before upsert (orphan quarantine).
 ///
 /// When `compute_phash` is false, no phash jobs are queued and rows are never
@@ -556,7 +520,6 @@ pub fn import_files_pending_phash(
     db: &Database,
     files: &[ScannedFile],
     suppressions: Option<&PathSuppression>,
-    max_distance: u32,
     compute_phash: bool,
 ) -> Result<(Vec<ImportedFile>, Vec<PhashJob>)> {
     let mut imported = Vec::new();
@@ -605,39 +568,8 @@ pub fn import_files_pending_phash(
             }
         }
 
-        let insert_phash = file
-            .phash
-            .clone()
-            .filter(|h| !h.trim().is_empty());
-
-        // #74: moved missing file with known phash → reattach before creating a new row
-        if db.get_file_by_path(path_str).ok().flatten().is_none() {
-            if let Some(ref hash) = insert_phash {
-                match db.reattach_missing_by_identity(path_str, file.size, hash, file.mtime) {
-                    Ok(Some(file_id)) => {
-                        eprintln!(
-                            "import: reattached missing file_id {} at new path {}",
-                            file_id, path_str
-                        );
-                        imported.push(ImportedFile {
-                            file_id,
-                            is_new: false,
-                        });
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        eprintln!(
-                            "import: reattach attempt failed for {}: {}",
-                            path_str, e
-                        );
-                    }
-                }
-            }
-        }
-
         let (file_id, is_new) =
-            match db.upsert_file_with_mtime(path_str, file.size, insert_phash, file.mtime) {
+            match db.upsert_file_with_mtime(path_str, file.size, None, file.mtime) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Failed to import file {:?}: {}", file.path, e);
@@ -652,53 +584,6 @@ pub fn import_files_pending_phash(
                 continue;
             }
         };
-
-        // Precomputed phash: auto-act only on newly imported rows (rescan of an
-        // existing hashed row must not re-trigger delete/flag).
-        if is_new {
-            if let Some(ref hash) = record.phash {
-                if !hash.trim().is_empty() {
-                    let allow_tombstone = !db.has_metadata_row(record.id).unwrap_or(true);
-                    match apply_near_phash_policy(
-                        db,
-                        record.id,
-                        hash,
-                        suppressions,
-                        max_distance,
-                        false,
-                        allow_tombstone,
-                    ) {
-                        // Self deleted → skip import entry
-                        Ok(Some(NearPhashDecision::Exact { victim_id, .. }))
-                        | Ok(Some(NearPhashDecision::Tombstoned { victim_id, .. }))
-                            if victim_id == record.id =>
-                        {
-                            continue;
-                        }
-                        // Self flagged as suspected → keep in imported, no pipeline yet
-                        Ok(Some(NearPhashDecision::Suspected { victim_id, .. }))
-                            if victim_id == record.id =>
-                        {
-                            imported.push(ImportedFile {
-                                file_id: record.id,
-                                is_new,
-                            });
-                            continue;
-                        }
-                        Ok(Some(NearPhashDecision::Exact { .. }))
-                        | Ok(Some(NearPhashDecision::Suspected { .. }))
-                        | Ok(Some(NearPhashDecision::Tombstoned { .. }))
-                        | Ok(None) => {}
-                        Err(e) => {
-                            eprintln!(
-                                "phash dedup check failed for {}: {:#}",
-                                path_str, e
-                            );
-                        }
-                    }
-                }
-            }
-        }
 
         imported.push(ImportedFile {
             file_id: record.id,
@@ -2060,7 +1945,6 @@ pub fn write_phashes(
                     hash,
                     suppressions,
                     max_distance,
-                    false,
                     allow_tombstone,
                 ) {
                     Ok(Some(NearPhashDecision::Exact {
@@ -2300,7 +2184,6 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: path.clone(),
             size,
-            phash: None,
             mtime,
         }];
         let only_new = filter_scanned_for_rescan_mode(&db, &scanned, false).unwrap();
@@ -2339,7 +2222,6 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: path.clone(),
             size,
-            phash: None,
             mtime,
         }];
         let kept = filter_scanned_for_rescan_mode(&db, &scanned, false).unwrap();
@@ -2349,7 +2231,6 @@ mod tests {
             &db,
             &kept,
             None,
-            test_near_phash_max_distance,
             false,
         )
         .expect("import");
@@ -2371,14 +2252,12 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: PathBuf::from("/tmp/no-phash-scan.mp4"),
             size: 42,
-            phash: None,
             mtime: Some(1),
         }];
         let (imported, jobs) = import_files_pending_phash(
             &db,
             &scanned,
             None,
-            test_near_phash_max_distance,
             false,
         )
         .expect("import");
@@ -2400,14 +2279,12 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: PathBuf::from("/tmp/stuck-processing.mp4"),
             size: 9,
-            phash: None,
             mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(
             &db,
             &scanned,
             None,
-            test_near_phash_max_distance,
             false,
         )
         .expect("import");
@@ -2793,17 +2670,15 @@ mod tests {
             ScannedFile {
                 path: PathBuf::from("/tmp/path-once.mp4"),
                 size: 10,
-                phash: None,
                 mtime: None,
             },
             ScannedFile {
                 path: PathBuf::from("/tmp/path-once.mp4"),
                 size: 20,
-                phash: None,
                 mtime: None,
             },
         ];
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, true).expect("import");
         assert_eq!(imported.len(), 2, "both upserts report the same path");
         assert_eq!(imported[0].file_id, imported[1].file_id);
         assert!(imported[0].is_new);
@@ -2814,56 +2689,7 @@ mod tests {
     }
 
     #[test]
-    fn import_partial_then_final_updates_same_row_size_and_phash() {
-        // #54: mid-write partial ingest then final size/phash must update one row
-        let db = open_memory_db();
-        let path = PathBuf::from("/tmp/partial-then-final.mp4");
-        let (first, jobs1) = import_files_pending_phash(
-            &db,
-            &[ScannedFile {
-                path: path.clone(),
-                size: 512,
-                phash: Some("aaaaaaaaaaaaaaaa".into()),
-                mtime: Some(1),
-            }],
-            None,
-            test_near_phash_max_distance,
-            true,
-        )
-        .expect("partial import");
-        assert_eq!(first.len(), 1);
-        assert!(first[0].is_new);
-        assert!(jobs1.is_empty(), "precomputed phash needs no job");
-        let file_id = first[0].file_id;
-        let partial = db.get_file_by_id(file_id).expect("partial row");
-        assert_eq!(partial.size, 512);
-        assert_eq!(partial.phash.as_deref(), Some("aaaaaaaaaaaaaaaa"));
-
-        let (second, jobs2) = import_files_pending_phash(
-            &db,
-            &[ScannedFile {
-                path,
-                size: 1024,
-                phash: Some("bbbbbbbbbbbbbbbb".into()),
-                mtime: Some(2),
-            }],
-            None,
-            test_near_phash_max_distance,
-            true,
-        )
-        .expect("final import");
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].file_id, file_id);
-        assert!(!second[0].is_new);
-        assert!(jobs2.is_empty());
-        assert_eq!(db.count_files().expect("count"), 1);
-        let final_row = db.get_file_by_id(file_id).expect("final row");
-        assert_eq!(final_row.size, 1024);
-        assert_eq!(final_row.phash.as_deref(), Some("bbbbbbbbbbbbbbbb"));
-    }
-
-    #[test]
-    fn import_size_growth_without_phash_clears_stale_hash_and_requeues() {
+    fn import_size_growth_clears_stale_hash_and_requeues() {
         let db = open_memory_db();
         let path = PathBuf::from("/tmp/grow-clear-phash.mp4");
         let (first, _) = import_files_pending_phash(
@@ -2871,26 +2697,27 @@ mod tests {
             &[ScannedFile {
                 path: path.clone(),
                 size: 100,
-                phash: Some("cccccccccccccccc".into()),
                 mtime: Some(1),
             }],
             None,
-            test_near_phash_max_distance,
             true,
         )
         .expect("first");
         let file_id = first[0].file_id;
+        let hash = |value: &str| {
+            let results = [(file_id, Some(value.to_string()))];
+            write_phashes(&db, &results, None, test_near_phash_max_distance).expect("hash");
+        };
+        hash("aaaaaaaaaaaaaaaa");
 
         let (second, jobs) = import_files_pending_phash(
             &db,
             &[ScannedFile {
                 path,
                 size: 200,
-                phash: None,
                 mtime: Some(2),
             }],
             None,
-            test_near_phash_max_distance,
             true,
         )
         .expect("grown");
@@ -2900,121 +2727,9 @@ mod tests {
         assert!(row.phash.is_none(), "stale phash cleared on size change");
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].file_id, file_id);
-    }
-
-    #[test]
-    fn import_skips_precomputed_exact_phash_duplicate() {
-        let db = open_memory_db();
-        let keeper = db
-            .insert_file(
-                "/tmp/phash-keeper.mp4",
-                1,
-                Some("0000000000000000".into()),
-            )
-            .expect("keeper");
-
-        let scanned = vec![ScannedFile {
-            path: PathBuf::from("/tmp/phash-dup.mp4"),
-            size: 2,
-            phash: Some("0000000000000000".into()),
-            mtime: None,
-        }];
-        let (imported, jobs) = import_files_pending_phash(&db,
-            &scanned,
-            None,
-            test_near_phash_max_distance, true)
-        .expect("import");
-        assert!(imported.is_empty(), "exact phash must skip provisional row");
-        assert!(jobs.is_empty());
-        assert_eq!(db.count_files().expect("count"), 1);
-        assert!(db.get_file_by_id(keeper).is_ok());
-        assert!(db
-            .get_file_by_path("/tmp/phash-dup.mp4")
-            .expect("q")
-            .is_none());
-    }
-
-    #[test]
-    fn import_marks_precomputed_near_phash_as_suspected() {
-        let db = open_memory_db();
-        let keeper = db
-            .insert_file(
-                "/tmp/phash-keeper-near.mp4",
-                1,
-                Some("0000000000000000".into()),
-            )
-            .expect("keeper");
-
-        // distance 4 → suspected under default threshold 4
-        let scanned = vec![ScannedFile {
-            path: PathBuf::from("/tmp/phash-near.mp4"),
-            size: 2,
-            phash: Some("000000000000000f".into()),
-            mtime: None,
-        }];
-        let (imported, jobs) = import_files_pending_phash(&db,
-            &scanned,
-            None,
-            test_near_phash_max_distance, true)
-        .expect("import");
-        assert_eq!(imported.len(), 1, "suspected near-phash must keep row");
-        assert!(jobs.is_empty());
-        assert_eq!(db.count_files().expect("count"), 2);
-        let dup = db.get_file_by_id(imported[0].file_id).expect("dup");
-        assert_eq!(dup.status, file_status::suspected_duplicate);
-        let sus = db
-            .get_pending_suspected_duplicate(imported[0].file_id)
-            .expect("sus")
-            .expect("pending");
-        assert_eq!(sus.keeper_id, keeper);
-        assert_eq!(sus.distance, 4);
-    }
-
-    #[test]
-    fn exact_dedup_path_suppress_blocks_immediate_reingest() {
-        let db = open_memory_db();
-        let supp = PathSuppression::new(Duration::from_secs(60));
-        let keeper = db
-            .insert_file(
-                "/tmp/loop-keeper.mp4",
-                1,
-                Some("0000000000000000".into()),
-            )
-            .expect("keeper");
-
-        let orphan = PathBuf::from("/tmp/loop-orphan.mp4");
-        let scanned = vec![ScannedFile {
-            path: orphan.clone(),
-            size: 2,
-            phash: Some("0000000000000000".into()),
-            mtime: None,
-        }];
-
-        let (imported, jobs) = import_files_pending_phash(&db,
-            &scanned,
-            Some(&supp),
-            test_near_phash_max_distance,
-            true,
-        )
-        .expect("first");
-        assert!(imported.is_empty());
-        assert!(jobs.is_empty());
-        assert!(
-            supp.is_suppressed(&orphan),
-            "orphan path must be PathSuppressed"
-        );
-        assert_eq!(db.count_files().expect("count"), 1);
-        assert!(db.get_file_by_id(keeper).is_ok());
-
-        let (again, jobs2) = import_files_pending_phash(&db,
-            &scanned,
-            Some(&supp),
-            test_near_phash_max_distance,
-            true,
-        )
-        .expect("second");
-        assert!(again.is_empty(), "suppressed path must not re-import");
-        assert!(jobs2.is_empty());
+        hash("bbbbbbbbbbbbbbbb");
+        let row = db.get_file_by_id(file_id).expect("row");
+        assert_eq!(row.phash.as_deref(), Some("bbbbbbbbbbbbbbbb"));
         assert_eq!(db.count_files().expect("count"), 1);
     }
 
@@ -3064,13 +2779,11 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: PathBuf::from("/tmp/write-dup.mp4"),
             size: 3,
-            phash: Some("ffffffffffffffff".into()),
             mtime: None,
         }];
         let (imp, _) = import_files_pending_phash(&db,
             &scanned,
             Some(&supp),
-            test_near_phash_max_distance,
             true,
         )
         .expect("re");
@@ -3245,11 +2958,10 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: video.clone(),
             size,
-            phash: None,
             mtime: None,
         }];
 
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, true).expect("import");
         assert_eq!(imported.len(), 1);
         assert!(imported[0].is_new);
         assert_eq!(jobs.len(), 1);
@@ -3272,11 +2984,10 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: missing,
             size: 1,
-            phash: None,
             mtime: None,
         }];
 
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, true).expect("import");
         assert_eq!(imported.len(), 1);
         assert_eq!(jobs.len(), 1);
 
@@ -3304,10 +3015,9 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: PathBuf::from(path),
             size: 11,
-            phash: None,
             mtime: None,
         }];
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, true).expect("import");
         assert_eq!(imported.len(), 1);
         assert!(!imported[0].is_new);
         assert_eq!(jobs.len(), 1);
@@ -3333,21 +3043,6 @@ mod tests {
     }
 
     #[test]
-    fn import_preserves_precomputed_phash() {
-        let db = open_memory_db();
-        let scanned = vec![ScannedFile {
-            path: PathBuf::from("/tmp/prehashed.mp4"),
-            size: 42,
-            phash: Some("abcdef0123456789".to_string()),
-            mtime: None,
-        }];
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
-        assert!(jobs.is_empty());
-        let record = db.get_file_by_id(imported[0].file_id).expect("get");
-        assert_eq!(record.phash.as_deref(), Some("abcdef0123456789"));
-    }
-
-    #[test]
     fn rescan_skips_phash_job_when_hash_already_stored() {
         let db = open_memory_db();
         db.insert_file("/tmp/already.mp4", 10, Some("1122334455667788".into()))
@@ -3357,10 +3052,9 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: PathBuf::from("/tmp/already.mp4"),
             size: 10,
-            phash: None,
             mtime: None,
         }];
-        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, test_near_phash_max_distance, true).expect("import");
+        let (imported, jobs) = import_files_pending_phash(&db, &scanned, None, true).expect("import");
         assert_eq!(imported.len(), 1);
         assert!(!imported[0].is_new);
         assert!(jobs.is_empty());
@@ -3432,12 +3126,11 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: path.clone(),
             size: 1,
-            phash: None,
             mtime: None,
         }];
         let (_, jobs) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true)
+            import_files_pending_phash(&guard, &scanned, None, true)
                 .expect("import")
         };
         assert_eq!(jobs.len(), 1);
@@ -3494,19 +3187,17 @@ mod tests {
             ScannedFile {
                 path: a.clone(),
                 size: 1,
-                phash: None,
                 mtime: None,
             },
             ScannedFile {
                 path: b.clone(),
                 size: 1,
-                phash: None,
                 mtime: None,
             },
         ];
         let (imported, jobs) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true)
+            import_files_pending_phash(&guard, &scanned, None, true)
                 .expect("import")
         };
         assert_eq!(imported.len(), 2);
@@ -3583,19 +3274,17 @@ mod tests {
             ScannedFile {
                 path: a.clone(),
                 size: 1,
-                phash: None,
                 mtime: None,
             },
             ScannedFile {
                 path: b.clone(),
                 size: 1,
-                phash: None,
                 mtime: None,
             },
         ];
         let (_, jobs) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true)
+            import_files_pending_phash(&guard, &scanned, None, true)
                 .expect("import")
         };
         assert_eq!(jobs.len(), 2);
@@ -3626,7 +3315,7 @@ mod tests {
         // Rescan: already-written row skipped; stuck processing without phash re-queued
         let (_, jobs2) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true)
+            import_files_pending_phash(&guard, &scanned, None, true)
                 .expect("rescan")
         };
         assert_eq!(jobs2.len(), 1);
@@ -3731,19 +3420,17 @@ mod tests {
             ScannedFile {
                 path: keeper.clone(),
                 size: 1,
-                phash: None,
                 mtime: None,
             },
             ScannedFile {
                 path: near.clone(),
                 size: 1,
-                phash: None,
                 mtime: None,
             },
         ];
         let (_, jobs) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true)
+            import_files_pending_phash(&guard, &scanned, None, true)
                 .expect("import")
         };
         assert_eq!(jobs.len(), 2);
@@ -3795,13 +3482,12 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: video,
             size,
-            phash: None,
             mtime: None,
         }];
 
         let (imported, jobs) = {
             let guard = db.lock().expect("lock");
-            import_files_pending_phash(&guard, &scanned, None, test_near_phash_max_distance, true).expect("import")
+            import_files_pending_phash(&guard, &scanned, None, true).expect("import")
         };
         assert_eq!(jobs.len(), 1);
 
@@ -3917,7 +3603,7 @@ mod tests {
         let b = db
             .insert_file("/tmp/def-b.mp4", 2, Some("000000000000000f".into()))
             .expect("b");
-        db.mark_suspected_duplicate_atomic(b, a, 4, None)
+        db.mark_suspected_duplicate_atomic(b, a, 4)
             .expect("mark");
         assert!(db.is_suspected_of(b, a).unwrap());
         // Finding from A must skip B (already suspected-of A)
@@ -3936,7 +3622,7 @@ mod tests {
         let b = db
             .insert_file("/tmp/ign-b.mp4", 2, Some("000000000000000f".into()))
             .expect("b");
-        db.mark_suspected_duplicate_atomic(b, a, 4, None).expect("mark");
+        db.mark_suspected_duplicate_atomic(b, a, 4).expect("mark");
         db.resolve_suspected_duplicate(b, "ignored").expect("ignore");
         assert!(db.is_ignored_suspected_pair(b, a).unwrap());
         let out = write_phashes(
@@ -4505,7 +4191,7 @@ mod tests {
         let near = db
             .insert_file(path, 1, Some("000000000000000f".into()))
             .expect("n");
-        db.mark_suspected_duplicate_atomic(near, keeper, 4, None)
+        db.mark_suspected_duplicate_atomic(near, keeper, 4)
             .expect("mark");
         db.confirm_suspected_duplicate(near).expect("confirm");
         assert!(db.get_file_by_id(near).is_err());
@@ -4516,11 +4202,10 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: PathBuf::from(path),
             size: 1,
-            phash: Some("000000000000000f".into()),
             mtime: None,
         }];
         let (imported, _) =
-            import_files_pending_phash(&db, &scanned, Some(&supp), test_near_phash_max_distance, true)
+            import_files_pending_phash(&db, &scanned, Some(&supp), true)
                 .expect("import");
         assert!(imported.is_empty(), "path tombstone must block re-ingest");
     }
@@ -4538,15 +4223,16 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: PathBuf::from("/tmp/ignore-near.mp4"),
             size: 2,
-            phash: Some("000000000000000f".into()),
             mtime: None,
         }];
         let (imported, _) = import_files_pending_phash(&db,
             &scanned,
             None,
-            test_near_phash_max_distance, true)
+            true)
         .expect("import");
         let near_id = imported[0].file_id;
+        let results = [(near_id, Some("000000000000000f".into()))];
+        write_phashes(&db, &results, None, test_near_phash_max_distance).expect("hash");
         assert_eq!(
             db.get_file_by_id(near_id).unwrap().status,
             file_status::suspected_duplicate
@@ -4558,7 +4244,7 @@ mod tests {
         let (again, jobs) = import_files_pending_phash(&db,
             &scanned,
             None,
-            test_near_phash_max_distance, true)
+            true)
         .expect("rescan import");
         assert_eq!(again[0].file_id, near_id);
         assert!(jobs.is_empty());
@@ -4605,7 +4291,7 @@ mod tests {
                 Some("000000000000000f".into()),
             )
             .expect("near");
-        db.mark_suspected_duplicate_atomic(near, keeper, 4, None)
+        db.mark_suspected_duplicate_atomic(near, keeper, 4)
             .expect("mark");
         assert_eq!(
             db.get_file_by_id(near).unwrap().status,
@@ -4615,13 +4301,12 @@ mod tests {
         let scanned = vec![ScannedFile {
             path: PathBuf::from("/tmp/rev-keeper.mp4"),
             size: 1,
-            phash: Some("0000000000000000".into()),
             mtime: None,
         }];
         let (imported, jobs) = import_files_pending_phash(&db,
             &scanned,
             None,
-            test_near_phash_max_distance, true)
+            true)
         .expect("rescan keeper");
         assert_eq!(imported[0].file_id, keeper);
         assert!(jobs.is_empty());

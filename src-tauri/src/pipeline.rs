@@ -1943,22 +1943,6 @@ fn fs_create_dir_all(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to create directory {}", path.display()))
 }
 
-/// Pure step-order helper used by unit tests
-#[cfg(test)]
-pub fn planned_steps(options: &PipelineOptions) -> Vec<&'static str> {
-    let mut steps = Vec::new();
-    if options.enable_scrape {
-        steps.push("scrape");
-    }
-    if options.enable_move {
-        steps.push("move");
-    }
-    if options.enable_preview {
-        steps.push("preview");
-    }
-    steps
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2037,21 +2021,14 @@ mod tests {
     }
 
     #[test]
-    fn planned_steps_respect_flags() {
-        let full = PipelineOptions::default();
-        assert_eq!(planned_steps(&full), vec!["scrape", "move", "preview"]);
-
-        let mut skip_scrape = PipelineOptions::default();
-        skip_scrape.enable_scrape = false;
-        assert_eq!(planned_steps(&skip_scrape), vec!["move", "preview"]);
-
+    fn a_run_without_any_step_is_a_noop() {
+        assert!(!PipelineOptions::default().is_noop());
         let noop = PipelineOptions {
             enable_scrape: false,
             enable_move: false,
             enable_preview: false,
         };
         assert!(noop.is_noop());
-        assert!(planned_steps(&noop).is_empty());
     }
 
     #[test]

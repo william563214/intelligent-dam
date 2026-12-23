@@ -296,7 +296,6 @@ async fn finish_scan_import(
                 &db,
                 &part,
                 supp_ref,
-                max_distance,
                 settings.scan_compute_phash,
             )
             .map_err(|e| format!("Import failed: {}", e))?;

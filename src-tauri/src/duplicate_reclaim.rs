@@ -430,7 +430,7 @@ mod tests {
             };
             let keeper = add("keeper.mp4", 10);
             let suspect = add("suspect.mp4", 20);
-            db.mark_suspected_duplicate_atomic(suspect, keeper, 2, None).unwrap();
+            db.mark_suspected_duplicate_atomic(suspect, keeper, 2).unwrap();
             Pair { db, dir, suspect, keeper }
         }
 
@@ -482,7 +482,7 @@ mod tests {
         let other = db
             .insert_file("/v/other.mp4", 1, Some("00000000000000f0".into()))
             .unwrap();
-        db.mark_suspected_duplicate_atomic(other, p.keeper, 1, None).unwrap();
+        db.mark_suspected_duplicate_atomic(other, p.keeper, 1).unwrap();
 
         let mut report = db.duplicate_report().unwrap();
         check_disk(&mut report);

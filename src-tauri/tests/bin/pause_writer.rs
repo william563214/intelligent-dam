@@ -11,21 +11,16 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn main() {
     let mut args = env::args().skip(1);
-    let dest = PathBuf::from(args.next().expect("usage: pause_writer <path> <half> <pause_ms>"));
+    let dest = PathBuf::from(args.next().expect("usage: pause_writer <path> <half>"));
     let half: usize = args
         .next()
         .expect("half bytes")
         .parse()
         .expect("half usize");
-    let pause_ms: u64 = args
-        .next()
-        .expect("pause_ms")
-        .parse()
-        .expect("pause_ms u64");
 
     let mut file = File::create(&dest).expect("create");
     file.write_all(&vec![0x11u8; half]).expect("first half");
@@ -37,7 +32,12 @@ fn main() {
     let mid = dest.with_extension("mid");
     std::fs::write(&mid, b"1").expect("mid signal");
 
-    thread::sleep(Duration::from_millis(pause_ms));
+    // The test says when to go on; the limit ends this program if the test was killed
+    let go = dest.with_extension("go");
+    let started = Instant::now();
+    while !go.exists() && started.elapsed() < Duration::from_secs(60) {
+        thread::sleep(Duration::from_millis(10));
+    }
 
     file.write_all(&vec![0x22u8; half]).expect("second half");
     file.flush().expect("flush full");
