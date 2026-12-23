@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -647,10 +648,40 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    use std::io::Read;
+    let mut cmd = command_for_program(program);
+    cmd.args(args);
+    run_with_timeout(cmd, timeout)
+}
 
-    let mut child = command_for_program(program)
-        .args(args)
+/// Read a pipe on its own thread: a full pipe would stop the program that writes to it
+fn read_in_background(
+    mut pipe: impl io::Read + Send + 'static,
+) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = done.send(pipe.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    result
+}
+
+/// [`run_command_with_timeout`] for a command the caller has set up
+pub(crate) fn run_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> std::result::Result<Output, ExternalCommandError> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let timed_out = || ExternalCommandError::TimedOut {
+        program: program.clone(),
+        secs: timeout.as_secs().max(1),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: no black console flashing over the app
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -660,18 +691,18 @@ where
             source,
         })?;
 
+    let stdout = child.stdout.take().map(read_in_background);
+    let stderr = child.stderr.take().map(read_in_background);
+
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(ExternalCommandError::TimedOut {
-                        program: program.to_string(),
-                        secs: timeout.as_secs().max(1),
-                    });
+                    return Err(timed_out());
                 }
                 thread::sleep(ffmpeg_poll_interval);
             }
@@ -683,34 +714,27 @@ where
                 });
             }
         }
-    }
+    };
 
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        out.read_to_end(&mut stdout)
+    // A child it left behind can keep the pipes open, so this wait ends too
+    let left = timeout
+        .saturating_sub(started.elapsed())
+        .max(Duration::from_secs(1));
+    let collect = |pipe: Option<mpsc::Receiver<io::Result<Vec<u8>>>>, stream| match pipe {
+        None => Ok(Vec::new()),
+        Some(pipe) => pipe
+            .recv_timeout(left)
+            .map_err(|_| timed_out())?
             .map_err(|source| ExternalCommandError::PipeIo {
-                program: program.to_string(),
-                stream: "stdout",
+                program: program.clone(),
+                stream,
                 source,
-            })?;
-    }
-    if let Some(mut err) = child.stderr.take() {
-        err.read_to_end(&mut stderr)
-            .map_err(|source| ExternalCommandError::PipeIo {
-                program: program.to_string(),
-                stream: "stderr",
-                source,
-            })?;
-    }
-    let status = child.wait().map_err(|source| ExternalCommandError::Wait {
-        program: program.to_string(),
-        source,
-    })?;
+            }),
+    };
     Ok(Output {
         status,
-        stdout,
-        stderr,
+        stdout: collect(stdout, "stdout")?,
+        stderr: collect(stderr, "stderr")?,
     })
 }
 
@@ -875,6 +899,39 @@ mod tests {
         let probe_err = ProbeError::from(err);
         assert!(probe_err.is_timed_out());
         assert!(!probe_err.is_tool_unavailable());
+    }
+
+    #[test]
+    fn a_chatty_command_finishes_instead_of_filling_the_pipe() {
+        let output = run_command_with_timeout_for_test(
+            crate::scraper::python_bin(),
+            &[
+                "-c",
+                "import sys; sys.stderr.write('e' * 1000000); sys.stdout.write('o' * 1000000)",
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("must not block on a full pipe");
+        assert!(output.status.success());
+        assert_eq!(output.stderr.len(), 1_000_000);
+        assert_eq!(output.stdout.len(), 1_000_000);
+    }
+
+    /// Package managers' ffmpeg launchers leave the real program holding the pipes
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_child_process_cannot_hold_us_past_the_timeout() {
+        for script in ["sleep 6 & echo started", "sleep 6; true"] {
+            let started = Instant::now();
+            let err = run_command_with_timeout_for_test(
+                "sh",
+                &["-c", script],
+                Duration::from_secs(1),
+            )
+            .expect_err(script);
+            assert!(matches!(err, ExternalCommandError::TimedOut { .. }), "{err:?}");
+            assert!(started.elapsed() < Duration::from_secs(4), "{script}");
+        }
     }
 
     #[test]

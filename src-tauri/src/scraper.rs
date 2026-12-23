@@ -181,7 +181,7 @@ query FindSceneById($id: ID!) {
 }
 "#;
 
-fn python_bin() -> &'static str {
+pub(crate) fn python_bin() -> &'static str {
     // Unix CI images often only ship `python3`; Windows usually has `python`
     if cfg!(windows) {
         "python"
@@ -209,6 +209,10 @@ fn resolve_avdc_work_dir(file_path: &Path, work_dir: Option<&Path>) -> PathBuf {
     })
 }
 
+/// Generous for one video; past this it is stuck and would block the queue
+#[allow(non_upper_case_globals)]
+const avdc_timeout: Duration = Duration::from_secs(600);
+
 // AV_Data_Capture 整合
 /// `work_dir` is where AVDC writes relative `JAV_output` (and where python runs).
 /// Pass an absolute directory (prefer `avdc_work_dir(app_data)`); None falls back to cwd.
@@ -225,19 +229,7 @@ pub async fn scrape_with_avdc(
 
     let cwd = resolve_avdc_work_dir(file_path, work_dir);
 
-    // 執行 AV_Data_Capture in an explicit work dir so relative JAV_output is stable
-    let output = Command::new(python_bin())
-        .arg(avdc_script.to_str().unwrap())
-        .arg(file_path.to_str().unwrap())
-        .arg("-a") // 自動退出
-        .current_dir(&cwd)
-        .output()
-        .with_context(|| "Failed to execute AV_Data_Capture")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("AV_Data_Capture failed: {}", stderr);
-    }
+    run_avdc(&avdc_script, file_path, &cwd, avdc_timeout)?;
 
     // Absolute JAV_output under the chosen work dir (S5)
     let output_dir = cwd.join("JAV_output");
@@ -253,6 +245,22 @@ pub async fn scrape_with_avdc(
     let mut metadata = parse_nfo_file(&nfo_path)?;
     metadata.source_key = Some("avdc".to_string());
     Ok(metadata)
+}
+
+/// 執行 AV_Data_Capture in an explicit work dir so relative JAV_output is stable
+fn run_avdc(script: &Path, file_path: &Path, cwd: &Path, timeout: Duration) -> Result<()> {
+    let mut cmd = Command::new(python_bin());
+    cmd.arg(script)
+        .arg(file_path)
+        .arg("-a") // 自動退出
+        .current_dir(cwd);
+    let output = crate::ffmpeg::run_with_timeout(cmd, timeout)
+        .with_context(|| "Failed to execute AV_Data_Capture")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("AV_Data_Capture failed: {}", stderr);
+    }
+    Ok(())
 }
 
 /// Find this video's NFO in AVDC's output, which holds every earlier video too
@@ -708,7 +716,7 @@ pub async fn scrape_metadata_with_probes(
                         let secrets = settings_secrets(settings);
                         let msg = format!(
                             "AV_Data_Capture failed: {}",
-                            sanitize_error_message(&e.to_string(), &secrets)
+                            sanitize_error_message(&format!("{e:#}"), &secrets)
                         );
                         eprintln!("{}", msg);
                         errors.push(msg);
@@ -1242,6 +1250,23 @@ out.mkdir(parents=True, exist_ok=True)
             }
             other => panic!("expected AVDC match, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn a_stuck_avdc_is_stopped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("stuck.py");
+        fs::write(&script, "import time\ntime.sleep(8)\n").unwrap();
+        let started = std::time::Instant::now();
+        let err = run_avdc(
+            &script,
+            &dir.path().join("a.mp4"),
+            dir.path(),
+            Duration::from_secs(1),
+        )
+        .expect_err("must give up");
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(6));
     }
 
     #[test]
