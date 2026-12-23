@@ -9,6 +9,8 @@ const api = vi.hoisted(() => ({
   createDatabaseBackup: vi.fn(),
   testConnectivity: vi.fn(),
   scanMultipleDirectories: vi.fn(),
+  checkMissingFiles: vi.fn(),
+  cleanupMissingFiles: vi.fn(),
   checkFFmpegAvailable: vi.fn(async () => true),
   getWatcherStatus: vi.fn(async () => ({ running: false, watchedPaths: [] })),
   getTaskQueueStatus: vi.fn(async () => null),
@@ -134,6 +136,45 @@ describe("Settings buttons that save on their own", () => {
     api.saveSettings.mockRejectedValue("磁碟已滿");
     await press("刮削來源", "清除金鑰");
     expect(window.alert).toHaveBeenLastCalledWith("清除失敗: 磁碟已滿");
+  });
+
+  it("says how much a scan could not read", async () => {
+    api.scanMultipleDirectories.mockResolvedValue({
+      imported_count: 3,
+      unreadable_count: 2,
+    });
+    await press("掃描與產生", "掃描 1 個目錄");
+    expect(section("掃描與產生").textContent).toContain(
+      "成功匯入 3 個檔案。有 2 個位置讀不到"
+    );
+  });
+
+  it("says what a cleanup of missing files left out", async () => {
+    api.checkMissingFiles.mockResolvedValue({
+      missingWithPersonalData: [],
+      missingWithoutPersonalData: [],
+      orphanCache: [],
+      summary: {
+        missingWithPersonalDataCount: 0,
+        missingWithoutPersonalDataCount: 4,
+        orphanCacheCount: 1,
+        orphanCacheBytes: 1,
+      },
+    });
+    api.cleanupMissingFiles.mockResolvedValue({
+      markedMissingCount: 0,
+      deletedRowCount: 0,
+      deletedOrphanCacheCount: 0,
+      deletedOrphanCacheBytes: 0,
+      skippedPersonalDataRowCount: 0,
+      skippedOfflineRowCount: 4,
+      orphanCacheSkippedBusy: true,
+    });
+    await press("消失檔案", "檢查消失檔案");
+    await press("消失檔案", "確認後清理");
+    const text = section("消失檔案").textContent;
+    expect(text).toContain("磁碟離線略過 4 筆");
+    expect(text).toContain("有工作正在執行，這次沒有清快取");
   });
 
   it("starting the watcher applies the exclude rules on screen", async () => {

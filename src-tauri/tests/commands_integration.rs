@@ -701,6 +701,29 @@ fn enqueue_pipeline_empty_noop_and_skips_unknown_file_ids() {
     assert_eq!(skipped.skipped, 1);
 }
 
+/// A drive that is not plugged in used to look like an empty folder
+#[tokio::test]
+async fn scan_reports_folders_it_could_not_read() {
+    let fx = Fixture::new();
+    let media = fx.temp().join("media");
+    fs::create_dir_all(&media).unwrap();
+    fs::write(media.join("a.mp4"), b"a").unwrap();
+    let gone = fx.temp().join("unplugged");
+    let settings = AppSettings {
+        scan_compute_phash: false,
+        scan_generate_cover: false,
+        scan_generate_sprite: false,
+        ..AppSettings::default()
+    };
+    let paths = [&gone, &media].map(|p| p.to_string_lossy().to_string());
+    let scan = scan_multiple_directories(paths.to_vec(), &fx.db, &fx.queue, &settings, None)
+        .await
+        .unwrap();
+    assert_eq!((scan.imported_count, scan.unreadable_count), (1, 1));
+    let logs = fx.db.lock().unwrap().list_error_logs(5).unwrap();
+    assert!(logs.iter().any(|l| l.message.contains("unplugged")), "{logs:?}");
+}
+
 #[test]
 fn enqueue_pipeline_queues_existing_on_disk_file() {
     let fx = Fixture::new();

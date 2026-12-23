@@ -33,6 +33,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ScanResult {
     pub imported_count: usize,
+    /// Folders or files that could not be read; ErrorLog says why
+    pub unreadable_count: usize,
     pub file_ids: Vec<i64>,
 }
 
@@ -174,16 +176,7 @@ pub async fn scan_directory(
     settings: &AppSettings,
     app: Option<&AppHandle>,
 ) -> Result<ScanResult, String> {
-    let walk = scan_walk_options_from_settings(settings);
-    // Directory walk off the async runtime; no DB lock held.
-    let scanned = tokio::task::spawn_blocking(move || {
-        scanner::scan_directory_with_options(path, &walk)
-    })
-    .await
-    .map_err(|e| format!("Scan task join failed: {}", e))?
-    .map_err(|e| format!("Scan failed: {}", e))?;
-
-    finish_scan_import(db, queue, scanned, settings, app).await
+    scan_multiple_directories(vec![path], db, queue, settings, app).await
 }
 
 /// Scan multiple directories and ingest. Empty `paths` is an error.
@@ -201,13 +194,25 @@ pub async fn scan_multiple_directories(
     }
 
     let walk = scan_walk_options_from_settings(settings);
+    // Directory walk off the async runtime; no DB lock held.
     let scanned = tokio::task::spawn_blocking(move || {
         scanner::scan_directories_with_options(&paths, &walk)
     })
     .await
     .map_err(|e| format!("Scan task join failed: {}", e))?;
 
-    finish_scan_import(db, queue, scanned, settings, app).await
+    if !scanned.unreadable.is_empty() {
+        let guard = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        // Enough to see the pattern without flooding the log
+        for problem in scanned.unreadable.iter().take(20) {
+            let _ = guard.insert_error_log_with_level("scan", None, None, problem, None, "warn");
+        }
+    }
+    let mut result = finish_scan_import(db, queue, scanned.files, settings, app).await?;
+    result.unreadable_count = scanned.unreadable.len();
+    Ok(result)
 }
 
 fn emit_scan_phash_progress(app: Option<&AppHandle>, payload: ScanPhashProgressEvent) {
@@ -632,6 +637,7 @@ async fn finish_scan_import(
 
     Ok(ScanResult {
         imported_count: file_ids.len(),
+        unreadable_count: 0,
         file_ids,
     })
 }
@@ -3290,7 +3296,7 @@ mod media_info_backfill_single_flight_tests {
 #[cfg(test)]
 mod path_tests {
     use super::{
-        canonicalize_user_path, execute_batch_organize, get_settings, normalize_scan_directories,
+        canonicalize_user_path, execute_batch_organize, normalize_scan_directories,
         preview_batch_organize, save_settings, save_settings_with_secret_opts,
         undo_last_organize_batch, validate_organize_absolute_paths,
     };

@@ -464,8 +464,16 @@ export default function Settings() {
       setMissingBusy(true);
       setMissingMessage(null);
       const result = await cleanupMissingFiles(missingCleanupOptions);
+      const left_out = [
+        result.skippedOfflineRowCount
+          ? `；磁碟離線略過 ${result.skippedOfflineRowCount} 筆`
+          : "",
+        result.orphanCacheSkippedBusy
+          ? "；有工作正在執行，這次沒有清快取，請稍後再試"
+          : "",
+      ].join("");
       setMissingMessage(
-        `清理完成：標為 missing ${result.markedMissingCount} 筆、刪除列 ${result.deletedRowCount} 筆、刪除孤兒快取 ${result.deletedOrphanCacheCount} 個（約 ${format_orphan_cache_bytes(result.deletedOrphanCacheBytes)}）；含個人資料保留 ${result.skippedPersonalDataRowCount} 筆`
+        `清理完成：標為 missing ${result.markedMissingCount} 筆、刪除列 ${result.deletedRowCount} 筆、刪除孤兒快取 ${result.deletedOrphanCacheCount} 個（約 ${format_orphan_cache_bytes(result.deletedOrphanCacheBytes)}）；含個人資料保留 ${result.skippedPersonalDataRowCount} 筆${left_out}`
       );
       const report = await checkMissingFiles();
       setMissingReport(report);
@@ -1257,7 +1265,12 @@ export default function Settings() {
       const next = scan_settings();
       await save_only(next);
       const result = await scanMultipleDirectories(next.scanDirectories);
-      setScanResult(`掃描完成！成功匯入 ${result.imported_count} 個檔案。`);
+      const unreadable = result.unreadable_count
+        ? `有 ${result.unreadable_count} 個位置讀不到，原因請看錯誤紀錄。`
+        : "";
+      setScanResult(
+        `掃描完成！成功匯入 ${result.imported_count} 個檔案。${unreadable}`
+      );
     } catch (err) {
       setScanResult(
         `掃描失敗: ${err instanceof Error ? err.message : String(err)}`
