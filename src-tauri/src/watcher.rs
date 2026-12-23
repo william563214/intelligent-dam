@@ -9,7 +9,10 @@
 //!   stability gate so the same path upserts final size / phash. Windows
 //!   `ReadDirectoryChangesW` maps size changes to `ModifyKind::Any` (not
 //!   `Data`), so both are accepted; the ingest worker still requires the path
-//!   to already exist in DB with a smaller size.
+//!   to already exist in DB with a smaller size, or to have still been growing
+//!   when its wait timed out.
+//! - **Folder created / moved in**: its videos are listed, since only the folder
+//!   itself is reported
 //!
 //! # Events ignored (by design for this issue)
 //! - `Remove` / rename-from: left for later missing reconciliation
@@ -34,7 +37,7 @@ use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{self, ScannedFile};
 use crate::task_queue::TaskQueue;
 use anyhow::{Context, Result};
-use notify::event::{CreateKind, Event, EventKind, ModifyKind, RenameMode};
+use notify::event::{Event, EventKind, ModifyKind, RenameMode};
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
@@ -154,11 +157,6 @@ fn canonicalize_key(path: &Path) -> String {
 /// Map a notify event kind to an ingest label, if we should act on it.
 pub fn classify_event_kind(kind: &EventKind) -> Option<&'static str> {
     match kind {
-        EventKind::Create(CreateKind::File) | EventKind::Create(CreateKind::Any) => {
-            Some("created")
-        }
-        // Some backends report directory create when a file lands; still inspect paths
-        EventKind::Create(CreateKind::Folder) => None,
         EventKind::Create(_) => Some("created"),
         EventKind::Modify(ModifyKind::Name(RenameMode::To))
         | EventKind::Modify(ModifyKind::Name(RenameMode::Both))
@@ -173,7 +171,7 @@ pub fn classify_event_kind(kind: &EventKind) -> Option<&'static str> {
     }
 }
 
-/// Extract video paths we care about from a notify event.
+/// Extract the videos and new folders we care about from a notify event.
 pub fn extract_detected_paths(event: &Event) -> Vec<(PathBuf, &'static str)> {
     let Some(kind_label) = classify_event_kind(&event.kind) else {
         return Vec::new();
@@ -189,9 +187,14 @@ pub fn extract_detected_paths(event: &Event) -> Vec<(PathBuf, &'static str)> {
 
     paths
         .into_iter()
-        .filter(|p| scanner::is_video_path(p))
-        // Keep if not yet visible or is a regular file (drop directories)
-        .filter(|p| !p.exists() || p.is_file())
+        .filter(|p| {
+            // A folder moved in is one event for everything inside it
+            if p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return kind_label != "modified";
+            }
+            // Not yet visible, or a regular file
+            scanner::is_video_path(p) && (!p.exists() || p.is_file())
+        })
         .map(|p| (p.clone(), kind_label))
         .collect()
 }
@@ -478,12 +481,19 @@ fn ingest_worker(
         cancel_jobs,
     } = flags;
     let mut recent: VecDeque<(String, Instant)> = VecDeque::new();
+    // Videos of a folder that arrived as a whole
+    let mut in_folder: VecDeque<DetectedPath> = VecDeque::new();
+    // Still being written when the wait ended; their next change starts another wait
+    let mut unfinished: HashSet<String> = HashSet::new();
 
     while !stop_flag.load(Ordering::SeqCst) {
-        let detected = match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(d) => d,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let detected = match in_folder.pop_front() {
+            Some(d) => d,
+            None => match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(d) => d,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
         };
 
         if stop_flag.load(Ordering::SeqCst) {
@@ -492,6 +502,21 @@ fn ingest_worker(
 
         let path_key = detected.path.to_string_lossy().to_string();
         if is_duplicate(&mut recent, &path_key, options.debounce_window) {
+            continue;
+        }
+
+        if detected.path.is_dir() {
+            let walk = scanner::scan_directories_with_options(&[path_key], &Default::default());
+            let new = db.lock().map_err(|e| anyhow::anyhow!("{e}")).and_then(|guard| {
+                scanner::filter_scanned_for_rescan_mode(&guard, &walk.files, false)
+            });
+            match new {
+                Ok(files) => in_folder.extend(files.into_iter().map(|f| DetectedPath {
+                    path: f.path,
+                    kind: detected.kind,
+                })),
+                Err(e) => eprintln!("watcher: folder lookup failed: {e:#}"),
+            }
             continue;
         }
 
@@ -506,6 +531,7 @@ fn ingest_worker(
 
         // Modify(Data): only refresh rows that grew after a prior ingest
         // (held-degrade partial). Skip unknown paths (Create owns first ingest)
+        // unless their first wait ended before the write did,
         // and skip when disk size has not grown past the DB size (#54).
         if detected.kind == "modified" {
             let disk_size = match fs::metadata(&detected.path) {
@@ -515,6 +541,7 @@ fn ingest_worker(
             let existing_size = match db.lock() {
                 Ok(guard) => match guard.get_file_by_path(&path_key) {
                     Ok(Some(row)) => row.size,
+                    Ok(None) if unfinished.contains(&path_key) => 0,
                     Ok(None) => continue,
                     Err(_) => continue,
                 },
@@ -524,6 +551,8 @@ fn ingest_worker(
                 continue;
             }
         }
+
+        let waited_before = unfinished.remove(&path_key);
 
         // I/O outside DB lock: wait for write stability then confirm size
         let stop_for_wait = Arc::clone(&stop_flag);
@@ -541,6 +570,12 @@ fn ingest_worker(
                     detected.path.display(),
                     e
                 );
+                if matches!(e.downcast_ref(), Some(StabilityError::TimedOut { .. })) {
+                    unfinished.insert(path_key.clone());
+                    if waited_before {
+                        continue;
+                    }
+                }
                 let _ = emit_event(
                     app.as_ref(),
                     WatcherFileEvent {
@@ -1074,6 +1109,123 @@ mod tests {
         mgr.stop_with_timeout(Duration::from_millis(500))
             .expect("stop");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Runs the ingest worker on `events` until `done`, without the notify backend
+    fn ingest(
+        dir: &Path,
+        stability: StabilityOptions,
+        events: Receiver<DetectedPath>,
+        done: impl Fn(&Database) -> bool,
+    ) -> Vec<String> {
+        let db = Database::new(dir.join("library.db").to_str().unwrap()).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let queue = Arc::new(TaskQueue::with_concurrency(1));
+        queue.bind_database(Arc::clone(&db)).unwrap();
+        let flags = SessionFlags::default();
+        let options = WatcherOptions {
+            stability,
+            debounce_window: Duration::from_millis(20),
+            pipeline_override: Some(PipelineOptions {
+                enable_scrape: false,
+                enable_move: false,
+                enable_preview: false,
+            }),
+        };
+        let worker = {
+            let (flags, db) = (flags.clone(), Arc::clone(&db));
+            thread::spawn(move || {
+                let suppressions = Arc::new(PathSuppression::default());
+                ingest_worker(events, flags, None, db, suppressions, queue, options)
+            })
+        };
+        let started = Instant::now();
+        while !done(&db.lock().unwrap()) && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        flags.stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        let files = db.lock().unwrap().get_files_with_metadata().unwrap();
+        let mut names: Vec<String> = files
+            .iter()
+            .map(|f| Path::new(&f.file.path).file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A download that takes longer than the wait used to be forgotten
+    #[test]
+    fn a_file_still_growing_at_the_timeout_is_taken_when_it_is_done() {
+        let dir = unique_temp_dir("slow");
+        let path = dir.join("slow.mp4");
+        fs::write(&path, b"start").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let send = |path: &Path, kind| {
+            tx.send(DetectedPath { path: path.to_path_buf(), kind }).unwrap()
+        };
+        // A change to a file nobody announced stays ignored
+        let unknown = dir.join("unknown.mp4");
+        fs::write(&unknown, b"old").unwrap();
+        send(&unknown, "modified");
+        send(&path, "created");
+        let writer = {
+            let (tx, path) = (tx.clone(), path.clone());
+            thread::spawn(move || {
+                for size in 1..40 {
+                    fs::write(&path, vec![7u8; size * 100]).unwrap();
+                    let _ = tx.send(DetectedPath { path: path.clone(), kind: "modified" });
+                    thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let stability = StabilityOptions {
+            timeout: Duration::from_millis(300),
+            ..StabilityOptions::for_tests()
+        };
+        let names = ingest(&dir, stability, rx, |db| db.count_files().unwrap() > 0);
+        writer.join().unwrap();
+        assert_eq!(names, ["slow.mp4"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_moved_in_brings_its_videos() {
+        let dir = unique_temp_dir("folder");
+        let folder = dir.join("Album.mp4").join("sub");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a.mp4"), b"aa").unwrap();
+        fs::write(folder.join("b.mkv"), b"bbb").unwrap();
+        fs::write(folder.join("cover.jpg"), b"x").unwrap();
+        for kind in [
+            EventKind::Create(CreateKind::Folder),
+            EventKind::Create(CreateKind::Any),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+        ] {
+            let event = Event {
+                kind,
+                paths: vec![dir.join("Album.mp4")],
+                attrs: Default::default(),
+            };
+            let (tx, rx) = mpsc::channel();
+            for (path, kind) in extract_detected_paths(&event) {
+                tx.send(DetectedPath { path, kind }).unwrap();
+            }
+            let names = ingest(&dir, StabilityOptions::for_tests(), rx, |db| {
+                db.count_files().unwrap() > 1
+            });
+            drop(tx);
+            assert_eq!(names, ["a.mp4", "b.mkv"], "{kind:?}");
+            fs::remove_file(dir.join("library.db")).unwrap();
+        }
+        // Windows reports this for every change inside the folder
+        let event = Event {
+            kind: EventKind::Modify(ModifyKind::Any),
+            paths: vec![dir.join("Album.mp4")],
+            attrs: Default::default(),
+        };
+        assert!(extract_detected_paths(&event).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3060,12 +3060,12 @@ pub fn enqueue_pipeline_jobs(
             continue;
         }
 
-        match queue.has_active_pipeline(file_id) {
-            Ok(true) => {
+        let options = match queue.steps_left(file_id, &options) {
+            Ok(left) if left.is_noop() => {
                 skipped += 1;
                 continue;
             }
-            Ok(false) => {}
+            Ok(left) => left,
             Err(e) => {
                 log_command_error(
                     db,
@@ -3077,7 +3077,7 @@ pub fn enqueue_pipeline_jobs(
                 skipped += 1;
                 continue;
             }
-        }
+        };
 
         match queue.enqueue_pipeline(file_id, options, None) {
             Ok(id) => job_ids.push(id),

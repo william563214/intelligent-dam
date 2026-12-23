@@ -474,6 +474,21 @@ fn rename_into_watch_dir_ingests() {
 }
 
 #[test]
+fn folder_moved_into_watch_dir_ingests_its_videos() {
+    let fx = Fixture::new("folder");
+    let outside = fx.temp.path().join("staging");
+    fs::create_dir_all(outside.join("disc")).expect("staging");
+    fs::write(outside.join("disc").join("one.mp4"), b"first").expect("write outside");
+    fs::write(outside.join("two.mp4"), b"second one").expect("write outside");
+    fs::rename(&outside, fx.path("Album")).expect("move folder into watch");
+    assert!(
+        wait_until(ingest_timeout, || fx.file_count() == 2),
+        "got {} of 2",
+        fx.file_count()
+    );
+}
+
+#[test]
 fn delete_does_not_ingest_or_crash() {
     let fx = Fixture::new("delete");
     let path = fx.path("soon-gone.mp4");

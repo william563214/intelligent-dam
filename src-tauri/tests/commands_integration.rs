@@ -771,6 +771,25 @@ fn enqueue_pipeline_queues_existing_on_disk_file() {
     .expect("skip active");
     assert_eq!(again.enqueued, 0);
     assert_eq!(again.skipped, 1);
+
+    // The waiting preview does not organize, so this request still counts
+    let all = PipelineOptions {
+        enable_scrape: true,
+        enable_move: false,
+        enable_preview: true,
+    };
+    let request = || {
+        let settings = AppSettings::default();
+        enqueue_pipeline_jobs(None, &fx.db, &fx.queue, &settings, vec![file_id], all.clone())
+            .expect("organize")
+    };
+    let organize = request();
+    assert_eq!((organize.enqueued, organize.skipped), (1, 0));
+    let jobs = fx.db.lock().unwrap().list_jobs_with_status(&["queued"]).expect("jobs");
+    let added = jobs.iter().find(|j| j.id == organize.job_ids[0] as i64).expect("job");
+    assert!(added.payload.contains("\"enable_scrape\":true"), "{}", added.payload);
+    assert!(added.payload.contains("\"enable_preview\":false"), "made twice: {}", added.payload);
+    assert_eq!(request().enqueued, 0, "both jobs together already do it");
 }
 
 #[test]

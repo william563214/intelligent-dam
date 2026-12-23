@@ -1018,6 +1018,42 @@ mod tests {
         );
     }
 
+    /// Files are marked missing at the end of a scan, after the new names are hashed
+    #[test]
+    fn a_file_renamed_outside_the_app_keeps_its_row() {
+        use crate::scanner::{write_phashes, PhashApplyOutcome};
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        let hash = "abcdabcdabcdabcd";
+        let (old, new) = (tmp.path().join("old.mp4"), tmp.path().join("new.mp4"));
+        write_file(&old, b"same");
+        let known = db.insert_file(old.to_str().unwrap(), 4, Some(hash.into())).unwrap();
+        db.set_file_rating(known, Some(5)).unwrap();
+
+        // Both on disk: a real second copy is still dropped
+        write_file(&new, b"same");
+        let copy = db.insert_file(new.to_str().unwrap(), 4, None).unwrap();
+        let out = write_phashes(&db, &[(copy, Some(hash.into()))], None, 4).unwrap();
+        assert!(matches!(out[0].1, PhashApplyOutcome::SkippedDuplicate { .. }));
+
+        // A move of our own is under way: the old path is gone for a moment
+        fs::remove_file(&old).unwrap();
+        db.set_pending_move_to(known, new.to_str().unwrap(), None).unwrap();
+        let moving = db.insert_file(new.to_str().unwrap(), 4, None).unwrap();
+        db.update_file_phash(moving, hash).unwrap();
+        assert_eq!(db.absorb_provisional_into_missing(moving).unwrap(), None);
+        assert_eq!(db.get_file_by_id(known).unwrap().status, file_status::ready);
+        db.clear_pending_move_to(known).unwrap();
+        db.delete_file_record(moving).unwrap();
+
+        let renamed = db.insert_file(new.to_str().unwrap(), 4, None).unwrap();
+        write_phashes(&db, &[(renamed, Some(hash.into()))], None, 4).unwrap();
+        let row = db.get_file_by_id(known).unwrap();
+        assert_eq!(normalize_db_path(&row.path), normalize_db_path(new.to_str().unwrap()));
+        assert_eq!((row.status.as_str(), row.rating), (file_status::ready, Some(5)));
+        assert_eq!(db.count_files().unwrap(), 1);
+    }
+
     #[test]
     fn absorb_refuses_provisional_with_personal_data_metadata_or_organized() {
         let tmp = TempDir::new().unwrap();

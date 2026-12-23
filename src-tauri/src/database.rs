@@ -8011,6 +8011,22 @@ impl Database {
             return Ok(None);
         }
 
+        // A file renamed outside the app is otherwise marked missing only when the scan ends
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, status FROM Files
+             WHERE status != ?1 AND id != ?2 AND size = ?3 AND lower(phash) = lower(?4)
+               AND pending_move_to IS NULL",
+        )?;
+        let twins: Vec<(i64, String, String)> = stmt
+            .query_map(
+                params![file_status::missing, provisional_id, provisional.size as i64, phash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        for (id, path, status) in twins {
+            self.apply_missing_status(id, &path, &status)?;
+        }
+
         let mut stmt = self.conn.prepare(
             "SELECT id, path FROM Files
              WHERE status = ?1

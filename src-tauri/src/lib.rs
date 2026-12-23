@@ -297,6 +297,9 @@ pub fn run() {
 
             let queue_settings = settings_store.load().unwrap_or_default();
             let queue = Arc::new(TaskQueue::from_settings(&queue_settings));
+            // Workers read it, so it comes before the first job
+            let settings_managed: ManagedSettingsStore = Mutex::new(settings_store);
+            app.manage(settings_managed);
             // #34 recover running→queued once after DB init, then resume if work remains
             match queue.bind_database(Arc::clone(&db)) {
                 Ok(()) => {
@@ -363,10 +366,8 @@ pub fn run() {
             }
 
             let db: ManagedDatabase = db;
-            let settings_managed: ManagedSettingsStore = Mutex::new(settings_store);
             let queue: ManagedTaskQueue = queue;
             app.manage(db);
-            app.manage(settings_managed);
             app.manage(WatcherManager::new());
             app.manage(queue);
 
@@ -526,6 +527,14 @@ mod tests {
             TypeId::of::<ManagedTaskQueue>(),
             TypeId::of::<Arc<TaskQueue>>()
         );
+    }
+
+    /// A job resumed before this would run with default settings and move files elsewhere
+    #[test]
+    fn settings_are_ready_before_unfinished_jobs_resume() {
+        let source = include_str!("lib.rs");
+        let at = |code: &str| source.find(code).expect(code);
+        assert!(at("app.manage(settings_managed)") < at("queue.resume_if_pending("));
     }
 
     #[test]
