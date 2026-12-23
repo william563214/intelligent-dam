@@ -589,7 +589,8 @@ pub fn execute_batch_organize(
                 skipped += 1;
                 continue;
             }
-            if let Some(occupant) = guard.find_file_occupying_path(&dst_norm, file_id)? {
+            let occupant = guard.find_file_occupying_path(&dst_norm, file_id)?;
+            if let Some(occupant) = occupant.filter(|f| f.status != file_status::missing) {
                 guard.update_organize_batch_item_status(
                     item.id,
                     "skipped",
@@ -862,7 +863,9 @@ fn undo_one_item(
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        let occupant = guard.find_file_occupying_path(&expected_src, file_id)?;
+        let occupant = guard
+            .find_file_occupying_path(&expected_src, file_id)?
+            .filter(|f| f.status != file_status::missing);
         if occupant.is_none() {
             guard.update_organize_batch_item_status(item.id, "undoing", None)?;
         }
@@ -1623,6 +1626,48 @@ mod tests {
         let undo = undo_or_panic_when_stuck(&db);
         assert_eq!(undo.undone, 0);
         assert!(!src.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A row whose file was deleted outside the app keeps its data but not the path
+    #[test]
+    fn a_missing_files_row_blocks_neither_organize_nor_undo() {
+        let root = temp_root("stale-row");
+        let db = open_db(&root);
+        let src = root.join("inbox").join("a.mp4");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let id = seed_file(&db, &src, "T");
+        let mut settings = AppSettings::default();
+        settings.organize_output_root = root.join("lib").to_string_lossy().to_string();
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        let dest = preview.items[0].dst_path.clone();
+        let add_missing = |path: &str| {
+            let guard = db.lock().unwrap();
+            let gone = guard.insert_file(path, 5, None).unwrap();
+            guard.set_file_rating(gone, Some(4)).unwrap();
+            guard.update_file_status(gone, crate::file_status::missing).unwrap();
+            gone
+        };
+
+        let gone = add_missing(&dest);
+        let exec =
+            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None).expect("exec");
+        assert_eq!((exec.moved, exec.skipped, exec.failed), (1, 0, 0), "{:?}", exec.items);
+        assert!(Path::new(&dest).is_file());
+
+        let gone_too = add_missing(src.to_str().unwrap());
+        let undo = undo_last_organize_batch(&db, None).expect("undo");
+        assert_eq!(undo.undone, 1);
+        assert!(src.is_file());
+
+        let guard = db.lock().unwrap();
+        for id in [gone, gone_too] {
+            let row = guard.get_file_by_id(id).unwrap();
+            assert_eq!(row.status, crate::file_status::missing);
+            assert_eq!(row.rating, Some(4), "its data stays");
+            assert!(row.path.contains("#displaced-"), "{}", row.path);
+        }
+        drop(guard);
         let _ = fs::remove_dir_all(&root);
     }
 

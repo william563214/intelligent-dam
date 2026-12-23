@@ -2706,6 +2706,52 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_files_row_does_not_block_the_move_or_its_recovery() {
+        for crash in [false, true] {
+            let dir = unique_temp_dir("stale_occ");
+            let src = dir.join("incoming.mp4");
+            fs::write(&src, b"mover").unwrap();
+            let db = open_db();
+            let file_id = db.insert_file(src.to_str().unwrap(), 5, None).unwrap();
+            db.update_metadata(&Metadata {
+                file_id,
+                title: Some("Demo".to_string()),
+                studio: Some("StudioA".to_string()),
+                release_date: Some("2024-06-01".to_string()),
+                summary: None,
+                cover_image: None,
+                sprite_sheet_path: None,
+                source_type: Some("test".to_string()),
+            })
+            .unwrap();
+            let settings = AppSettings {
+                output_template: "{{studio}}/{{date}}_{{title}}.{{ext}}".to_string(),
+                ..AppSettings::default()
+            };
+            let desired = dir.join("StudioA").join("2024-06-01_Demo.mp4");
+            let gone = db.insert_file(desired.to_str().unwrap(), 9, None).unwrap();
+            db.update_file_status(gone, file_status::missing).unwrap();
+
+            let arc = Arc::new(Mutex::new(db));
+            if crash {
+                finalize_move_fault::arm_fail_after_fs_leave_pending();
+                step_move(&arc, file_id, &settings, None).expect_err("injected crash");
+                assert_eq!(recover_pending_moves(&arc).expect("recover"), 1);
+            } else {
+                let outcome = step_move(&arc, file_id, &settings, None).expect("move");
+                assert_eq!(outcome, MoveStepOutcome::Moved(desired.clone()));
+            }
+            assert!(desired.is_file());
+            let guard = arc.lock().unwrap();
+            let moved = guard.get_file_by_id(file_id).unwrap().path;
+            assert!(path_template::paths_equal(Path::new(&moved), &desired), "{moved}");
+            assert_eq!(guard.get_file_by_id(gone).unwrap().status, file_status::missing);
+            drop(guard);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn step_move_heal_refuses_occupant_row() {
         let dir = unique_temp_dir("heal_occ");
         let src = dir.join("incoming.mp4");
@@ -2759,6 +2805,13 @@ mod tests {
                 .any(|e| { e.category == "move" && e.message.contains("owned by another") }),
             "ErrorLog on occupant refuse must use category move"
         );
+        // Marked missing, but the file there may be its own, back on a reconnected drive
+        guard.update_file_status(occupant, file_status::missing).unwrap();
+        drop(guard);
+        step_move(&arc, file_id, &settings, None).expect_err("no move of ours to finish");
+        let guard = arc.lock().unwrap();
+        let kept = guard.get_file_by_id(occupant).unwrap().path;
+        assert!(path_template::paths_equal(Path::new(&kept), &desired), "{kept}");
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
     }

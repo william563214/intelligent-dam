@@ -916,18 +916,20 @@ pub fn resolve_suspected_duplicate_with_enqueue(
         let file = guard
             .get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
-        if file.status != file_status::suspected_duplicate {
-            return Err(format!(
-                "file {} is not suspected_duplicate (status={})",
-                file_id, file.status
-            ));
-        }
+        // The status alone does not tell: an offline drive replaces it with missing, then ready
         if guard
             .get_pending_suspected_duplicate(file_id)
             .map_err(|e| format!("Failed to read suspicion: {}", e))?
             .is_none()
         {
-            return Err(format!("no pending suspicion for file {file_id}"));
+            return Err(if file.status == file_status::suspected_duplicate {
+                format!("no pending suspicion for file {file_id}")
+            } else {
+                format!(
+                    "file {} is not suspected_duplicate (status={})",
+                    file_id, file.status
+                )
+            });
         }
         guard
             .resolve_suspected_duplicate(file_id, "ignored")

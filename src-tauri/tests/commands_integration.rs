@@ -842,6 +842,38 @@ fn resolve_suspected_confirm_ignore_and_errors() {
     let _ = keeper2;
 }
 
+/// An offline drive turns the status into missing, and back into ready on return
+#[test]
+fn a_suspicion_can_still_be_ignored_after_the_drive_was_offline() {
+    for back_online in [false, true] {
+        let fx = Fixture::new();
+        let path = fx.temp().join("near.mp4");
+        fs::write(&path, b"n").unwrap();
+        let near = {
+            let db = fx.db.lock().unwrap();
+            let (keeper, _) = db
+                .upsert_file("/videos/keeper.mp4", 1, Some("0000000000000000".into()))
+                .unwrap();
+            let (near, _) = db
+                .upsert_file(path.to_str().unwrap(), 2, Some("000000000000000f".into()))
+                .unwrap();
+            db.mark_suspected_duplicate_atomic(near, keeper, 4, None).unwrap();
+            db.update_file_status(near, "missing").unwrap();
+            if back_online {
+                assert!(db.reconcile_file_missing_status(near).unwrap());
+            }
+            near
+        };
+
+        resolve_suspected_duplicate(&fx.db, &fx.queue, near, "ignore").expect("ignore");
+
+        let db = fx.db.lock().unwrap();
+        assert!(db.get_pending_suspected_duplicate(near).unwrap().is_none());
+        let status = db.get_file_by_id(near).unwrap().status;
+        assert_eq!(status, if back_online { "ready" } else { "missing" });
+    }
+}
+
 #[test]
 fn confirm_failure_rolls_back_to_recoverable_state() {
     let fx = Fixture::new();

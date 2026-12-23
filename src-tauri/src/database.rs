@@ -4578,6 +4578,7 @@ impl Database {
                 "invalid suspected-duplicate resolution: {resolution}"
             )));
         }
+        let tx = self.immediate_tx()?;
         let pending = self
             .get_pending_suspected_duplicate(file_id)?
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
@@ -4593,6 +4594,7 @@ impl Database {
                 self.update_file_status(file_id, file_status::ready)?;
             }
         }
+        tx.commit()?;
 
         Ok(SuspectedDuplicateRow {
             resolution: resolution.to_string(),
@@ -4839,6 +4841,23 @@ impl Database {
         )
     }
 
+    /// Give up a row's path to another file, keeping the row and its data.
+    /// Caller holds the transaction.
+    fn displace_from_path(&self, occupant: &FileRecord) -> SqliteResult<String> {
+        // A pending PathCollisions row may still reference this occupant
+        self.conn.execute(
+            "UPDATE PathCollisions SET occupant_file_id = NULL
+             WHERE occupant_file_id = ?1",
+            params![occupant.id],
+        )?;
+        let displaced = normalize_db_path(&format!("{}#displaced-{}", occupant.path, occupant.id));
+        self.conn.execute(
+            "UPDATE Files SET path = ?1, path_lookup_key = ?2 WHERE id = ?3",
+            params![displaced, path_lookup_key(&displaced), occupant.id],
+        )?;
+        Ok(displaced)
+    }
+
     /// Like [`Self::heal_moved_path`] but controls `organized_at` in the same transaction
     pub fn heal_moved_path_with_organized(
         &self,
@@ -4853,10 +4872,23 @@ impl Database {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<()> {
             if let Some(occupant) = self.find_file_occupying_path(&new_path, file_id)? {
-                return Err(rusqlite::Error::InvalidParameterName(format!(
-                    "destination path owned by another Files row id={} path={}",
-                    occupant.id, occupant.path
-                )));
+                // Without our own move intent, the file there could be the occupant's, back again
+                let ours = self.get_pending_move_to(file_id)?.as_deref() == Some(&new_path);
+                if occupant.status != file_status::missing || !ours {
+                    return Err(rusqlite::Error::InvalidParameterName(format!(
+                        "destination path owned by another Files row id={} path={}",
+                        occupant.id, occupant.path
+                    )));
+                }
+                let displaced = self.displace_from_path(&occupant)?;
+                let _ = self.insert_error_log_with_level(
+                    "move",
+                    Some(occupant.id),
+                    Some(&occupant.path),
+                    "missing file's path taken over by a moved file",
+                    Some(&format!("mover_id={file_id} displaced_to={displaced}")),
+                    "warn",
+                );
             }
 
             let current = self.get_file_by_id(file_id)?;
@@ -5063,21 +5095,8 @@ impl Database {
         let tx_result = (|| -> SqliteResult<()> {
             // S1: re-query who currently owns desired_path (stale occupant_file_id ignored)
             // Same-file / hardlink: displace + missing (do not delete Metadata/FileTags).
-            // Clear occupant_file_id FKs first so a pending PathCollisions row that
-            // referenced this occupant cannot block the transaction after FS move.
             if let Some(occupant) = self.find_file_occupying_path(&new_path, mover_id)? {
-                self.conn.execute(
-                    "UPDATE PathCollisions SET occupant_file_id = NULL
-                     WHERE occupant_file_id = ?1",
-                    params![occupant.id],
-                )?;
-                let displaced =
-                    normalize_db_path(&format!("{}#displaced-{}", occupant.path, occupant.id));
-                let displaced_lookup = path_lookup_key(&displaced);
-                self.conn.execute(
-                    "UPDATE Files SET path = ?1, path_lookup_key = ?2 WHERE id = ?3",
-                    params![displaced, displaced_lookup, occupant.id],
-                )?;
+                let displaced = self.displace_from_path(&occupant)?;
                 if occupant.status != file_status::missing {
                     if !file_status::can_transition(&occupant.status, file_status::missing) {
                         return Err(rusqlite::Error::InvalidParameterName(format!(
@@ -15669,6 +15688,25 @@ mod tests {
     }
 
     /// #61: native Path::join occupant must be found via rendered desired path
+    #[test]
+    fn ignoring_a_suspicion_is_all_or_nothing() {
+        let db = Database::new(":memory:").expect("db");
+        let (keeper, _) = db.upsert_file("/v/a.mp4", 1, Some("0000000000000000".into())).unwrap();
+        let (near, _) = db.upsert_file("/v/b.mp4", 2, Some("000000000000000f".into())).unwrap();
+        db.mark_suspected_duplicate_atomic(near, keeper, 4, None).unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_status BEFORE UPDATE OF status ON Files
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        db.resolve_suspected_duplicate(near, "ignored").expect_err("status write fails");
+        assert!(
+            db.get_pending_suspected_duplicate(near).unwrap().is_some(),
+            "still listed, so the user can try again"
+        );
+    }
+
     #[test]
     fn find_file_occupying_path_matches_native_join_and_rendered() {
         let dir = std::env::temp_dir().join(format!(
