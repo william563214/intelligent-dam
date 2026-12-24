@@ -1,7 +1,7 @@
 //! Follow actors / studios, list their new releases and keep a wanted list (#78)
 //!
 //! Only reads public catalogue data through the user's own StashDB-compatible
-//! API key, and the public RSS / Atom feeds the user adds (#85). Nothing here
+//! or ThePornDB API key, and the public RSS / Atom feeds the user adds (#85). Nothing here
 //! downloads a video or touches files on disk.
 
 use crate::database::{scrape_source_public_url, Database};
@@ -12,7 +12,7 @@ use crate::scraper::{
     normalize_stashdb_graphql_url, stashdb_graphql, JsonPostProbe, SourceFailure,
 };
 use crate::settings::AppSettings;
-use crate::theporndb::JsonGetProbe;
+use crate::theporndb::{self, JsonGetProbe};
 use rusqlite::{params, OptionalExtension, Result as SqliteResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,16 +21,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const SOURCE_STASHDB: &str = "stashdb";
+/// Its follows use this as endpoint
+const SOURCE_THEPORNDB: &str = "theporndb";
 #[allow(non_upper_case_globals)]
-const source_stashdb: &str = "stashdb";
-#[allow(non_upper_case_globals)]
-const source_manual: &str = "manual";
+const catalogues: [&str; 2] = [SOURCE_STASHDB, SOURCE_THEPORNDB];
+const SOURCE_MANUAL: &str = "manual";
 /// A feed is a studio follow with this endpoint and its address as remote id;
 /// its releases use this source and their own address as remote id
-#[allow(non_upper_case_globals)]
-const source_feed: &str = "feed";
+const SOURCE_FEED: &str = "feed";
 #[allow(non_upper_case_globals)]
 const page_size: usize = 50;
+/// The most ThePornDB answers at once
+#[allow(non_upper_case_globals)]
+const theporndb_page_size: usize = 25;
 #[allow(non_upper_case_globals)]
 const max_pages: usize = 4;
 #[allow(non_upper_case_globals)]
@@ -40,10 +44,20 @@ const error_log_category: &str = "follow";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowCandidate {
+    /// `stashdb` or `theporndb`
+    pub source: String,
     pub remote_id: String,
     pub name: String,
     /// Disambiguation, aliases or parent studio
     pub note: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowSearch {
+    pub found: Vec<FollowCandidate>,
+    /// Why a source could not be searched, while another one answered
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,7 +65,10 @@ pub struct FollowCandidate {
 pub struct Follow {
     pub id: i64,
     pub kind: NameKind,
+    /// `stashdb`, `theporndb` or `feed`
+    pub source: String,
     /// An RSS or Atom address, not a person or studio
+    #[serde(skip)]
     pub feed: bool,
     /// Name in this library
     pub name: String,
@@ -102,14 +119,14 @@ pub struct Release {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseLink {
-    /// `StashDB` or the site's host name
+    /// `StashDB`, `ThePornDB` or the site's host name
     pub name: String,
     pub url: String,
 }
 
 /// `endpoint` is the GraphQL address of the follow that found it, when it still exists
 fn release_link(source: &str, remote_id: &str, endpoint: Option<&str>) -> Option<ReleaseLink> {
-    if source == source_feed {
+    if source == SOURCE_FEED {
         let url = reqwest::Url::parse(remote_id).ok()?;
         return Some(ReleaseLink {
             name: url.host_str()?.trim_start_matches("www.").to_string(),
@@ -117,6 +134,9 @@ fn release_link(source: &str, remote_id: &str, endpoint: Option<&str>) -> Option
         });
     }
     let url = scrape_source_public_url(source, remote_id)?;
+    if source == SOURCE_THEPORNDB {
+        return Some(ReleaseLink { name: "ThePornDB".into(), url });
+    }
     // A stash-box other than the public one
     let own = endpoint
         .and_then(|endpoint| reqwest::Url::parse(endpoint).ok())
@@ -213,7 +233,11 @@ impl Database {
                 let endpoint: String = row.get(7)?;
                 Ok(Follow {
                     id: row.get(0)?,
-                    feed: endpoint == source_feed,
+                    source: match endpoint.as_str() {
+                        SOURCE_FEED | SOURCE_THEPORNDB => endpoint.clone(),
+                        _ => SOURCE_STASHDB.into(),
+                    },
+                    feed: endpoint == SOURCE_FEED,
                     kind: match row.get::<_, String>(1)?.as_str() {
                         "studio" => NameKind::Studio,
                         _ => NameKind::Actor,
@@ -281,7 +305,7 @@ impl Database {
         finder: &NumberFinder,
     ) -> SqliteResult<usize> {
         let (follow_id, baseline) = (follow.id, !follow.baseline_done);
-        let source = if follow.feed { source_feed } else { source_stashdb };
+        let source = &follow.source;
         let tx = self.immediate_tx()?;
         // Old works that were only catalogued later are not news
         let floor: Option<String> = self
@@ -298,7 +322,7 @@ impl Database {
         // What a feed listed when it was added was never shown, so it decides nothing.
         let mut decided: HashMap<String, String> = HashMap::new();
         for row in self.numbered_releases(finder)? {
-            if row.source != source_feed || row.status != "baseline" {
+            if row.source != SOURCE_FEED || row.status != "baseline" {
                 decided.insert(row.key, row.status);
             }
         }
@@ -380,7 +404,7 @@ impl Database {
             let (id, source, code, status): (i64, String, String, String) = row?;
             let number = match finder.find(&code) {
                 Some(m) => m.number,
-                None if source == source_manual => code,
+                None if source == SOURCE_MANUAL => code,
                 None => continue,
             };
             found.push(NumberedRelease {
@@ -402,24 +426,24 @@ impl Database {
         Ok(())
     }
 
-    fn release_is_known(&self, remote_id: &str) -> SqliteResult<bool> {
+    fn release_is_known(&self, source: &str, remote_id: &str) -> SqliteResult<bool> {
         self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM Releases WHERE source = ?1 AND remote_id = ?2)",
-            params![source_stashdb, remote_id],
+            params![source, remote_id],
             |row| row.get(0),
         )
     }
 
-    /// Files already in the library, by StashDB id and by number
+    /// Files already in the library, by catalogue id and by number
     fn owned_index(&self, finder: &NumberFinder) -> SqliteResult<OwnedIndex> {
         let mut index = OwnedIndex::default();
         let mut stmt = self.conn.prepare(
             "SELECT s.remote_id, s.file_id FROM ScrapeSourceIds s
              JOIN Files f ON f.id = s.file_id
-             WHERE s.source = ?1 AND f.status <> ?2",
+             WHERE s.source IN (?1, ?2) AND f.status <> ?3",
         )?;
         let missing = crate::file_status::missing;
-        for row in stmt.query_map(params![source_stashdb, missing], |row| {
+        for row in stmt.query_map(params![SOURCE_STASHDB, SOURCE_THEPORNDB, missing], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })? {
             let (remote_id, file_id) = row?;
@@ -490,7 +514,7 @@ impl Database {
         let mut card_of: HashMap<String, usize> = HashMap::new();
         rows.into_iter()
             .map(|(id, source, remote_id, code, title, studio, release_date)| {
-                let manual = source == source_manual;
+                let manual = source == SOURCE_MANUAL;
                 // Studios may use any code, so only real numbers match by name
                 let number = match &code {
                     Some(code) if manual => Some(code.clone()),
@@ -573,7 +597,7 @@ impl Database {
             } else {
                 self.conn.execute(
                     "DELETE FROM Releases WHERE id = ?1 AND source = ?2",
-                    params![id, source_manual],
+                    params![id, SOURCE_MANUAL],
                 )?
             };
             changed += self.conn.execute(
@@ -621,7 +645,7 @@ impl Database {
                 .execute(
                     "INSERT INTO Releases (source, remote_id, code, status)
                      VALUES (?1, ?2, ?3, 'wanted')",
-                    params![source_manual, key, number],
+                    params![SOURCE_MANUAL, key, number],
                 )
                 .map(|_| ()),
         }
@@ -673,64 +697,213 @@ fn text(value: &Value, pointer: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn ensure_source_ready(settings: &AppSettings) -> Result<(), String> {
-    if !settings.stashdb_source.enabled {
-        return Err("StashDB 來源已停用，請到設定的「刮削來源」開啟".into());
+fn source_label(source: &str) -> &'static str {
+    if source == SOURCE_THEPORNDB { "ThePornDB" } else { "StashDB" }
+}
+
+fn ensure_source_ready(source: &str, settings: &AppSettings) -> Result<(), String> {
+    let (enabled, secret, secret_name) = match source {
+        SOURCE_THEPORNDB => (
+            settings.theporndb_source.enabled,
+            &settings.theporndb_api_token,
+            "token",
+        ),
+        _ => (settings.stashdb_source.enabled, &settings.stashdb_api_key, "API key"),
+    };
+    let label = source_label(source);
+    if !enabled {
+        return Err(format!("{label} 來源已停用，請到設定的「刮削來源」開啟"));
     }
-    if settings.stashdb_api_key.trim().is_empty() {
-        return Err("尚未設定 StashDB API key，請到設定的「刮削來源」填寫".into());
+    if secret.trim().is_empty() {
+        return Err(format!("尚未設定 {label} {secret_name}，請到設定的「刮削來源」填寫"));
     }
     Ok(())
 }
 
+/// Look the name up in every catalogue the user has set up
 pub async fn search_candidates(
     kind: NameKind,
     name: &str,
     settings: &AppSettings,
     probe: &JsonPostProbe,
-) -> Result<Vec<FollowCandidate>, String> {
-    ensure_source_ready(settings)?;
+    get: &JsonGetProbe,
+) -> Result<FollowSearch, String> {
+    let mut result = FollowSearch::default();
+    let ready: Vec<&str> = catalogues
+        .into_iter()
+        .filter(|source| ensure_source_ready(source, settings).is_ok())
+        .collect();
+    if ready.is_empty() {
+        return Err(
+            "沒有可用的來源，請到設定的「刮削來源」開啟 StashDB 並填寫 API key，或開啟 ThePornDB 並填寫 token"
+                .into(),
+        );
+    }
+    for source in &ready {
+        let found = match *source {
+            SOURCE_THEPORNDB => search_theporndb(kind, name.trim(), settings, get).await,
+            _ => search_stashdb(kind, name.trim(), settings, probe).await,
+        };
+        match found {
+            Ok(found) => result.found.extend(found),
+            Err(e) => result.problems.push(user_message(source, &e)),
+        }
+    }
+    if result.problems.len() == ready.len() {
+        return Err(result.problems.join("；"));
+    }
+    Ok(result)
+}
+
+fn candidate(
+    source: &str,
+    item: &Value,
+    remote_id: Option<String>,
+    parent: Option<String>,
+) -> Option<FollowCandidate> {
+    let mut notes: Vec<String> = Vec::new();
+    notes.extend(text(item, "/disambiguation"));
+    notes.extend(parent.map(|p| format!("隸屬 {p}")));
+    let aliases: Vec<&str> = item["aliases"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).take(5).collect())
+        .unwrap_or_default();
+    if !aliases.is_empty() {
+        notes.push(format!("別名 {}", aliases.join("、")));
+    }
+    Some(FollowCandidate {
+        source: source.into(),
+        remote_id: remote_id?,
+        name: text(item, "/name")?,
+        note: notes.join("；"),
+    })
+}
+
+async fn search_stashdb(
+    kind: NameKind,
+    name: &str,
+    settings: &AppSettings,
+    probe: &JsonPostProbe,
+) -> Result<Vec<FollowCandidate>, SourceFailure> {
     let query = match kind {
         NameKind::Actor => search_actor_query,
         NameKind::Studio => search_studio_query,
     };
-    let data = stashdb_graphql(settings, probe, query, json!({ "term": name.trim() }))
-        .await
-        .map_err(|e| user_message(&e))?;
-    let found = data["found"]
-        .as_array()
-        .ok_or("StashDB 回傳的格式無法辨識")?;
+    let data = stashdb_graphql(settings, probe, query, json!({ "term": name })).await?;
+    let found = data["found"].as_array().ok_or_else(|| {
+        SourceFailure::new(SOURCE_STASHDB, "StashDB 回傳的格式無法辨識", false)
+    })?;
     Ok(found
         .iter()
         .filter_map(|item| {
-            let mut notes: Vec<String> = Vec::new();
-            notes.extend(text(item, "/disambiguation"));
-            notes.extend(text(item, "/parent/name").map(|p| format!("隸屬 {p}")));
-            let aliases: Vec<&str> = item["aliases"]
-                .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).take(5).collect())
-                .unwrap_or_default();
-            if !aliases.is_empty() {
-                notes.push(format!("別名 {}", aliases.join("、")));
-            }
-            Some(FollowCandidate {
-                remote_id: text(item, "/id")?,
-                name: text(item, "/name")?,
-                note: notes.join("；"),
+            candidate(SOURCE_STASHDB, item, text(item, "/id"), text(item, "/parent/name"))
+        })
+        .collect())
+}
+
+async fn search_theporndb(
+    kind: NameKind,
+    name: &str,
+    settings: &AppSettings,
+    get: &JsonGetProbe,
+) -> Result<Vec<FollowCandidate>, SourceFailure> {
+    // Its release lists filter by the numeric id, which has another name on each
+    let (path, id) = match kind {
+        NameKind::Actor => ("performers", "_id"),
+        NameKind::Studio => ("sites", "id"),
+    };
+    let params = [("q", name), ("orderBy", "MOST_RELEVANT"), ("per_page", "10")];
+    let found = theporndb::list(settings, get, path, &params).await?;
+    Ok(found
+        .iter()
+        .filter_map(|item| {
+            let parent = text(item, "/parent/name").or_else(|| text(item, "/network/name"));
+            let parent = parent.filter(|p| Some(p.as_str()) != item["name"].as_str());
+            candidate(SOURCE_THEPORNDB, item, item[id].as_u64().map(|id| id.to_string()), parent)
+        })
+        .collect())
+}
+
+fn user_message(source: &str, err: &SourceFailure) -> String {
+    let label = source_label(source);
+    match err.http_status {
+        Some(401 | 403) if source == SOURCE_THEPORNDB => {
+            format!("{label} 拒絕存取，請確認 token")
+        }
+        Some(401 | 403) => format!("{label} 拒絕存取，請確認 API key"),
+        Some(429) => format!("{label} 要求放慢查詢，請稍後再試"),
+        _ => err.message.clone(),
+    }
+}
+
+/// One page of `/jav` or `/scenes`, newest first
+async fn fetch_theporndb(
+    follow: &Follow,
+    list: &str,
+    page: usize,
+    settings: &AppSettings,
+    get: &JsonGetProbe,
+    finder: &NumberFinder,
+) -> Result<Vec<RemoteScene>, SourceFailure> {
+    let (page, per_page) = (page.to_string(), theporndb_page_size.to_string());
+    let mut params = vec![
+        ("orderBy", "recently_released"),
+        ("page", page.as_str()),
+        ("per_page", per_page.as_str()),
+    ];
+    match follow.kind {
+        NameKind::Actor => params.push(("performer_id", &follow.remote_id)),
+        // Includes the sites below it
+        NameKind::Studio => params.extend([
+            ("site_id", follow.remote_id.as_str()),
+            ("site_operation", "Site/Parent/Network"),
+        ]),
+    }
+    let scenes = theporndb::list(settings, get, list, &params).await?;
+    // A filter the service ignored would list everybody's releases as news
+    if !scenes.is_empty() && !scenes.iter().any(|scene| belongs_to(scene, follow)) {
+        let message = format!("ThePornDB 回傳的不是「{}」的作品，未列入", follow.remote_name);
+        return Err(SourceFailure::new(SOURCE_THEPORNDB, message, false));
+    }
+    Ok(scenes
+        .iter()
+        .filter_map(|scene| {
+            let title = text(scene, "/title");
+            let in_title = || Some(finder.find(title.as_deref()?)?.number);
+            Some(RemoteScene {
+                remote_id: format!("{list}/{}", text(scene, "/id")?),
+                code: text(scene, "/sku")
+                    .or_else(|| (list == "jav").then(in_title).flatten()),
+                studio: text(scene, "/site/name"),
+                release_date: text(scene, "/date"),
+                title,
             })
         })
         .collect())
 }
 
-fn user_message(err: &SourceFailure) -> String {
-    match err.http_status {
-        Some(401 | 403) => "StashDB 拒絕存取，請確認 API key".into(),
-        Some(429) => "StashDB 要求放慢查詢，請稍後再試".into(),
-        _ => err.message.clone(),
+fn belongs_to(scene: &Value, follow: &Follow) -> bool {
+    let same = |item: &Value| {
+        let id = |key: &str| item[key].as_u64().is_some_and(|id| id.to_string() == follow.remote_id);
+        id("_id") || id("id") || item["name"].as_str() == Some(follow.remote_name.as_str())
+    };
+    match follow.kind {
+        NameKind::Actor => scene["performers"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|p| same(p) || same(&p["parent"]))),
+        NameKind::Studio => {
+            let site = &scene["site"];
+            let above = |key: &str| site[key].as_u64().map(|id| id.to_string());
+            same(site)
+                || same(&site["parent"])
+                || same(&site["network"])
+                || above("parent_id").as_ref() == Some(&follow.remote_id)
+                || above("network_id").as_ref() == Some(&follow.remote_id)
+        }
     }
 }
 
-async fn fetch_scenes(
+async fn fetch_stashdb(
     follow: &Follow,
     page: usize,
     settings: &AppSettings,
@@ -751,7 +924,7 @@ async fn fetch_scenes(
         .pointer("/queryScenes/scenes")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            SourceFailure::new(source_stashdb, "StashDB 回傳的格式無法辨識", false)
+            SourceFailure::new(SOURCE_STASHDB, "StashDB 回傳的格式無法辨識", false)
         })?;
     Ok(scenes
         .iter()
@@ -771,11 +944,12 @@ fn lock(db: &Arc<Mutex<Database>>) -> Result<std::sync::MutexGuard<'_, Database>
     db.lock().map_err(|e| format!("Database lock error: {e}"))
 }
 
-async fn pause(settings: &AppSettings) {
-    tokio::time::sleep(Duration::from_millis(
-        settings.stashdb_source.request_interval_ms,
-    ))
-    .await;
+async fn pause(source: &str, settings: &AppSettings) {
+    let settings = match source {
+        SOURCE_THEPORNDB => &settings.theporndb_source,
+        _ => &settings.stashdb_source,
+    };
+    tokio::time::sleep(Duration::from_millis(settings.request_interval_ms)).await;
 }
 
 /// Check one follow without holding the DB lock during requests
@@ -784,35 +958,54 @@ async fn check_one(
     follow: &Follow,
     settings: &AppSettings,
     probe: &JsonPostProbe,
+    get: &JsonGetProbe,
 ) -> Result<Result<usize, SourceFailure>, String> {
+    let finder = NumberFinder::new(&settings.number_rules);
+    let theporndb = follow.source == SOURCE_THEPORNDB;
+    let (lists, full_page): (&[&str], usize) = if theporndb {
+        (&["jav", "scenes"], theporndb_page_size)
+    } else {
+        (&["scenes"], page_size)
+    };
     let mut scenes = Vec::new();
-    for page in 1..=max_pages {
-        if page > 1 {
-            pause(settings).await;
-        }
-        let batch = match fetch_scenes(follow, page, settings, probe).await {
-            Ok(batch) => batch,
-            Err(e) => return Ok(Err(e)),
-        };
-        let full = batch.len() == page_size;
-        let mut all_unknown = true;
-        {
-            let guard = lock(db)?;
-            for scene in &batch {
-                if guard.release_is_known(&scene.remote_id).map_err(db_error)? {
-                    all_unknown = false;
-                    break;
+    let mut requested = false;
+    for list in lists {
+        for page in 1..=max_pages {
+            if requested {
+                pause(&follow.source, settings).await;
+            }
+            requested = true;
+            let batch = if theporndb {
+                fetch_theporndb(follow, list, page, settings, get, &finder).await
+            } else {
+                fetch_stashdb(follow, page, settings, probe).await
+            };
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(e) => return Ok(Err(e)),
+            };
+            let full = batch.len() == full_page;
+            let mut all_unknown = true;
+            {
+                let guard = lock(db)?;
+                for scene in &batch {
+                    if guard
+                        .release_is_known(&follow.source, &scene.remote_id)
+                        .map_err(db_error)?
+                    {
+                        all_unknown = false;
+                        break;
+                    }
                 }
             }
-        }
-        scenes.extend(batch);
-        // The first check only records what exists; later ones read on while
-        // a whole page is new
-        if !follow.baseline_done || !full || !all_unknown {
-            break;
+            scenes.extend(batch);
+            // The first check only records what exists; later ones read on while
+            // a whole page is new
+            if !follow.baseline_done || !full || !all_unknown {
+                break;
+            }
         }
     }
-    let finder = NumberFinder::new(&settings.number_rules);
     lock(db)?
         .store_check(follow, &scenes, &finder)
         .map(Ok)
@@ -864,11 +1057,14 @@ pub async fn check_follows(
 ) -> Result<FollowCheck, String> {
     let _running = CheckGuard::acquire()?;
     let follows = lock(db)?.list_follows().map_err(db_error)?;
-    let (feeds, follows): (Vec<_>, Vec<_>) = follows.into_iter().partition(|f| f.feed);
-    if feeds.is_empty() {
-        ensure_source_ready(settings)?;
+    let ready = |f: &Follow| if f.feed { Ok(()) } else { ensure_source_ready(&f.source, settings) };
+    if let Some(Err(reason)) = follows.first().map(ready) {
+        if follows.iter().all(|f| ready(f).is_err()) {
+            return Err(reason);
+        }
     }
-    let mut result = check_list(db, follows, settings, probe).await?;
+    let (feeds, follows): (Vec<_>, Vec<_>) = follows.into_iter().partition(|f| f.feed);
+    let mut result = check_list(db, follows, settings, probe, get).await?;
     let finder = NumberFinder::new(&settings.number_rules);
     for follow in feeds {
         match feeds::read(&follow.remote_id, get).await {
@@ -905,6 +1101,7 @@ pub async fn follow_feed(
     }
     let feed = feeds::read(&url, get).await?;
     let candidate = FollowCandidate {
+        source: SOURCE_FEED.into(),
         remote_id: url.clone(),
         name: feed.title.clone(),
         note: String::new(),
@@ -912,7 +1109,7 @@ pub async fn follow_feed(
     let finder = NumberFinder::new(&settings.number_rules);
     let guard = lock(db)?;
     guard
-        .add_follow(NameKind::Studio, &feed.title, source_feed, &candidate)
+        .add_follow(NameKind::Studio, &feed.title, SOURCE_FEED, &candidate)
         .map_err(db_error)?;
     let follow = known(&guard)?.ok_or("找不到剛加入的來源")?;
     guard
@@ -945,26 +1142,31 @@ async fn check_list(
     follows: Vec<Follow>,
     settings: &AppSettings,
     probe: &JsonPostProbe,
+    get: &JsonGetProbe,
 ) -> Result<FollowCheck, String> {
     let endpoint = normalize_stashdb_graphql_url(&settings.stashdb_url);
     let mut result = FollowCheck::default();
-    // Set once the source itself refuses us, so the rest are not tried
-    let mut stopped: Option<String> = ensure_source_ready(settings).err();
-    let mut requested = false;
+    // Set once a source itself refuses us, so the rest of its follows are not tried
+    let mut stopped: HashMap<String, String> = catalogues
+        .into_iter()
+        .filter_map(|s| Some((s.to_string(), ensure_source_ready(s, settings).err()?)))
+        .collect();
+    let mut requested: HashSet<String> = HashSet::new();
     for follow in follows {
-        let outcome = if normalize_stashdb_graphql_url(&follow.endpoint) != endpoint {
+        let moved = follow.source == SOURCE_STASHDB
+            && normalize_stashdb_graphql_url(&follow.endpoint) != endpoint;
+        let outcome = if moved {
             Err("StashDB 網址已變更，請取消後重新追蹤".to_string())
-        } else if let Some(message) = &stopped {
+        } else if let Some(message) = stopped.get(&follow.source) {
             Err(message.clone())
         } else {
-            if requested {
-                pause(settings).await;
+            if !requested.insert(follow.source.clone()) {
+                pause(&follow.source, settings).await;
             }
-            requested = true;
-            check_one(db, &follow, settings, probe).await?.map_err(|e| {
-                let message = user_message(&e);
+            check_one(db, &follow, settings, probe, get).await?.map_err(|e| {
+                let message = user_message(&follow.source, &e);
                 if matches!(e.http_status, Some(401 | 403 | 429)) {
-                    stopped = Some(message.clone());
+                    stopped.insert(follow.source.clone(), message.clone());
                 }
                 message
             })
@@ -991,8 +1193,12 @@ pub async fn follow_candidate(
     candidate: &FollowCandidate,
     settings: &AppSettings,
     probe: &JsonPostProbe,
+    get: &JsonGetProbe,
 ) -> Result<Follow, String> {
-    ensure_source_ready(settings)?;
+    if !catalogues.contains(&candidate.source.as_str()) {
+        return Err("不支援的來源".into());
+    }
+    ensure_source_ready(&candidate.source, settings)?;
     if name.trim().is_empty() || candidate.remote_id.trim().is_empty() {
         return Err("缺少追蹤對象".into());
     }
@@ -1005,11 +1211,14 @@ pub async fn follow_candidate(
             .ok_or_else(|| "找不到追蹤對象".to_string())
     };
     let _running = CheckGuard::acquire()?;
-    let endpoint = normalize_stashdb_graphql_url(&settings.stashdb_url);
+    let endpoint = match candidate.source.as_str() {
+        SOURCE_THEPORNDB => SOURCE_THEPORNDB.to_string(),
+        _ => normalize_stashdb_graphql_url(&settings.stashdb_url),
+    };
     let id = lock(db)?
         .add_follow(kind, name, &endpoint, candidate)
         .map_err(db_error)?;
-    check_list(db, vec![find(id)?], settings, probe).await?;
+    check_list(db, vec![find(id)?], settings, probe, get).await?;
     find(id)
 }
 
@@ -1076,6 +1285,7 @@ mod tests {
         let mut s = AppSettings::default();
         s.stashdb_api_key = "key".into();
         s.stashdb_source.request_interval_ms = 0;
+        s.theporndb_source.request_interval_ms = 0;
         s
     }
 
@@ -1094,6 +1304,7 @@ mod tests {
     /// Insert directly so tests do not share the process-wide check guard
     fn follow(db: &Arc<Mutex<Database>>, name: &str) -> i64 {
         let candidate = FollowCandidate {
+            source: SOURCE_STASHDB.into(),
             remote_id: format!("r-{name}"),
             name: name.into(),
             note: String::new(),
@@ -1110,7 +1321,7 @@ mod tests {
     ) -> (FollowCheck, Vec<Value>) {
         let (probe, sent) = replies(list);
         let follows = db.lock().unwrap().list_follows().unwrap();
-        let result = run(check_list(db, follows, &settings(), &probe)).unwrap();
+        let result = run(check_list(db, follows, &settings(), &probe, &web(&[]))).unwrap();
         let sent = sent.lock().unwrap().clone();
         (result, sent)
     }
@@ -1253,7 +1464,7 @@ mod tests {
         let mut other = settings();
         other.stashdb_url = "https://example.test/graphql".into();
         let follows = db.lock().unwrap().list_follows().unwrap();
-        let result = run(check_list(&db, follows, &other, &probe)).unwrap();
+        let result = run(check_list(&db, follows, &other, &probe, &web(&[]))).unwrap();
         assert_eq!((result.failed, sent.lock().unwrap().len()), (1, 0));
     }
 
@@ -1344,7 +1555,7 @@ mod tests {
             during.lock().unwrap().remove_follow(gone).unwrap();
             Box::pin(async { Ok(page(&[scene("s", "ABC-123", "2099-01-01")])) })
         });
-        let result = run(check_list(&db, follows, &settings(), &probe)).unwrap();
+        let result = run(check_list(&db, follows, &settings(), &probe, &web(&[]))).unwrap();
         assert_eq!((result.checked, result.failed), (2, 0));
         let left = db.lock().unwrap().list_follows().unwrap();
         assert_eq!(left.len(), 1);
@@ -1353,14 +1564,14 @@ mod tests {
 
     #[test]
     fn a_release_links_to_the_box_it_came_from() {
-        let link = |endpoint| release_link(source_stashdb, "id-1", endpoint).unwrap();
+        let link = |endpoint| release_link(SOURCE_STASHDB, "id-1", endpoint).unwrap();
         let public = link(Some("https://stashdb.org/graphql"));
         assert_eq!(public.url, "https://stashdb.org/scenes/id-1");
         assert_eq!((public.name.as_str(), link(None)), ("StashDB", public.clone()));
         let own = link(Some("http://box.test:9999/sub/graphql"));
         assert_eq!(own.url, "http://box.test:9999/sub/scenes/id-1");
         assert_eq!(own.name, "box.test");
-        assert_eq!(release_link(source_manual, "ABC123", Some("https://box.test/graphql")), None);
+        assert_eq!(release_link(SOURCE_MANUAL, "ABC123", Some("https://box.test/graphql")), None);
     }
 
     /// For tests that take the process-wide check guard
@@ -1493,12 +1704,234 @@ mod tests {
             { "id": "2", "name": "Ada", "disambiguation": null, "aliases": [] },
         ] } });
         let (probe, sent) = replies(vec![(200, body.to_string())]);
-        let found = run(search_candidates(NameKind::Actor, " Ada ", &settings(), &probe)).unwrap();
+        let get = web(&[]);
+        let found =
+            run(search_candidates(NameKind::Actor, " Ada ", &settings(), &probe, &get)).unwrap();
+        assert!(found.problems.is_empty(), "ThePornDB is off");
+        let found = found.found;
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].note, "JP；別名 A.");
         assert_eq!(sent.lock().unwrap()[0]["variables"]["term"], "Ada");
         let bare = AppSettings::default();
-        let err = run(search_candidates(NameKind::Actor, "Ada", &bare, &probe)).unwrap_err();
+        let err = run(search_candidates(NameKind::Actor, "Ada", &bare, &probe, &get)).unwrap_err();
         assert!(err.contains("API key"), "{err}");
+    }
+
+    fn both_sources() -> AppSettings {
+        let mut s = settings();
+        s.theporndb_source.enabled = true;
+        s.theporndb_api_token = "token".into();
+        s
+    }
+
+    /// Answers by path (`jav`, `scenes`, …) and records the addresses asked for
+    fn tpdb(answers: Vec<(&'static str, u16, Value)>) -> (JsonGetProbe, Arc<Mutex<Vec<String>>>) {
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&asked);
+        let probe: JsonGetProbe = Box::new(move |url, headers| {
+            assert_eq!(headers, [("Authorization".into(), "Bearer token".into())]);
+            let parsed = reqwest::Url::parse(&url).unwrap();
+            assert_eq!(parsed.host_str(), Some("api.theporndb.net"));
+            log.lock().unwrap().push(url);
+            let path = parsed.path().trim_start_matches('/').to_string();
+            let page = parsed.query_pairs().find(|(k, _)| k == "page").map(|(_, v)| v.into_owned());
+            let nth = page.map_or(0, |p| p.parse::<usize>().unwrap() - 1);
+            let reply = answers.iter().filter(|a| a.0 == path).nth(nth);
+            let reply = reply.map(|(_, status, body)| (*status, body.to_string(), None));
+            Box::pin(async move { reply.ok_or_else(|| "unexpected request".to_string()) })
+        });
+        (probe, asked)
+    }
+
+    fn work(id: &str, sku: Option<&str>, title: &str, date: &str) -> Value {
+        json!({ "id": id, "sku": sku, "title": title, "date": date, "site": { "name": "S1" },
+                "performers": [{ "_id": 900, "name": "Ada K", "parent": { "_id": 7 } }] })
+    }
+
+    fn data(items: &[Value]) -> Value {
+        json!({ "data": items })
+    }
+
+    fn follow_on_theporndb(db: &Arc<Mutex<Database>>, kind: NameKind, id: &str) {
+        let candidate = FollowCandidate {
+            source: SOURCE_THEPORNDB.into(),
+            remote_id: id.into(),
+            name: "Ada".into(),
+            note: String::new(),
+        };
+        db.lock().unwrap().add_follow(kind, "Ada", SOURCE_THEPORNDB, &candidate).unwrap();
+    }
+
+    fn check_both(
+        db: &Arc<Mutex<Database>>,
+        stash: Vec<(u16, String)>,
+        get: &JsonGetProbe,
+    ) -> FollowCheck {
+        let (probe, _) = replies(stash);
+        let follows = db.lock().unwrap().list_follows().unwrap();
+        run(check_list(db, follows, &both_sources(), &probe, get)).unwrap()
+    }
+
+    #[test]
+    fn theporndb_lists_both_kinds_and_shares_a_card_with_stashdb() {
+        let db = open();
+        follow(&db, "Ada");
+        follow_on_theporndb(&db, NameKind::Actor, "7");
+        let (get, asked) = tpdb(vec![
+            ("jav", 200, data(&[work("old", None, "OLD-001 x", "2099-01-01")])),
+            ("scenes", 200, data(&[])),
+        ]);
+        let first = check_both(&db, vec![page(&[])], &get);
+        assert_eq!((first.checked, first.failed, first.added), (2, 0, 0));
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        for part in ["/jav?", "orderBy=recently_released", "performer_id=7", "page=1", "per_page=25"] {
+            assert!(asked[0].contains(part), "{part} missing in {}", asked[0]);
+        }
+
+        let (get, _) = tpdb(vec![
+            (
+                "jav",
+                200,
+                data(&[
+                    // Only the title has the number
+                    work("j1", None, "ABC-123 Title", "2099-02-01"),
+                    work("j2", Some("XYZ-009"), "Other", "2099-02-02"),
+                    work("old", None, "OLD-001 x", "2099-01-01"),
+                ]),
+            ),
+            ("scenes", 200, data(&[work("s1", None, "No Number 77", "2099-02-03")])),
+        ]);
+        let result = check_both(&db, vec![page(&[scene("s", "ABC-123", "2099-02-01")])], &get);
+        assert_eq!((result.checked, result.failed, result.added), (2, 0, 3));
+        let guard = db.lock().unwrap();
+        let new = guard.list_releases(ReleaseStatus::New, &[]).unwrap();
+        assert_eq!(new.len(), 3, "{new:?}");
+        assert_eq!((new[0].number.as_deref(), new[0].studio.as_deref()), (None, Some("S1")));
+        assert_eq!(new[0].links[0].url, "https://theporndb.net/scenes/s1");
+        let card = new.iter().find(|r| r.number.as_deref() == Some("ABC-123")).unwrap();
+        let mut links: Vec<_> = card.links.iter().map(|l| (l.name.as_str(), l.url.as_str())).collect();
+        links.sort_unstable();
+        assert_eq!(
+            links,
+            [
+                ("StashDB", "https://stashdb.org/scenes/s"),
+                ("ThePornDB", "https://theporndb.net/jav/j1"),
+            ]
+        );
+        assert_eq!(card.followed, ["Ada"]);
+
+        // A file scraped from ThePornDB marks the work as owned
+        let file = guard.insert_file("/m/no-number.mp4", 1, None).unwrap();
+        guard
+            .conn
+            .execute(
+                "INSERT INTO ScrapeSourceIds (file_id, source, remote_id)
+                 VALUES (?1, 'theporndb', 'scenes/s1')",
+                [file],
+            )
+            .unwrap();
+        let new = guard.list_releases(ReleaseStatus::New, &[]).unwrap();
+        assert_eq!(new[0].owned_file_id, Some(file));
+    }
+
+    #[test]
+    fn theporndb_reads_more_pages_only_while_everything_is_new() {
+        let db = open();
+        follow_on_theporndb(&db, NameKind::Actor, "7");
+        let known = work("a", None, "", "2099-01-01");
+        let empty = ("scenes", 200, data(&[]));
+        let (get, _) = tpdb(vec![("jav", 200, data(&[known.clone()])), empty.clone()]);
+        check_both(&db, vec![], &get);
+        let full: Vec<Value> = (0..theporndb_page_size)
+            .map(|i| work(&format!("n{i}"), None, "", "2099-03-01"))
+            .collect();
+        let (get, asked) =
+            tpdb(vec![("jav", 200, data(&full)), ("jav", 200, data(&[known])), empty]);
+        assert_eq!(check_both(&db, vec![], &get).added, theporndb_page_size);
+        assert_eq!(asked.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn one_catalogue_failing_leaves_the_other_alone() {
+        let answers = |status| vec![("jav", status, data(&[])), ("scenes", status, data(&[]))];
+        let db = open();
+        follow(&db, "Ada");
+        follow_on_theporndb(&db, NameKind::Actor, "7");
+        follow_on_theporndb(&db, NameKind::Studio, "8");
+
+        let (get, asked) = tpdb(answers(401));
+        let result = check_both(&db, vec![page(&[])], &get);
+        assert_eq!((result.checked, result.failed), (1, 2));
+        assert_eq!(asked.lock().unwrap().len(), 1, "a refused token is not tried again");
+        let failed = |source: &str| {
+            let follows = db.lock().unwrap().list_follows().unwrap();
+            follows.into_iter().find(|f| f.source == source).unwrap().last_error
+        };
+        assert!(failed(SOURCE_THEPORNDB).unwrap().contains("ThePornDB"));
+        assert_eq!(failed(SOURCE_STASHDB), None);
+
+        let (get, _) = tpdb(answers(200));
+        let result = check_both(&db, vec![(401, String::new())], &get);
+        assert_eq!((result.checked, result.failed), (2, 1));
+        assert!(failed(SOURCE_STASHDB).unwrap().contains("StashDB"));
+        assert_eq!(failed(SOURCE_THEPORNDB), None);
+    }
+
+    #[test]
+    fn theporndb_answers_that_make_no_sense_are_failures_not_news() {
+        let stranger = json!({ "id": "x", "title": "X", "date": "2099-01-01",
+            "site": { "id": 1, "name": "Else" }, "performers": [{ "_id": 1, "name": "Bea" }] });
+        for (kind, body) in [
+            (NameKind::Actor, data(&[stranger.clone()])),
+            (NameKind::Studio, data(&[stranger])),
+            (NameKind::Actor, json!({ "message": "moved" })),
+        ] {
+            let db = open();
+            follow_on_theporndb(&db, kind, "7");
+            let (get, _) = tpdb(vec![("jav", 200, body), ("scenes", 200, data(&[]))]);
+            let result = check_both(&db, vec![], &get);
+            assert_eq!((result.checked, result.failed), (0, 1), "{kind:?}");
+            assert!(!db.lock().unwrap().list_follows().unwrap()[0].baseline_done);
+        }
+        // Works of a site below the followed one count
+        let db = open();
+        follow_on_theporndb(&db, NameKind::Studio, "7");
+        let below = json!({ "id": "x", "title": "X", "site": { "id": 1, "name": "Sub", "parent_id": 7 } });
+        let (get, asked) = tpdb(vec![("jav", 200, data(&[below])), ("scenes", 200, data(&[]))]);
+        assert_eq!(check_both(&db, vec![], &get).checked, 1);
+        assert!(asked.lock().unwrap()[0].contains("site_id=7"));
+    }
+
+    #[test]
+    fn search_asks_every_catalogue_that_is_set_up() {
+        let stash = json!({ "data": { "found": [{ "id": "1", "name": "Ada" }] } }).to_string();
+        let people = data(&[json!({ "id": "uuid", "_id": 7, "name": "Ada", "disambiguation": "2005",
+            "aliases": ["A."] })]);
+        let search = |settings: &AppSettings, stash: (u16, String), get: &JsonGetProbe| {
+            let (probe, _) = replies(vec![stash]);
+            run(search_candidates(NameKind::Actor, "Ada & B", settings, &probe, get))
+        };
+        let (get, asked) = tpdb(vec![("performers", 200, people)]);
+        let result = search(&both_sources(), (200, stash.clone()), &get).unwrap();
+        let ids: Vec<_> =
+            result.found.iter().map(|c| (c.source.as_str(), c.remote_id.as_str())).collect();
+        assert_eq!(ids, [("stashdb", "1"), ("theporndb", "7")]);
+        assert_eq!(result.found[1].note, "2005；別名 A.");
+        assert!(asked.lock().unwrap()[0].contains("q=Ada+%26+B&"));
+
+        // One failing source is reported beside what the other found
+        let result = search(&both_sources(), (401, String::new()), &get).unwrap();
+        assert_eq!((result.found.len(), result.problems.len()), (1, 1));
+        let (down, _) = tpdb(vec![]);
+        let err = search(&both_sources(), (401, String::new()), &down).unwrap_err();
+        assert!(err.contains("StashDB") && err.contains("ThePornDB"), "{err}");
+
+        // ThePornDB alone is enough
+        let mut only = both_sources();
+        only.stashdb_api_key.clear();
+        let (probe, sent) = replies(vec![]);
+        let result = run(search_candidates(NameKind::Actor, "Ada", &only, &probe, &get)).unwrap();
+        assert_eq!((result.found.len(), sent.lock().unwrap().len()), (1, 0));
     }
 }

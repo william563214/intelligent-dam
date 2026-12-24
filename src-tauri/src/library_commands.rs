@@ -4,7 +4,9 @@ use crate::database::{Database, LibraryQuery};
 use crate::ai_access::AiTagBatch;
 use crate::commands::{enqueue_pipeline_jobs, get_settings};
 use crate::duplicate_reclaim::{check_disk, move_to_trash, DiskState, DuplicateReport};
-use crate::follows::{self, Follow, FollowCandidate, FollowCheck, Release, ReleaseStatus};
+use crate::follows::{
+    self, Follow, FollowCandidate, FollowCheck, FollowSearch, Release, ReleaseStatus,
+};
 use crate::file_open::resolve_existing_library_path;
 use crate::library_health::HealthReport;
 use crate::name_aliases::{NameKind, NameMerge, NameMergeUndo};
@@ -421,9 +423,9 @@ pub async fn search_follow_candidates_command(
     kind: NameKind,
     name: String,
     settings_store: State<'_, Mutex<SettingsStore>>,
-) -> Result<Vec<FollowCandidate>, String> {
+) -> Result<FollowSearch, String> {
     let settings = get_settings(&settings_store)?;
-    follows::search_candidates(kind, &name, &settings, &follow_probe()?).await
+    follows::search_candidates(kind, &name, &settings, &follow_probe()?, &web_get()?).await
 }
 
 #[tauri::command]
@@ -435,7 +437,8 @@ pub async fn follow_command(
     db: State<'_, ManagedDatabase>,
 ) -> Result<Follow, String> {
     let settings = get_settings(&settings_store)?;
-    follows::follow_candidate(&db, kind, &name, &candidate, &settings, &follow_probe()?).await
+    let (probe, get) = (follow_probe()?, web_get()?);
+    follows::follow_candidate(&db, kind, &name, &candidate, &settings, &probe, &get).await
 }
 
 #[tauri::command]

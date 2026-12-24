@@ -31,7 +31,7 @@ const release = {
 const follow = {
   id: 1,
   kind: "actor",
-  feed: false,
+  source: "stashdb",
   name: "Ada",
   remoteId: "r",
   remoteName: "Ada",
@@ -85,7 +85,7 @@ describe("ReleasesPage", () => {
       ...follow,
       id: 2,
       kind: "studio",
-      feed: true,
+      source: "feed",
       name: "Site",
       remoteName: "Site",
       remoteId: "https://a.test/rss",

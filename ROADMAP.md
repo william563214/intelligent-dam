@@ -28,7 +28,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 
 1. 以預先發行版發布 **v0.3.0**
 2. 在 Windows 實機測試 v0.3.0：從 v0.1.1 升級、掃描、整理與還原、資源回收筒、播放牆、`idam://` 連結。通過後轉為正式版；有問題則修正後發布 v0.3.1
-3. 之後：[#87](https://github.com/william563214/intelligent-dam/issues/87) CLI → [#81](https://github.com/william563214/intelligent-dam/issues/81) 遙測；[#78](https://github.com/william563214/intelligent-dam/issues/78) 的 ThePornDB 來源，待確認外部服務可用再做
+3. 之後：[#87](https://github.com/william563214/intelligent-dam/issues/87) CLI → [#81](https://github.com/william563214/intelligent-dam/issues/81) 遙測
 
 ---
 
@@ -64,7 +64,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 |------|------|------|
 | v0.3.0 尚未實機測試 | 新功能與修正只經過自動測試，未在 Windows 實機操作 | 見「建議下一步」 |
 | 唯讀檔跨磁碟搬移可能留下副本 | 複製後刪不掉唯讀的來源檔 | 待 Windows 實機確認 |
-| 追更缺少 ThePornDB 來源 | 目前支援 StashDB 與 RSS／Atom；ThePornDB 查不到 API 文件，暫時擱置 | Issue [#78](https://github.com/william563214/intelligent-dam/issues/78) |
+| ThePornDB 新作來源未實際連線測試 | 依官方 API 規格完成，只用模擬回應測試 | 需用真實 token 確認；Issue [#78](https://github.com/william563214/intelligent-dam/issues/78) |
 | 只有 MCP，沒有 CLI | ADR 0001 部分採用；CLI、`idam-core` 拆分與高風險工具仍為 Proposed | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
 | 無 tauri-driver E2E | 已有 command 層與 Watcher 整合測試；未涵蓋真實視窗操作 | 於 [#35](https://github.com/william563214/intelligent-dam/issues/35) 決定延後 |
 
@@ -180,7 +180,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 建議順序：**番號規則（#80）第一**，因為它是 #83／#85／#86 的前置；接著追更（#78）與口味分析（#79）。
 
 - [x] **80. 番號規則（正則＋設定檔）**（完成於 `feat/number-rules`） — Issue [#80](https://github.com/william563214/intelligent-dam/issues/80)：刮削與輸出模板共用 `number_rules.rs`；#83／#85／#86 的前置
-- [ ] **78. 追更＋想要清單**（StashDB 來源與想要清單完成於 `feat/follow-releases`；ThePornDB 來源未做）— Issue [#78](https://github.com/william563214/intelligent-dam/issues/78)：追蹤創作者／系列／女優，定期刮外站列新作，只通知不下載；**只抓公開頁面、不代登入、不用 cookie、請求頻率限制**；來源可插拔、站台改版可降級；想要清單表
+- [x] **78. 追更＋想要清單**（StashDB 來源與想要清單完成於 `feat/follow-releases`；ThePornDB 來源完成於 `feat/theporndb-follows`）— Issue [#78](https://github.com/william563214/intelligent-dam/issues/78)：追蹤創作者／系列／女優，定期刮外站列新作，只通知不下載；**只抓公開頁面、不代登入、不用 cookie、請求頻率限制**；來源可插拔、站台改版可降級；想要清單表
 - [x] **79. 本機口味分析**（完成於 `feat/taste-profile`；不含看片趨勢與系列偏好） — Issue [#79](https://github.com/william563214/intelligent-dam/issues/79)：只用本機觀看與評分紀錄；所需的評分與播放次數欄位已由 #109 提供
 - [x] **86. 瀏覽器一鍵加入**（完成於 `feat/idam-link`，採 `idam://` 加書籤小工具） — Issue [#86](https://github.com/william563214/intelligent-dam/issues/86)：擴充或 `idam://`，只加進想要清單、不下載（依賴 #78、#80）；若採瀏覽器擴充，建議以 [download_classify](https://github.com/william563214/download_classify) 為基礎，與 unified-downloader 共用
 - [x] **85. 跨站關注**（完成於 `feat/feed-follows`，支援 RSS／Atom） — Issue [#85](https://github.com/william563214/intelligent-dam/issues/85)：只彙整使用者提供的 RSS／網址，同作品合一卡；不代登入、不用 cookie
