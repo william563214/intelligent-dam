@@ -20,6 +20,8 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Normally under 15; apt sometimes hangs for 20 to 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

@@ -1299,7 +1299,8 @@ mod tests {
         let backing_up = std::thread::spawn(move || {
             let _ = done.send(create_backup(&db, &backup_dir, 10, false));
         });
-        let result = finished.recv_timeout(Duration::from_secs(5));
+        // Long enough for a slow disk; a backup that starts over never gets there
+        let result = finished.recv_timeout(Duration::from_secs(60));
         stop.store(true, Ordering::Relaxed);
         writing.join().unwrap();
         backing_up.join().unwrap();
