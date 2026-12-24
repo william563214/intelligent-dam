@@ -1,6 +1,6 @@
 # Intelligent DAM — Roadmap
 
-本文件整理 **第一階段 MVP** 完成後的缺口與建議實作順序，並反映 **`main` @ `b1d7184`**（2026-12-24）與 **準備發布 v0.3.0** 現況。規格細節見 [SPECIFICATION.md](./SPECIFICATION.md)；安裝與使用見 [README.md](./README.md)。
+本文件整理 **第一階段 MVP** 完成後的缺口與建議實作順序，並反映 **`main` @ `b1d7184`**（2026-12-24）與 **v0.3.0 預先發行** 現況。規格細節見 [SPECIFICATION.md](./SPECIFICATION.md)；安裝與使用見 [README.md](./README.md)。
 
 > 實作變更請透過 Pull Request 送審，**請勿直接 merge 到 main**（合併請威廉明確指示）。細項以 GitHub Issues 為準。
 
@@ -18,7 +18,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 | （發行） | **v0.1.0** ✅ | tag `v0.1.0` @ `6d19ef9`（[#29](https://github.com/william563214/intelligent-dam/pull/29) merge commit）；Linux + Windows 安裝包已上架（見下方） |
 | （發行） | **v0.1.1** ✅ | 2026-12-02 發布；見下方 |
 | （發行） | **v0.2.0**（Issues #31–#40、#73–#77，另含收藏工具、MCP、#78、#80）預先發行 | CI、DB／佇列硬化、整合測試、Watcher／Windows／phash 強化、Handlebars／碰撞 UI（macOS 發行已取消） |
-| （發行） | **v0.3.0**（#79、#83–#86）準備預先發行 | 口味分析、播放牆、字幕、瀏覽器加入、RSS 追蹤，以及檔案安全修正 |
+| （發行） | **v0.3.0**（#79、#83–#86）預先發行 | 口味分析、播放牆、字幕、瀏覽器加入、RSS 追蹤，以及檔案安全修正 |
 | （peach 概念） | **Phase 4**（Issues #78–#87） | 追更／想要清單、番號規則、口味分析、播放牆、字幕、跨站關注、瀏覽器加入、MCP／CLI、遙測 |
 | **第三階段** 開放 AI 接口 | **收藏工具與 AI 接口**（#87） | 本機 MCP，讓 AI 助手協助分類與查找；ONNX／CLIP、向量搜尋改列「明確不做」 |
 
@@ -26,9 +26,8 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 
 ## 建議下一步（2026-12-24 審視）
 
-1. 以預先發行版發布 **v0.3.0**
-2. 在 Windows 實機測試 v0.3.0：從 v0.1.1 升級、掃描、整理與還原、資源回收筒、播放牆、`idam://` 連結。通過後轉為正式版；有問題則修正後發布 v0.3.1
-3. 建立 Sentry 專案，把 DSN 設為 repository variable `IDAM_SENTRY_DSN`，錯誤回報（[#81](https://github.com/william563214/intelligent-dam/issues/81)）才會出現在之後的安裝檔
+1. 在 Windows 實機測試 v0.3.0：掃描、整理與還原、播放牆、`idam://` 連結。自動測試已找到唯讀檔的問題（見「已知缺口」），修正後發布 v0.3.1
+2. 建立 Sentry 專案，把 DSN 設為 repository variable `IDAM_SENTRY_DSN`，錯誤回報（[#81](https://github.com/william563214/intelligent-dam/issues/81)）才會出現在之後的安裝檔
 
 ---
 
@@ -47,7 +46,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
   - **macOS**：已取消支援（Owner decision 2026-12-07）；`release-macos.yml` 與 macOS CI job 已移除，不再發佈 `.dmg`
 - **v0.1.1：已發布**（2026-12-02）— tag [`v0.1.1`](https://github.com/william563214/intelligent-dam/releases/tag/v0.1.1)，附 MSI／NSIS 與校驗檔；另含 macOS `.dmg`，早於 2026-12-07 取消 macOS 支援的決定，之後不再提供。對應 Issue [#125](https://github.com/william563214/intelligent-dam/issues/125)（安裝檔已上架，issue 待關閉）。
 - **v0.2.0：預先發行**（2026-12-23）— tag [`v0.2.0`](https://github.com/william563214/intelligent-dam/releases/tag/v0.2.0) 指向 `af01a00`（PR [#177](https://github.com/william563214/intelligent-dam/pull/177)），附 MSI／NSIS 與 `SHA256SUMS-windows.txt`；自 v0.1.1 起共 48 個 commit（不含合併）。資料庫由 schema 10 升至 21，升級後無法再用 v0.1.1 開啟。未在 Windows 實機測試；發布時的三個已知問題已在 v0.3.0 修正，實測改用 v0.3.0。最新正式版仍為 v0.1.1。
-- **v0.3.0：準備預先發行** — v0.2.0 之後共 41 個 commit（不含合併），schema 不變（21）。
+- **v0.3.0：預先發行**（2026-12-24）— tag [`v0.3.0`](https://github.com/william563214/intelligent-dam/releases/tag/v0.3.0) 指向 `e508220`（PR [#183](https://github.com/william563214/intelligent-dam/pull/183)），附 MSI／NSIS 與 `SHA256SUMS-windows.txt`；v0.2.0 之後共 43 個 commit（不含合併），schema 不變（21）。安裝、啟動、從 v0.1.1 升級與移到資源回收筒已[在 GitHub 的 Windows 環境自動測過](https://github.com/william563214/intelligent-dam/actions/runs/51548926050)。最新正式版仍為 v0.1.1。
   - 新功能：口味分析（[#79](https://github.com/william563214/intelligent-dam/issues/79)，PR [#175](https://github.com/william563214/intelligent-dam/pull/175)）、播放牆／本機字幕／瀏覽器一鍵加入（[#83](https://github.com/william563214/intelligent-dam/issues/83)、[#84](https://github.com/william563214/intelligent-dam/issues/84)、[#86](https://github.com/william563214/intelligent-dam/issues/86)，PR [#179](https://github.com/william563214/intelligent-dam/pull/179)）、SubtitleCat 字幕與 RSS 追蹤（[#84](https://github.com/william563214/intelligent-dam/issues/84)、[#85](https://github.com/william563214/intelligent-dam/issues/85)，PR [#181](https://github.com/william563214/intelligent-dam/pull/181)）
   - 修正：寫入完成誤判（PR [#178](https://github.com/william563214/intelligent-dam/pull/178)）、檔案與資料安全（PR [#180](https://github.com/william563214/intelligent-dam/pull/180)）、確認視窗／整理／掃描（PR [#182](https://github.com/william563214/intelligent-dam/pull/182)）
 - **收藏工具與 AI 接口（MCP）、介面改版：已合入** — PR [#170](https://github.com/william563214/intelligent-dam/pull/170)、[#171](https://github.com/william563214/intelligent-dam/pull/171)。
@@ -62,10 +61,11 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 
 | 缺口 | 現況 | 備註 |
 |------|------|------|
-| v0.3.0 尚未實機測試 | 新功能與修正只經過自動測試，未在 Windows 實機操作 | 見「建議下一步」 |
-| 唯讀檔跨磁碟搬移可能留下副本 | 複製後刪不掉唯讀的來源檔 | 待 Windows 實機確認 |
+| v0.3.0 尚未由人實際操作 | 掃描、播放牆、`idam://` 連結與 MSI 安裝檔未在 Windows 測試；NSIS 安裝檔的安裝、啟動與升級由發布流程自動測試 | 見「建議下一步」 |
+| 唯讀檔跨磁碟搬移失敗，並留下副本（v0.3.0 以前） | `main` 已修正，待下一版發布 | [v0.3.0 實測](https://github.com/william563214/intelligent-dam/actions/runs/51548926050) |
+| 唯讀檔跨磁碟「覆蓋」失敗 | 每次失敗都留下一份與影片同大小的 `.idam-tmp-*`；原檔與目的地的檔案不受影響 | 尚未修正；[v0.3.0 實測](https://github.com/william563214/intelligent-dam/actions/runs/51549536241) |
 | ThePornDB 新作來源未實際連線測試 | 依官方 API 規格完成，只用模擬回應測試 | 需用真實 token 確認；Issue [#78](https://github.com/william563214/intelligent-dam/issues/78) |
-| `idam` 未在 Windows 與正式安裝檔中測試 | 指令在本機以自動測試確認；安裝檔是否帶上 `idam.exe` 需實際打包確認。不提供掃描與刮削 | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
+| `idam` 多數指令未用安裝後的程式測試 | 發布流程會確認安裝檔帶有 `idam.exe`，並執行 `search` 與 `health`；其他指令只有 CI 的 `cargo test`。不提供掃描與刮削 | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
 | 錯誤回報未實際送到 Sentry | 以本機假伺服器測試傳送內容與格式 | 需建立 Sentry 專案並設定 `IDAM_SENTRY_DSN`；Issue [#81](https://github.com/william563214/intelligent-dam/issues/81) |
 | 無 tauri-driver E2E | 已有 command 層與 Watcher 整合測試；未涵蓋真實視窗操作 | 於 [#35](https://github.com/william563214/intelligent-dam/issues/35) 決定延後 |
 
