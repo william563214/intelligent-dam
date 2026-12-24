@@ -4,6 +4,7 @@
 mod app_log;
 mod database;
 mod batch_organize;
+mod browser_links;
 mod connectivity;
 mod db_backup;
 mod disk_space;
@@ -26,7 +27,9 @@ mod mcp_server;
 mod name_aliases;
 mod number_rules;
 mod follows;
+mod subtitles;
 mod taste;
+mod play_wall;
 mod duplicate_reclaim;
 mod library_health;
 mod pipeline;
@@ -48,6 +51,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use task_queue::TaskQueue;
 use tauri::Manager;
+use tauri_plugin_deep_link::DeepLinkExt;
 use watcher::WatcherManager;
 
 /// Managed DB type (`app.manage(db)`). Command params must use `State<'_, ManagedDatabase>`.
@@ -144,6 +148,19 @@ pub fn run_mcp(data_dir: std::path::PathBuf) -> std::io::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Must be the first plugin: a second start ends here, before it opens the database
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // A link (#86) is handled quietly; starting the program again shows it
+            if args.len() > 1 {
+                return;
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -350,6 +367,25 @@ pub fn run() {
             app.manage(settings_managed);
             app.manage(WatcherManager::new());
             app.manage(queue);
+
+            // #86: links that arrive later, then the one that started the program
+            app.manage(browser_links::LinkNotices::default());
+            let handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    browser_links::handle(&handle, url);
+                }
+            });
+            for url in app.deep_link().get_current().ok().flatten().unwrap_or_default() {
+                browser_links::handle(app.handle(), url);
+            }
+            // Installers register idam://; an AppImage has none and must do it itself
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("APPIMAGE").is_some() {
+                if let Err(e) = app.deep_link().register_all() {
+                    app_log::warn(&format!("idam:// registration failed: {e}"));
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -432,6 +468,12 @@ pub fn run() {
             library_commands::reclaim_leftover_command,
             library_commands::health_report_command,
             library_commands::taste_profile_command,
+            library_commands::play_wall_command,
+            library_commands::prepare_playback_command,
+            library_commands::record_play_command,
+            library_commands::list_subtitles_command,
+            library_commands::load_subtitle_command,
+            library_commands::choose_subtitle_command,
             library_commands::library_data_version_command,
             library_commands::ai_connection_command,
             library_commands::list_ai_tag_batches_command,
@@ -445,6 +487,7 @@ pub fn run() {
             library_commands::count_new_releases_command,
             library_commands::set_release_status_command,
             library_commands::add_wanted_number_command,
+            browser_links::take_link_notices_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -468,6 +468,35 @@ export interface AppSettings {
   aiAccessEnabled: boolean;
 }
 
+export interface WallVersion {
+  fileId: number;
+  fileName: string;
+  /** `CD1` style marker as written in the file name */
+  part: string | null;
+  width: number | null;
+  height: number | null;
+}
+
+/** What came of an `idam://` link opened in the browser */
+export interface LinkNotice {
+  ok: boolean;
+  message: string;
+}
+
+/** A subtitle file converted to WebVTT */
+export interface Subtitle {
+  name: string;
+  vtt: string;
+}
+
+/** One release on the play wall */
+export interface WallItem {
+  number: string | null;
+  title: string;
+  coverImage: string | null;
+  versions: WallVersion[];
+}
+
 export type TasteKind = "actor" | "studio" | "tag";
 
 export interface TasteName {

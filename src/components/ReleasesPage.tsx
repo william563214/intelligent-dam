@@ -8,8 +8,12 @@ import {
   unfollow,
 } from "../api";
 import type { Follow, Release, ReleaseStatus } from "../types";
-import { notify_library_changed } from "../utils/libraryChanged";
+import {
+  notify_library_changed,
+  on_library_changed,
+} from "../utils/libraryChanged";
 import { safe_external_href } from "../utils/appRoute";
+import BrowserAddHelp from "./BrowserAddHelp";
 
 type View = "new" | "wanted" | "follows";
 
@@ -65,6 +69,9 @@ export default function ReleasesPage({
     setReleases([]);
     void load(view);
   }, [view, load]);
+
+  // A browser link can add to the list while this page is open
+  useEffect(() => on_library_changed(() => void load(view)), [view, load]);
 
   const run = async (work: () => Promise<string | null>) => {
     setBusy(true);
@@ -174,6 +181,7 @@ export default function ReleasesPage({
           </button>
         </form>
       )}
+      {view === "wanted" && <BrowserAddHelp />}
 
       {view === "new" && releases.length > 1 && (
         <button

@@ -1492,6 +1492,32 @@ mod tests {
     }
 
     #[test]
+    fn subtitles_move_with_the_video_and_back_on_undo() {
+        let root = temp_root("exec-undo-subs");
+        let db = open_db(&root);
+        let src = root.join("inbox").join("a.mp4");
+        fs::create_dir_all(src.parent().unwrap()).expect("mkdir");
+        let id = seed_file(&db, &src, "Alpha");
+        let subtitle = src.with_file_name("a.zh.srt");
+        fs::write(&subtitle, "text").expect("subtitle");
+        let settings = settings_with_template("lib/{{title}}.{{ext}}");
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
+        assert_eq!(exec.moved, 1);
+        let dest = PathBuf::from(&exec.items[0].dst_path);
+        let moved = dest.with_file_name("Alpha.zh.srt");
+        assert_eq!(fs::read_to_string(&moved).expect("moved"), "text");
+        assert!(!subtitle.exists());
+
+        let undo = undo_last_organize_batch(&db, None).expect("undo");
+        assert_eq!(undo.undone, 1);
+        assert_eq!(fs::read_to_string(&subtitle).expect("back"), "text");
+        assert!(!moved.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn execute_then_undo_restores_organized_at_snapshot() {
         let root = temp_root("exec-undo-org");
         let db = open_db(&root);
