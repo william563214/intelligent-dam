@@ -508,7 +508,10 @@ fn ingest_worker(
         }
 
         let path_key = detected.path.to_string_lossy().to_string();
-        if is_duplicate(&mut recent, &path_key, options.debounce_window) {
+        // A change is judged by size below: the last one may follow right after another
+        if detected.kind != "modified"
+            && is_duplicate(&mut recent, &path_key, options.debounce_window)
+        {
             continue;
         }
 
@@ -1229,6 +1232,34 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The last write can come right after another event for the same file
+    #[test]
+    fn a_change_right_after_the_import_is_not_dropped() {
+        let dir = unique_temp_dir("grown");
+        let path = dir.join("grown.mp4");
+        fs::write(&path, b"half").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let send = |kind| tx.send(DetectedPath { path: path.clone(), kind }).unwrap();
+        send("created");
+        let size = |db: &Database| {
+            let files = db.get_files_with_metadata().unwrap();
+            files.first().map(|f| f.file.size)
+        };
+        let grown = std::cell::Cell::new(false);
+        let names = ingest(&dir, StabilityOptions::for_tests(), rx, |db| {
+            if size(db) == Some(4) && !grown.replace(true) {
+                send("modified");
+                thread::sleep(Duration::from_millis(5));
+                fs::write(&path, b"complete").unwrap();
+                send("modified");
+            }
+            size(db) == Some(8)
+        });
+        assert_eq!(names, ["grown.mp4"]);
+        let db = Database::new(dir.join("library.db").to_str().unwrap()).unwrap();
+        assert_eq!(size(&db), Some(8));
+    }
+
     /// Copying a folder reports the folder and also each file in it
     #[test]
     fn a_copied_folder_takes_each_video_once() {
@@ -1242,16 +1273,19 @@ mod tests {
             fs::write(folder.join(name), name).unwrap();
             send(folder.join(name));
         }
-        let started = Instant::now();
-        let names = ingest(&dir, StabilityOptions::for_tests(), rx, |_| {
-            started.elapsed() > Duration::from_secs(1)
+        // Taken last, so by then the folder's own videos have had their turn
+        fs::create_dir_all(dir.join("Later")).unwrap();
+        fs::write(dir.join("Later").join("z.mp4"), "z").unwrap();
+        send(dir.join("Later"));
+        let names = ingest(&dir, StabilityOptions::for_tests(), rx, |db| {
+            db.count_files().unwrap() > 2
         });
-        assert_eq!(names, ["a.mp4", "b.mp4"]);
+        assert_eq!(names, ["a.mp4", "b.mp4", "z.mp4"]);
         let db = Database::new(dir.join("library.db").to_str().unwrap()).unwrap();
         let jobs = db
             .list_jobs_with_status(&["queued", "running", "completed", "failed", "cancelled"])
             .unwrap();
-        assert_eq!(jobs.len(), 2, "one fingerprint job per video: {jobs:?}");
+        assert_eq!(jobs.len(), 3, "one fingerprint job per video: {jobs:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
