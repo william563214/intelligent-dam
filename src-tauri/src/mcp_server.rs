@@ -187,11 +187,11 @@ impl McpServer {
     }
 }
 
-fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
+pub(crate) fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| format!("參數錯誤: {e}"))
 }
 
-fn db_error(err: rusqlite::Error) -> String {
+pub(crate) fn db_error(err: rusqlite::Error) -> String {
     format!("查詢失敗: {err}")
 }
 
@@ -236,7 +236,7 @@ impl Filters {
                 let found = known.iter().find(|t| collection_compare_key(&t.name) == key);
                 tag_ids.push(
                     found
-                        .ok_or(format!("找不到「{name}」，可先用 list_names 查詢現有名稱"))?
+                        .ok_or(format!("找不到「{name}」，請先查詢現有名稱"))?
                         .id,
                 );
             }
@@ -267,14 +267,14 @@ impl Filters {
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
-struct SearchArgs {
+pub(crate) struct SearchArgs {
     filters: Filters,
     smart_list_id: Option<i64>,
     page: Option<u32>,
     limit: Option<u32>,
 }
 
-fn search_library(db: &Database, args: SearchArgs) -> Result<Value, String> {
+pub(crate) fn search_library(db: &Database, args: SearchArgs) -> Result<Value, String> {
     let mut query = match args.smart_list_id {
         Some(id) => db
             .get_smart_list(id)
@@ -327,11 +327,11 @@ fn video_summary(file: &FileRecord, metadata: Option<&Metadata>, tags: &[Tag]) -
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IdArgs {
-    id: i64,
+pub(crate) struct IdArgs {
+    pub(crate) id: i64,
 }
 
-fn get_video(db: &Database, args: IdArgs) -> Result<Value, String> {
+pub(crate) fn get_video(db: &Database, args: IdArgs) -> Result<Value, String> {
     if db.library_path(Some(args.id)).map_err(db_error)?.is_none() {
         return Err("找不到影片".into());
     }
@@ -402,7 +402,7 @@ fn list_smart_lists(db: &Database) -> Result<Value, String> {
     Ok(json!({ "smartLists": lists }))
 }
 
-fn health_report(db: &Database) -> Result<Value, String> {
+pub(crate) fn health_report(db: &Database) -> Result<Value, String> {
     let report = db.health_report().map_err(db_error)?;
     let counts: Map<String, Value> = report
         .items

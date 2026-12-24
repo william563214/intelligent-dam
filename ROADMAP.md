@@ -28,7 +28,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 
 1. 以預先發行版發布 **v0.3.0**
 2. 在 Windows 實機測試 v0.3.0：從 v0.1.1 升級、掃描、整理與還原、資源回收筒、播放牆、`idam://` 連結。通過後轉為正式版；有問題則修正後發布 v0.3.1
-3. 之後：[#87](https://github.com/william563214/intelligent-dam/issues/87) CLI → [#81](https://github.com/william563214/intelligent-dam/issues/81) 遙測
+3. 之後：[#81](https://github.com/william563214/intelligent-dam/issues/81) 遙測
 
 ---
 
@@ -65,7 +65,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 | v0.3.0 尚未實機測試 | 新功能與修正只經過自動測試，未在 Windows 實機操作 | 見「建議下一步」 |
 | 唯讀檔跨磁碟搬移可能留下副本 | 複製後刪不掉唯讀的來源檔 | 待 Windows 實機確認 |
 | ThePornDB 新作來源未實際連線測試 | 依官方 API 規格完成，只用模擬回應測試 | 需用真實 token 確認；Issue [#78](https://github.com/william563214/intelligent-dam/issues/78) |
-| 只有 MCP，沒有 CLI | ADR 0001 部分採用；CLI、`idam-core` 拆分與高風險工具仍為 Proposed | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
+| `idam` 未在 Windows 與正式安裝檔中測試 | 指令在本機以自動測試確認；安裝檔是否帶上 `idam.exe` 需實際打包確認。不提供掃描與刮削 | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
 | 無 tauri-driver E2E | 已有 command 層與 Watcher 整合測試；未涵蓋真實視窗操作 | 於 [#35](https://github.com/william563214/intelligent-dam/issues/35) 決定延後 |
 
 ---
@@ -186,7 +186,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 - [x] **85. 跨站關注**（完成於 `feat/feed-follows`，支援 RSS／Atom） — Issue [#85](https://github.com/william563214/intelligent-dam/issues/85)：只彙整使用者提供的 RSS／網址，同作品合一卡；不代登入、不用 cookie
 - [x] **83. 播放牆挑片**（完成於 `feat/play-wall`） — Issue [#83](https://github.com/william563214/intelligent-dam/issues/83)：全螢幕可拖動封面牆、原位播放、版本／分卷切換（前置 #80）
 - [x] **84. 播放器字幕** — Issue [#84](https://github.com/william563214/intelligent-dam/issues/84)：本地 SRT／ASS 與樣式（`feat/local-subtitles`）、SubtitleCat 來源（`feat/online-subtitles`，預設關閉，標示可能為機器翻譯）
-- [ ] **87. MCP 與 CLI 操控**（MCP 初版完成於 `feat/library-tools`；CLI 未做） — Issue [#87](https://github.com/william563214/intelligent-dam/issues/87)：`idam-core` → CLI／MCP（stdio、僅本機）；設計見 [ADR 0001](./docs/adr/0001-mcp-cli.md)（MCP 初版採並行方案 A）
+- [x] **87. MCP 與 CLI 操控**（MCP 初版完成於 `feat/library-tools`；`idam` 完成於 `feat/idam-cli`，不含掃描與刮削） — Issue [#87](https://github.com/william563214/intelligent-dam/issues/87)：`idam-core` → CLI／MCP（stdio、僅本機）；設計見 [ADR 0001](./docs/adr/0001-mcp-cli.md)（MCP 初版採並行方案 A）
 - [ ] **81. Sentry 遙測** — Issue [#81](https://github.com/william563214/intelligent-dam/issues/81)：預設關閉、自選開啟、遮蔽檔案路徑
 - **82. 人臉偵測（ONNX）** — Issue [#82](https://github.com/william563214/intelligent-dam/issues/82)：**不做**（2026-12-24 關閉，與「明確不做」的內建 ONNX 一致）
 

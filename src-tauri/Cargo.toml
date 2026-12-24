@@ -7,6 +7,7 @@ edition = "2021"
 license = "MIT"
 # 依賴樹最高 rust-version 來自 pest / icu_*（1.83）；rfd 關閉預設特徵後不再拉取 edition 2024 的 wayland-protocols
 rust-version = "1.83"
+default-run = "intelligent-dam"
 
 [lib]
 name = "intelligent_dam_lib"
@@ -30,6 +31,8 @@ tauri = { version = "~2.9.3", features = ["protocol-asset"] }
 tauri-plugin-opener = "~2.5.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Same folder lookup as Tauri, for `idam`
+dirs = "6"
 tokio = { version = "1", features = ["full"] }
 rusqlite = { version = "0.31", features = ["bundled", "backup"] }
 reqwest = { version = "0.11", features = ["json"] }
@@ -97,6 +100,11 @@ required-features = ["test-support"]
 [[test]]
 name = "mcp_stdio"
 path = "tests/mcp_stdio.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "idam_cli"
+path = "tests/idam_cli.rs"
 required-features = ["test-support"]
 
 # Cross-process writer for paused_then_resumed watcher_e2e (#93)

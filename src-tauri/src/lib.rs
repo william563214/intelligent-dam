@@ -5,6 +5,7 @@ mod app_log;
 mod database;
 mod batch_organize;
 mod browser_links;
+mod cli;
 mod connectivity;
 mod db_backup;
 mod disk_space;
@@ -147,6 +148,11 @@ pub fn run_mcp(data_dir: std::path::PathBuf) -> std::io::Result<()> {
     mcp_server::run(data_dir)
 }
 
+/// The `idam` command line tool; returns its exit code
+pub fn run_cli(args: Vec<String>) -> i32 {
+    cli::main(args)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -170,6 +176,20 @@ pub fn run() {
             let app_data_dir = app.path().app_data_dir().unwrap();
             std::fs::create_dir_all(&app_data_dir).unwrap();
             let db_path = app_data_dir.join("intelligent_dam.db");
+
+            // #87: startup recovery must not touch files `idam organize` is still moving
+            match cli::lock_library(&app_data_dir) {
+                Ok(Some(lock)) => {
+                    app.manage(lock);
+                }
+                Ok(None) => {
+                    let message = "命令列工具 idam 正在搬移檔案，請等它完成後再開啟應用程式";
+                    eprintln!("error: {message}");
+                    show_blocking_error_dialog("Intelligent DAM", message);
+                    std::process::exit(1);
+                }
+                Err(e) => eprintln!("warn: could not lock the library for idam: {e}"),
+            }
 
             let db = match Database::new(db_path.to_str().unwrap()) {
                 Ok(db) => db,
