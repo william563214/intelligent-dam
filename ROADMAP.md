@@ -19,7 +19,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 | （發行） | **v0.1.1** ✅ | 2026-12-02 發布；見下方 |
 | （發行） | **v0.2.0**（Issues #31–#40、#73–#77，另含收藏工具、MCP、#78、#80）預先發行 | CI、DB／佇列硬化、整合測試、Watcher／Windows／phash 強化、Handlebars／碰撞 UI（macOS 發行已取消） |
 | （發行） | **v0.3.0**（#79、#83–#86）準備預先發行 | 口味分析、播放牆、字幕、瀏覽器加入、RSS 追蹤，以及檔案安全修正 |
-| （peach 概念） | **Phase 4**（Issues #78–#87） | 追更／想要清單、番號規則、口味分析、播放牆、字幕、跨站關注、瀏覽器加入、MCP／CLI、遙測、人臉偵測 |
+| （peach 概念） | **Phase 4**（Issues #78–#87） | 追更／想要清單、番號規則、口味分析、播放牆、字幕、跨站關注、瀏覽器加入、MCP／CLI、遙測 |
 | **第三階段** 開放 AI 接口 | **收藏工具與 AI 接口**（#87） | 本機 MCP，讓 AI 助手協助分類與查找；ONNX／CLIP、向量搜尋改列「明確不做」 |
 
 ---
@@ -29,7 +29,6 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 1. 以預先發行版發布 **v0.3.0**
 2. 在 Windows 實機測試 v0.3.0：從 v0.1.1 升級、掃描、整理與還原、資源回收筒、播放牆、`idam://` 連結。通過後轉為正式版；有問題則修正後發布 v0.3.1
 3. 之後：[#87](https://github.com/william563214/intelligent-dam/issues/87) CLI → [#81](https://github.com/william563214/intelligent-dam/issues/81) 遙測；[#78](https://github.com/william563214/intelligent-dam/issues/78) 的 ThePornDB 來源，待確認外部服務可用再做
-4. 更新 README／SPECIFICATION 的階段與限制說明
 
 ---
 
@@ -67,9 +66,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 | 唯讀檔跨磁碟搬移可能留下副本 | 複製後刪不掉唯讀的來源檔 | 待 Windows 實機確認 |
 | 追更缺少 ThePornDB 來源 | 目前支援 StashDB 與 RSS／Atom；ThePornDB 查不到 API 文件，暫時擱置 | Issue [#78](https://github.com/william563214/intelligent-dam/issues/78) |
 | 只有 MCP，沒有 CLI | ADR 0001 部分採用；CLI、`idam-core` 拆分與高風險工具仍為 Proposed | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
-| 人臉偵測與「明確不做」衝突 | #82 需要 ONNX Runtime，但本檔已將內建 ONNX 列為不做 | 待決定是否關閉 [#82](https://github.com/william563214/intelligent-dam/issues/82)、[#13](https://github.com/william563214/intelligent-dam/issues/13) |
 | 無 tauri-driver E2E | 已有 command 層與 Watcher 整合測試；未涵蓋真實視窗操作 | 於 [#35](https://github.com/william563214/intelligent-dam/issues/35) 決定延後 |
-| README／SPECIFICATION 過期 | README 仍寫不含自動監控；SPECIFICATION 仍列即時轉碼 | 需另開 PR 更新 |
 
 ---
 
@@ -180,7 +177,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 
 > **參考來源與授權限制**：v0.2 新增項（#73–#77）與 Phase 4 各項借鏡 [peach-mitao/peach](https://github.com/peach-mitao/peach)（AGPL-3.0）。**只參考概念，不得複製其程式碼，以 Rust 自行重寫**；PR 審查時需確認無 AGPL 程式碼混入。
 
-建議順序：**番號規則（#80）第一**，因為它是 #83／#85／#86 的前置；接著追更（#78）與口味分析（#79）；人臉偵測最後。
+建議順序：**番號規則（#80）第一**，因為它是 #83／#85／#86 的前置；接著追更（#78）與口味分析（#79）。
 
 - [x] **80. 番號規則（正則＋設定檔）**（完成於 `feat/number-rules`） — Issue [#80](https://github.com/william563214/intelligent-dam/issues/80)：刮削與輸出模板共用 `number_rules.rs`；#83／#85／#86 的前置
 - [ ] **78. 追更＋想要清單**（StashDB 來源與想要清單完成於 `feat/follow-releases`；ThePornDB 來源未做）— Issue [#78](https://github.com/william563214/intelligent-dam/issues/78)：追蹤創作者／系列／女優，定期刮外站列新作，只通知不下載；**只抓公開頁面、不代登入、不用 cookie、請求頻率限制**；來源可插拔、站台改版可降級；想要清單表
@@ -191,7 +188,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 - [x] **84. 播放器字幕** — Issue [#84](https://github.com/william563214/intelligent-dam/issues/84)：本地 SRT／ASS 與樣式（`feat/local-subtitles`）、SubtitleCat 來源（`feat/online-subtitles`，預設關閉，標示可能為機器翻譯）
 - [ ] **87. MCP 與 CLI 操控**（MCP 初版完成於 `feat/library-tools`；CLI 未做） — Issue [#87](https://github.com/william563214/intelligent-dam/issues/87)：`idam-core` → CLI／MCP（stdio、僅本機）；設計見 [ADR 0001](./docs/adr/0001-mcp-cli.md)（MCP 初版採並行方案 A）
 - [ ] **81. Sentry 遙測** — Issue [#81](https://github.com/william563214/intelligent-dam/issues/81)：預設關閉、自選開啟、遮蔽檔案路徑
-- [ ] **82. 人臉偵測（ONNX）**（排最後）— Issue [#82](https://github.com/william563214/intelligent-dam/issues/82)：需先確認模型授權；與 #13 協調
+- **82. 人臉偵測（ONNX）** — Issue [#82](https://github.com/william563214/intelligent-dam/issues/82)：**不做**（2026-12-24 關閉，與「明確不做」的內建 ONNX 一致）
 
 > 播放牆（#83）與字幕（#84）放 Phase 4 而非 v0.2：兩者都是新增 UI 功能而非既有流程的安全／正確性修補，且 #83 依賴 #80 番號規則、#84 含外部來源外掛，規模超出 v0.2「小到中」範圍。
 
@@ -205,7 +202,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 
 ### 明確不做 (Out of scope)
 
-- 內建 AI 模型（ONNX Runtime、CLIP）與向量搜尋（原 Issue [#13](https://github.com/william563214/intelligent-dam/issues/13)）
+- 內建 AI 模型（ONNX Runtime、CLIP）、人臉偵測與向量搜尋（原 Issue [#13](https://github.com/william563214/intelligent-dam/issues/13)、[#82](https://github.com/william563214/intelligent-dam/issues/82)，2026-12-24 關閉）
 - 手機與 Web 存取（MCP 也僅 stdio 本機，不開網路埠）
 - 即時轉碼
 - 網盤與磁力下載（追更／想要清單／瀏覽器加入都只記錄與通知，不下載）
@@ -215,7 +212,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 ## 相關文件
 
 - [SPECIFICATION.md](./SPECIFICATION.md) — 架構、Schema、自動化流程與刮削規格
-- [README.md](./README.md) — 安裝、開發、MVP 已知限制
+- [README.md](./README.md) — 安裝、開發、已知限制
 
 ---
 

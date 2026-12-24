@@ -7,7 +7,7 @@ Intelligent DAM 是一款 Windows 平台下的高效能桌面應用程式，用�
 ## 核心功能
 
 - **自動化攝取**: 監控下載目錄，自動完成「識別、刮削、改名、搬運」全流程
-- **網路刮削**: 使用 AV_Data_Capture 與 StashDB 獲取精確資料
+- **網路刮削**: 使用 AV_Data_Capture、StashDB 與 ThePornDB 獲取精確資料，可調整優先序
 - **開放 AI 接口**: 透過本機 MCP 讓你選用的 AI 助手協助分類與查找；預設關閉，程式本身不內建 AI 模型
 - **收藏整理**: 智慧片單、演員／片商別名合併、重複檔比較與空間回收、收藏健康報告
 - **極致體驗**: 採用 Rust 打造零延遲後端，並實現類似 Stash 的滑鼠懸停預覽（Video Scrubbing）
@@ -18,7 +18,7 @@ Intelligent DAM 是一款 Windows 平台下的高效能桌面應用程式，用�
 - **後端**: Rust + Tauri v2
 - **資料庫**: SQLite
 - **媒體處理**: FFmpeg
-- **網路刮削**: AV_Data_Capture (Python) + StashDB API
+- **網路刮削**: AV_Data_Capture (Python)、StashDB API、ThePornDB API（預設關閉）
 
 ## 系統需求
 
@@ -118,6 +118,8 @@ npm run tauri build
 4. 點擊「掃描目錄」按鈕
 5. 系統會自動掃描目錄中的所有影片檔案並入庫
 
+**自動監控**：在「設定」的「目錄監控」按「開始監控」後，新增到這些目錄的影片會在寫入完成後自動入庫、刮削、依模板改名搬移並產生預覽。監控不會隨程式自動啟動，每次開啟程式都要按一次。
+
 ### 2. 瀏覽檔案
 
 - 在「片庫」頁面查看所有已掃描的影片；左側導覽可切換頁面與深淺色
@@ -132,6 +134,8 @@ npm run tauri build
 3. 點擊「網路刮削」自動獲取元資料
 4. 或手動編輯元資料後點擊「儲存」
 
+「還原本檔上一批」會撤銷這部影片最近一次的資料變更。若那次變更同時改了多部影片，會先顯示數量並確認，還原時全部一起回到變更前。
+
 ### 4. 生成預覽
 
 在手動整理頁面中，選擇檔案後點擊「生成預覽」按鈕，系統會使用 FFmpeg 生成 Sprite Sheet 用於懸停預覽。
@@ -140,13 +144,14 @@ npm run tauri build
 
 「錯誤日誌」分頁可查看刮削／FFmpeg／搬運失敗紀錄（SQLite `ErrorLog`）。
 
-路徑碰撞選擇「覆蓋」時，若程式在寫入資料庫前當機，同目錄可能留下 `.idam-bak`（被覆蓋檔的備份）。覆蓋還沒完成時，下次啟動會自動把原檔放回原位；已經完成時**不會自動刪除**備份，請先確認目的地的影片能正常播放，再到檔案總管手動刪除。若留下 `.idam-bak`（或 `.idam-bak-N`），之後對同一目的地的覆寫復原可能被拒絕，錯誤日誌會標出 bak 路徑。
+路徑碰撞選擇「覆蓋」時，被取代的舊檔會移到**資源回收筒**，檔名後面多了 `.idam-bak`，還原後刪掉這段即可。網路磁碟、隨身碟等沒有回收筒的位置不會刪除舊檔，而是以 `.idam-bak` 留在原資料夾，並記到錯誤日誌。
+
+若程式在寫入資料庫前當機，同目錄也可能留下 `.idam-bak`（被覆蓋檔的備份）。覆蓋還沒完成時，下次啟動會自動把原檔放回原位；已經完成時**不會自動刪除**備份，請先確認目的地的影片能正常播放，再到檔案總管手動刪除。若留下 `.idam-bak`（或 `.idam-bak-N`），之後對同一目的地的覆寫復原可能被拒絕，錯誤日誌會標出 bak 路徑。
 
 ### 6. 設定
 
 - 掃描／監控目錄可用「瀏覽…」選擇資料夾（Tauri dialog）
 - 「測試 FFmpeg／AVDC／StashDB」可檢查二進位、腳本路徑與 URL 可達性
-
 - 「番號規則」可自訂番號的辨識方式，由上往下比對，都不符合時使用內建規則；可輸入檔名測試。規則寫錯時無法儲存；若直接改壞 `settings.json`，該條會略過並記到錯誤日誌
 
 自訂規則範例：
@@ -226,48 +231,63 @@ npm run tauri build
 ## 專案結構
 
 ```
-william_video/
-├── src/                    # 前端 React 應用
-│   ├── components/        # React 組件
-│   ├── api.ts             # Tauri API 調用
-│   └── types.ts           # TypeScript 類型定義
-├── src-tauri/             # Tauri 後端
+intelligent-dam/
+├── src/                      # 前端 React 應用
+│   ├── components/           # React 組件
+│   ├── utils/                # 共用函式
+│   ├── api.ts                # Tauri API 調用
+│   └── types.ts              # TypeScript 類型定義
+├── src-tauri/                # Tauri 後端
 │   ├── src/
-│   │   ├── database.rs    # 資料庫模組
-│   │   ├── scanner.rs      # 檔案掃描器
-│   │   ├── scraper.rs      # 網路刮削整合
-│   │   ├── ffmpeg.rs       # FFmpeg 整合
-│   │   ├── commands.rs     # Tauri 命令
-│   │   └── lib.rs          # 主程式
-│   └── Cargo.toml          # Rust 依賴
-└── package.json           # Node.js 依賴
+│   │   ├── lib.rs            # 主程式與啟動流程
+│   │   ├── commands.rs       # Tauri 命令
+│   │   ├── database.rs       # 資料庫與 schema 遷移
+│   │   ├── watcher.rs        # 目錄監控
+│   │   ├── pipeline.rs       # 入庫、刮削、搬移、預覽流程
+│   │   ├── task_queue.rs     # 背景任務佇列
+│   │   ├── scanner.rs        # 檔案掃描
+│   │   ├── scraper.rs        # 網路刮削
+│   │   ├── batch_organize.rs # 整批整理與還原
+│   │   ├── follows.rs        # 新作與想要清單
+│   │   ├── mcp_server.rs     # AI 接口
+│   │   └── ffmpeg.rs         # FFmpeg 整合
+│   ├── tests/                # 整合測試
+│   └── Cargo.toml            # Rust 依賴
+├── docs/adr/                 # 設計決策
+└── package.json              # Node.js 依賴
 ```
 
 ## 資料庫結構
 
-系統使用 SQLite 儲存資料，包含以下表：
+系統使用 SQLite 儲存資料，主要的表如下（完整結構見 `src-tauri/src/database.rs`）：
 
 - `Files`: 檔案索引表（物理層）
 - `Metadata`: 元資料表（邏輯層）
 - `Tags`: 標籤表
 - `FileTags`: 檔案標籤關聯表
+- `Jobs`: 背景任務佇列
+- `OrganizeBatches`／`OrganizeBatchItems`: 整批整理紀錄，供還原
+- `MetadataChangeBatches`／`MetadataChangeItems`: 資料變更紀錄，供還原
+- `ErrorLog`: 錯誤日誌
 - `SmartLists`: 智慧片單條件
 - `NameAliases`／`NameMerges`: 演員與廠商別名、合併還原紀錄
 - `AiTagBatches`／`AiTagItems`: AI 加入的標籤批次
 
 資料庫檔案位置：應用程式資料目錄下的 `intelligent_dam.db`
 
-## 已知限制（第一階段 MVP）
+## 已知限制
 
-- 不包含自動監控（Watcher），需手動觸發掃描
+- 目錄監控需手動開始，不會隨程式自動啟動
+- 不做即時轉碼；系統不支援的影片格式請用預設播放器開啟
 - 不內建 AI 模型（ONNX／CLIP）與向量搜尋；AI 協助由使用者自選的助手透過 MCP 提供
-- 檔案搬運功能為手動觸發，不自動執行
+- 不提供手機與網頁存取，也不下載影片
+- 安裝檔未簽章，安裝時可能出現 SmartScreen 警告
 
 ## 開發路線圖
 
-- **第一階段**: MVP 基礎建設 ✅（收尾項目與進行中 PR 見 ROADMAP）
-- **第二階段**: 自動化與監控（Watcher Service）
-- **第三階段**: 開放 AI 接口（本機 MCP），讓 AI 助手協助分類與查找
+- **第一階段**: MVP 基礎建設 ✅
+- **第二階段**: 自動化與監控 ✅
+- **第三階段**: 開放 AI 接口（本機 MCP ✅；命令列工具尚未開始）
 
 詳細缺口、階段對照、建議優先序與 checklist 見 **[ROADMAP.md](./ROADMAP.md)**。
 
@@ -278,4 +298,3 @@ william_video/
 ## 貢獻
 
 歡迎提交 Issue 和 Pull Request！
-# intelligent-dam
