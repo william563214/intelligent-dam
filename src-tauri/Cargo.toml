@@ -107,6 +107,11 @@ name = "idam_cli"
 path = "tests/idam_cli.rs"
 required-features = ["test-support"]
 
+[[test]]
+name = "error_reports"
+path = "tests/error_reports.rs"
+required-features = ["test-support"]
+
 # Cross-process writer for paused_then_resumed watcher_e2e (#93)
 [[bin]]
 name = "idam_pause_writer"

@@ -82,6 +82,9 @@ jobs:
         # Frontend already built above when tag has no beforeBuildCommand
         # otherwise tauri beforeBuildCommand builds it once during this step
         # --locked keeps Cargo.lock authoritative for the MSRV 1.83 tree
+        env:
+          # Repository variable; without it the app has no error report option (#81)
+          IDAM_SENTRY_DSN: ${{ vars.IDAM_SENTRY_DSN }}
         run: npx tauri build --bundles nsis,msi -- --locked
 
       - name: Upload installers and SHA256SUMS-windows.txt

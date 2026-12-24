@@ -9,6 +9,7 @@ mod cli;
 mod connectivity;
 mod db_backup;
 mod disk_space;
+mod error_report;
 mod file_open;
 mod missing_reconcile;
 mod file_stability;
@@ -202,6 +203,7 @@ pub fn run() {
             {
                 let boot_settings = settings_store.load().unwrap_or_default();
                 app_log::configure(&app_data_dir, &boot_settings);
+                error_report::report_panics();
                 app_log::info("intelligent-dam starting");
             }
 

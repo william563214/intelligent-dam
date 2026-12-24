@@ -770,6 +770,9 @@ pub struct AppSettings {
     /// Write application logs under app_data/logs/ (#98)
     #[serde(default = "default_log_to_file")]
     pub log_to_file: bool,
+    /// Send errors without private text to the developers (default off) (#81)
+    #[serde(default)]
+    pub error_reports_enabled: bool,
     /// Look for new releases of followed names once a day (default off) (#78)
     #[serde(default)]
     pub follow_check_daily: bool,
@@ -817,6 +820,7 @@ impl Default for AppSettings {
             default_page_size: default_page_size_value,
             log_level: LogLevel::Info,
             log_to_file: false,
+            error_reports_enabled: false,
             follow_check_daily: false,
             subtitlecat_enabled: false,
             number_rules: Vec::new(),

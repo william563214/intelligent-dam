@@ -462,6 +462,8 @@ export interface AppSettings {
   logLevel: AppLogLevelSetting;
   /** Write application logs under app data logs/ (#98) */
   logToFile: boolean;
+  /** Send errors without private text to the developers (default off) */
+  errorReportsEnabled: boolean;
   /** Look for new releases of followed names once a day (default off) */
   followCheckDaily: boolean;
   /** Ask subtitlecat.com for subtitles from the player */
@@ -671,6 +673,8 @@ export interface SettingsResponse extends AppSettings {
   hasStashdbApiKey: boolean;
   /** Backend never returns the raw ThePornDB token — only this flag (#97) */
   hasTheporndbApiToken: boolean;
+  /** This build knows where to send error reports */
+  errorReportsAvailable: boolean;
   nearPhashEnvOverride: number | null;
   effectiveNearPhashMaxDistance: number;
   queueConcurrencyEnvOverride: number | null;

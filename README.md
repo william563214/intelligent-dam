@@ -249,6 +249,17 @@ idam organize apply                      # 搬移；idam organize undo 還原上
 - 不提供掃描、刮削與刪除。
 - 會顯示完整路徑。這個工具供你自己操作；要讓 AI 助手使用請改用上面的 AI 接口。
 
+### 16. 錯誤回報
+
+預設關閉，可在「設定」的「日誌」區塊開啟；安裝檔建置時沒有設定 Sentry 位址就不會出現這個選項。
+
+- 只傳送程式版本、作業系統與處理器架構、錯誤類別，以及程式自己寫的錯誤文字與錯誤代碼。
+- 冒號之後的內容、引號內的名稱、路徑、檔名與番號都會先移除，所以不含片名與演員。
+- 同一種錯誤每次執行只傳一次，最多 20 筆。關閉時不會連線。
+- 不傳送 IP 欄位，但 Sentry 伺服器仍會看到連線來源；建議在 Sentry 專案開啟「Prevent Storing of IP Addresses」。
+
+建置時以環境變數 `IDAM_SENTRY_DSN` 指定 Sentry 專案的 DSN；GitHub 上由同名的 repository variable 提供給 `release-windows.yml`。
+
 ## 專案結構
 
 ```
@@ -272,6 +283,7 @@ intelligent-dam/
 │   │   ├── follows.rs        # 新作與想要清單
 │   │   ├── mcp_server.rs     # AI 接口
 │   │   ├── cli.rs            # 命令列工具 idam
+│   │   ├── error_report.rs   # 錯誤回報（預設關閉）
 │   │   └── ffmpeg.rs         # FFmpeg 整合
 │   ├── tests/                # 整合測試
 │   └── Cargo.toml            # Rust 依賴
