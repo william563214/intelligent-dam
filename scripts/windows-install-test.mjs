@@ -25,12 +25,14 @@ const appDir = `${LOCALAPPDATA}\\Intelligent DAM`;
 const dataDir = `${APPDATA}\\com.liaoweizhe.intelligent-dam`;
 const database = `${dataDir}\\intelligent_dam.db`;
 const debugPort = "http://127.0.0.1:9222/json";
+// Shown once the library has loaded, by v0.1.1 too
+const emptyLibrary = "尚無檔案，請先掃描目錄";
 const newestSchema = Number(
   readFileSync("src-tauri/src/database.rs", "utf8").match(/SCHEMA_USER_VERSION: i32 = (\d+)/)[1]
 );
 
 async function until(what, check) {
-  for (const end = Date.now() + 120_000; Date.now() < end; await sleep(500)) {
+  for (const end = Date.now() + 60_000; Date.now() < end; await sleep(500)) {
     const value = await check().catch(() => false);
     if (value) return value;
   }
@@ -72,11 +74,7 @@ async function openWindow() {
 async function withApp(text, use) {
   const app = spawn(`${appDir}\\intelligent-dam.exe`, {
     stdio: "inherit",
-    env: {
-      ...process.env,
-      IDAM_SKIP_ERROR_DIALOG: "1",
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=9222",
-    },
+    env: { ...process.env, IDAM_SKIP_ERROR_DIALOG: "1" },
   });
   const exited = once(app, "exit").then(([code]) => code);
   const work = async () => {
@@ -88,7 +86,7 @@ async function withApp(text, use) {
         return shown.includes(text);
       });
     } finally {
-      console.log(`The window shows:\n${shown?.replace(/^/gm, "  | ")}`);
+      console.log(`The window shows: ${shown?.replace(/\s*\n\s*/g, " / ")}`);
     }
     await use?.(run);
     await sleep(5_000);
@@ -127,9 +125,16 @@ const videos = () =>
       .all()
   );
 
+// Opens the debugging port. WebView2 ignores its environment variables for administrators
+execFileSync("reg", [
+  "add",
+  "HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments",
+  ...["/v", "intelligent-dam.exe", "/d", "--remote-debugging-port=9222", "/f"],
+]);
+
 console.log("== Fresh install");
 install(newSetup, ["intelligent-dam.exe", "idam.exe"]);
-await withApp("共 0 部");
+await withApp(emptyLibrary);
 assert.equal(schema(), newestSchema);
 execFileSync(`${appDir}\\uninstall.exe`, ["/S"]);
 await until("the uninstaller", async () => !existsSync(`${appDir}\\intelligent-dam.exe`));
@@ -139,7 +144,7 @@ for (const dir of [dataDir, `${LOCALAPPDATA}\\com.liaoweizhe.intelligent-dam`]) 
 
 console.log("== Upgrade from v0.1.1");
 install(oldSetup, ["intelligent-dam.exe"]);
-await withApp("檔案瀏覽器");
+await withApp(emptyLibrary);
 const oldSchema = schema();
 assert(oldSchema < newestSchema, "nothing to upgrade");
 const folder = `${USERPROFILE}\\Videos\\片庫`;
