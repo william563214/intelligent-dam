@@ -2035,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "intelligent-dam"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "encoding_rs",
