@@ -24,6 +24,8 @@ const api = vi.hoisted(() => ({
   })),
   getAiConnection: vi.fn(async () => null),
   listAiTagBatches: vi.fn(async () => []),
+  // Asked a moment after the page opens, so a missing one fails only on a busy computer
+  testNumberRules: vi.fn(async () => ({ errors: [], number: null, rule: null })),
 }));
 
 vi.mock("../api", () => api);
