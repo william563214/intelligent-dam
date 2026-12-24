@@ -1160,7 +1160,7 @@ pub fn destination_collides(source: &Path, desired: &Path) -> bool {
     desired.exists()
 }
 
-/// Result of a safe overwrite move; delete `backup` only after DB commit succeeds
+/// Result of a safe overwrite move; `backup` goes away only after DB commit succeeds
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverwriteMoveResult {
     pub backup: Option<PathBuf>,
@@ -1563,15 +1563,6 @@ pub fn restore_overwrite_files(
         }
     }
     Ok(())
-}
-
-/// Delete `.idam-bak` after a successful DB commit
-pub fn discard_overwrite_backup(backup: Option<&Path>) {
-    if let Some(bak) = backup {
-        if bak.exists() {
-            let _ = fs::remove_file(bak);
-        }
-    }
 }
 
 fn allocate_backup_path(dest: &Path) -> PathBuf {
@@ -2680,7 +2671,6 @@ mod tests {
             fs::read(outcome.backup.as_ref().unwrap()).unwrap(),
             b"old-bytes"
         );
-        discard_overwrite_backup(outcome.backup.as_deref());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2713,7 +2703,6 @@ mod tests {
         assert!(!outcome.case_only);
         assert!(!src.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"new-bytes");
-        discard_overwrite_backup(outcome.backup.as_deref());
         let _ = fs::remove_dir_all(&dir);
     }
 

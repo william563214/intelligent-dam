@@ -10,7 +10,7 @@
 
 use intelligent_dam_lib::test_support::{
     add_file_tag, check_missing_files, cleanup_missing_files, clear_error_logs, clear_file_tags,
-    current_schema_user_version, discard_overwrite_backup, enqueue_pipeline_jobs, get_all_files,
+    current_schema_user_version, enqueue_pipeline_jobs, get_all_files,
     get_error_logs, get_error_logs_filtered, get_file_detail, get_file_tags, get_folder_tree,
     get_or_create_tag, get_settings, heal_identity_override, insert_error_log,
     is_same_file_identity, list_actor_categories, list_duplicate_tombstones,
@@ -18,6 +18,7 @@ use intelligent_dam_lib::test_support::{
     missing_reconcile_test_hooks, overwrite_fault, path_collision_tx_fault,
     preview_output_template, query_library, read_fs_file_id, recover_pending_moves,
     regenerate_assets, remove_duplicate_tombstone, resolve_path_collision,
+    resolve_path_collision_with_trash,
     resolve_suspected_duplicate, resolve_suspected_duplicate_with_enqueue, save_settings,
     scan_directory, scan_multiple_directories, write_phashes, AppSettings, CategoryListQuery,
     CategorySortBy, CategorySortDir, Database, LibraryQuery, Metadata, MissingCleanupOptions,
@@ -1253,7 +1254,7 @@ fn path_collision_suffix_skip_overwrite_flow() {
     let overwrite =
         resolve_path_collision(&fx.db, &fx.queue, file2, "overwrite", true).expect("overwrite");
     match overwrite {
-        ResolvePathCollisionOutcome::Overwrite { file, new_path } => {
+        ResolvePathCollisionOutcome::Overwrite { file, new_path, .. } => {
             assert_eq!(file.file.status, "ready");
             assert_eq!(Path::new(&new_path), occupied.as_path());
             assert_eq!(fs::read(&occupied).unwrap(), b"overwrite-me");
@@ -1276,6 +1277,65 @@ fn path_collision_suffix_skip_overwrite_flow() {
                 && e.file_id == Some(occupant_id)
         }),
         "expected ErrorLog when occupant overwritten, got {logs:?}"
+    );
+}
+
+#[test]
+fn path_collision_overwrite_never_deletes_the_old_file_itself() {
+    let fx = Fixture::new();
+    let media = fx.temp().join("to_trash");
+    fs::create_dir_all(&media).expect("mkdir");
+    let run = |name: &str, bin_works: bool| {
+        let occupied = media.join(name);
+        let incoming = media.join(format!("incoming-{name}"));
+        fs::write(&occupied, b"old-bytes").expect("write occupied");
+        fs::write(&incoming, b"new-bytes").expect("write incoming");
+        let file_id = {
+            let db = fx.db.lock().expect("lock");
+            let (id, _) = db
+                .upsert_file(incoming.to_str().expect("utf8"), 9, None)
+                .expect("incoming");
+            db.mark_path_collision_atomic(id, occupied.to_str().expect("utf8"), None)
+                .expect("mark");
+            id
+        };
+        let bin = media.join(format!("bin-{name}"));
+        let outcome = resolve_path_collision_with_trash(
+            &fx.db,
+            &fx.queue,
+            file_id,
+            "overwrite",
+            true,
+            |old| {
+                // Not while the overwrite can still fail
+                let row = fx.db.lock().unwrap().get_file_by_id(file_id).unwrap();
+                assert_eq!(row.status, "ready");
+                if !bin_works {
+                    return Err("no recycle bin here".into());
+                }
+                fs::rename(old, &bin).map_err(|e| e.to_string())
+            },
+        )
+        .expect("overwrite");
+        assert_eq!(fs::read(&occupied).unwrap(), b"new-bytes");
+        match outcome {
+            ResolvePathCollisionOutcome::Overwrite { kept_old_file, .. } => (kept_old_file, bin),
+            other => panic!("expected Overwrite, got {other:?}"),
+        }
+    };
+
+    let (kept, bin) = run("local.mp4", true);
+    assert_eq!(kept, None);
+    assert_eq!(fs::read(bin).unwrap(), b"old-bytes");
+
+    let (kept, _) = run("network.mp4", false);
+    let kept = kept.expect("must say where the old file is");
+    assert_eq!(fs::read(&kept).unwrap(), b"old-bytes");
+    let logs = fx.db.lock().unwrap().list_error_logs(50).expect("logs");
+    assert!(
+        logs.iter().any(|e| e.path.as_deref() == Some(kept.as_str())
+            && e.detail.as_deref() == Some("no recycle bin here")),
+        "{logs:?}"
     );
 }
 
@@ -1455,7 +1515,7 @@ fn path_collision_overwrite_requeries_when_occupant_already_moved() {
     let overwrite =
         resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true).expect("overwrite");
     match overwrite {
-        ResolvePathCollisionOutcome::Overwrite { file, new_path } => {
+        ResolvePathCollisionOutcome::Overwrite { file, new_path, .. } => {
             assert_eq!(file.file.status, "ready");
             assert_eq!(Path::new(&new_path), occupied.as_path());
             assert_eq!(fs::read(&occupied).unwrap(), b"new-bytes");
@@ -1527,7 +1587,6 @@ fn path_collision_overwrite_via_copy_helper_roundtrip() {
     assert!(!outcome.case_only);
     assert!(!src.exists());
     assert_eq!(fs::read(&dest).unwrap(), b"new-bytes");
-    discard_overwrite_backup(outcome.backup.as_deref());
 }
 
 #[test]
@@ -1573,7 +1632,7 @@ fn path_collision_overwrite_crash_before_commit_recovers_on_restart() {
     let outcome =
         resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true).expect("recover");
     match outcome {
-        ResolvePathCollisionOutcome::Overwrite { file, new_path } => {
+        ResolvePathCollisionOutcome::Overwrite { file, new_path, .. } => {
             assert_eq!(file.file.status, "ready");
             assert_eq!(Path::new(&new_path), occupied.as_path());
             assert_eq!(fs::read(&occupied).unwrap(), b"new-bytes");
@@ -1686,7 +1745,7 @@ fn path_collision_overwrite_crash_recovers_without_bak_when_identity_matches() {
     let outcome =
         resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true).expect("recover");
     match outcome {
-        ResolvePathCollisionOutcome::Overwrite { file, new_path } => {
+        ResolvePathCollisionOutcome::Overwrite { file, new_path, .. } => {
             assert_eq!(file.file.status, "ready");
             assert_eq!(Path::new(&new_path), occupied.as_path());
         }

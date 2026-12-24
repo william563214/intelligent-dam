@@ -14,13 +14,27 @@ pub use crate::commands::{
     insert_error_log, list_actor_categories, list_duplicate_tombstones, list_studio_categories,
     list_studios, list_tag_categories, list_tags, preview_batch_organize, preview_output_template,
     query_codec_distribution, query_library, query_library_pending_counts, regenerate_assets,
-    remove_duplicate_tombstone, resolve_path_collision, resolve_suspected_duplicate_with_enqueue,
+    remove_duplicate_tombstone, resolve_suspected_duplicate_with_enqueue,
     save_settings, scan_directory, scan_multiple_directories, set_file_rating,
     undo_last_organize_batch, EnqueueResult, PipelineOptionsInput, PreviewTemplateResult,
     RegenerateAssetsRequest, RegenerateAssetsResult, ResolvePathCollisionOutcome,
     ResolveSuspectedOutcome, ScanResult,
 };
+pub use crate::commands::resolve_path_collision as resolve_path_collision_with_trash;
 pub use crate::folder_tree::{build_folder_tree, FolderTreeNode};
+
+/// Deletes the replaced file: tests must not fill the real recycle bin
+pub fn resolve_path_collision(
+    db: &std::sync::Arc<std::sync::Mutex<Database>>,
+    queue: &std::sync::Arc<TaskQueue>,
+    file_id: i64,
+    action: &str,
+    confirmed: bool,
+) -> Result<ResolvePathCollisionOutcome, String> {
+    resolve_path_collision_with_trash(db, queue, file_id, action, confirmed, |path| {
+        std::fs::remove_file(path).map_err(|e| e.to_string())
+    })
+}
 
 /// Convenience wrapper without pipeline enqueue (integration tests).
 pub fn resolve_suspected_duplicate(
@@ -52,8 +66,7 @@ pub use crate::scanner::write_phashes;
 pub use crate::settings::BackupSchedule;
 pub use crate::file_stability::{stability_error_category, StabilityOptions, StableOutcome};
 pub use crate::path_template::{
-    discard_overwrite_backup, is_same_file_identity, move_file_overwrite_via_copy, overwrite_fault,
-    read_fs_file_id, FsFileId,
+    is_same_file_identity, move_file_overwrite_via_copy, overwrite_fault, read_fs_file_id, FsFileId,
 };
 pub use crate::pipeline::{
     finalize_move_fault, heal_identity_override, recover_pending_move_for, recover_pending_moves,

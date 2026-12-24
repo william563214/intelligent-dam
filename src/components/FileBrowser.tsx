@@ -698,7 +698,11 @@ export default function FileBrowser({
       result.outcome.kind === "suffix" || result.outcome.kind === "overwrite"
         ? result.outcome.newPath
         : undefined;
-    setBatchMessage(collision_success_message(action, fileId, newPath));
+    const keptOldFile =
+      result.outcome.kind === "overwrite" ? result.outcome.keptOldFile : null;
+    setBatchMessage(
+      collision_success_message(action, fileId, newPath, keptOldFile)
+    );
     setResolveBusyId(null);
   };
 

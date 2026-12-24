@@ -1016,18 +1016,22 @@ pub enum ResolvePathCollisionOutcome {
     Overwrite {
         file: Box<FileWithMetadata>,
         new_path: String,
+        /// Where the replaced file still is when it could not go to the recycle bin
+        kept_old_file: Option<String>,
     },
 }
 
 /// Resolve a pending path collision: `suffix` | `skip` | `overwrite`.
 ///
 /// Overwrite requires `confirmed == true` (frontend confirm dialog).
+/// `to_trash` takes the replaced file; if it fails, that file stays as `.idam-bak`.
 pub fn resolve_path_collision(
     db: &Arc<Mutex<Database>>,
     queue: &Arc<TaskQueue>,
     file_id: i64,
     action: &str,
     confirmed: bool,
+    to_trash: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<ResolvePathCollisionOutcome, String> {
     let action = action.trim().to_lowercase();
     if action != "suffix" && action != "skip" && action != "overwrite" {
@@ -1167,7 +1171,7 @@ pub fn resolve_path_collision(
             if !source.is_file() {
                 return Err(format!("Source is not a file: {source_path_str}"));
             }
-            // Overwriting deletes the file there for good: it must be the one the user saw
+            // Overwriting takes away the file there: it must be the one the user saw
             {
                 let guard = db
                     .lock()
@@ -1287,12 +1291,30 @@ pub fn resolve_path_collision(
                 return Err(format!("Failed to commit overwrite: {e}"));
             }
 
-            path_template::discard_overwrite_backup(outcome.backup.as_deref());
+            let mut kept_old_file = None;
+            if let Some(backup) = outcome.backup.as_deref() {
+                if let Err(reason) = to_trash(backup) {
+                    let kept = backup.display().to_string();
+                    if let Ok(guard) = db.lock() {
+                        if let Err(log_err) = guard.insert_error_log(
+                            "path_collision",
+                            Some(file_id),
+                            Some(&kept),
+                            "overwrite done, but the replaced file could not go to the recycle bin and stays here",
+                            Some(&reason),
+                        ) {
+                            eprintln!("commands: failed to write ErrorLog: {log_err}");
+                        }
+                    }
+                    kept_old_file = Some(kept);
+                }
+            }
             pipeline::move_subtitles_along(db, file_id, &source, &desired);
             let file = reload_file_with_metadata(db, file_id)?;
             Ok(ResolvePathCollisionOutcome::Overwrite {
                 file: Box::new(file),
                 new_path,
+                kept_old_file,
             })
         }
         _ => unreachable!(),
@@ -1498,6 +1520,7 @@ fn complete_crashed_overwrite(
     Ok(ResolvePathCollisionOutcome::Overwrite {
         file: Box::new(file),
         new_path,
+        kept_old_file: bak.map(|p| p.display().to_string()),
     })
 }
 
@@ -2014,7 +2037,14 @@ pub async fn resolve_path_collision_command(
     let queue = queue.inner().clone();
     // Can copy a whole video to another drive
     tokio::task::spawn_blocking(move || {
-        resolve_path_collision(&db, &queue, file_id, &action, confirmed.unwrap_or(false))
+        resolve_path_collision(
+            &db,
+            &queue,
+            file_id,
+            &action,
+            confirmed.unwrap_or(false),
+            crate::duplicate_reclaim::move_to_trash,
+        )
     })
     .await
     .map_err(|e| format!("resolve_path_collision join error: {e}"))?
@@ -2857,30 +2887,6 @@ pub async fn list_field_provenance_command(
     Ok(rows)
 }
 
-#[tauri::command]
-pub async fn undo_metadata_change_batch_for_file_command(
-    file_id: i64,
-    db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<(), String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {}", e))?;
-    undo_metadata_batch(&db, file_id, batch_id)
-}
-
-#[tauri::command]
-pub async fn generate_preview_command(
-    file_id: i64,
-    db: State<'_, Arc<Mutex<Database>>>,
-    settings_store: State<'_, Mutex<SettingsStore>>,
-) -> Result<String, String> {
-    let settings = get_settings(&settings_store)?;
-    let sprite_dir = {
-        let store = settings_store
-            .lock()
-            .map_err(|e| format!("Settings lock error: {e}"))?;
-        scanner::sprite_output_dir(store.app_data_dir())
-    };
 /// The batch "undo this file's last batch" would take back, and how many files it touched
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2927,10 +2933,34 @@ pub async fn get_undoable_metadata_batch_command(
     undoable_metadata_batch(&db, file_id)
 }
 
+#[tauri::command]
+pub async fn undo_metadata_change_batch_for_file_command(
+    file_id: i64,
+    batch_id: i64,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<(), String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    undo_metadata_batch(&db, file_id, batch_id)
+}
+
+#[tauri::command]
+pub async fn generate_preview_command(
+    file_id: i64,
+    db: State<'_, Arc<Mutex<Database>>>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<String, String> {
+    let settings = get_settings(&settings_store)?;
+    let sprite_dir = {
+        let store = settings_store
+            .lock()
+            .map_err(|e| format!("Settings lock error: {e}"))?;
+        scanner::sprite_output_dir(store.app_data_dir())
+    };
     let db = db.inner().clone();
     tokio::task::spawn_blocking(move || {
         pipeline::generate_preview(&db, file_id, &settings, &sprite_dir)
-    batch_id: i64,
     })
     .await
     .map_err(|e| format!("generate_preview join error: {e}"))?
@@ -3240,36 +3270,6 @@ pub async fn get_last_undoable_organize_batch_command(
 }
 
 #[cfg(test)]
-mod json_name_tests {
-    use super::{ResolvePathCollisionOutcome, ResolveSuspectedOutcome};
-    use crate::database::Database;
-
-    /// The names `src/types.ts` reads
-    #[test]
-    fn resolve_results_and_source_ids_use_the_names_the_ui_reads() {
-        let db = Database::new(":memory:").unwrap();
-        db.insert_file("/videos/a.mp4", 1, None).unwrap();
-        let file = Box::new(db.get_files_with_metadata().unwrap().remove(0));
-        let new_path = String::from("/videos/a-1.mp4");
-        let cases = [
-            (serde_json::to_value(&file), "sourceIds"),
-            (
-                serde_json::to_value(ResolveSuspectedOutcome::Confirmed { file_id: 1 }),
-                "fileId",
-            ),
-            (
-                serde_json::to_value(ResolveSuspectedOutcome::Ignored {
-                    file: file.clone(),
-                    pipeline_enqueued: true,
-                }),
-                "pipelineEnqueued",
-            ),
-            (
-                serde_json::to_value(ResolvePathCollisionOutcome::Suffix { file, new_path }),
-                "newPath",
-            ),
-        ];
-#[cfg(test)]
 mod metadata_undo_tests {
     use super::{undo_metadata_batch, undoable_metadata_batch, UndoableMetadataBatch};
     use crate::database::{
@@ -3315,6 +3315,47 @@ mod metadata_undo_tests {
     }
 }
 
+#[cfg(test)]
+mod json_name_tests {
+    use super::{ResolvePathCollisionOutcome, ResolveSuspectedOutcome};
+    use crate::database::Database;
+
+    /// The names `src/types.ts` reads
+    #[test]
+    fn resolve_results_and_source_ids_use_the_names_the_ui_reads() {
+        let db = Database::new(":memory:").unwrap();
+        db.insert_file("/videos/a.mp4", 1, None).unwrap();
+        let file = Box::new(db.get_files_with_metadata().unwrap().remove(0));
+        let new_path = String::from("/videos/a-1.mp4");
+        let cases = [
+            (serde_json::to_value(&file), "sourceIds"),
+            (
+                serde_json::to_value(ResolveSuspectedOutcome::Confirmed { file_id: 1 }),
+                "fileId",
+            ),
+            (
+                serde_json::to_value(ResolveSuspectedOutcome::Ignored {
+                    file: file.clone(),
+                    pipeline_enqueued: true,
+                }),
+                "pipelineEnqueued",
+            ),
+            (
+                serde_json::to_value(ResolvePathCollisionOutcome::Suffix {
+                    file: file.clone(),
+                    new_path: new_path.clone(),
+                }),
+                "newPath",
+            ),
+            (
+                serde_json::to_value(ResolvePathCollisionOutcome::Overwrite {
+                    file,
+                    new_path,
+                    kept_old_file: None,
+                }),
+                "keptOldFile",
+            ),
+        ];
         for (json, key) in cases {
             let json = json.unwrap();
             assert!(json.get(key).is_some(), "{key} missing in {json}");
