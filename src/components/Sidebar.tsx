@@ -158,6 +158,7 @@ export default function Sidebar({ route }: { route: AppRoute }) {
           />
           {browse_tabs.map(([name, label, icon]) => item(name, label, icon))}
           {item("releases", "新作", "star", releases)}
+          {item("taste", "口味", "heart")}
         </NavGroup>
         {lists.length > 0 && (
           <NavGroup title="智慧片單">

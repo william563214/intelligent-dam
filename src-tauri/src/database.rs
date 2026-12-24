@@ -6887,7 +6887,7 @@ impl Database {
         Ok(set)
     }
 
-    fn file_has_metadata_merge_pending(&self, file_id: i64) -> SqliteResult<bool> {
+    pub(crate) fn file_has_metadata_merge_pending(&self, file_id: i64) -> SqliteResult<bool> {
         let flag: i64 = self.conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM metadata_merge_pending WHERE file_id = ?1

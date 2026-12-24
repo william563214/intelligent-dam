@@ -62,6 +62,7 @@ import type {
   Tag,
   WatcherStatus,
   TaskQueueStatus,
+  TasteProfile,
 } from "./types";
 
 export async function scanDirectory(path: string): Promise<ScanResult> {
@@ -307,6 +308,11 @@ export async function listAiTagBatches(): Promise<AiTagBatch[]> {
 /** Returns how many tags were removed */
 export async function undoAiTagBatch(batchId: number): Promise<number> {
   return await invoke("undo_ai_tag_batch_command", { batchId });
+}
+
+/** Computed locally from ratings and plays (#79) */
+export async function getTasteProfile(): Promise<TasteProfile> {
+  return await invoke("taste_profile_command");
 }
 
 export async function getHealthReport(): Promise<HealthReport> {

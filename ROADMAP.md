@@ -187,7 +187,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 
 - [x] **80. 番號規則（正則＋設定檔）**（完成於 `feat/number-rules`） — Issue [#80](https://github.com/william563214/intelligent-dam/issues/80)：刮削與輸出模板共用 `number_rules.rs`；#83／#85／#86 的前置
 - [ ] **78. 追更＋想要清單**（StashDB 來源與想要清單完成於 `feat/follow-releases`；ThePornDB 來源未做）— Issue [#78](https://github.com/william563214/intelligent-dam/issues/78)：追蹤創作者／系列／女優，定期刮外站列新作，只通知不下載；**只抓公開頁面、不代登入、不用 cookie、請求頻率限制**；來源可插拔、站台改版可降級；想要清單表
-- [ ] **79. 本機口味分析** — Issue [#79](https://github.com/william563214/intelligent-dam/issues/79)：只用本機觀看與評分紀錄；所需的評分與播放次數欄位已由 #109 提供
+- [x] **79. 本機口味分析**（完成於 `feat/taste-profile`；不含看片趨勢與系列偏好） — Issue [#79](https://github.com/william563214/intelligent-dam/issues/79)：只用本機觀看與評分紀錄；所需的評分與播放次數欄位已由 #109 提供
 - [ ] **86. 瀏覽器一鍵加入** — Issue [#86](https://github.com/william563214/intelligent-dam/issues/86)：擴充或 `idam://`，只加進想要清單、不下載（依賴 #78、#80）；若採瀏覽器擴充，建議以 [download_classify](https://github.com/william563214/download_classify) 為基礎，與 unified-downloader 共用
 - [ ] **85. 跨站關注** — Issue [#85](https://github.com/william563214/intelligent-dam/issues/85)：只彙整使用者提供的 RSS／網址，同作品合一卡；不代登入、不用 cookie
 - [ ] **83. 播放牆挑片** — Issue [#83](https://github.com/william563214/intelligent-dam/issues/83)：全螢幕可拖動封面牆、原位播放、版本／分卷切換（前置 #80）
