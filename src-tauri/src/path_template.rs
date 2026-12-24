@@ -1817,6 +1817,26 @@ fn move_file_inner(source: &Path, dest: &Path, force_copy: bool) -> Result<()> {
     copy_then_remove(source, dest, None)
 }
 
+/// Windows refuses to delete read-only files, though renaming them is fine
+fn remove_file_even_read_only(path: &Path) -> std::io::Result<()> {
+    let refused = match fs::remove_file(path) {
+        Err(e) if cfg!(windows) => e,
+        done => return done,
+    };
+    let read_only = fs::metadata(path)?.permissions();
+    if !read_only.readonly() {
+        return Err(refused);
+    }
+    let mut writable = read_only.clone();
+    // The lint is about Unix, where this would let everyone write
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    fs::set_permissions(path, writable)?;
+    fs::remove_file(path).inspect_err(|_| {
+        let _ = fs::set_permissions(path, read_only);
+    })
+}
+
 /// Cross-device (or forced) copy that never overwrites
 ///
 /// Copies to a temp name first: `dest` only ever shows a complete file
@@ -1936,8 +1956,8 @@ fn copy_then_remove(
         return Err(e);
     }
 
-    if let Err(remove_err) = fs::remove_file(source) {
-        let _ = fs::remove_file(dest);
+    if let Err(remove_err) = remove_file_even_read_only(source) {
+        let _ = remove_file_even_read_only(dest);
         return Err(remove_err).with_context(|| {
             format!(
                 "Copied to {} but failed to remove source {}",
@@ -2457,6 +2477,43 @@ mod tests {
         move_file_via_copy(&src, &dest).expect("retry");
         assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
         assert!(!src.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn read_only_file(path: &Path) {
+        fs::write(path, b"whole-video").unwrap();
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[test]
+    fn copy_moves_a_read_only_file_and_keeps_it_read_only() {
+        let dir = unique_temp_dir("readonly");
+        let src = dir.join("a.mp4");
+        let dest = dir.join("b").join("c.mp4");
+        read_only_file(&src);
+        move_file_via_copy(&src, &dest).expect("move");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+        assert!(fs::metadata(&dest).unwrap().permissions().readonly());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_only_file_in_use_stays_as_it_was_without_a_second_copy() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = unique_temp_dir("readonlybusy");
+        let src = dir.join("a.mp4");
+        let dest = dir.join("b").join("c.mp4");
+        read_only_file(&src);
+        // Others may read it but not delete it, like a video player
+        let player = fs::OpenOptions::new().read(true).share_mode(1).open(&src).unwrap();
+        move_file_via_copy(&src, &dest).expect_err("in use");
+        assert!(!dest.exists());
+        assert!(fs::metadata(&src).unwrap().permissions().readonly());
+        drop(player);
         let _ = fs::remove_dir_all(&dir);
     }
 
