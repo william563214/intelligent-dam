@@ -6,7 +6,8 @@
 #[cfg(windows)]
 use fs4::FileExt;
 use intelligent_dam_lib::test_support::{
-    get_all_files, Database, PipelineOptions, TaskQueue, WatcherManager, WatcherOptions,
+    get_all_files, AppSettings, Database, JobRow, PipelineOptions, TaskQueue, WatcherManager,
+    WatcherOptions,
 };
 use std::fs::{self, File};
 use std::io::Write;
@@ -38,6 +39,13 @@ const poll_interval: Duration = Duration::from_millis(25);
 #[allow(non_upper_case_globals)]
 const ingest_timeout: Duration = Duration::from_secs(20);
 
+/// Longer than a video needs to be found and taken
+#[allow(non_upper_case_globals)]
+const quiet_time: Duration = Duration::from_millis(1500);
+
+#[allow(non_upper_case_globals)]
+const first_phash: &str = "0f0f0f0f0f0f0f0f";
+
 struct Fixture {
     temp: tempfile::TempDir,
     watch_dir: PathBuf,
@@ -64,33 +72,109 @@ impl Fixture {
     }
 
     fn with_options(label: &str, options: WatcherOptions) -> Self {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let watch_dir = temp.path().join("watch");
-        fs::create_dir_all(&watch_dir).expect("mkdir watch");
-        let db_path = temp.path().join(format!("{label}.db"));
-        let db = Database::new(db_path.to_str().expect("utf8")).expect("db");
-        let db = Arc::new(Mutex::new(db));
-        let queue = Arc::new(TaskQueue::with_concurrency(1));
-        let watcher = WatcherManager::new();
-        let status = watcher
+        let fx = Self::closed(label);
+        let status = fx
+            .watcher
             .start_for_test(
-                vec![watch_dir.clone()],
-                Arc::clone(&db),
-                Arc::clone(&queue),
+                vec![fx.watch_dir.clone()],
+                Arc::clone(&fx.db),
+                Arc::clone(&fx.queue),
                 options,
             )
             .expect("start watcher");
         assert!(status.running);
         assert_eq!(status.watched_paths.len(), 1);
         // Event-driven ready: watcher reports running (no fixed sleep as assertion)
-        assert!(wait_until(Duration::from_secs(2), || watcher.is_running()));
+        assert!(wait_until(Duration::from_secs(2), || fx.watcher.is_running()));
+        fx
+    }
+
+    /// Nothing has ever been watched
+    fn closed(label: &str) -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let watch_dir = temp.path().join("watch");
+        fs::create_dir_all(&watch_dir).expect("mkdir watch");
+        // macOS reports real paths, and the temp folder is behind a link
+        #[cfg(target_os = "macos")]
+        let watch_dir = watch_dir.canonicalize().expect("real path");
+        let db_path = temp.path().join(format!("{label}.db"));
+        let db = Database::new(db_path.to_str().expect("utf8")).expect("db");
+        let db = Arc::new(Mutex::new(db));
+        let queue = Arc::new(TaskQueue::with_concurrency(1));
         Self {
             temp,
             watch_dir,
             db,
             queue,
-            watcher,
+            watcher: WatcherManager::new(),
         }
+    }
+
+    /// The folder was watched before: `first.mp4` arrived meanwhile, then the program closed
+    fn watched_before(label: &str) -> Self {
+        let fx = Self::closed(label);
+        fx.open();
+        fx.add("first.mp4", first_phash);
+        assert!(wait_until(ingest_timeout, || fx.queued_job_count() == 1));
+        fx.close();
+        fx
+    }
+
+    /// The program opens with "watch on startup" turned on
+    fn open(&self) {
+        self.open_with(&[&self.watch_dir], WatcherOptions::for_tests());
+    }
+
+    fn open_with(&self, folders: &[&Path], options: WatcherOptions) {
+        let settings = AppSettings {
+            watch_on_startup: true,
+            scan_directories: folders.iter().map(|f| f.display().to_string()).collect(),
+            ..AppSettings::default()
+        };
+        self.launch(&settings, options);
+    }
+
+    fn launch(&self, settings: &AppSettings, options: WatcherOptions) {
+        // Else macOS still reports what happened just before the start as something new
+        if cfg!(target_os = "macos") {
+            thread::sleep(quiet_time);
+        }
+        let (db, queue) = (Arc::clone(&self.db), Arc::clone(&self.queue));
+        self.watcher
+            .start_on_launch(settings, None, db, queue, options);
+    }
+
+    /// The program closes after its queue is done
+    fn close(&self) {
+        self.queue.drain_for_test().expect("drain");
+        self.watcher.stop().expect("close");
+    }
+
+    /// Opens, leaves the watcher time to take whatever it wants, and closes again
+    fn open_for_a_while(&self) {
+        self.open();
+        thread::sleep(quiet_time);
+        self.close();
+    }
+
+    /// A finished video whose picture gives `phash`
+    fn add(&self, name: &str, phash: &str) {
+        let path = self.path(name);
+        fs::write(format!("{}.phash", path.display()), phash).expect("sidecar");
+        fs::write(&path, format!("video {name}")).expect("write");
+    }
+
+    fn waiting(&self) -> usize {
+        self.watcher.status_with_waiting(&self.db).expect("status").waiting
+    }
+
+    /// Every job there has ever been
+    fn all_jobs(&self) -> Vec<JobRow> {
+        self.db
+            .lock()
+            .expect("lock")
+            .list_jobs_with_status(&["queued", "running", "succeeded", "failed", "cancelled"])
+            .expect("jobs")
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -772,4 +856,199 @@ fn auto_pipeline_exact_deleted_near_flagged_keeper_untouched() {
             j.error
         );
     }
+}
+
+#[test]
+fn watching_starts_with_the_program_only_when_asked_to() {
+    let fx = Fixture::closed("launch");
+    let off = AppSettings {
+        scan_directories: vec![fx.watch_dir.display().to_string()],
+        ..AppSettings::default()
+    };
+    fx.launch(&off, WatcherOptions::for_tests());
+    assert!(!fx.watcher.is_running());
+
+    fx.open();
+    assert!(fx.watcher.is_running());
+    fx.add("new.mp4", first_phash);
+    assert!(wait_until(ingest_timeout, || fx.has_file_named("new.mp4")));
+}
+
+#[test]
+fn a_folder_that_is_gone_is_reported_and_the_others_are_watched() {
+    let fx = Fixture::closed("gone");
+    let gone = fx.temp.path().join("unplugged");
+    let open = |folders: &[&Path]| {
+        fx.open_with(folders, WatcherOptions::for_tests());
+        fx.watcher.status()
+    };
+
+    for folders in [&[][..], &[gone.as_path()][..]] {
+        let status = open(folders);
+        assert!(!status.running);
+        let problem = status.problem.expect("says why");
+        assert_eq!(problem.contains("unplugged"), !folders.is_empty(), "{problem}");
+    }
+
+    let status = open(&[&gone, &fx.watch_dir]);
+    assert!(status.running);
+    assert_eq!(status.watched_paths, [fx.watch_dir.display().to_string()]);
+    assert!(status.problem.expect("says why").contains("unplugged"));
+    // So that saving the settings looks for the folder again
+    assert!(!fx.watcher.is_watching(&[fx.watch_dir.clone()]));
+
+    fx.watcher.stop().expect("stop");
+    assert_eq!(fx.watcher.status().problem, None);
+}
+
+#[test]
+fn a_video_added_while_closed_is_taken_exactly_once() {
+    let fx = Fixture::watched_before("missed");
+    fx.add("missed.mp4", "1111111111111111");
+    fx.open();
+    assert!(
+        wait_until(ingest_timeout, || fx.queued_job_count() == 1),
+        "taken like a new file"
+    );
+    assert!(fx.has_file_named("missed.mp4"));
+    fx.close();
+
+    fx.open_for_a_while();
+    fx.open_for_a_while();
+    assert_eq!(fx.all_jobs().len(), 2, "one for each video: {:?}", fx.all_jobs());
+    assert_eq!(fx.file_count(), 2);
+}
+
+/// Its row leaves the library while the file stays, so the library alone cannot tell
+#[test]
+fn a_duplicate_added_while_closed_is_looked_at_once() {
+    let fx = Fixture::watched_before("copy");
+    fx.add("copy.mp4", first_phash);
+    fx.open();
+    assert!(wait_until(ingest_timeout, || fx.queued_job_count() == 1));
+    fx.close();
+    assert!(!fx.has_file_named("copy.mp4") && fx.path("copy.mp4").exists());
+
+    fx.open();
+    thread::sleep(quiet_time);
+    assert_eq!(fx.waiting(), 0, "nothing to ask about it either");
+    assert_eq!(fx.all_jobs().len(), 2, "{:?}", fx.all_jobs());
+}
+
+#[test]
+fn a_download_running_at_the_start_is_taken_when_it_is_done() {
+    let fx = Fixture::watched_before("running");
+    let begun = fx.path("begun.mp4");
+    File::create(&begun).expect("a download that has no content yet");
+    let running = fx.path("running.mp4");
+    let writer = {
+        let running = running.clone();
+        thread::spawn(move || write_chunked(&running, 80, 128, Duration::from_millis(25)))
+    };
+    assert!(wait_until(ingest_timeout, || {
+        running.metadata().is_ok_and(|m| m.len() > 0)
+    }));
+
+    fx.open();
+    while !writer.is_finished() {
+        assert!(!fx.has_file_named("running.mp4"), "taken before it was complete");
+        thread::sleep(poll_interval);
+    }
+    writer.join().expect("writer");
+    assert!(wait_until(ingest_timeout, || fx.has_file_named("running.mp4")));
+    let files = get_all_files(&fx.db).expect("list");
+    assert!(files.iter().any(|f| f.file.size == 80 * 128), "complete");
+
+    assert!(!fx.has_file_named("begun.mp4"));
+    fs::write(&begun, b"now it has").expect("write");
+    assert!(wait_until(ingest_timeout, || fx.has_file_named("begun.mp4")));
+}
+
+#[test]
+fn videos_from_before_the_first_look_wait_for_the_user() {
+    let fx = Fixture::closed("old");
+    fx.add("old-1.mp4", "1111111111111111");
+    fx.add("old-2.mp4", "2222222222222222");
+    fx.add("old-3.mp4", "4444444444444444");
+    let mut options = WatcherOptions::for_tests();
+    options.pipeline_override = Some(PipelineOptions::default());
+    fx.open_with(&[&fx.watch_dir], options);
+    assert!(wait_until(ingest_timeout, || fx.waiting() == 3));
+    fx.add("new.mp4", "3333333333333333");
+    assert!(wait_until(ingest_timeout, || fx.queued_job_count() == 2));
+    thread::sleep(quiet_time);
+    assert_eq!(fx.file_count(), 1, "only the new one");
+    assert_eq!(fx.waiting(), 3);
+
+    fs::remove_file(fx.path("old-3.mp4")).expect("the user deletes one");
+    fx.watcher.answer_waiting(&fx.db, true).expect("yes");
+    assert!(wait_until(ingest_timeout, || fx.queued_job_count() == 6));
+    assert_eq!(fx.waiting(), 0);
+    // Moving a batch is left to the preview, which can be undone
+    let moves: Vec<bool> = fx
+        .all_jobs()
+        .iter()
+        .filter(|job| job.job_type == "pipeline")
+        .map(|job| job.payload.contains("\"enable_move\":true"))
+        .collect();
+    assert_eq!(moves, [true, false, false]);
+}
+
+#[test]
+fn old_videos_keep_waiting_until_the_user_leaves_them_alone() {
+    let fx = Fixture::closed("left_alone");
+    fx.add("old.mp4", "1111111111111111");
+    fx.open_for_a_while();
+    fx.open();
+    assert!(wait_until(ingest_timeout, || fx.waiting() == 1));
+    fx.watcher.answer_waiting(&fx.db, false).expect("no");
+    assert_eq!(fx.waiting(), 0);
+    fx.close();
+
+    fx.open_for_a_while();
+    assert_eq!(fx.file_count(), 0);
+    assert!(fx.watcher.answer_waiting(&fx.db, true).is_err(), "nobody would take them");
+}
+
+#[test]
+fn taking_old_videos_in_can_be_called_off() {
+    let fx = Fixture::closed("call_off");
+    for i in 0..5 {
+        fx.add(&format!("old-{i}.mp4"), &format!("{i}{i}{i}{i}{i}{i}{i}{i}11111111"));
+    }
+    fx.open();
+    assert!(wait_until(ingest_timeout, || fx.waiting() == 5));
+    fx.watcher.answer_waiting(&fx.db, true).expect("yes");
+    assert!(wait_until(ingest_timeout, || fx.file_count() == 1));
+    fx.watcher.answer_waiting(&fx.db, false).expect("no");
+    assert_eq!(fx.waiting(), 0);
+    // Enough for all of them, while only the next one was on its way
+    thread::sleep(quiet_time * 2);
+    assert!(fx.file_count() < 5, "{} taken", fx.file_count());
+}
+
+/// Downloaded again after it was moved away and removed from the library
+#[test]
+fn a_video_that_left_the_library_is_new_again() {
+    let fx = Fixture::watched_before("again");
+    let id = get_all_files(&fx.db).expect("list")[0].file.id;
+    {
+        let db = fx.db.lock().expect("lock");
+        db.update_file_path(id, "/library/first.mp4").expect("organize");
+        db.delete_file_record(id).expect("remove");
+    }
+    fx.open();
+    assert!(wait_until(ingest_timeout, || fx.has_file_named("first.mp4")));
+}
+
+#[test]
+fn many_new_videos_at_once_wait_for_the_user() {
+    let fx = Fixture::watched_before("bulk");
+    for i in 0..51 {
+        fx.add(&format!("bulk-{i}.mp4"), "1111111111111111");
+    }
+    fx.open();
+    assert!(wait_until(ingest_timeout, || fx.waiting() == 51));
+    thread::sleep(quiet_time);
+    assert_eq!(fx.file_count(), 1);
 }

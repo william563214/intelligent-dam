@@ -535,6 +535,13 @@ export async function getWatcherStatus(): Promise<WatcherStatus> {
   return await invoke("get_watcher_status_command");
 }
 
+/** Take the old videos that wait into the library, or leave them alone */
+export async function answerWaitingVideos(
+  importThem: boolean
+): Promise<WatcherStatus> {
+  return await invoke("answer_waiting_videos_command", { import: importThem });
+}
+
 export async function getTaskQueueStatus(): Promise<TaskQueueStatus> {
   return await invoke("get_task_queue_status_command");
 }

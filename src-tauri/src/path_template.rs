@@ -1147,6 +1147,22 @@ pub fn read_fs_file_id(path: &Path) -> std::io::Result<Option<FsFileId>> {
     }
 }
 
+/// Number of the disk or network share that holds `path`, 0 when unknown. Only Windows has
+/// one that belongs to the disk: elsewhere the next disk in the same place gets it too
+pub fn disk_number(path: &Path) -> u64 {
+    #[cfg(windows)]
+    {
+        winapi_util::Handle::from_path_any(path)
+            .and_then(|handle| winapi_util::file::information(&handle))
+            .map_or(0, |info| info.volume_serial_number())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        0
+    }
+}
+
 /// True when both IDs share a volume (rename keeps index; cross-volume does not)
 pub fn fs_file_id_same_volume(a: FsFileId, b: FsFileId) -> bool {
     a.volume != 0 && a.volume == b.volume

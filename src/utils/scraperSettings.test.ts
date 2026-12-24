@@ -41,6 +41,7 @@ const base_settings: AppSettings = {
   logLevel: "info",
   logToFile: false,
   errorReportsEnabled: false,
+  watchOnStartup: false,
   followCheckDaily: false,
   subtitlecatEnabled: false,
   numberRules: [],

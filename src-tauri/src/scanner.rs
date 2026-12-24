@@ -221,6 +221,8 @@ pub struct ScanWalkOptions {
 pub struct ScanWalk {
     pub files: Vec<ScannedFile>,
     pub unreadable: Vec<String>,
+    /// More may be found next time, since a drive or the network failed on the way
+    pub cut_short: bool,
 }
 
 /// Walk directories and collect video files. No DB and no ffmpeg.
@@ -228,6 +230,7 @@ pub struct ScanWalk {
 pub fn scan_directories_with_options(paths: &[String], options: &ScanWalkOptions) -> ScanWalk {
     let compiled = crate::settings::compile_scan_exclude_patterns(&options.exclude_patterns);
     let mut found = ScanWalk::default();
+    let no_access = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
     for root in paths.iter().map(Path::new) {
         let entries = WalkDir::new(root)
             .into_iter()
@@ -236,6 +239,7 @@ pub fn scan_directories_with_options(paths: &[String], options: &ScanWalkOptions
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
+                    found.cut_short |= e.depth() == 0 || !e.io_error().is_some_and(no_access);
                     found.unreadable.push(e.to_string());
                     continue;
                 }
@@ -250,6 +254,7 @@ pub fn scan_directories_with_options(paths: &[String], options: &ScanWalkOptions
             let metadata = match std::fs::metadata(path) {
                 Ok(metadata) => metadata,
                 Err(e) => {
+                    found.cut_short |= !no_access(&e);
                     found.unreadable.push(format!("{}: {e}", path.display()));
                     continue;
                 }
@@ -360,12 +365,14 @@ fn apply_near_phash_policy(
                     file_id, ts.id
                 );
             } else if !db.has_metadata_row(file_id)? {
-                let orphan_path = db.get_file_by_id(file_id)?.path;
+                let orphan = db.get_file_by_id(file_id)?;
+                let orphan_path = orphan.path;
                 eprintln!(
                     "phash dedup: tombstone hit for provisional file_id {} path {} phash {}; \
                      removing (keeper_id={:?})",
                     file_id, orphan_path, phash_hex, ts.keeper_id
                 );
+                db.remember_watched(&orphan_path, orphan.size, "left")?;
                 db.delete_file_record(file_id)?;
                 let path_buf = PathBuf::from(&orphan_path);
                 if let Some(supp) = suppressions {
@@ -433,12 +440,14 @@ fn apply_exact_dedup(
         );
         return Ok(None);
     }
-    let orphan_path = db.get_file_by_id(victim_id)?.path;
+    let orphan = db.get_file_by_id(victim_id)?;
+    let orphan_path = orphan.path;
     eprintln!(
         "phash dedup: exact match victim {} path {} (keeper {} distance 0); \
          removing provisional just-phashed row; PathSuppress orphan",
         victim_id, orphan_path, keeper_id
     );
+    db.remember_watched(&orphan_path, orphan.size, "left")?;
     db.delete_file_record(victim_id)?;
     let path_buf = PathBuf::from(&orphan_path);
     if let Some(supp) = suppressions {
@@ -2147,6 +2156,8 @@ mod tests {
         let found = walk(&dir, &ScanWalkOptions::default());
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(found.unreadable.len(), 1, "{:?}", found.unreadable);
+        assert!(!found.cut_short, "no access is not going to change");
+        assert!(walk(&dir.join("unplugged"), &ScanWalkOptions::default()).cut_short);
         let names: Vec<_> = found
             .files
             .iter()

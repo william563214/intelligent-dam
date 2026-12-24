@@ -54,7 +54,7 @@ use settings::SettingsStore;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use task_queue::TaskQueue;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;
 use watcher::WatcherManager;
 
@@ -192,19 +192,46 @@ pub fn run() {
                 Err(e) => eprintln!("warn: could not lock the library for idam: {e}"),
             }
 
+            let settings_store = SettingsStore::new(&app_data_dir);
+            let upgrade_copy = db_backup::backup_before_upgrade(
+                &db_path,
+                &app_data_dir,
+                &settings_store.load().unwrap_or_default().backup_dir,
+            );
             let db = match Database::new(db_path.to_str().unwrap()) {
                 Ok(db) => db,
                 Err(e) => {
-                    show_database_init_error_and_exit(&db_path, &e);
+                    let mut message = e.to_string();
+                    if let Ok(Some(copy)) = &upgrade_copy {
+                        message += &format!("\n\n升級前的資料庫副本：{}", copy.display());
+                    }
+                    show_database_init_error_and_exit(&db_path, &message);
                 }
             };
-            let settings_store = SettingsStore::new(&app_data_dir);
             // #98: configure stderr / optional file logger before other startup work
             {
                 let boot_settings = settings_store.load().unwrap_or_default();
                 app_log::configure(&app_data_dir, &boot_settings);
                 error_report::report_panics();
                 app_log::info("intelligent-dam starting");
+            }
+
+            match upgrade_copy {
+                Ok(Some(copy)) => app_log::info(&format!(
+                    "library copied before its upgrade: {}",
+                    copy.display()
+                )),
+                Ok(None) => {}
+                Err(e) => {
+                    app_log::warn(&format!("library not copied before its upgrade: {e:#}"));
+                    let _ = db.insert_error_log(
+                        "backup",
+                        None,
+                        None,
+                        "database backup before upgrade failed",
+                        Some(&format!("{e:#}")),
+                    );
+                }
             }
 
             // Arc so Watcher ingest worker can share the same mutex
@@ -411,6 +438,26 @@ pub fn run() {
                     app_log::warn(&format!("idam:// registration failed: {e}"));
                 }
             }
+
+            // Everything the watcher needs is ready. A network folder can take a while to
+            // turn out missing, which must not hold up the window
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let db = handle.state::<ManagedDatabase>();
+                let watcher = handle.state::<WatcherManager>();
+                watcher.start_on_launch(
+                    &pipeline::load_settings(&handle),
+                    Some(handle.clone()),
+                    Arc::clone(&db),
+                    Arc::clone(&handle.state::<ManagedTaskQueue>()),
+                    watcher::WatcherOptions::default(),
+                );
+                if let Some(problem) = watcher.status().problem {
+                    commands::persist_settings_warning(&db, &problem);
+                    browser_links::notify(&handle, false, problem);
+                }
+                let _ = handle.emit(watcher::status_event_name, ());
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -445,6 +492,7 @@ pub fn run() {
             commands::start_watcher_command,
             commands::stop_watcher_command,
             commands::get_watcher_status_command,
+            commands::answer_waiting_videos_command,
             commands::get_task_queue_status_command,
             commands::retry_task_command,
             commands::test_connectivity_command,
@@ -572,6 +620,30 @@ mod tests {
         let source = include_str!("lib.rs");
         let at = |code: &str| source.find(code).expect(code);
         assert!(at("app.manage(settings_managed)") < at("queue.resume_if_pending("));
+    }
+
+    /// The start asks for all of these, and a missing one would only show at run time
+    #[test]
+    fn the_watcher_starts_after_everything_it_needs() {
+        let source = include_str!("lib.rs");
+        let at = |code: &str| source.find(code).expect(code);
+        for ready in [
+            "app.manage(settings_managed)",
+            "app.manage(db)",
+            "app.manage(WatcherManager::new())",
+            "app.manage(queue)",
+            "app.manage(browser_links::LinkNotices::default())",
+        ] {
+            assert!(at(ready) < at("watcher.start_on_launch("), "{ready}");
+        }
+    }
+
+    /// Opening the library upgrades it, and an older version cannot open it afterwards
+    #[test]
+    fn an_older_library_is_copied_before_it_is_opened() {
+        let source = include_str!("lib.rs");
+        let at = |code: &str| source.find(code).expect(code);
+        assert!(at("db_backup::backup_before_upgrade(") < at("match Database::new(db_path"));
     }
 
     #[test]

@@ -14,6 +14,12 @@
 //! - **Folder created / moved in**: its videos are listed, since only the folder
 //!   itself is reported
 //!
+//! # While nothing was watching
+//! Every start first looks through the folders for videos that arrived meanwhile and
+//! takes them like new files. What was there before the first look, was hidden by an
+//! exclude rule, was in the library, or arrived in bulk is only counted: the user decides,
+//! and moves such a batch through the organize preview, which can be undone.
+//!
 //! # Events ignored (by design for this issue)
 //! - `Remove` / rename-from: left for later missing reconciliation
 //! - `Access` / metadata-only modify: not ingest triggers
@@ -34,24 +40,42 @@ use crate::file_stability::{
 };
 use crate::path_suppression::PathSuppression;
 use crate::pipeline::{self, PipelineOptions};
-use crate::scanner::{self, ScannedFile};
+use crate::path_template::{disk_number, normalize_db_path};
+use crate::scanner::{self, ScanWalk, ScanWalkOptions, ScannedFile};
+use crate::settings::{
+    compile_scan_exclude_patterns, path_matches_compiled_scan_exclude, AppSettings,
+};
 use crate::task_queue::TaskQueue;
 use anyhow::{Context, Result};
 use notify::event::{Event, EventKind, ModifyKind, RenameMode};
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
+use rusqlite::{params, OptionalExtension, Result as SqliteResult};
 use serde::Serialize;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 #[allow(non_upper_case_globals)]
 const watcher_event_name: &str = "watcher-file-detected";
+
+/// Asks the page to read [`WatcherStatus`] again
+#[allow(non_upper_case_globals)]
+pub(crate) const status_event_name: &str = "watcher-status";
+
+/// More new videos than this at one start are not a few downloads. Moving them cannot be
+/// undone in one go, so they wait for the user too
+#[allow(non_upper_case_globals)]
+const max_unasked_videos: usize = 50;
+
+/// Event kind of a video that waited until the user sent it on
+#[allow(non_upper_case_globals)]
+const waiting_kind: &str = "waiting";
 
 #[allow(non_upper_case_globals)]
 const default_debounce_window: Duration = Duration::from_millis(750);
@@ -110,6 +134,10 @@ pub struct WatcherFileEvent {
 pub struct WatcherStatus {
     pub running: bool,
     pub watched_paths: Vec<String>,
+    /// Why nothing, or not every folder, is being watched
+    pub problem: Option<String>,
+    /// Old videos in the folders that wait for the user's decision
+    pub waiting: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -118,11 +146,12 @@ struct DetectedPath {
     kind: &'static str,
 }
 
-/// Resolve configured scan directories into watchable absolute directory paths.
-/// Empty strings are dropped; missing paths are skipped; duplicates collapsed.
-pub fn resolve_watch_paths(raw: &[String]) -> Vec<PathBuf> {
+/// Split configured scan directories into watchable paths and those that are not there.
+/// Empty strings are dropped; duplicates collapsed.
+pub fn resolve_watch_paths(raw: &[String]) -> (Vec<PathBuf>, Vec<String>) {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut missing = Vec::new();
 
     for entry in raw {
         let trimmed = entry.trim();
@@ -131,10 +160,7 @@ pub fn resolve_watch_paths(raw: &[String]) -> Vec<PathBuf> {
         }
         let path = PathBuf::from(trimmed);
         if !path.is_dir() {
-            eprintln!(
-                "watcher: 資料夾不存在或不是目錄 {}",
-                path.display()
-            );
+            missing.push(trimmed.to_string());
             continue;
         }
         let key = canonicalize_key(&path);
@@ -144,7 +170,16 @@ pub fn resolve_watch_paths(raw: &[String]) -> Vec<PathBuf> {
         out.push(path);
     }
 
-    out
+    (out, missing)
+}
+
+/// Why there is nothing to watch in `missing`, or at all when none was configured
+pub fn missing_folders_message(missing: &[String]) -> String {
+    if missing.is_empty() {
+        "尚未設定掃描目錄".into()
+    } else {
+        format!("找不到資料夾 {}", missing.join("、"))
+    }
 }
 
 fn canonicalize_key(path: &Path) -> String {
@@ -204,6 +239,8 @@ struct SessionFlags {
     stop: Arc<AtomicBool>,
     /// Carried by the jobs this session queued
     cancel_jobs: Arc<AtomicBool>,
+    /// The user sent the waiting videos on
+    import_waiting: Arc<AtomicBool>,
 }
 
 struct ActiveWatch {
@@ -219,6 +256,7 @@ const worker_join_timeout: Duration = Duration::from_secs(3);
 /// Process-wide watcher controller managed as Tauri state.
 pub struct WatcherManager {
     inner: Mutex<Option<ActiveWatch>>,
+    problem: Mutex<Option<String>>,
 }
 
 impl Default for WatcherManager {
@@ -231,31 +269,55 @@ impl WatcherManager {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(None),
+            problem: Mutex::new(None),
         }
     }
 
     pub fn status(&self) -> WatcherStatus {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
-            Some(active) => WatcherStatus {
-                running: true,
-                watched_paths: active.watched_paths.clone(),
-            },
-            None => WatcherStatus {
-                running: false,
-                watched_paths: Vec::new(),
-            },
+        let active = guard.as_ref();
+        WatcherStatus {
+            running: active.is_some(),
+            watched_paths: active.map(|a| a.watched_paths.clone()).unwrap_or_default(),
+            problem: self.problem.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            waiting: 0,
         }
+    }
+
+    /// [`status`] including the videos that wait, which only the library knows
+    pub fn status_with_waiting(&self, db: &Mutex<Database>) -> Result<WatcherStatus> {
+        let mut status = self.status();
+        status.waiting = lock_db(db)?.waiting_videos(&status.watched_paths)?.len();
+        Ok(status)
+    }
+
+    /// The user's answer about the videos that wait: take them in, without moving them,
+    /// or leave them alone from now on
+    pub fn answer_waiting(&self, db: &Mutex<Database>, import: bool) -> Result<()> {
+        if !import {
+            let folders = self.status().watched_paths;
+            return Ok(lock_db(db)?.leave_waiting_videos(&folders)?);
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.as_ref().context("監控沒有在執行，請先開始監控")?;
+        active.flags.import_waiting.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub(crate) fn set_problem(&self, problem: Option<String>) {
+        *self.problem.lock().unwrap_or_else(|e| e.into_inner()) = problem;
     }
 
     pub fn is_running(&self) -> bool {
         self.status().running
     }
 
-    /// True when a running session already covers exactly these folders
+    /// True when a running session already covers exactly these folders and misses none
     pub fn is_watching(&self, paths: &[PathBuf]) -> bool {
         let status = self.status();
-        status.running && status.watched_paths.iter().map(Path::new).eq(paths)
+        status.running
+            && status.problem.is_none()
+            && status.watched_paths.iter().map(Path::new).eq(paths)
     }
 
     /// Signal stop drop the notify watcher and detach the ingest worker.
@@ -275,6 +337,7 @@ impl WatcherManager {
             .inner
             .lock()
             .map_err(|e| anyhow::anyhow!("Watcher lock poisoned: {}", e))?;
+        self.set_problem(None);
         if let Some(mut active) = guard.take() {
             active.flags.stop.store(true, Ordering::SeqCst);
             active.flags.cancel_jobs.store(cancel_jobs, Ordering::SeqCst);
@@ -320,36 +383,41 @@ impl WatcherManager {
         self.stop_with_timeout(worker_join_timeout)
     }
 
-    /// Start monitoring `paths`. Caller should have already stopped any prior
-    /// session via [`request_stop`] + [`join_worker`] when on the UI path.
-    /// If still running this will stop with timeout first.
+    /// Start monitoring `paths`; `missing` folders are told in the status. Caller should
+    /// have already stopped any prior session via [`request_stop`] + [`join_worker`] when
+    /// on the UI path. If still running this will stop with timeout first.
     pub fn start(
         &self,
         paths: Vec<PathBuf>,
+        missing: &[String],
         app: AppHandle,
         db: Arc<Mutex<Database>>,
         queue: Arc<TaskQueue>,
     ) -> Result<WatcherStatus> {
-        self.start_with_options(paths, app, db, queue, WatcherOptions::default())
+        self.spawn_watch(paths, missing, Some(app), db, queue, WatcherOptions::default())
     }
 
-    /// Like [`start`] with injectable stability / debounce (tests keep production defaults via [`Default`]).
-    pub fn start_with_options(
+    /// Start with the program, if the user asked for that. The program opens either way,
+    /// so a reason not to start only ends up in the status.
+    pub fn start_on_launch(
         &self,
-        paths: Vec<PathBuf>,
-        app: AppHandle,
+        settings: &AppSettings,
+        app: Option<AppHandle>,
         db: Arc<Mutex<Database>>,
         queue: Arc<TaskQueue>,
         options: WatcherOptions,
-    ) -> Result<WatcherStatus> {
-        self.spawn_watch(
-            paths,
-            Some(app),
-            db,
-            queue,
-            options,
-            true,
-        )
+    ) {
+        if !settings.watch_on_startup {
+            return;
+        }
+        let (paths, missing) = resolve_watch_paths(&settings.scan_directories);
+        // A network folder that does not answer takes long enough for the user to be first
+        if self.is_running() {
+            return;
+        }
+        if let Err(e) = self.spawn_watch(paths, &missing, app, db, queue, options) {
+            self.set_problem(Some(format!("監控沒有啟動：{e:#}")));
+        }
     }
 
     /// Headless notify→ingest→enqueue for integration tests (no AppHandle / workers).
@@ -361,20 +429,20 @@ impl WatcherManager {
         queue: Arc<TaskQueue>,
         options: WatcherOptions,
     ) -> Result<WatcherStatus> {
-        self.spawn_watch(paths, None, db, queue, options, false)
+        self.spawn_watch(paths, &[], None, db, queue, options)
     }
 
     fn spawn_watch(
         &self,
         paths: Vec<PathBuf>,
+        missing: &[String],
         app: Option<AppHandle>,
         db: Arc<Mutex<Database>>,
         queue: Arc<TaskQueue>,
         options: WatcherOptions,
-        start_workers: bool,
     ) -> Result<WatcherStatus> {
         if paths.is_empty() {
-            anyhow::bail!("資料夾不存在：沒有有效的監控目錄（請在設定中設定掃描目錄）");
+            anyhow::bail!(missing_folders_message(missing));
         }
 
         if let Some(handle) = self.request_restart()? {
@@ -409,12 +477,10 @@ impl WatcherManager {
 
         let worker_flags = flags.clone();
         let suppressions = Arc::new(PathSuppression::default());
-        if start_workers {
-            let app_handle = app
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("AppHandle required when starting queue workers"))?;
+        // Without an app (tests) nothing runs the queue by itself
+        if let Some(app) = app.clone() {
             queue
-                .bind_and_start(app_handle, Arc::clone(&db), Arc::clone(&suppressions))
+                .bind_and_start(app, Arc::clone(&db), Arc::clone(&suppressions))
                 .map_err(|e| anyhow::anyhow!("Failed to bind task queue: {}", e))?;
         } else {
             queue
@@ -426,12 +492,14 @@ impl WatcherManager {
 
         let worker_suppressions = Arc::clone(&suppressions);
         let worker_queue = Arc::clone(&queue);
+        let folders = watched_paths.clone();
         let worker = thread::Builder::new()
             .name("dam-watcher-ingest".into())
             .spawn(move || {
                 ingest_worker(
                     rx,
                     worker_flags,
+                    folders,
                     app,
                     db,
                     worker_suppressions,
@@ -445,17 +513,22 @@ impl WatcherManager {
             .inner
             .lock()
             .map_err(|e| anyhow::anyhow!("Watcher lock poisoned: {}", e))?;
-        *guard = Some(ActiveWatch {
+        let replaced = guard.replace(ActiveWatch {
             _watcher: watcher,
-            watched_paths: watched_paths.clone(),
+            watched_paths,
             flags,
             worker: Some(worker),
         });
-
-        Ok(WatcherStatus {
-            running: true,
-            watched_paths,
-        })
+        drop(guard);
+        // The user and the program opening can start at the same moment
+        if let Some(other) = replaced {
+            other.flags.stop.store(true, Ordering::SeqCst);
+        }
+        self.set_problem(
+            (!missing.is_empty())
+                .then(|| format!("{}，只監控其他資料夾", missing_folders_message(missing))),
+        );
+        Ok(self.status())
     }
 }
 
@@ -467,9 +540,207 @@ impl Drop for WatcherManager {
     }
 }
 
+fn lock_db(db: &Mutex<Database>) -> Result<MutexGuard<'_, Database>> {
+    db.lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))
+}
+
+/// What the watcher remembers of its folders, to tell new videos from old ones when it
+/// starts again. File dates cannot: a moved or unpacked video keeps its old one.
+impl Database {
+    /// `folder`: looked through before, with the number of its disk as `size` and the
+    /// exclude rules of that time. `waiting`: an old video the user has not decided about.
+    /// `gone`: an old video that was not there the last time, or left the library. `left`:
+    /// stays where it is without being in the library, as a duplicate or because the user
+    /// said so. A video in the library needs no row
+    pub(crate) fn install_watch_seen_schema(&self) -> SqliteResult<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS WatchSeen (
+                path TEXT PRIMARY KEY,
+                size INTEGER,
+                state TEXT NOT NULL CHECK (state IN ('folder', 'waiting', 'gone', 'left')),
+                exclude_rules TEXT
+            );
+            CREATE TRIGGER IF NOT EXISTS watch_seen_ai_files AFTER INSERT ON Files BEGIN
+                DELETE FROM WatchSeen WHERE path = NEW.path;
+            END;
+            CREATE TRIGGER IF NOT EXISTS watch_seen_ad_files AFTER DELETE ON Files BEGIN
+                INSERT OR IGNORE INTO WatchSeen (path, size, state)
+                VALUES (OLD.path, OLD.size, 'gone');
+            END;",
+        )
+    }
+
+    pub(crate) fn remember_watched(&self, path: &str, size: u64, state: &str) -> SqliteResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO WatchSeen (path, size, state) VALUES (?1, ?2, ?3)",
+            params![normalize_db_path(path), size as i64, state],
+        )?;
+        Ok(())
+    }
+
+    fn set_watched_state(&self, video: &Path, state: &str) -> SqliteResult<()> {
+        self.conn.execute(
+            "UPDATE WatchSeen SET state = ?2 WHERE path = ?1",
+            params![video.to_string_lossy(), state],
+        )?;
+        Ok(())
+    }
+
+    /// Videos in `folders` the user has not decided about
+    fn waiting_videos(&self, folders: &[String]) -> SqliteResult<Vec<PathBuf>> {
+        let folders: Vec<String> = folders.iter().map(|f| normalize_db_path(f)).collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM WatchSeen WHERE state = 'waiting'
+             AND path NOT IN (SELECT path FROM Files)
+             AND path NOT IN (SELECT path FROM DuplicateTombstones)
+             ORDER BY path",
+        )?;
+        let mut videos = stmt
+            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        videos.retain(|video| folders.iter().any(|folder| video.starts_with(folder)));
+        Ok(videos)
+    }
+
+    fn leave_waiting_videos(&self, folders: &[String]) -> SqliteResult<()> {
+        let tx = self.immediate_tx()?;
+        for video in self.waiting_videos(folders)? {
+            self.set_watched_state(&video, "left")?;
+        }
+        tx.commit()
+    }
+
+    fn is_left(&self, path: &str, size: u64) -> bool {
+        let found = self.conn.query_row(
+            "SELECT 1 FROM WatchSeen WHERE path = ?1 AND size = ?2 AND state = 'left'",
+            params![normalize_db_path(path), size as i64],
+            |_| Ok(()),
+        );
+        found.is_ok()
+    }
+
+    /// Compares what is in `folder` with the last look and returns the new videos. Those
+    /// that look could not see are old and wait for the user: the ones an exclude rule hid,
+    /// and all of them when it is the first look at this folder or at this disk.
+    fn new_since_last_look(
+        &self,
+        folder: &str,
+        disk: u64,
+        rules: &[String],
+        walk: ScanWalk,
+    ) -> SqliteResult<Vec<ScannedFile>> {
+        let root = Path::new(folder);
+        let folder = normalize_db_path(folder);
+        let tx = self.immediate_tx()?;
+        let rules_then: Option<String> = tx
+            .query_row(
+                "SELECT exclude_rules FROM WatchSeen
+                 WHERE path = ?1 AND size = ?2 AND state = 'folder'",
+                params![folder, disk as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let rules_then = rules_then.map(|rules| {
+            compile_scan_exclude_patterns(&rules.lines().map(String::from).collect::<Vec<_>>())
+        });
+        let in_library = tx
+            .prepare("SELECT path FROM Files")?
+            .query_map([], |row| row.get(0))?
+            .collect::<SqliteResult<HashSet<String>>>()?;
+        let mut seen = tx
+            .prepare(
+                "SELECT path, size, 'left' FROM DuplicateTombstones
+                 UNION ALL SELECT path, size, state FROM WatchSeen",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .collect::<SqliteResult<HashMap<String, (Option<i64>, String)>>>()?;
+
+        let mut new = Vec::new();
+        for file in walk.files {
+            let Some(path) = file.path.to_str().map(normalize_db_path) else {
+                continue;
+            };
+            let known = seen.remove(&path);
+            if in_library.contains(&path) {
+                continue;
+            }
+            let same = |size: Option<i64>| size.is_none_or(|size| size == file.size as i64);
+            let old = match known.as_ref().map(|(size, state)| (*size, state.as_str())) {
+                Some((_, "waiting")) => true,
+                // Another size is another video under a name that was used before
+                Some((size, "left")) if same(size) => continue,
+                Some((size, "gone")) if same(size) => true,
+                // An empty file is a download that has only just begun
+                _ if file.size == 0 => false,
+                _ => rules_then.as_ref().is_none_or(|rules| {
+                    path_matches_compiled_scan_exclude(&file.path, Some(root), rules)
+                }),
+            };
+            if old {
+                self.remember_watched(&path, file.size, "waiting")?;
+            } else {
+                new.push(file);
+            }
+        }
+        for (path, (_, state)) in seen {
+            if state == "waiting" && Path::new(&path).starts_with(&folder) {
+                self.set_watched_state(Path::new(&path), "gone")?;
+            }
+        }
+        if !walk.cut_short {
+            tx.execute(
+                "INSERT OR REPLACE INTO WatchSeen (path, size, state, exclude_rules)
+                 VALUES (?1, ?2, 'folder', ?3)",
+                params![folder, disk as i64, rules.join("\n")],
+            )?;
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+}
+
+/// Videos that arrived in `folders` while nothing was watching
+fn missed_videos(
+    folders: &[String],
+    db: &Mutex<Database>,
+    options: &ScanWalkOptions,
+    stop: &AtomicBool,
+) -> Result<Vec<ScannedFile>> {
+    let mut walks = Vec::new();
+    for folder in folders {
+        // Takes a while for a large folder, so without the lock
+        let disk = disk_number(Path::new(folder));
+        let walk = scanner::scan_directories_with_options(std::slice::from_ref(folder), options);
+        for problem in walk.unreadable.iter().take(20) {
+            app_log::warn(&format!("watcher: could not read {problem}"));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        walks.push((folder, disk, walk));
+    }
+    let guard = lock_db(db)?;
+    let mut missed = Vec::new();
+    for (folder, disk, walk) in walks {
+        missed.extend(guard.new_since_last_look(folder, disk, &options.exclude_patterns, walk)?);
+    }
+    if missed.iter().filter(|file| file.size > 0).count() > max_unasked_videos {
+        let tx = guard.immediate_tx()?;
+        for file in missed.iter().filter(|file| file.size > 0) {
+            guard.remember_watched(&file.path.to_string_lossy(), file.size, "waiting")?;
+        }
+        tx.commit()?;
+        missed.retain(|file| file.size == 0);
+    }
+    Ok(missed)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ingest_worker(
     rx: Receiver<DetectedPath>,
     flags: SessionFlags,
+    folders: Vec<String>,
     app: Option<AppHandle>,
     db: Arc<Mutex<Database>>,
     suppressions: Arc<PathSuppression>,
@@ -479,6 +750,7 @@ fn ingest_worker(
     let SessionFlags {
         stop: stop_flag,
         cancel_jobs,
+        import_waiting,
     } = flags;
     let mut recent: VecDeque<(String, Instant)> = VecDeque::new();
     // Videos of a folder that arrived as a whole. Files copied in one by one also
@@ -487,15 +759,61 @@ fn ingest_worker(
     // Still being written when the wait ended; their next change starts another wait
     let mut unfinished: HashSet<String> = HashSet::new();
 
+    // The folders are being watched by now, so nothing slips in between
+    let walk_options = ScanWalkOptions {
+        exclude_patterns: app
+            .as_ref()
+            .map(|app| pipeline::load_settings(app).scan_exclude_patterns)
+            .unwrap_or_default(),
+    };
+    match missed_videos(&folders, &db, &walk_options, &stop_flag) {
+        Ok(missed) => {
+            for ScannedFile { path, size, .. } in missed {
+                if size == 0 {
+                    unfinished.insert(path.to_string_lossy().to_string());
+                } else {
+                    in_folder.push_back(DetectedPath { path, kind: "missed" });
+                }
+            }
+        }
+        Err(e) => app_log::warn(&format!("watcher: looking for missed videos failed: {e:#}")),
+    }
+    if let Some(app) = app.as_ref().filter(|_| !stop_flag.load(Ordering::SeqCst)) {
+        tell_waiting(app, &db, &folders);
+    }
+
     while !stop_flag.load(Ordering::SeqCst) {
+        // Asked again while they are still being taken: once is enough
+        if import_waiting.swap(false, Ordering::SeqCst)
+            && !in_folder.iter().any(|d| d.kind == waiting_kind)
+        {
+            match lock_db(&db).and_then(|guard| Ok(guard.waiting_videos(&folders)?)) {
+                Ok(videos) => {
+                    for path in videos {
+                        if path.is_file() {
+                            in_folder.push_back(DetectedPath { path, kind: waiting_kind });
+                        } else if let Ok(guard) = db.lock() {
+                            let _ = guard.set_watched_state(&path, "gone");
+                        }
+                    }
+                }
+                Err(e) => app_log::warn(&format!("watcher: waiting videos lookup failed: {e:#}")),
+            }
+        }
+
         let wait = Duration::from_millis(if in_folder.is_empty() { 200 } else { 0 });
         let detected = match rx.recv_timeout(wait) {
             Ok(d) => d,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let Some(d) = in_folder.pop_front() else { continue };
                 let key = d.path.to_string_lossy();
-                let known = |guard: &Database| matches!(guard.get_file_by_path(&key), Ok(Some(_)));
-                if db.lock().is_ok_and(|guard| known(&guard)) {
+                let size = d.path.metadata().map_or(0, |m| m.len());
+                // Taken by its own event, or called off by the user, since it was listed
+                let settled = |guard: &Database| {
+                    guard.is_left(&key, size)
+                        || matches!(guard.get_file_by_path(&key), Ok(Some(_)))
+                };
+                if db.lock().is_ok_and(|guard| settled(&guard)) {
                     continue;
                 }
                 d
@@ -716,7 +1034,7 @@ fn ingest_worker(
         let is_new = entry.is_new;
 
         // ffprobe media info outside DB lock; failures leave fields empty (#130)
-        if let Err(e) = scanner::fill_media_info_for_imported(&db, &[entry.clone()]) {
+        if let Err(e) = scanner::fill_media_info_for_imported(&db, std::slice::from_ref(&entry)) {
             eprintln!(
                 "watcher: media info fill failed for file {}: {:#}",
                 file_id, e
@@ -767,10 +1085,12 @@ fn ingest_worker(
             continue;
         }
 
-        let base_options = options
+        let mut base_options = options
             .pipeline_override
             .clone()
             .unwrap_or_else(PipelineOptions::from_env);
+        // Moving a batch of old videos is left to the organize preview
+        base_options.enable_move &= detected.kind != waiting_kind;
         if base_options.is_noop() {
             continue;
         }
@@ -967,6 +1287,20 @@ fn is_duplicate(
     false
 }
 
+/// Say on whatever page is open that old videos wait for an answer
+fn tell_waiting(app: &AppHandle, db: &Mutex<Database>, folders: &[String]) {
+    match lock_db(db).and_then(|guard| Ok(guard.waiting_videos(folders)?.len())) {
+        Ok(0) => {}
+        Ok(waiting) => crate::browser_links::notify(
+            app,
+            true,
+            format!("監控資料夾裡有 {waiting} 部影片尚未入庫，請到「設定 → 目錄監控」決定要不要處理"),
+        ),
+        Err(e) => app_log::warn(&format!("watcher: waiting videos lookup failed: {e:#}")),
+    }
+    let _ = app.emit(status_event_name, ());
+}
+
 fn emit_event(app: Option<&AppHandle>, payload: WatcherFileEvent) -> Result<()> {
     let Some(app) = app else {
         return Ok(());
@@ -1014,7 +1348,9 @@ mod tests {
             "/tmp/this-path-should-not-exist-idam-watcher-xyz".to_string(),
         ];
 
-        let resolved = resolve_watch_paths(&raw);
+        let (resolved, missing_paths) = resolve_watch_paths(&raw);
+        assert_eq!(missing_paths.len(), 2);
+        assert!(missing_folders_message(&missing_paths).contains("nope-missing"));
         assert_eq!(resolved.len(), 2);
         assert!(resolved.iter().any(|p| p == &dir_a));
         assert!(resolved.iter().any(|p| p == &dir_b));
@@ -1140,7 +1476,7 @@ mod tests {
             let (flags, db) = (flags.clone(), Arc::clone(&db));
             thread::spawn(move || {
                 let suppressions = Arc::new(PathSuppression::default());
-                ingest_worker(events, flags, None, db, suppressions, queue, options)
+                ingest_worker(events, flags, vec![], None, db, suppressions, queue, options)
             })
         };
         let started = Instant::now();
@@ -1190,6 +1526,113 @@ mod tests {
         let names = ingest(&dir, stability, rx, |db| db.count_files().unwrap() > 0);
         writer.join().unwrap();
         assert_eq!(names, ["slow.mp4"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn waiting_in(db: &Mutex<Database>, dir: &Path) -> usize {
+        let folders = [dir.to_string_lossy().to_string()];
+        db.lock().unwrap().waiting_videos(&folders).unwrap().len()
+    }
+
+    /// The watcher starts: how many videos in `dir` are new, and how many wait
+    fn look(db: &Mutex<Database>, dir: &Path, excluded: &[&str]) -> (usize, usize) {
+        let folders = [dir.to_string_lossy().to_string()];
+        let options = ScanWalkOptions {
+            exclude_patterns: excluded.iter().map(|rule| rule.to_string()).collect(),
+        };
+        let new = missed_videos(&folders, db, &options, &AtomicBool::new(false)).unwrap();
+        (new.len(), waiting_in(db, dir))
+    }
+
+    /// Taking old videos for new ones would move them without asking
+    #[test]
+    fn an_old_video_is_not_new_because_it_was_out_of_sight() {
+        let temp = unique_temp_dir("look");
+        let dir = temp.join("drive");
+        let (old, away) = (dir.join("old.mp4"), temp.join("away.mp4"));
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+
+        assert_eq!(look(&db, &dir, &[]), (0, 0), "the drive went away");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&old, b"old").unwrap();
+        assert_eq!(look(&db, &dir, &[]), (0, 1), "still the first look");
+        fs::rename(&old, &away).unwrap();
+        assert_eq!(look(&db, &dir, &[]), (0, 0));
+        fs::rename(&away, &old).unwrap();
+        fs::write(dir.join("new.mp4"), b"new").unwrap();
+        assert_eq!(look(&db, &dir, &[]), (1, 1));
+
+        // The user scanned the folder and found it to be a duplicate
+        let path = old.to_string_lossy();
+        db.lock().unwrap().insert_duplicate_tombstone(&path, 3, None, None).unwrap();
+        assert_eq!(look(&db, &dir, &[]), (1, 0));
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    /// Taking them in and organizing them is what the settings page suggests
+    #[test]
+    fn an_organized_video_does_not_wait_again() {
+        let dir = unique_temp_dir("organized");
+        let old = dir.join("old.mp4");
+        fs::write(&old, b"old").unwrap();
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+        assert_eq!(look(&db, &dir, &[]), (0, 1));
+
+        let guard = db.lock().unwrap();
+        let (id, _) = guard.upsert_file(&old.to_string_lossy(), 3, None).unwrap();
+        guard.update_file_path(id, "/library/old.mp4").unwrap();
+        drop(guard);
+        assert_eq!(waiting_in(&db, &dir), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_video_that_was_in_the_library_is_not_new() {
+        let dir = unique_temp_dir("removed");
+        let video = dir.join("video.mp4");
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+        assert_eq!(look(&db, &dir, &[]), (0, 0));
+        let in_library_and_removed = || {
+            let guard = db.lock().unwrap();
+            let (id, _) = guard.upsert_file(&video.to_string_lossy(), 5, None).unwrap();
+            guard.delete_file_record(id).unwrap();
+        };
+
+        in_library_and_removed();
+        fs::write(&video, b"video").unwrap();
+        assert_eq!(look(&db, &dir, &[]), (0, 1));
+
+        in_library_and_removed();
+        fs::write(&video, b"another video under the same name").unwrap();
+        assert_eq!(look(&db, &dir, &[]), (1, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_video_that_an_exclude_rule_hid_is_not_new() {
+        let dir = unique_temp_dir("hidden");
+        let archive = dir.join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join("old.mp4"), b"old").unwrap();
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+        assert_eq!(look(&db, &dir, &["**/archive/**", "*.avi"]), (0, 0));
+
+        fs::write(dir.join("new.mp4"), b"new").unwrap();
+        assert_eq!(look(&db, &dir, &["*.avi"]), (1, 1), "the other one was never hidden");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Windows gives the letter of an unplugged drive to the next one
+    #[test]
+    fn videos_of_another_drive_in_the_same_place_are_not_new() {
+        let dir = unique_temp_dir("other_drive");
+        assert_eq!(disk_number(&dir) != 0, cfg!(windows));
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+        assert_eq!(look(&db, &dir, &[]), (0, 0));
+        let other_drive = "UPDATE WatchSeen SET size = size + 1 WHERE state = 'folder'";
+        db.lock().unwrap().conn.execute(other_drive, []).unwrap();
+        fs::write(dir.join("old.mp4"), b"old").unwrap();
+        assert_eq!(look(&db, &dir, &[]), (0, 1));
         let _ = fs::remove_dir_all(&dir);
     }
 

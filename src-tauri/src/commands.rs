@@ -2142,13 +2142,16 @@ pub async fn save_settings_command(
 
     // Running watcher picks up new scan directories; join off the async runtime
     if watcher.is_running() {
-        let paths = watcher::resolve_watch_paths(&settings.scan_directories);
+        let (paths, missing) = watcher::resolve_watch_paths(&settings.scan_directories);
         if !watcher.is_watching(&paths) {
             join_detached_worker(watcher.request_restart()).await?;
             if !paths.is_empty() {
                 watcher
-                    .start(paths, app, Arc::clone(&db), Arc::clone(&queue))
+                    .start(paths, &missing, app, Arc::clone(&db), Arc::clone(&queue))
                     .map_err(|e| format!("Failed to reload watcher paths: {:#}", e))?;
+            } else {
+                let reason = watcher::missing_folders_message(&missing);
+                watcher.set_problem(Some(format!("監控已停止：{reason}")));
             }
         }
     }
@@ -2501,16 +2504,16 @@ pub async fn start_watcher_command(
             .map_err(|e| format!("Failed to load settings: {}", e))?
     };
 
-    let paths = watcher::resolve_watch_paths(&settings.scan_directories);
+    let (paths, missing) = watcher::resolve_watch_paths(&settings.scan_directories);
     if paths.is_empty() {
-        return Err("資料夾不存在：請先在設定中加入有效的掃描目錄".to_string());
+        return Err(watcher::missing_folders_message(&missing));
     }
 
     // Stop prior session without blocking the async runtime on a long join
     join_detached_worker(watcher.request_restart()).await?;
 
     watcher
-        .start(paths, app, Arc::clone(&db), Arc::clone(&queue))
+        .start(paths, &missing, app, Arc::clone(&db), Arc::clone(&queue))
         .map_err(|e| format!("Failed to start watcher: {:#}", e))
 }
 
@@ -2522,9 +2525,27 @@ pub async fn stop_watcher_command(
     Ok(watcher.status())
 }
 
-#[tauri::command]
-pub fn get_watcher_status_command(watcher: State<'_, WatcherManager>) -> WatcherStatus {
-    watcher.status()
+#[tauri::command(async)]
+pub fn get_watcher_status_command(
+    watcher: State<'_, WatcherManager>,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<WatcherStatus, String> {
+    watcher
+        .status_with_waiting(&db)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// What to do with the old videos in the watched folders
+#[tauri::command(async)]
+pub fn answer_waiting_videos_command(
+    import: bool,
+    watcher: State<'_, WatcherManager>,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<WatcherStatus, String> {
+    watcher
+        .answer_waiting(&db, import)
+        .and_then(|()| watcher.status_with_waiting(&db))
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
