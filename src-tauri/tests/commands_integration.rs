@@ -1632,7 +1632,8 @@ fn path_collision_overwrite_crash_before_commit_recovers_on_restart() {
     let outcome =
         resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true).expect("recover");
     match outcome {
-        ResolvePathCollisionOutcome::Overwrite { file, new_path, .. } => {
+        ResolvePathCollisionOutcome::Overwrite { file, new_path, kept_old_file } => {
+            assert!(kept_old_file.is_some_and(|p| p.ends_with("Demo.mp4.idam-bak")));
             assert_eq!(file.file.status, "ready");
             assert_eq!(Path::new(&new_path), occupied.as_path());
             assert_eq!(fs::read(&occupied).unwrap(), b"new-bytes");
