@@ -6,13 +6,19 @@ const api = vi.hoisted(() => ({
   getSettings: vi.fn(),
   saveSettings: vi.fn(),
   startWatcher: vi.fn(),
+  answerWaitingVideos: vi.fn(),
   createDatabaseBackup: vi.fn(),
   testConnectivity: vi.fn(),
   scanMultipleDirectories: vi.fn(),
   checkMissingFiles: vi.fn(),
   cleanupMissingFiles: vi.fn(),
   checkFFmpegAvailable: vi.fn(async () => true),
-  getWatcherStatus: vi.fn(async () => ({ running: false, watchedPaths: [] })),
+  getWatcherStatus: vi.fn(async () => ({
+    running: false,
+    watchedPaths: [] as string[],
+    problem: null as string | null,
+    waiting: 0,
+  })),
   getTaskQueueStatus: vi.fn(async () => null),
   listDuplicateTombstones: vi.fn(async () => []),
   getBackupDir: vi.fn(async () => "C:/backups"),
@@ -46,6 +52,7 @@ const on_disk = {
   backupDir: "C:/backups",
   scanExcludePatterns: [".part"],
   followCheckDaily: false,
+  watchOnStartup: true,
   hasStashdbApiKey: true,
   hasTheporndbApiToken: true,
 };
@@ -130,6 +137,7 @@ describe("Settings buttons that save on their own", () => {
     expect(saved()).toMatchObject({
       aiAccessEnabled: false,
       followCheckDaily: false,
+      watchOnStartup: true,
       scanDirectories: ["C:/videos"],
       avdcPath: "C:/avdc.py",
     });
@@ -261,6 +269,56 @@ describe("Settings buttons that save on their own", () => {
     expect(api.getTaskQueueStatus.mock.calls.length - before).toBe(1);
   });
 
+  const watching = {
+    running: true,
+    watchedPaths: ["C:/videos"],
+    problem: null,
+    waiting: 0,
+  };
+  const watcher_is = async (status: object) => {
+    api.getWatcherStatus.mockResolvedValue({ ...watching, ...status });
+    await act(async () => heard.get("watcher-status")!({ payload: null }));
+    await settle();
+  };
+  const button = (text: string) =>
+    Array.from(section("目錄監控").querySelectorAll("button")).find(
+      (node) => node.textContent === text
+    );
+
+  it("says why a folder is not watched and lets the user try again", async () => {
+    await watcher_is({});
+    expect(button("開始監控")!.disabled).toBe(true);
+    await watcher_is({ problem: "找不到資料夾 E:/gone" });
+    expect(section("目錄監控").textContent).toContain("找不到資料夾 E:/gone");
+    expect(button("開始監控")!.disabled).toBe(false);
+  });
+
+  it.each([
+    ["入庫並刮削", true],
+    ["不用處理", false],
+  ])("old videos wait for an answer: %s", async (text, importThem) => {
+    await watcher_is({});
+    expect(button(text)).toBeUndefined();
+    await watcher_is({ waiting: 3 });
+    expect(section("目錄監控").textContent).toContain("3 部影片");
+    api.answerWaitingVideos.mockResolvedValue(watching);
+    await press("目錄監控", text);
+    expect(api.answerWaitingVideos).toHaveBeenLastCalledWith(importThem);
+    expect(button(text)).toBeUndefined();
+  });
+
+  it("counts down while old videos are taken in", async () => {
+    await watcher_is({ waiting: 3 });
+    api.getWatcherStatus.mockResolvedValue({ ...watching, waiting: 2 });
+    await act(async () =>
+      heard.get("watcher-file-detected")!({
+        payload: { path: "C:/videos/a.mp4", kind: "waiting", fileId: 1 },
+      })
+    );
+    await settle();
+    expect(section("目錄監控").textContent).toContain("2 部影片");
+  });
+
   it("a number can be cleared and typed again", async () => {
     const queue = section("目錄監控").querySelector(
       'input[type=number][max="16"]'
@@ -279,6 +337,9 @@ describe("Settings buttons that save on their own", () => {
   it("the save button still saves everything", async () => {
     await act(async () => {
       section("線上字幕").querySelector("input")!.click();
+      section("目錄監控")
+        .querySelector<HTMLInputElement>("input[type=checkbox]")!
+        .click();
     });
     await act(async () => {
       Array.from(el.querySelectorAll("button"))
@@ -290,6 +351,7 @@ describe("Settings buttons that save on their own", () => {
       aiAccessEnabled: true,
       followCheckDaily: true,
       subtitlecatEnabled: true,
+      watchOnStartup: false,
     });
   });
 });

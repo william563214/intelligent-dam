@@ -59,6 +59,14 @@ fn add_from_link(db: &Database, url: &Url, rules: &[NumberRule]) -> Result<Strin
     db.add_wanted_number(&text, rules)
 }
 
+/// Shows `message` for a moment on whatever page is open, or on the first one to open
+pub(crate) fn notify(app: &AppHandle, ok: bool, message: String) {
+    if let Ok(mut waiting) = app.state::<LinkNotices>().0.lock() {
+        waiting.push(LinkNotice { ok, message });
+    }
+    let _ = app.emit(notice_event, ());
+}
+
 pub fn handle(app: &AppHandle, url: Url) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -74,17 +82,10 @@ pub fn handle(app: &AppHandle, url: Url) {
             let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
             add_from_link(&db, &url, &rules)
         })();
-        let notice = match result {
-            Ok(number) => LinkNotice {
-                ok: true,
-                message: format!("已把 {number} 加入想要清單"),
-            },
-            Err(message) => LinkNotice { ok: false, message },
-        };
-        if let Ok(mut waiting) = app.state::<LinkNotices>().0.lock() {
-            waiting.push(notice);
+        match result {
+            Ok(number) => notify(&app, true, format!("已把 {number} 加入想要清單")),
+            Err(message) => notify(&app, false, message),
         }
-        let _ = app.emit(notice_event, ());
         // Only flash the taskbar: the user is still busy in the browser
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.request_user_attention(Some(UserAttentionType::Informational));

@@ -773,6 +773,9 @@ pub struct AppSettings {
     /// Send errors without private text to the developers (default off) (#81)
     #[serde(default)]
     pub error_reports_enabled: bool,
+    /// Start watching the scan directories when the program opens (default off)
+    #[serde(default)]
+    pub watch_on_startup: bool,
     /// Look for new releases of followed names once a day (default off) (#78)
     #[serde(default)]
     pub follow_check_daily: bool,
@@ -821,6 +824,7 @@ impl Default for AppSettings {
             log_level: LogLevel::Info,
             log_to_file: false,
             error_reports_enabled: false,
+            watch_on_startup: false,
             follow_check_daily: false,
             subtitlecat_enabled: false,
             number_rules: Vec::new(),

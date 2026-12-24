@@ -9,6 +9,7 @@ import {
   startWatcher,
   stopWatcher,
   getWatcherStatus,
+  answerWaitingVideos,
   getTaskQueueStatus,
   retryTask,
   testConnectivity,
@@ -147,6 +148,7 @@ const default_settings: AppSettings = {
   logLevel: "info",
   logToFile: false,
   errorReportsEnabled: false,
+  watchOnStartup: false,
   followCheckDaily: false,
   subtitlecatEnabled: false,
   numberRules: [],
@@ -214,6 +216,7 @@ function settings_from_response(loaded: AppSettings): AppSettings {
     logLevel: parse_app_log_level(loaded.logLevel) as AppLogLevelSetting,
     logToFile: Boolean(loaded.logToFile),
     errorReportsEnabled: Boolean(loaded.errorReportsEnabled),
+    watchOnStartup: Boolean(loaded.watchOnStartup),
     followCheckDaily: Boolean(loaded.followCheckDaily),
     subtitlecatEnabled: Boolean(loaded.subtitlecatEnabled),
     numberRules: loaded.numberRules ?? [],
@@ -317,6 +320,8 @@ export default function Settings() {
   const [watcherStatus, setWatcherStatus] = useState<WatcherStatus>({
     running: false,
     watchedPaths: [],
+    problem: null,
+    waiting: 0,
   });
   const [watcherBusy, setWatcherBusy] = useState(false);
   const [watcherMessage, setWatcherMessage] = useState<string | null>(null);
@@ -540,6 +545,7 @@ export default function Settings() {
 
   useEffect(() => {
     let cancelled = false;
+    let unlistenStatus: (() => void) | undefined;
     let unlistenFile: (() => void) | undefined;
     let unlistenPipeline: (() => void) | undefined;
     let unlistenQueue: (() => void) | undefined;
@@ -547,8 +553,19 @@ export default function Settings() {
     let unlistenMediaBackfill: (() => void) | undefined;
     let queue_timer: ReturnType<typeof setTimeout> | undefined;
 
+    listen("watcher-status", () => void refreshWatcherStatus())
+      .then((fn) => {
+        settle_listen_promise(cancelled, fn, (u) => {
+          unlistenStatus = u;
+        });
+      })
+      .catch((err) => {
+        console.error("Failed to listen watcher-status:", err);
+      });
+
     listen<WatcherFileEvent>("watcher-file-detected", (event) => {
       const payload = event.payload;
+      if (payload.kind === "waiting") void refreshWatcherStatus();
       if (payload.error) {
         setWatcherMessage(`偵測失敗: ${payload.path} (${payload.error})`);
         return;
@@ -644,6 +661,9 @@ export default function Settings() {
     return () => {
       cancelled = true;
       clearTimeout(queue_timer);
+      if (unlistenStatus) {
+        unlistenStatus();
+      }
       if (unlistenFile) {
         unlistenFile();
       }
@@ -1028,11 +1048,29 @@ export default function Settings() {
       setWatcherMessage(null);
       await save_only(scan_settings());
       const status = await startWatcher();
-      setWatcherStatus(status);
       setWatcherMessage(`監控已啟動 (${status.watchedPaths.length} 個目錄)`);
+      await refreshWatcherStatus();
     } catch (err) {
       setWatcherMessage(
         `啟動失敗: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setWatcherBusy(false);
+    }
+  };
+
+  const handleWaitingVideos = async (importThem: boolean) => {
+    try {
+      setWatcherBusy(true);
+      setWatcherStatus(await answerWaitingVideos(importThem));
+      setWatcherMessage(
+        importThem
+          ? "開始入庫。停止監控或關閉程式時，還沒入庫的會留到下次再問"
+          : "這些影片會留在原處，不再詢問"
+      );
+    } catch (err) {
+      setWatcherMessage(
+        `處理失敗: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
       setWatcherBusy(false);
@@ -1708,7 +1746,7 @@ export default function Settings() {
               disabled={
                 watcherBusy ||
                 !!loadError ||
-                watcherStatus.running ||
+                (watcherStatus.running && !watcherStatus.problem) ||
                 settings.scanDirectories.length === 0
               }
               className="btn"
@@ -1744,6 +1782,51 @@ export default function Settings() {
                 : "未監控"}
             </span>
           </div>
+          <label className="mt-3 flex items-center gap-2 text-sm text-gray-700">
+            <input
+              type="checkbox"
+              checked={settings.watchOnStartup}
+              onChange={(e) =>
+                setSettings({ ...settings, watchOnStartup: e.target.checked })
+              }
+            />
+            開啟程式時自動開始監控
+          </label>
+          <p className="mt-1 text-xs text-gray-500">
+            每次開始監控時，會補處理沒有監控的期間新增的影片：入庫、刮削，再依輸出模板搬移，不會覆蓋既有檔案。第一次監控某個資料夾時，原本就在裡面的影片不會自動處理，一次超過
+            50 部時也會先詢問。
+          </p>
+          {watcherStatus.problem && (
+            <p role="alert" className="mt-2 text-sm text-red-600">
+              {watcherStatus.problem}
+            </p>
+          )}
+          {watcherStatus.waiting > 0 && (
+            <div className="mt-2 space-y-2 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+              <p>
+                監控資料夾裡有 {watcherStatus.waiting}{" "}
+                部影片尚未入庫。要入庫並刮削嗎？檔案會留在原處，之後可在片庫用「預覽整理」確認再搬移，搬移後也能還原。
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleWaitingVideos(true)}
+                  disabled={watcherBusy}
+                  className="btn"
+                >
+                  入庫並刮削
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleWaitingVideos(false)}
+                  disabled={watcherBusy}
+                  className="btn"
+                >
+                  不用處理
+                </button>
+              </div>
+            </div>
+          )}
           {watcherStatus.running && watcherStatus.watchedPaths.length > 0 && (
             <ul className="mt-2 space-y-1 text-xs text-gray-600">
               {watcherStatus.watchedPaths.map((dir) => (

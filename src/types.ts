@@ -464,6 +464,8 @@ export interface AppSettings {
   logToFile: boolean;
   /** Send errors without private text to the developers (default off) */
   errorReportsEnabled: boolean;
+  /** Start watching the scan directories when the program opens (default off) */
+  watchOnStartup: boolean;
   /** Look for new releases of followed names once a day (default off) */
   followCheckDaily: boolean;
   /** Ask subtitlecat.com for subtitles from the player */
@@ -483,7 +485,7 @@ export interface WallVersion {
   height: number | null;
 }
 
-/** What came of an `idam://` link opened in the browser */
+/** What came of an `idam://` link opened in the browser, or what watching needs */
 export interface LinkNotice {
   ok: boolean;
   message: string;
@@ -780,6 +782,10 @@ export interface DuplicateTombstone {
 export interface WatcherStatus {
   running: boolean;
   watchedPaths: string[];
+  /** Why nothing, or not every folder, is being watched */
+  problem: string | null;
+  /** Old videos in the folders that wait for the user's decision */
+  waiting: number;
 }
 
 export interface WatcherFileEvent {

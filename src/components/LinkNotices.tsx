@@ -6,7 +6,7 @@ import { notify_library_changed } from "../utils/libraryChanged";
 
 const shown_ms = 8000;
 
-/** Tells what came of links opened in the browser, on any page */
+/** Tells on any page what came of links opened in the browser, and what watching needs */
 export default function LinkNotices() {
   const [notices, setNotices] = useState<LinkNotice[]>([]);
 

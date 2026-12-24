@@ -54,7 +54,7 @@ use settings::SettingsStore;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use task_queue::TaskQueue;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;
 use watcher::WatcherManager;
 
@@ -438,6 +438,26 @@ pub fn run() {
                     app_log::warn(&format!("idam:// registration failed: {e}"));
                 }
             }
+
+            // Everything the watcher needs is ready. A network folder can take a while to
+            // turn out missing, which must not hold up the window
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let db = handle.state::<ManagedDatabase>();
+                let watcher = handle.state::<WatcherManager>();
+                watcher.start_on_launch(
+                    &pipeline::load_settings(&handle),
+                    Some(handle.clone()),
+                    Arc::clone(&db),
+                    Arc::clone(&handle.state::<ManagedTaskQueue>()),
+                    watcher::WatcherOptions::default(),
+                );
+                if let Some(problem) = watcher.status().problem {
+                    commands::persist_settings_warning(&db, &problem);
+                    browser_links::notify(&handle, false, problem);
+                }
+                let _ = handle.emit(watcher::status_event_name, ());
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -472,6 +492,7 @@ pub fn run() {
             commands::start_watcher_command,
             commands::stop_watcher_command,
             commands::get_watcher_status_command,
+            commands::answer_waiting_videos_command,
             commands::get_task_queue_status_command,
             commands::retry_task_command,
             commands::test_connectivity_command,
@@ -599,6 +620,22 @@ mod tests {
         let source = include_str!("lib.rs");
         let at = |code: &str| source.find(code).expect(code);
         assert!(at("app.manage(settings_managed)") < at("queue.resume_if_pending("));
+    }
+
+    /// The start asks for all of these, and a missing one would only show at run time
+    #[test]
+    fn the_watcher_starts_after_everything_it_needs() {
+        let source = include_str!("lib.rs");
+        let at = |code: &str| source.find(code).expect(code);
+        for ready in [
+            "app.manage(settings_managed)",
+            "app.manage(db)",
+            "app.manage(WatcherManager::new())",
+            "app.manage(queue)",
+            "app.manage(browser_links::LinkNotices::default())",
+        ] {
+            assert!(at(ready) < at("watcher.start_on_launch("), "{ready}");
+        }
     }
 
     /// Opening the library upgrades it, and an older version cannot open it afterwards
