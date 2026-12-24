@@ -9,6 +9,7 @@ import {
   resolveMetadataMergePending,
   scrapeFile,
   unlockMetadataField,
+  getUndoableMetadataBatch,
   undoMetadataChangeBatchForFile,
   updateFileMetadata,
 } from "../api";
@@ -316,9 +317,23 @@ function MetadataEditor({
   const runUndoForFile = async () => {
     try {
       setScraping(true);
-      const id = await undoMetadataChangeBatchForFile(selectedFile.file.id);
-      setStatusMessage(`已還原本檔變更批次 #${id}`);
-      await applyReloaded(selectedFile.file.id);
+      const fileId = selectedFile.file.id;
+      const batch = await getUndoableMetadataBatch(fileId);
+      if (!batch) {
+        setStatusMessage("沒有可還原的變更");
+        return;
+      }
+      if (
+        batch.fileCount > 1 &&
+        !(await ask(
+          `上一批變更同時改了 ${batch.fileCount} 部影片，還原會讓它們全部回到變更前。\n\n確定要還原嗎？`
+        ))
+      ) {
+        return;
+      }
+      await undoMetadataChangeBatchForFile(fileId, batch.id);
+      setStatusMessage(`已還原 ${batch.fileCount} 部影片的上一批變更`);
+      await applyReloaded(fileId);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (is_undo_conflict_error(message)) {

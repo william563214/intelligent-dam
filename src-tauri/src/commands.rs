@@ -2861,17 +2861,11 @@ pub async fn list_field_provenance_command(
 pub async fn undo_metadata_change_batch_for_file_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<i64, String> {
+) -> Result<(), String> {
     let db = db
         .lock()
         .map_err(|e| format!("Database lock error: {}", e))?;
-    let batch = db
-        .latest_undoable_metadata_change_batch_for_file(file_id)
-        .map_err(|e| format!("Failed to load metadata change batch: {}", e))?
-        .ok_or_else(|| "no undoable metadata change batch for file".to_string())?;
-    db.undo_metadata_change_batch(batch.id)
-        .map_err(|e| format!("Failed to undo metadata change batch: {}", e))?;
-    Ok(batch.id)
+    undo_metadata_batch(&db, file_id, batch_id)
 }
 
 #[tauri::command]
@@ -2887,9 +2881,56 @@ pub async fn generate_preview_command(
             .map_err(|e| format!("Settings lock error: {e}"))?;
         scanner::sprite_output_dir(store.app_data_dir())
     };
+/// The batch "undo this file's last batch" would take back, and how many files it touched
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoableMetadataBatch {
+    pub id: i64,
+    pub file_count: i64,
+}
+
+fn undoable_metadata_batch(
+    db: &Database,
+    file_id: i64,
+) -> Result<Option<UndoableMetadataBatch>, String> {
+    db.latest_undoable_metadata_change_batch_for_file(file_id)
+        .and_then(|batch| {
+            batch
+                .map(|b| {
+                    Ok(UndoableMetadataBatch {
+                        id: b.id,
+                        file_count: db.metadata_change_batch_file_count(b.id)?,
+                    })
+                })
+                .transpose()
+        })
+        .map_err(|e| format!("Failed to load metadata change batch: {}", e))
+}
+
+/// `batch_id` is the one the user was shown; a newer one needs a new answer
+fn undo_metadata_batch(db: &Database, file_id: i64, batch_id: i64) -> Result<(), String> {
+    if undoable_metadata_batch(db, file_id)?.map(|b| b.id) != Some(batch_id) {
+        return Err("變更紀錄已更新，請再按一次還原".into());
+    }
+    db.undo_metadata_change_batch(batch_id)
+        .map_err(|e| format!("Failed to undo metadata change batch: {}", e))
+}
+
+#[tauri::command]
+pub async fn get_undoable_metadata_batch_command(
+    file_id: i64,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<Option<UndoableMetadataBatch>, String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    undoable_metadata_batch(&db, file_id)
+}
+
     let db = db.inner().clone();
     tokio::task::spawn_blocking(move || {
         pipeline::generate_preview(&db, file_id, &settings, &sprite_dir)
+    batch_id: i64,
     })
     .await
     .map_err(|e| format!("generate_preview join error: {e}"))?
@@ -3228,6 +3269,52 @@ mod json_name_tests {
                 "newPath",
             ),
         ];
+#[cfg(test)]
+mod metadata_undo_tests {
+    use super::{undo_metadata_batch, undoable_metadata_batch, UndoableMetadataBatch};
+    use crate::database::{
+        BatchEditFilesMetadataRequest, Database, StudioEditMode, StudioEditOp,
+    };
+
+    fn set_studio(db: &Database, file_ids: Vec<i64>, name: &str) -> i64 {
+        db.batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+            file_ids,
+            tags: None,
+            actors: None,
+            studio: Some(StudioEditOp {
+                mode: StudioEditMode::Set,
+                value: Some(name.into()),
+            }),
+        })
+        .unwrap()
+        .change_batch_id
+        .unwrap()
+    }
+
+    #[test]
+    fn undo_says_how_many_files_and_only_takes_back_the_batch_shown() {
+        let db = Database::new(":memory:").unwrap();
+        let a = db.insert_file("/videos/a.mp4", 1, None).unwrap();
+        let b = db.insert_file("/videos/b.mp4", 1, None).unwrap();
+        let studio = |id| db.get_metadata(id).unwrap().and_then(|m| m.studio);
+        assert_eq!(undoable_metadata_batch(&db, a).unwrap(), None);
+
+        let both = set_studio(&db, vec![a, b], "Both");
+        let shown = undoable_metadata_batch(&db, a).unwrap();
+        assert_eq!(shown, Some(UndoableMetadataBatch { id: both, file_count: 2 }));
+
+        let only_a = set_studio(&db, vec![a], "OnlyA");
+        assert!(undo_metadata_batch(&db, a, both).is_err());
+        assert_eq!(studio(b).as_deref(), Some("Both"));
+        let shown = undoable_metadata_batch(&db, a).unwrap();
+        assert_eq!(shown, Some(UndoableMetadataBatch { id: only_a, file_count: 1 }));
+
+        undo_metadata_batch(&db, a, only_a).unwrap();
+        undo_metadata_batch(&db, a, both).unwrap();
+        assert_eq!((studio(a), studio(b)), (None, None));
+    }
+}
+
         for (json, key) in cases {
             let json = json.unwrap();
             assert!(json.get(key).is_some(), "{key} missing in {json}");

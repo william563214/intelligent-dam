@@ -473,11 +473,20 @@ export async function listFieldProvenance(
   return await invoke("list_field_provenance_command", { fileId });
 }
 
-export async function undoMetadataChangeBatchForFile(
+/** The batch an undo would take back, or null */
+export async function getUndoableMetadataBatch(
   fileId: number
-): Promise<number> {
+): Promise<{ id: number; fileCount: number } | null> {
+  return await invoke("get_undoable_metadata_batch_command", { fileId });
+}
+
+export async function undoMetadataChangeBatchForFile(
+  fileId: number,
+  batchId: number
+): Promise<void> {
   return await invoke("undo_metadata_change_batch_for_file_command", {
     fileId,
+    batchId,
   });
 }
 
