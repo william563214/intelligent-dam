@@ -12,6 +12,7 @@ use std::process::Command;
 use std::fs;
 use std::time::Duration;
 use regex::Regex;
+use walkdir::WalkDir;
 
 /// Result of trying enabled scrape sources in priority order.
 #[derive(Debug, Clone)]
@@ -179,7 +180,7 @@ query FindSceneById($id: ID!) {
 }
 "#;
 
-fn python_bin() -> &'static str {
+pub(crate) fn python_bin() -> &'static str {
     // Unix CI images often only ship `python3`; Windows usually has `python`
     if cfg!(windows) {
         "python"
@@ -207,8 +208,12 @@ fn resolve_avdc_work_dir(file_path: &Path, work_dir: Option<&Path>) -> PathBuf {
     })
 }
 
+/// Generous for one video; past this it is stuck and would block the queue
+#[allow(non_upper_case_globals)]
+const avdc_timeout: Duration = Duration::from_secs(600);
+
 // AV_Data_Capture 整合
-/// `work_dir` is where AVDC writes relative `JAV_output` (and where python runs).
+/// `work_dir` is where each run gets its own folder; a `config.ini` in it is used.
 /// Pass an absolute directory (prefer `avdc_work_dir(app_data)`); None falls back to cwd.
 pub async fn scrape_with_avdc(
     file_path: &Path,
@@ -220,82 +225,79 @@ pub async fn scrape_with_avdc(
         .map(PathBuf::from)
         .ok_or_else(|| anyhow::anyhow!("AV_Data_Capture path not configured"))?;
 
-    let cwd = resolve_avdc_work_dir(file_path, work_dir);
+    let work_dir = resolve_avdc_work_dir(file_path, work_dir);
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let run_dir = work_dir.join(format!("run-{run_id}"));
+    fs::create_dir_all(&run_dir).with_context(|| format!("create {}", run_dir.display()))?;
+    let result = run_avdc(&avdc_script, file_path, &run_dir, avdc_timeout).and_then(|()| {
+        let mut metadata = parse_nfo_file(&find_nfo_file(&run_dir, file_path)?)?;
+        // The run folder goes away; the covers folder is the one the page may read
+        if let Some(picture) = metadata.cover_image.as_deref().filter(|c| !is_web_url(c)) {
+            let covers = crate::scanner::cover_output_dir(work_dir.parent().unwrap_or(&work_dir));
+            let kept = covers.join(format!("cover_avdc_{run_id}.jpg"));
+            let moved = fs::create_dir_all(&covers).and_then(|()| fs::rename(picture, &kept));
+            metadata.cover_image = moved.ok().map(|()| kept.to_string_lossy().into_owned());
+        }
+        Ok(metadata)
+    });
+    let _ = fs::remove_dir_all(&run_dir);
+    result
+}
 
-    // 執行 AV_Data_Capture in an explicit work dir so relative JAV_output is stable
-    let output = Command::new(python_bin())
-        .arg(avdc_script.to_str().unwrap())
-        .arg(file_path.to_str().unwrap())
+fn is_web_url(value: &str) -> bool {
+    value.starts_with("http://") || value.starts_with("https://")
+}
+
+/// 執行 AV_Data_Capture inside `run_dir`, so its relative output lands there.
+/// It moves the video it is given into that output, or into `failed`, but only looks at
+/// its name. So it gets an empty file of the same name and never the video itself.
+fn run_avdc(script: &Path, file_path: &Path, run_dir: &Path, timeout: Duration) -> Result<()> {
+    let name = file_path.file_name().context("video has no file name")?;
+    let stand_in = run_dir.join(name);
+    fs::write(&stand_in, "").with_context(|| format!("create {}", stand_in.display()))?;
+    // It looks for config.ini in the folder it runs in
+    if let Some(config) = run_dir.parent().map(|d| d.join("config.ini")).filter(|c| c.is_file()) {
+        fs::copy(&config, run_dir.join("config.ini"))
+            .with_context(|| format!("copy {}", config.display()))?;
+    }
+    // Even with -a it waits for Enter after a single video
+    let enter = run_dir.join("enter");
+    fs::write(&enter, "\n\n\n")?;
+
+    let mut cmd = Command::new(python_bin());
+    cmd.arg(script)
+        .arg(&stand_in)
         .arg("-a") // 自動退出
-        .current_dir(&cwd)
-        .output()
+        .stdin(fs::File::open(&enter)?)
+        .current_dir(run_dir);
+    let output = crate::ffmpeg::run_with_timeout(cmd, timeout)
         .with_context(|| "Failed to execute AV_Data_Capture")?;
-
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("AV_Data_Capture failed: {}", stderr);
     }
-
-    // Absolute JAV_output under the chosen work dir (S5)
-    let output_dir = cwd.join("JAV_output");
-    let file_stem = file_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown");
-
-    // 查找對應的 NFO 檔案
-    let nfo_path = find_nfo_file(&output_dir, file_stem)?;
-
-    // 解析 NFO 檔案
-    let mut metadata = parse_nfo_file(&nfo_path)?;
-    metadata.source_key = Some("avdc".to_string());
-    Ok(metadata)
+    Ok(())
 }
 
-fn find_nfo_file(output_dir: &Path, file_stem: &str) -> Result<PathBuf> {
-    // 在輸出目錄中查找 NFO 檔案
-    // AV_Data_Capture 通常會創建以番號或檔名命名的目錄
-    for entry in fs::read_dir(output_dir)
-        .with_context(|| format!("Failed to read output directory: {:?}", output_dir))?
-    {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_dir() {
-            // 在子目錄中查找 NFO
-            let nfo_path = path.join(format!("{}.nfo", file_stem));
-            if nfo_path.exists() {
-                return Ok(nfo_path);
-            }
-
-            // 或者查找目錄中第一個 NFO 檔案
-            if let Ok(entries) = fs::read_dir(&path) {
-                for nfo_entry in entries.flatten() {
-                    let nfo_path = nfo_entry.path();
-                    if nfo_path.extension().and_then(|e| e.to_str()) == Some("nfo") {
-                        return Ok(nfo_path);
-                    }
-                }
-            }
-        } else if path.extension().and_then(|e| e.to_str()) == Some("nfo") {
-            // 直接在輸出目錄中的 NFO
-            if path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .contains(file_stem)
-            {
-                return Ok(path);
-            }
-        }
-    }
-
-    anyhow::bail!("NFO file not found for {}", file_stem)
+/// The NFO of a run; its folder holds this one video only
+fn find_nfo_file(run_dir: &Path, file_path: &Path) -> Result<PathBuf> {
+    WalkDir::new(run_dir)
+        .into_iter()
+        .flatten()
+        .map(walkdir::DirEntry::into_path)
+        .find(|p| p.extension().is_some_and(|e| e == "nfo"))
+        .with_context(|| format!("NFO file not found for {}", file_path.display()))
 }
 
 fn parse_nfo_content(content: &str) -> ScrapedMetadata {
     let title = extract_xml_tag(content, "title");
-    let studio = extract_xml_tag(content, "studio");
+    // AVDC writes the studio with a "+" at the end, and the plain name as maker
+    let studio = extract_xml_tag(content, "maker")
+        .filter(|maker| !maker.trim().is_empty())
+        .or_else(|| extract_xml_tag(content, "studio"));
     let release_date = extract_xml_tag(content, "releasedate")
         .or_else(|| extract_xml_tag(content, "premiered"));
     let summary = extract_xml_tag(content, "plot");
@@ -350,24 +352,25 @@ fn parse_nfo_file(nfo_path: &Path) -> Result<ScrapedMetadata> {
 
     let mut metadata = parse_nfo_content(&content);
 
-    // 如果找不到封面 嘗試在相同目錄查找圖片
-    if metadata.cover_image.is_none() {
-        if let Some(nfo_dir) = nfo_path.parent() {
-            if let Ok(entries) = fs::read_dir(nfo_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Some(ext) = path.extension() {
-                        let ext_lower = ext.to_str().unwrap_or("").to_lowercase();
-                        if ["jpg", "jpeg", "png"].contains(&ext_lower.as_str()) {
-                            if let Some(path_str) = path.to_str() {
-                                metadata.cover_image = Some(path_str.to_string());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // AVDC names the picture without its folder, which is the NFO's
+    if !metadata.cover_image.as_deref().is_some_and(is_web_url) {
+        let dir = nfo_path.parent().unwrap_or(Path::new(""));
+        let named = metadata
+            .cover_image
+            .take()
+            .and_then(|c| Some(dir.join(Path::new(&c).file_name()?)))
+            .filter(|p| p.is_file());
+        // 如果找不到封面 嘗試在相同目錄查找圖片
+        let any_picture = || {
+            let paths = fs::read_dir(dir).ok()?.flatten().map(|e| e.path());
+            paths.into_iter().find(|p| {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                ["jpg", "jpeg", "png"].contains(&ext.to_lowercase().as_str())
+            })
+        };
+        metadata.cover_image = named
+            .or_else(any_picture)
+            .map(|p| p.to_string_lossy().into_owned());
     }
 
     Ok(metadata)
@@ -378,19 +381,16 @@ pub(crate) fn normalize_stashdb_graphql_url(api_url: &str) -> String {
     if trimmed.is_empty() {
         return "https://stashdb.org/graphql".to_string();
     }
-    if trimmed.eq_ignore_ascii_case("https://stashdb.org")
-        || trimmed.eq_ignore_ascii_case("http://stashdb.org")
-    {
-        return format!("{}/graphql", trimmed);
+    // Every request carries the API key, so never go there in the clear
+    let url = match trimmed.strip_prefix("http://stashdb.org") {
+        Some(rest) => format!("https://stashdb.org{rest}"),
+        None => trimmed.to_string(),
+    };
+    // Custom stash-box hosts expect /graphql too
+    if url.contains("/graphql") {
+        return url;
     }
-    if trimmed.ends_with("/graphql") {
-        return trimmed.to_string();
-    }
-    // Custom stash-box hosts still expect /graphql
-    if !trimmed.contains("/graphql") {
-        return format!("{}/graphql", trimmed);
-    }
-    trimmed.to_string()
+    format!("{url}/graphql")
 }
 
 fn stashdb_graphql_errors(json: &serde_json::Value) -> Result<(), SourceFailure> {
@@ -719,7 +719,7 @@ pub async fn scrape_metadata_with_probes(
                         let secrets = settings_secrets(settings);
                         let msg = format!(
                             "AV_Data_Capture failed: {}",
-                            sanitize_error_message(&e.to_string(), &secrets)
+                            sanitize_error_message(&format!("{e:#}"), &secrets)
                         );
                         eprintln!("{}", msg);
                         errors.push(msg);
@@ -823,6 +823,7 @@ mod tests {
         <movie>
             <title>Sample Title</title>
             <studio>Demo Studio</studio>
+            <maker></maker>
             <releasedate>2024-01-02</releasedate>
             <plot>A short plot</plot>
             <thumb>https://example.test/cover.jpg</thumb>
@@ -861,6 +862,22 @@ mod tests {
             normalize_stashdb_graphql_url("https://stashdb.org/graphql"),
             "https://stashdb.org/graphql"
         );
+        assert_eq!(
+            normalize_stashdb_graphql_url("http://my-box:9999/"),
+            "http://my-box:9999/graphql"
+        );
+    }
+
+    /// The API key goes along with every request
+    #[test]
+    fn stashdb_itself_is_never_reached_without_https() {
+        for url in ["http://stashdb.org", "http://stashdb.org/", "http://stashdb.org/graphql"] {
+            assert_eq!(
+                normalize_stashdb_graphql_url(url),
+                "https://stashdb.org/graphql",
+                "{url}"
+            );
+        }
     }
 
     #[test]
@@ -1252,6 +1269,78 @@ out.mkdir(parents=True, exist_ok=True)
             }
             other => panic!("expected AVDC match, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn a_stuck_avdc_is_stopped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("stuck.py");
+        fs::write(&script, "import time\ntime.sleep(8)\n").unwrap();
+        let started = std::time::Instant::now();
+        let err = run_avdc(
+            &script,
+            &dir.path().join("a.mp4"),
+            dir.path(),
+            Duration::from_secs(1),
+        )
+        .expect_err("must give up");
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    /// The real tool moves and renames the video it is given, names pictures without
+    /// their folder and waits for Enter at the end
+    #[test]
+    fn avdc_leaves_the_video_alone_and_its_cover_stays() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("avdc.py");
+        fs::write(
+            &script,
+            r#"
+import os, shutil, sys
+src = sys.argv[1]
+if "unknown" in src:
+    os.makedirs("failed", exist_ok=True)
+    shutil.move(src, "failed/")
+else:
+    out = "JAV_output/Actor/ABC-123"
+    os.makedirs(out)
+    for kind in ("fanart", "poster", "thumb"):
+        with open(f"{out}/ABC-123-{kind}.jpg", "w") as f:
+            f.write(kind)
+    with open(f"{out}/ABC-123.nfo", "w", encoding="utf-8") as f:
+        f.write("<movie><title>" + open("config.ini").read() + "</title>"
+                "<studio>S1+</studio><poster>ABC-123-poster.jpg</poster>"
+                "<thumb>ABC-123-thumb.jpg</thumb><maker>S1</maker></movie>")
+    os.rename(src, f"{out}/ABC-123.mp4")
+input("Press enter key exit")
+"#,
+        )
+        .unwrap();
+        let work_dir = dir.path().join("avdc");
+        fs::create_dir(&work_dir).unwrap();
+        fs::write(work_dir.join("config.ini"), "from config").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let scrape = |name: &str| {
+            let video = dir.path().join(name);
+            fs::write(&video, name).unwrap();
+            let result = rt.block_on(scrape_with_avdc(&video, script.to_str(), Some(&work_dir)));
+            assert_eq!(fs::read_to_string(&video).unwrap(), name, "the video stays");
+            let left: Vec<_> = fs::read_dir(&work_dir).unwrap().flatten().collect();
+            assert_eq!(left.len(), 1, "only config.ini: {left:?}");
+            result
+        };
+
+        let found = scrape("hhd800.com@abc00123.mp4").expect("scrape");
+        assert_eq!(found.title.as_deref(), Some("from config"));
+        assert_eq!(found.studio.as_deref(), Some("S1"));
+        let cover = PathBuf::from(found.cover_image.expect("cover"));
+        assert_eq!(cover.parent(), Some(dir.path().join("covers").as_path()));
+        assert_eq!(fs::read_to_string(&cover).unwrap(), "thumb");
+
+        // Not found now, whatever an earlier run found for the same number
+        let error = format!("{:#}", scrape("unknown ABC-123.mp4").unwrap_err());
+        assert!(error.contains("NFO") && !error.contains("EOF"), "{error}");
     }
 
     #[test]

@@ -196,10 +196,17 @@ pub fn extract_detected_paths(event: &Event) -> Vec<(PathBuf, &'static str)> {
         .collect()
 }
 
+#[derive(Clone, Default)]
+struct SessionFlags {
+    stop: Arc<AtomicBool>,
+    /// Carried by the jobs this session queued
+    cancel_jobs: Arc<AtomicBool>,
+}
+
 struct ActiveWatch {
     _watcher: RecommendedWatcher,
     watched_paths: Vec<String>,
-    stop_flag: Arc<AtomicBool>,
+    flags: SessionFlags,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -242,15 +249,32 @@ impl WatcherManager {
         self.status().running
     }
 
+    /// True when a running session already covers exactly these folders
+    pub fn is_watching(&self, paths: &[PathBuf]) -> bool {
+        let status = self.status();
+        status.running && status.watched_paths.iter().map(Path::new).eq(paths)
+    }
+
     /// Signal stop drop the notify watcher and detach the ingest worker.
+    /// Also cancels the jobs it queued.
     /// Does not join — call [`join_worker`] off the UI thread.
     pub fn request_stop(&self) -> Result<Option<JoinHandle<()>>> {
+        self.end_session(true)
+    }
+
+    /// Like [`request_stop`] before starting again: queued jobs still run
+    pub fn request_restart(&self) -> Result<Option<JoinHandle<()>>> {
+        self.end_session(false)
+    }
+
+    fn end_session(&self, cancel_jobs: bool) -> Result<Option<JoinHandle<()>>> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|e| anyhow::anyhow!("Watcher lock poisoned: {}", e))?;
         if let Some(mut active) = guard.take() {
-            active.stop_flag.store(true, Ordering::SeqCst);
+            active.flags.stop.store(true, Ordering::SeqCst);
+            active.flags.cancel_jobs.store(cancel_jobs, Ordering::SeqCst);
             // Dropping RecommendedWatcher ends the notify callback and closes tx
             drop(active._watcher);
             Ok(active.worker.take())
@@ -278,7 +302,8 @@ impl WatcherManager {
     }
 
     /// Request stop then join with timeout. Prefer async commands + spawn_blocking
-    /// for UI paths; this is for Drop and tests.
+    /// for UI paths; this is for tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn stop_with_timeout(&self, timeout: Duration) -> Result<()> {
         if let Some(handle) = self.request_stop()? {
             Self::join_worker(handle, timeout);
@@ -349,10 +374,12 @@ impl WatcherManager {
             anyhow::bail!("資料夾不存在：沒有有效的監控目錄（請在設定中設定掃描目錄）");
         }
 
-        self.stop_with_timeout(worker_join_timeout)?;
+        if let Some(handle) = self.request_restart()? {
+            Self::join_worker(handle, worker_join_timeout);
+        }
 
         let (tx, rx): (Sender<DetectedPath>, Receiver<DetectedPath>) = mpsc::channel();
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let flags = SessionFlags::default();
 
         let mut watcher = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
@@ -377,7 +404,7 @@ impl WatcherManager {
             watched_paths.push(path.to_string_lossy().to_string());
         }
 
-        let worker_stop = Arc::clone(&stop_flag);
+        let worker_flags = flags.clone();
         let suppressions = Arc::new(PathSuppression::default());
         if start_workers {
             let app_handle = app
@@ -401,7 +428,7 @@ impl WatcherManager {
             .spawn(move || {
                 ingest_worker(
                     rx,
-                    worker_stop,
+                    worker_flags,
                     app,
                     db,
                     worker_suppressions,
@@ -418,7 +445,7 @@ impl WatcherManager {
         *guard = Some(ActiveWatch {
             _watcher: watcher,
             watched_paths: watched_paths.clone(),
-            stop_flag,
+            flags,
             worker: Some(worker),
         });
 
@@ -439,13 +466,17 @@ impl Drop for WatcherManager {
 
 fn ingest_worker(
     rx: Receiver<DetectedPath>,
-    stop_flag: Arc<AtomicBool>,
+    flags: SessionFlags,
     app: Option<AppHandle>,
     db: Arc<Mutex<Database>>,
     suppressions: Arc<PathSuppression>,
     queue: Arc<TaskQueue>,
     options: WatcherOptions,
 ) {
+    let SessionFlags {
+        stop: stop_flag,
+        cancel_jobs,
+    } = flags;
     let mut recent: VecDeque<(String, Instant)> = VecDeque::new();
 
     while !stop_flag.load(Ordering::SeqCst) {
@@ -673,12 +704,12 @@ fn ingest_worker(
         }
 
         // Submit phash then pipeline to the shared queue (same-file serial FIFO)
-        if stop_flag.load(Ordering::SeqCst) {
+        if cancel_jobs.load(Ordering::SeqCst) {
             break;
         }
 
         for job in jobs {
-            match queue.enqueue_phash(job, Some(Arc::clone(&stop_flag))) {
+            match queue.enqueue_phash(job, Some(Arc::clone(&cancel_jobs))) {
                 Ok(job_id) => {
                     eprintln!("watcher: enqueued phash job {} for file {}", job_id, file_id);
                 }
@@ -708,7 +739,7 @@ fn ingest_worker(
         // (e.g. move landed under watch and suppress window missed)
         let Some(app_handle) = app.as_ref() else {
             // Headless tests: enqueue pipeline with override as-is (no settings soften)
-            match queue.enqueue_pipeline(file_id, base_options, Some(Arc::clone(&stop_flag))) {
+            match queue.enqueue_pipeline(file_id, base_options, Some(Arc::clone(&cancel_jobs))) {
                 Ok(job_id) => {
                     eprintln!(
                         "watcher: enqueued pipeline job {} for file {} (headless)",
@@ -772,7 +803,7 @@ fn ingest_worker(
             }
         }
 
-        match queue.enqueue_pipeline(file_id, pipeline_opts, Some(Arc::clone(&stop_flag))) {
+        match queue.enqueue_pipeline(file_id, pipeline_opts, Some(Arc::clone(&cancel_jobs))) {
             Ok(job_id) => {
                 eprintln!(
                     "watcher: enqueued pipeline job {} for file {}",

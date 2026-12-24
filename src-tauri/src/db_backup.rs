@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::Manager;
 
 #[allow(non_upper_case_globals)]
 const backup_filename_prefix: &str = "intelligent-dam-backup-";
@@ -323,18 +324,20 @@ pub fn enforce_retention_excluding(
     exclude: &[&Path],
 ) -> Result<usize> {
     let keep = retention.max(1) as usize;
-    let rows = list_backups(backup_dir)?;
-    if rows.len() <= keep {
-        return Ok(0);
-    }
+    let mut kept = 0usize;
     let mut deleted = 0usize;
-    for old in rows.into_iter().skip(keep) {
-        let old_path = PathBuf::from(&old.path);
-        if exclude.iter().any(|p| same_path(p, &old_path)) {
-            continue;
-        }
+    for old in list_backups(backup_dir)? {
         // Never auto-delete pre-restore safety backups during aggressive cleanup
         if old.file_name.contains(pre_restore_marker) {
+            continue;
+        }
+        // Empty files are backups that never got written
+        if old.size_bytes > 0 && kept < keep {
+            kept += 1;
+            continue;
+        }
+        let old_path = PathBuf::from(&old.path);
+        if exclude.iter().any(|p| same_path(p, &old_path)) {
             continue;
         }
         match fs::remove_file(&old.path) {
@@ -944,7 +947,7 @@ pub fn maybe_run_auto_backup(
         let store = settings_store
             .lock()
             .map_err(|e| anyhow!("Settings lock error: {e}"))?;
-        let settings = store.load().unwrap_or_default();
+        let settings = store.load()?;
         (
             settings.backup_schedule,
             settings.last_auto_backup_at_ms,
@@ -966,7 +969,7 @@ pub fn maybe_run_auto_backup(
         let store = settings_store
             .lock()
             .map_err(|e| anyhow!("Settings lock error: {e}"))?;
-        let mut settings = store.load().unwrap_or_default();
+        let mut settings = store.load()?;
         settings.last_auto_backup_at_ms = Some(system_time_to_ms(now));
         store
             .save(&settings)
@@ -977,14 +980,14 @@ pub fn maybe_run_auto_backup(
 }
 
 /// Background poller for daily automatic backups
-pub fn spawn_backup_scheduler(db: Arc<Mutex<Database>>, app_data_dir: PathBuf) {
+pub fn spawn_backup_scheduler(db: Arc<Mutex<Database>>, app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("idam-db-backup".into())
         .spawn(move || {
-            // Own SettingsStore path handle (atomic JSON replace is safe across instances)
-            let settings_store = Mutex::new(SettingsStore::new(&app_data_dir));
             loop {
                 std::thread::sleep(schedule_poll_interval);
+                // The app's own store: its lock keeps a save by the user from being undone
+                let settings_store = app.state::<Mutex<SettingsStore>>();
                 match maybe_run_auto_backup(&db, &settings_store, AutoBackupTrigger::Scheduler) {
                     Ok(Some(result)) => {
                         eprintln!(
@@ -1111,6 +1114,80 @@ mod tests {
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].file_name, before[0].file_name);
         assert_eq!(after[1].file_name, before[1].file_name);
+    }
+
+    #[test]
+    fn retention_counts_only_usable_regular_backups() {
+        let dir = unique_dir("retention_mixed");
+        let backup_dir = dir.join("backups");
+        let db = seed_db(&dir.join("live.db"));
+        let make = |pre_restore| {
+            std::thread::sleep(Duration::from_millis(5));
+            create_backup(&db, &backup_dir, 100, pre_restore).expect("backup")
+        };
+        let oldest = make(false);
+        let regular = [make(false), make(false)];
+        let safety = [make(true), make(true)];
+        // What a crash between claiming the name and writing the copy leaves
+        let empty = PathBuf::from(&make(false).path);
+        fs::write(&empty, b"").unwrap();
+
+        assert_eq!(enforce_retention_excluding(&backup_dir, 2, &[]).expect("retain"), 2);
+        assert!(!Path::new(&oldest.path).exists());
+        assert!(!empty.exists());
+        for kept in regular.iter().chain(&safety) {
+            assert!(Path::new(&kept.path).is_file(), "{} must stay", kept.path);
+        }
+    }
+
+    #[test]
+    fn backup_finishes_while_the_library_keeps_changing() {
+        let dir = unique_dir("busy_backup");
+        let db_path = dir.join("live.db");
+        let backup_dir = dir.join("backups");
+        let db = seed_db(&db_path);
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE Pad(b BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+                 INSERT INTO Pad SELECT zeroblob(4000) FROM n;",
+            )
+            .unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writing = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    writer
+                        .execute("UPDATE Pad SET b = randomblob(4000) WHERE rowid = 1", [])
+                        .unwrap();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        let (done, finished) = std::sync::mpsc::channel();
+        let backing_up = std::thread::spawn(move || {
+            let _ = done.send(create_backup(&db, &backup_dir, 10, false));
+        });
+        let result = finished.recv_timeout(Duration::from_secs(5));
+        stop.store(true, Ordering::Relaxed);
+        writing.join().unwrap();
+        backing_up.join().unwrap();
+        let backup = result.expect("backup kept starting over").expect("backup");
+        validate_backup_file(Path::new(&backup.path)).expect("usable copy");
+    }
+
+    #[test]
+    fn unreadable_settings_are_reported_not_replaced() {
+        let dir = unique_dir("unreadable_settings");
+        let db = seed_db(&dir.join("live.db"));
+        let settings_path = dir.join("settings.json");
+        fs::write(&settings_path, [0xff, 0xfe]).unwrap();
+        let store = Mutex::new(SettingsStore::new(&dir));
+        maybe_run_auto_backup(&db, &store, AutoBackupTrigger::Startup)
+            .expect_err("defaults must not stand in for settings that cannot be read");
+        assert_eq!(fs::read(&settings_path).unwrap(), [0xff, 0xfe]);
     }
 
     #[test]

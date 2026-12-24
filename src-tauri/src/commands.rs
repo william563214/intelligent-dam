@@ -15,7 +15,6 @@ use crate::scanner::{
     ScanPhashProgressEvent, ScanSpriteProgressEvent, ScanWalkOptions,
 };
 use crate::scraper::{avdc_work_dir, scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
-use crate::disk_space::{self, disk_space_error_category};
 use crate::settings::{
     merge_secret_fields_on_save, parse_env_queue_concurrency, parse_env_queue_max_attempts,
     public_settings_snapshot, sanitize_error_message, settings_secrets, AppSettings,
@@ -34,6 +33,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ScanResult {
     pub imported_count: usize,
+    /// Folders or files that could not be read; ErrorLog says why
+    pub unreadable_count: usize,
     pub file_ids: Vec<i64>,
 }
 
@@ -167,6 +168,7 @@ fn scan_walk_options_from_settings(settings: &AppSettings) -> ScanWalkOptions {
 /// Scan one directory and ingest into the shared DB (phash best-effort).
 ///
 /// Pass `Some(app)` to emit `scan-phash-progress` events during batched writes.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn scan_directory(
     path: String,
     db: &Arc<Mutex<Database>>,
@@ -174,16 +176,7 @@ pub async fn scan_directory(
     settings: &AppSettings,
     app: Option<&AppHandle>,
 ) -> Result<ScanResult, String> {
-    let walk = scan_walk_options_from_settings(settings);
-    // Directory walk off the async runtime; no DB lock held.
-    let scanned = tokio::task::spawn_blocking(move || {
-        scanner::scan_directory_with_options(path, &walk)
-    })
-    .await
-    .map_err(|e| format!("Scan task join failed: {}", e))?
-    .map_err(|e| format!("Scan failed: {}", e))?;
-
-    finish_scan_import(db, queue, scanned, settings, app).await
+    scan_multiple_directories(vec![path], db, queue, settings, app).await
 }
 
 /// Scan multiple directories and ingest. Empty `paths` is an error.
@@ -201,13 +194,25 @@ pub async fn scan_multiple_directories(
     }
 
     let walk = scan_walk_options_from_settings(settings);
+    // Directory walk off the async runtime; no DB lock held.
     let scanned = tokio::task::spawn_blocking(move || {
         scanner::scan_directories_with_options(&paths, &walk)
     })
     .await
     .map_err(|e| format!("Scan task join failed: {}", e))?;
 
-    finish_scan_import(db, queue, scanned, settings, app).await
+    if !scanned.unreadable.is_empty() {
+        let guard = db
+            .lock()
+            .map_err(|e| format!("Database lock error: {}", e))?;
+        // Enough to see the pattern without flooding the log
+        for problem in scanned.unreadable.iter().take(20) {
+            let _ = guard.insert_error_log_with_level("scan", None, None, problem, None, "warn");
+        }
+    }
+    let mut result = finish_scan_import(db, queue, scanned.files, settings, app).await?;
+    result.unreadable_count = scanned.unreadable.len();
+    Ok(result)
 }
 
 fn emit_scan_phash_progress(app: Option<&AppHandle>, payload: ScanPhashProgressEvent) {
@@ -632,6 +637,7 @@ async fn finish_scan_import(
 
     Ok(ScanResult {
         imported_count: file_ids.len(),
+        unreadable_count: 0,
         file_ids,
     })
 }
@@ -859,7 +865,7 @@ pub fn query_codec_distribution(db: &Arc<Mutex<Database>>) -> Result<CodecDistri
 
 /// Outcome of confirming or ignoring a near-phash suspicion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ResolveSuspectedOutcome {
     /// DB record removed; disk file left in place; permanent tombstone written.
     Confirmed { file_id: i64 },
@@ -916,18 +922,20 @@ pub fn resolve_suspected_duplicate_with_enqueue(
         let file = guard
             .get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
-        if file.status != file_status::suspected_duplicate {
-            return Err(format!(
-                "file {} is not suspected_duplicate (status={})",
-                file_id, file.status
-            ));
-        }
+        // The status alone does not tell: an offline drive replaces it with missing, then ready
         if guard
             .get_pending_suspected_duplicate(file_id)
             .map_err(|e| format!("Failed to read suspicion: {}", e))?
             .is_none()
         {
-            return Err(format!("no pending suspicion for file {file_id}"));
+            return Err(if file.status == file_status::suspected_duplicate {
+                format!("no pending suspicion for file {file_id}")
+            } else {
+                format!(
+                    "file {} is not suspected_duplicate (status={})",
+                    file_id, file.status
+                )
+            });
         }
         guard
             .resolve_suspected_duplicate(file_id, "ignored")
@@ -951,18 +959,8 @@ pub fn resolve_suspected_duplicate_with_enqueue(
         }
     }
 
-    let guard = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {}", e))?;
-    let files = guard
-        .get_files_with_metadata()
-        .map_err(|e| format!("Failed to reload files: {}", e))?;
-    let file = files
-        .into_iter()
-        .find(|f| f.file.id == file_id)
-        .ok_or_else(|| format!("file {} missing after ignore", file_id))?;
     Ok(ResolveSuspectedOutcome::Ignored {
-        file: Box::new(file),
+        file: Box::new(reload_file_with_metadata(db, file_id)?),
         pipeline_enqueued,
     })
 }
@@ -1002,7 +1000,7 @@ pub fn preview_output_template(
 
 /// Outcome of resolving a template path collision (#40).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ResolvePathCollisionOutcome {
     Suffix {
         file: Box<FileWithMetadata>,
@@ -1037,9 +1035,14 @@ pub fn resolve_path_collision(
         return Err("overwrite requires confirmed=true".to_string());
     }
 
+    // One at a time: a second click waits here, then finds the collision already resolved
+    #[allow(non_upper_case_globals)]
+    static resolving: Mutex<()> = Mutex::new(());
+    let _resolving = resolving.lock().unwrap_or_else(|e| e.into_inner());
+
     let suppressions = queue.path_suppressions().ok();
 
-    let (source, desired, source_path_str, mover_size, mover_phash) = {
+    let (source, desired, source_path_str, mover_size, mover_phash, shown_occupant) = {
         let guard = db
             .lock()
             .map_err(|e| format!("Database lock error: {}", e))?;
@@ -1063,6 +1066,7 @@ pub fn resolve_path_collision(
             file.path.clone(),
             file.size,
             file.phash.clone(),
+            pending.occupant_file_id,
         )
     };
 
@@ -1158,6 +1162,24 @@ pub fn resolve_path_collision(
             // #66: durable intent + optional source fs id before overwrite FS ops
             if !source.is_file() {
                 return Err(format!("Source is not a file: {source_path_str}"));
+            }
+            // Overwriting deletes the file there for good: it must be the one the user saw
+            {
+                let guard = db
+                    .lock()
+                    .map_err(|e| format!("Database lock error: {}", e))?;
+                let occupant = guard
+                    .find_file_occupying_path(&desired_str, file_id)
+                    .map_err(|e| format!("Failed to read destination: {e}"))?;
+                if let Some(now) = occupant.filter(|f| Some(f.id) != shown_occupant) {
+                    guard
+                        .mark_path_collision_atomic(file_id, &desired_str, Some(now.id))
+                        .map_err(|e| format!("Failed to update path collision: {e}"))?;
+                    return Err(format!(
+                        "目的地的檔案已換成媒體庫 #{}（{}），尚未覆蓋。確認要取代它再按一次「覆蓋」",
+                        now.id, now.path
+                    ));
+                }
             }
             // Windows: missing index → None (size/phash only)
             let source_fs_id = path_template::read_fs_file_id(&source).unwrap_or_else(|e| {
@@ -1481,13 +1503,9 @@ fn reload_file_with_metadata(
     let guard = db
         .lock()
         .map_err(|e| format!("Database lock error: {}", e))?;
-    let files = guard
-        .get_files_with_metadata()
-        .map_err(|e| format!("Failed to reload files: {}", e))?;
-    files
-        .into_iter()
-        .find(|f| f.file.id == file_id)
-        .ok_or_else(|| format!("file {file_id} missing after resolve"))
+    guard
+        .get_file_with_metadata(file_id)
+        .map_err(|e| format!("Failed to reload file {file_id}: {e}"))
 }
 
 /// List confirmed-duplicate tombstones (Settings UI).
@@ -1586,22 +1604,17 @@ pub fn save_settings_with_secret_opts(
         // Keep server-side last_auto_backup_at_ms so a stale frontend value
         // cannot wipe the scheduler watermark (#111)
         // Empty key fields mean "keep existing" so the UI can omit secrets (#97)
-        if let Ok(existing) = store.load() {
-            settings.last_auto_backup_at_ms = existing.last_auto_backup_at_ms;
-            merge_secret_fields_on_save(
-                &mut settings,
-                &existing,
-                clear_stashdb_api_key,
-                clear_theporndb_api_token,
-            );
-        } else {
-            if clear_stashdb_api_key {
-                settings.stashdb_api_key.clear();
-            }
-            if clear_theporndb_api_token {
-                settings.theporndb_api_token.clear();
-            }
-        }
+        // Not being able to read them must stop the save, or they are gone
+        let existing = store
+            .load()
+            .map_err(|e| format!("Failed to load settings: {e:#}"))?;
+        settings.last_auto_backup_at_ms = existing.last_auto_backup_at_ms;
+        merge_secret_fields_on_save(
+            &mut settings,
+            &existing,
+            clear_stashdb_api_key,
+            clear_theporndb_api_token,
+        );
         store
             .save(&settings)
             .map_err(|e| format!("Failed to save settings: {}", e))?;
@@ -1712,18 +1725,6 @@ pub fn clear_error_logs(db: &Arc<Mutex<Database>>) -> Result<usize, String> {
         .map_err(|e| format!("Database lock error: {}", e))?;
     db.clear_error_logs()
         .map_err(|e| format!("Failed to clear error logs: {}", e))
-}
-
-#[tauri::command]
-pub async fn scan_directory_command(
-    path: String,
-    db: State<'_, Arc<Mutex<Database>>>,
-    queue: State<'_, Arc<TaskQueue>>,
-    settings_store: State<'_, Mutex<SettingsStore>>,
-    app: AppHandle,
-) -> Result<ScanResult, String> {
-    let settings = get_settings(&settings_store)?;
-    scan_directory(path, &db, &queue, &settings, Some(&app)).await
 }
 
 #[tauri::command]
@@ -1964,14 +1965,14 @@ pub async fn resolve_suspected_duplicate_command(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_duplicate_tombstones_command(
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<Vec<crate::database::DuplicateTombstone>, String> {
     list_duplicate_tombstones(&db)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_duplicate_tombstone_command(
     id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
@@ -1997,14 +1998,21 @@ pub fn test_number_rules_command(
 }
 
 #[tauri::command]
-pub fn resolve_path_collision_command(
+pub async fn resolve_path_collision_command(
     file_id: i64,
     action: String,
     confirmed: Option<bool>,
     db: State<'_, Arc<Mutex<Database>>>,
     queue: State<'_, Arc<TaskQueue>>,
 ) -> Result<ResolvePathCollisionOutcome, String> {
-    resolve_path_collision(&db, &queue, file_id, &action, confirmed.unwrap_or(false))
+    let db = db.inner().clone();
+    let queue = queue.inner().clone();
+    // Can copy a whole video to another drive
+    tokio::task::spawn_blocking(move || {
+        resolve_path_collision(&db, &queue, file_id, &action, confirmed.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("resolve_path_collision join error: {e}"))?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2096,11 +2104,13 @@ pub async fn save_settings_command(
     // Running watcher picks up new scan directories; join off the async runtime
     if watcher.is_running() {
         let paths = watcher::resolve_watch_paths(&settings.scan_directories);
-        join_detached_worker(watcher.request_stop()).await?;
-        if !paths.is_empty() {
-            watcher
-                .start(paths, app, Arc::clone(&db), Arc::clone(&queue))
-                .map_err(|e| format!("Failed to reload watcher paths: {:#}", e))?;
+        if !watcher.is_watching(&paths) {
+            join_detached_worker(watcher.request_restart()).await?;
+            if !paths.is_empty() {
+                watcher
+                    .start(paths, app, Arc::clone(&db), Arc::clone(&queue))
+                    .map_err(|e| format!("Failed to reload watcher paths: {:#}", e))?;
+            }
         }
     }
 
@@ -2182,10 +2192,9 @@ pub async fn regenerate_assets(
         let guard = db
             .lock()
             .map_err(|e| format!("Database lock error: {}", e))?;
-        let files = guard
-            .get_files_with_metadata()
-            .map_err(|e| format!("Failed to list files: {}", e))?;
-        files.into_iter().map(|f| f.file.id).collect::<Vec<_>>()
+        guard
+            .list_filtered_file_ids(&LibraryQuery::default())
+            .map_err(|e| format!("Failed to list files: {}", e))?
     } else {
         request.file_ids.clone()
     };
@@ -2347,7 +2356,7 @@ pub fn get_backup_dir_command(
 }
 
 /// List backup files in the configured backup directory
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_database_backups_command(
     settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<Vec<crate::db_backup::BackupFileInfo>, String> {
@@ -2459,7 +2468,7 @@ pub async fn start_watcher_command(
     }
 
     // Stop prior session without blocking the async runtime on a long join
-    join_detached_worker(watcher.request_stop()).await?;
+    join_detached_worker(watcher.request_restart()).await?;
 
     watcher
         .start(paths, app, Arc::clone(&db), Arc::clone(&queue))
@@ -2486,7 +2495,7 @@ pub fn get_task_queue_status_command(
     queue.status()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn retry_task_command(job_id: u64, queue: State<'_, Arc<TaskQueue>>) -> Result<u64, String> {
     queue.retry(job_id)
 }
@@ -2844,48 +2853,6 @@ pub async fn list_field_provenance_command(
 }
 
 #[tauri::command]
-pub async fn get_field_provenance_command(
-    file_id: i64,
-    field: String,
-    db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<Option<crate::database::FieldProvenanceRow>, String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {}", e))?;
-    db.get_field_provenance(file_id, &field)
-        .map_err(|e| format!("Failed to read field provenance: {}", e))
-}
-
-/// A1: undo the latest applied metadata change batch (fill-empty / review apply)
-#[tauri::command]
-pub async fn undo_last_metadata_change_batch_command(
-    db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<i64, String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {}", e))?;
-    let batch = db
-        .latest_undoable_metadata_change_batch()
-        .map_err(|e| format!("Failed to load metadata change batch: {}", e))?
-        .ok_or_else(|| "no undoable metadata change batch".to_string())?;
-    db.undo_metadata_change_batch(batch.id)
-        .map_err(|e| format!("Failed to undo metadata change batch: {}", e))?;
-    Ok(batch.id)
-}
-
-#[tauri::command]
-pub async fn undo_metadata_change_batch_command(
-    batch_id: i64,
-    db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<(), String> {
-    let db = db
-        .lock()
-        .map_err(|e| format!("Database lock error: {}", e))?;
-    db.undo_metadata_change_batch(batch_id)
-        .map_err(|e| format!("Failed to undo metadata change batch: {}", e))
-}
-
-#[tauri::command]
 pub async fn undo_metadata_change_batch_for_file_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
@@ -2908,178 +2875,23 @@ pub async fn generate_preview_command(
     db: State<'_, Arc<Mutex<Database>>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<String, String> {
-    let media_options = MediaGenOptions::from(&get_settings(&settings_store)?);
-    // 獲取檔案資訊並標為 processing（在 await 之前完成）
-    let (file_path, previous_status) = {
-        let db = db
+    let settings = get_settings(&settings_store)?;
+    let sprite_dir = {
+        let store = settings_store
             .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        let file = db
-            .get_file_by_id(file_id)
-            .map_err(|e| format!("File not found: {}", e))?;
-        if !std::path::Path::new(&file.path).exists() {
-            db.update_file_status(file_id, file_status::missing)
-                .map_err(|e| format!("Failed to mark missing: {}", e))?;
-            return Err(format!("File missing on disk: {}", file.path));
-        }
-        let previous = file.status.clone();
-        db.update_file_status(file_id, file_status::processing)
-            .map_err(|e| format!("Failed to mark processing: {}", e))?;
-        (PathBuf::from(&file.path), previous)
+            .map_err(|e| format!("Settings lock error: {e}"))?;
+        scanner::sprite_output_dir(store.app_data_dir())
     };
-
-    // 生成輸出路徑
-    let output_dir = std::env::temp_dir().join("intelligent_dam");
-    std::fs::create_dir_all(&output_dir)
-        .map_err(|e| format!("Failed to create output directory: {}", e))?;
-
-    let sprite_path = output_dir.join(format!("sprite_{}.jpg", file_id));
-
-    if let Err(msg) = disk_space::ensure_min_free_disk(&output_dir, media_options.min_free_disk_mb)
-    {
-        {
-            let db = db
-                .lock()
-                .map_err(|e| format!("Database lock error: {}", e))?;
-            let _ = db.update_file_status(file_id, &previous_status);
-            let _ = db.insert_error_log_with_level(
-                disk_space_error_category,
-                Some(file_id),
-                Some(&file_path.to_string_lossy()),
-                &msg,
-                None,
-                "warn",
-            );
-        }
-        return Err(msg);
-    }
-
-    // 生成 Sprite Sheet（不需要持有鎖）
-    let vtt_path_str = match ffmpeg::generate_sprite_sheet(
-        &file_path,
-        &sprite_path,
-        ffmpeg::sprite_grid_from_density(media_options.thumbnail_density),
-    )
+    let db = db.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        pipeline::generate_preview(&db, file_id, &settings, &sprite_dir)
+    })
     .await
-    {
-        Ok(path) => path,
-        Err(e) => {
-            let _ = std::fs::remove_file(&sprite_path);
-            let _ = std::fs::remove_file(sprite_path.with_extension("vtt"));
-            let err_msg = format!("Failed to generate sprite sheet: {}", e);
-            {
-                let db = db.lock().map_err(|lock_err| {
-                    format!(
-                        "Preview failed ({}); also failed to lock DB: {}",
-                        e, lock_err
-                    )
-                })?;
-                db.update_file_status(file_id, &previous_status)
-                    .map_err(|status_err| {
-                        format!(
-                            "Preview failed ({}); also failed to restore status: {}",
-                            e, status_err
-                        )
-                    })?;
-                let _ = db.insert_error_log(
-                    "ffmpeg",
-                    Some(file_id),
-                    Some(&file_path.to_string_lossy()),
-                    &err_msg,
-                    None,
-                );
-            }
-            return Err(err_msg);
-        }
-    };
-
-    // 更新資料庫中的 sprite_sheet_path 並結束 processing
-    {
-        let db = db
-            .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        if let Some(mut metadata) = db
-            .get_metadata(file_id)
-            .map_err(|e| format!("Failed to get metadata: {}", e))?
-        {
-            metadata.sprite_sheet_path = Some(vtt_path_str.clone());
-            db.update_metadata(&metadata)
-                .map_err(|e| format!("Failed to update metadata: {}", e))?;
-        } else {
-            // 創建新的 metadata
-            let new_metadata = Metadata {
-                file_id,
-                title: None,
-                studio: None,
-                release_date: None,
-                summary: None,
-                cover_image: None,
-                sprite_sheet_path: Some(vtt_path_str.clone()),
-                source_type: None,
-            };
-            db.update_metadata(&new_metadata)
-                .map_err(|e| format!("Failed to create metadata: {}", e))?;
-        }
-        let next = file_status::after_transient_work(&previous_status);
-        db.update_file_status(file_id, next)
-            .map_err(|e| format!("Failed to update status after preview: {}", e))?;
-    }
-
-    Ok(vtt_path_str)
+    .map_err(|e| format!("generate_preview join error: {e}"))?
+    .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
-pub async fn generate_thumbnail_command(
-    file_id: i64,
-    timestamp: Option<f64>,
-    db: State<'_, Arc<Mutex<Database>>>,
-    settings_store: State<'_, Mutex<SettingsStore>>,
-) -> Result<String, String> {
-    let media_options = MediaGenOptions::from(&get_settings(&settings_store)?);
-    // 獲取檔案資訊（在 await 之前完成）
-    let file_path = {
-        let db = db
-            .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        let file = db
-            .get_file_by_id(file_id)
-            .map_err(|e| format!("File not found: {}", e))?;
-        PathBuf::from(&file.path)
-    };
-
-    // 生成輸出路徑
-    let output_dir = std::env::temp_dir().join("intelligent_dam");
-    std::fs::create_dir_all(&output_dir)
-        .map_err(|e| format!("Failed to create output directory: {}", e))?;
-
-    let thumbnail_path = output_dir.join(format!("thumb_{}.jpg", file_id));
-
-    if let Err(msg) = disk_space::ensure_min_free_disk(&output_dir, media_options.min_free_disk_mb)
-    {
-        let db = db
-            .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        let _ = db.insert_error_log_with_level(
-            disk_space_error_category,
-            Some(file_id),
-            Some(&file_path.to_string_lossy()),
-            &msg,
-            None,
-            "warn",
-        );
-        return Err(msg);
-    }
-
-    // 生成縮圖（不需要持有鎖）
-    if let Err(e) = ffmpeg::generate_thumbnail(&file_path, &thumbnail_path, timestamp).await {
-        let _ = std::fs::remove_file(&thumbnail_path);
-        return Err(format!("Failed to generate thumbnail: {}", e));
-    }
-
-    Ok(thumbnail_path.to_str().unwrap().to_string())
-}
-
-#[tauri::command]
+#[tauri::command(async)]
 pub fn check_ffmpeg_available_command() -> bool {
     ffmpeg::check_ffmpeg_available()
 }
@@ -3099,12 +2911,12 @@ pub async fn test_connectivity_command(
     Ok(connectivity::check_all(&settings).await)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn canonicalize_path_command(path: String) -> String {
     canonicalize_user_path(&path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_error_logs_command(
     limit: Option<i64>,
     level: Option<String>,
@@ -3121,13 +2933,13 @@ pub fn get_error_logs_command(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_error_logs_command(db: State<'_, Arc<Mutex<Database>>>) -> Result<usize, String> {
     clear_error_logs(&db)
 }
 
 /// Enqueue pipeline jobs for selected files through the existing task queue
-#[tauri::command]
+#[tauri::command(async)]
 pub fn enqueue_pipeline_jobs_command(
     file_ids: Vec<i64>,
     options: Option<PipelineOptionsInput>,
@@ -3148,7 +2960,7 @@ pub fn enqueue_pipeline_jobs_command(
 }
 
 /// One-click organize: enqueue full pipeline for all non-missing library files
-#[tauri::command]
+#[tauri::command(async)]
 pub fn organize_eligible_files_command(
     app: AppHandle,
     db: State<'_, Arc<Mutex<Database>>>,
@@ -3315,22 +3127,25 @@ pub async fn preview_batch_organize_command(
 /// #73: confirm previewed (file_id, dst_path) pairs and execute into schema v8 batch log
 pub fn execute_batch_organize(
     db: &Arc<Mutex<Database>>,
+    queue: &TaskQueue,
     settings: &AppSettings,
     plans: Vec<crate::batch_organize::OrganizeExecutePlanItem>,
 ) -> Result<crate::batch_organize::OrganizeExecuteResult, String> {
-    crate::batch_organize::execute_batch_organize(db, settings, plans, None)
+    let suppressions = queue.path_suppressions()?;
+    crate::batch_organize::execute_batch_organize(db, settings, plans, Some(&suppressions))
         .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 pub async fn execute_batch_organize_command(
     db: State<'_, Arc<Mutex<Database>>>,
+    queue: State<'_, Arc<TaskQueue>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
     plans: Vec<crate::batch_organize::OrganizeExecutePlanItem>,
 ) -> Result<crate::batch_organize::OrganizeExecuteResult, String> {
     let settings = get_settings(&settings_store)?;
-    let db = db.inner().clone();
-    tokio::task::spawn_blocking(move || execute_batch_organize(&db, &settings, plans))
+    let (db, queue) = (db.inner().clone(), queue.inner().clone());
+    tokio::task::spawn_blocking(move || execute_batch_organize(&db, &queue, &settings, plans))
         .await
         .map_err(|e| format!("execute_batch_organize join error: {e}"))?
 }
@@ -3338,16 +3153,20 @@ pub async fn execute_batch_organize_command(
 /// #73: one-click undo of the latest batch that still has moved / undo_refused items
 pub fn undo_last_organize_batch(
     db: &Arc<Mutex<Database>>,
+    queue: &TaskQueue,
 ) -> Result<crate::batch_organize::OrganizeUndoResult, String> {
-    crate::batch_organize::undo_last_organize_batch(db, None).map_err(|e| format!("{e:#}"))
+    let suppressions = queue.path_suppressions()?;
+    crate::batch_organize::undo_last_organize_batch(db, Some(&suppressions))
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 pub async fn undo_last_organize_batch_command(
     db: State<'_, Arc<Mutex<Database>>>,
+    queue: State<'_, Arc<TaskQueue>>,
 ) -> Result<crate::batch_organize::OrganizeUndoResult, String> {
-    let db = db.inner().clone();
-    tokio::task::spawn_blocking(move || undo_last_organize_batch(&db))
+    let (db, queue) = (db.inner().clone(), queue.inner().clone());
+    tokio::task::spawn_blocking(move || undo_last_organize_batch(&db, &queue))
         .await
         .map_err(|e| format!("undo_last_organize_batch join error: {e}"))?
 }
@@ -3372,6 +3191,43 @@ pub async fn get_last_undoable_organize_batch_command(
     tokio::task::spawn_blocking(move || get_last_undoable_organize_batch(&db))
         .await
         .map_err(|e| format!("get_last_undoable_organize_batch join error: {e}"))?
+}
+
+#[cfg(test)]
+mod json_name_tests {
+    use super::{ResolvePathCollisionOutcome, ResolveSuspectedOutcome};
+    use crate::database::Database;
+
+    /// The names `src/types.ts` reads
+    #[test]
+    fn resolve_results_and_source_ids_use_the_names_the_ui_reads() {
+        let db = Database::new(":memory:").unwrap();
+        db.insert_file("/videos/a.mp4", 1, None).unwrap();
+        let file = Box::new(db.get_files_with_metadata().unwrap().remove(0));
+        let new_path = String::from("/videos/a-1.mp4");
+        let cases = [
+            (serde_json::to_value(&file), "sourceIds"),
+            (
+                serde_json::to_value(ResolveSuspectedOutcome::Confirmed { file_id: 1 }),
+                "fileId",
+            ),
+            (
+                serde_json::to_value(ResolveSuspectedOutcome::Ignored {
+                    file: file.clone(),
+                    pipeline_enqueued: true,
+                }),
+                "pipelineEnqueued",
+            ),
+            (
+                serde_json::to_value(ResolvePathCollisionOutcome::Suffix { file, new_path }),
+                "newPath",
+            ),
+        ];
+        for (json, key) in cases {
+            let json = json.unwrap();
+            assert!(json.get(key).is_some(), "{key} missing in {json}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3440,12 +3296,15 @@ mod media_info_backfill_single_flight_tests {
 #[cfg(test)]
 mod path_tests {
     use super::{
-        canonicalize_user_path, normalize_scan_directories, save_settings,
-        save_settings_with_secret_opts, validate_organize_absolute_paths,
+        canonicalize_user_path, execute_batch_organize, normalize_scan_directories,
+        preview_batch_organize, save_settings, save_settings_with_secret_opts,
+        undo_last_organize_batch, validate_organize_absolute_paths,
     };
+    use crate::database::{Database, Metadata};
     use crate::settings::{public_settings_snapshot, AppSettings, SettingsStore};
+    use crate::task_queue::TaskQueue;
     use std::fs;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -3523,6 +3382,61 @@ mod path_tests {
         let err = save_settings(&store, settings).expect_err("reject broken rule");
         assert!(err.contains("第 1 條"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_settings_never_replaces_keys_it_could_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        let store = Mutex::new(SettingsStore::new(dir.path()));
+        let error = save_settings(&store, AppSettings::default()).unwrap_err();
+        assert!(error.contains("settings.json"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
+    }
+
+    /// The watcher would import, and maybe move, a file the app itself just moved
+    #[test]
+    fn batch_organize_and_undo_keep_the_watcher_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path().join("a.db").to_str().unwrap()).unwrap();
+        let src = dir.path().join("one.mp4");
+        fs::write(&src, b"one").unwrap();
+        let file_id = db.insert_file(src.to_str().unwrap(), 3, None).unwrap();
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("One".to_string()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let queue = TaskQueue::with_concurrency(1);
+        let settings = AppSettings {
+            output_template: "lib/{{title}}.{{ext}}".to_string(),
+            ..AppSettings::default()
+        };
+        let preview = preview_batch_organize(&db, &settings, None).unwrap();
+        let dst_path = preview.items[0].dst_path.clone();
+        let plans = vec![crate::batch_organize::OrganizeExecutePlanItem {
+            file_id,
+            dst_path: dst_path.clone(),
+        }];
+        let suppressed = |path: &str| {
+            let paths = queue.path_suppressions().unwrap();
+            paths.is_suppressed(std::path::Path::new(path))
+        };
+
+        let done = execute_batch_organize(&db, &queue, &settings, plans).unwrap();
+        assert_eq!(done.moved, 1);
+        assert!(suppressed(&dst_path));
+        assert!(!suppressed(src.to_str().unwrap()));
+        assert_eq!(undo_last_organize_batch(&db, &queue).unwrap().undone, 1);
+        assert!(suppressed(src.to_str().unwrap()));
     }
 
     #[test]

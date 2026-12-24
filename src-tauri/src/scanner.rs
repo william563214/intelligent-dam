@@ -7,7 +7,7 @@ use crate::file_status;
 use crate::path_suppression::PathSuppression;
 use crate::phash;
 use crate::settings::MediaGenOptions;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -195,12 +195,20 @@ const video_extensions: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg",
 ];
 
-/// True when path has a known video extension (case-insensitive).
+/// Deleted files and system data at the top of a drive
+fn is_system_folder(name: &std::ffi::OsStr) -> bool {
+    ["$RECYCLE.BIN", "System Volume Information", ".Trashes"]
+        .iter()
+        .any(|folder| name.eq_ignore_ascii_case(folder))
+}
+
+/// True when path has a known video extension (case-insensitive) and was not deleted.
 pub fn is_video_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| video_extensions.contains(&ext.to_lowercase().as_str()))
         .unwrap_or(false)
+        && !path.iter().any(is_system_folder)
 }
 
 /// Options for directory walk (#96)
@@ -209,43 +217,50 @@ pub struct ScanWalkOptions {
     pub exclude_patterns: Vec<String>,
 }
 
-/// Walk a directory and collect video files. No DB and no ffmpeg.
-#[allow(dead_code)]
-pub fn scan_directory<P: AsRef<Path>>(path: P) -> Result<Vec<ScannedFile>> {
-    scan_directory_with_options(path, &ScanWalkOptions::default())
+/// What a walk found, and what it could not read
+#[derive(Debug, Default)]
+pub struct ScanWalk {
+    pub files: Vec<ScannedFile>,
+    pub unreadable: Vec<String>,
 }
 
-/// Walk a directory applying exclude patterns relative to the scan root (#96)
-pub fn scan_directory_with_options<P: AsRef<Path>>(
-    path: P,
-    options: &ScanWalkOptions,
-) -> Result<Vec<ScannedFile>> {
-    let root = path.as_ref();
+/// Walk directories and collect video files. No DB and no ffmpeg.
+/// Exclude patterns are relative to each scan root (#96)
+pub fn scan_directories_with_options(paths: &[String], options: &ScanWalkOptions) -> ScanWalk {
     let compiled = crate::settings::compile_scan_exclude_patterns(&options.exclude_patterns);
-    let mut files = Vec::new();
-
-    for entry in WalkDir::new(root)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-    {
-        let path = entry.path();
-
-        if crate::settings::path_matches_compiled_scan_exclude(path, Some(root), &compiled) {
-            continue;
-        }
-
-        if is_video_path(path) {
-            let metadata = std::fs::metadata(path)
-                .with_context(|| format!("Failed to read metadata for {:?}", path))?;
-
+    let mut found = ScanWalk::default();
+    for root in paths.iter().map(Path::new) {
+        let entries = WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| !is_system_folder(e.file_name()));
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    found.unreadable.push(e.to_string());
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if !entry.file_type().is_file()
+                || !is_video_path(path)
+                || crate::settings::path_matches_compiled_scan_exclude(path, Some(root), &compiled)
+            {
+                continue;
+            }
+            let metadata = match std::fs::metadata(path) {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    found.unreadable.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
             let mtime = metadata
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .and_then(|d| i64::try_from(d.as_secs()).ok());
-
-            files.push(ScannedFile {
+            found.files.push(ScannedFile {
                 path: path.to_path_buf(),
                 size: metadata.len(),
                 phash: None,
@@ -253,31 +268,7 @@ pub fn scan_directory_with_options<P: AsRef<Path>>(
             });
         }
     }
-
-    Ok(files)
-}
-
-/// Walk multiple directories. Continues on per-directory errors.
-#[allow(dead_code)]
-pub fn scan_directories(paths: &[String]) -> Vec<ScannedFile> {
-    scan_directories_with_options(paths, &ScanWalkOptions::default())
-}
-
-/// Walk multiple directories with exclude patterns (#96)
-pub fn scan_directories_with_options(
-    paths: &[String],
-    options: &ScanWalkOptions,
-) -> Vec<ScannedFile> {
-    let mut all = Vec::new();
-    for path in paths {
-        match scan_directory_with_options(path, options) {
-            Ok(files) => all.extend(files),
-            Err(e) => {
-                eprintln!("Failed to scan directory {}: {}", path, e);
-            }
-        }
-    }
-    all
+    found
 }
 
 /// True when an existing library row is unchanged vs the scanned file (#96)
@@ -1608,7 +1599,7 @@ pub fn sprite_already_present(existing: Option<&str>) -> bool {
     existing.map(|s| !s.trim().is_empty()).unwrap_or(false)
 }
 
-fn unique_sprite_staging_path(sprite_dir: &Path, file_id: i64) -> PathBuf {
+pub(crate) fn unique_sprite_staging_path(sprite_dir: &Path, file_id: i64) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2208,6 +2199,26 @@ mod tests {
         assert!(!is_video_path(Path::new("/tmp/noext")));
     }
 
+    fn walk(dir: &Path, options: &ScanWalkOptions) -> ScanWalk {
+        scan_directories_with_options(&[dir.to_string_lossy().to_string()], options)
+    }
+
+    /// Scanning a whole drive must not bring deleted videos back
+    #[test]
+    fn deleted_videos_in_the_recycle_bin_are_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["$RECYCLE.BIN/S-1-5-21", "$Recycle.Bin", ".Trashes/501", "ok"] {
+            let folder = dir.path().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("a.mp4"), b"a").unwrap();
+            let kept = folder.ends_with("ok");
+            assert_eq!(is_video_path(&folder.join("a.mp4")), kept, "{folder:?}");
+        }
+        let files = walk(dir.path(), &ScanWalkOptions::default()).files;
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].path.ends_with("ok/a.mp4"));
+    }
+
     #[test]
     fn scan_directory_respects_exclude_patterns() {
         let dir = unique_cover_dir("exclude_walk");
@@ -2226,7 +2237,7 @@ mod tests {
                 "*.tmp.mp4".to_string(),
             ],
         };
-        let files = scan_directory_with_options(&dir, &options).unwrap();
+        let files = walk(&dir, &options).files;
         let names: Vec<_> = files
             .iter()
             .filter_map(|f| f.path.file_name().and_then(|n| n.to_str()))
@@ -2234,6 +2245,32 @@ mod tests {
         assert!(names.contains(&"keep.mp4"));
         assert!(!names.iter().any(|n| *n == "x.mp4"));
         assert!(!names.iter().any(|n| *n == "wip.tmp.mp4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_unreadable_file_does_not_drop_the_whole_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_cover_dir("unreadable");
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(dir.join("a.mp4"), b"a").unwrap();
+        fs::write(locked.join("b.mp4"), b"b").unwrap();
+        fs::write(dir.join("z.mp4"), b"z").unwrap();
+        // Listable, but nothing inside can be read
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        let found = walk(&dir, &ScanWalkOptions::default());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(found.unreadable.len(), 1, "{:?}", found.unreadable);
+        let names: Vec<_> = found
+            .files
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        for good in ["a.mp4", "z.mp4"] {
+            assert!(names.iter().any(|n| n == good), "{good} missing from {names:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

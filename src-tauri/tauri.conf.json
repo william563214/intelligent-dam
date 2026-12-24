@@ -24,8 +24,8 @@
         "enable": true,
         "scope": [
           "$TEMP/intelligent_dam/**",
-          "$APPLOCALDATA/**",
-          "$APPDATA/**"
+          "$APPDATA/covers/**",
+          "$APPDATA/sprites/**"
         ]
       }
     }

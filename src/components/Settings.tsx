@@ -37,6 +37,7 @@ import type {
   MissingCleanupOptions,
   MissingReconcileReport,
   PipelineProgressEvent,
+  SaveSettingsOptions,
   ScanMediaInfoProgressEvent,
   ScanPhashProgressEvent,
   TaskQueueProgressEvent,
@@ -371,8 +372,8 @@ export default function Settings() {
       setBackupMessage(null);
       // Persist current backup settings before creating so path/retention apply
       if (!loadError) {
-        await saveSettings({
-          ...settings,
+        await save_only({
+          backupDir: settings.backupDir,
           backupRetentionCount: clamp_backup_retention_count(
             settings.backupRetentionCount
           ),
@@ -463,8 +464,16 @@ export default function Settings() {
       setMissingBusy(true);
       setMissingMessage(null);
       const result = await cleanupMissingFiles(missingCleanupOptions);
+      const left_out = [
+        result.skippedOfflineRowCount
+          ? `；磁碟離線略過 ${result.skippedOfflineRowCount} 筆`
+          : "",
+        result.orphanCacheSkippedBusy
+          ? "；有工作正在執行，這次沒有清快取，請稍後再試"
+          : "",
+      ].join("");
       setMissingMessage(
-        `清理完成：標為 missing ${result.markedMissingCount} 筆、刪除列 ${result.deletedRowCount} 筆、刪除孤兒快取 ${result.deletedOrphanCacheCount} 個（約 ${format_orphan_cache_bytes(result.deletedOrphanCacheBytes)}）；含個人資料保留 ${result.skippedPersonalDataRowCount} 筆`
+        `清理完成：標為 missing ${result.markedMissingCount} 筆、刪除列 ${result.deletedRowCount} 筆、刪除孤兒快取 ${result.deletedOrphanCacheCount} 個（約 ${format_orphan_cache_bytes(result.deletedOrphanCacheBytes)}）；含個人資料保留 ${result.skippedPersonalDataRowCount} 筆${left_out}`
       );
       const report = await checkMissingFiles();
       setMissingReport(report);
@@ -702,9 +711,7 @@ export default function Settings() {
       );
     } catch (e) {
       console.error("Failed to load settings:", e);
-      const message =
-        e instanceof Error ? e.message : typeof e === "string" ? e : "未知錯誤";
-      setLoadError(message);
+      setLoadError(e instanceof Error ? e.message : String(e));
       // 不把預設值當成已載入成功 避免用空預設覆寫磁碟上的設定
     } finally {
       setLoading(false);
@@ -733,6 +740,31 @@ export default function Settings() {
     ) as ThumbnailDensitySetting,
     minFreeDiskMb: clamp_min_free_disk_mb(settings.minFreeDiskMb),
   });
+
+  /** Save only what a button needs: other unsaved edits wait for 儲存設定 */
+  const save_only = async (
+    patch: Partial<AppSettings>,
+    options?: SaveSettingsOptions
+  ) =>
+    saveSettings(
+      { ...settings_from_response(await getSettings()), ...patch },
+      options
+    );
+
+  /** What the scan and the folder watcher read */
+  const scan_settings = () => {
+    const next = settings_with_normalized_excludes();
+    return {
+      scanDirectories: next.scanDirectories,
+      scanExcludePatterns: next.scanExcludePatterns,
+      scanComputePhash: next.scanComputePhash,
+      scanGenerateCover: next.scanGenerateCover,
+      scanGenerateSprite: next.scanGenerateSprite,
+      scanForceRescan: next.scanForceRescan,
+      thumbnailDensity: next.thumbnailDensity,
+      minFreeDiskMb: next.minFreeDiskMb,
+    };
+  };
 
   const handleSaveSettings = async () => {
     if (loadError) {
@@ -778,15 +810,11 @@ export default function Settings() {
     }
     try {
       setSaving(true);
-      const next = settings_with_normalized_excludes();
-      await saveSettings(
-        { ...next, stashdbApiKey: "" },
-        { clearStashdbApiKey: true }
-      );
+      await save_only({ stashdbApiKey: "" }, { clearStashdbApiKey: true });
       setHasStashdbApiKey(false);
       setSettings((prev) => ({ ...prev, stashdbApiKey: "" }));
     } catch (e) {
-      alert(`清除失敗: ${e instanceof Error ? e.message : "未知錯誤"}`);
+      alert(`清除失敗: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSaving(false);
     }
@@ -801,15 +829,14 @@ export default function Settings() {
     }
     try {
       setSaving(true);
-      const next = settings_with_normalized_excludes();
-      await saveSettings(
-        { ...next, theporndbApiToken: "" },
+      await save_only(
+        { theporndbApiToken: "" },
         { clearTheporndbApiToken: true }
       );
       setHasTheporndbApiToken(false);
       setSettings((prev) => ({ ...prev, theporndbApiToken: "" }));
     } catch (e) {
-      alert(`清除失敗: ${e instanceof Error ? e.message : "未知錯誤"}`);
+      alert(`清除失敗: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSaving(false);
     }
@@ -956,13 +983,10 @@ export default function Settings() {
       alert("請先添加至少一個掃描目錄");
       return;
     }
-    if (!assertOrganizePathsAbsolute()) {
-      return;
-    }
     try {
       setWatcherBusy(true);
       setWatcherMessage(null);
-      await saveSettings(settings);
+      await save_only(scan_settings());
       const status = await startWatcher();
       setWatcherStatus(status);
       setWatcherMessage(`監控已啟動 (${status.watchedPaths.length} 個目錄)`);
@@ -1082,12 +1106,18 @@ export default function Settings() {
   const handleTestConnectivity = async () => {
     try {
       setConnectivityBusy(true);
-      // 先把目前表單寫入 讓測試讀到最新路徑／URL／金鑰（空金鑰欄維持既有）
+      // 先寫入刮削來源 讓測試讀到最新路徑／URL／金鑰（空金鑰欄維持既有）
       if (!loadError) {
-        if (!assertOrganizePathsAbsolute()) {
-          return;
-        }
-        await saveSettings(settings);
+        await save_only({
+          avdcPath: settings.avdcPath,
+          avdcSource: settings.avdcSource,
+          stashdbUrl: settings.stashdbUrl,
+          stashdbApiKey: settings.stashdbApiKey,
+          stashdbSource: settings.stashdbSource,
+          theporndbUrl: settings.theporndbUrl,
+          theporndbApiToken: settings.theporndbApiToken,
+          theporndbSource: settings.theporndbSource,
+        });
         const reloaded = await getSettings();
         setHasStashdbApiKey(Boolean(reloaded.hasStashdbApiKey));
         setHasTheporndbApiToken(Boolean(reloaded.hasTheporndbApiToken));
@@ -1227,22 +1257,23 @@ export default function Settings() {
       alert("請先添加至少一個掃描目錄");
       return;
     }
-    if (!assertOrganizePathsAbsolute()) {
-      return;
-    }
 
     try {
       setScanning(true);
       setScanResult(null);
       setScanPhashProgress(null);
-      const next = settings_with_normalized_excludes();
-      setSettings(next);
-      await saveSettings(next);
+      const next = scan_settings();
+      await save_only(next);
       const result = await scanMultipleDirectories(next.scanDirectories);
-      setScanResult(`掃描完成！成功匯入 ${result.imported_count} 個檔案。`);
+      const unreadable = result.unreadable_count
+        ? `有 ${result.unreadable_count} 個位置讀不到，原因請看錯誤紀錄。`
+        : "";
+      setScanResult(
+        `掃描完成！成功匯入 ${result.imported_count} 個檔案。${unreadable}`
+      );
     } catch (err) {
       setScanResult(
-        `掃描失敗: ${err instanceof Error ? err.message : "未知錯誤"}`
+        `掃描失敗: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
       setScanning(false);
@@ -1977,6 +2008,11 @@ export default function Settings() {
                 placeholder="https://stashdb.org/graphql"
                 className="w-full px-3 py-2 border border-gray-300 rounded-md mb-2"
               />
+              {theporndb_url_insecure_scheme_warning(settings.stashdbUrl) && (
+                <p className="mb-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                  StashDB URL 未使用 https，API key 可能以明文傳送
+                </p>
+              )}
               <div className="flex flex-wrap items-center gap-2 mb-1">
                 <label className="block text-xs text-gray-600">API key</label>
                 <span className="text-xs text-gray-500">

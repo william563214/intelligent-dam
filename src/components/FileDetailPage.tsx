@@ -60,6 +60,8 @@ export default function FileDetailPage({
   const [actionBusy, setActionBusy] = useState<"open" | "reveal" | null>(null);
   const [ratingBusy, setRatingBusy] = useState(false);
   const detail_request_id = useRef(0);
+  const shown_id = useRef(fileId);
+  shown_id.current = fileId;
 
   const loadDetail = useCallback(async () => {
     const request_id = detail_request_id.current + 1;
@@ -141,14 +143,12 @@ export default function FileDetailPage({
 
   const reloadFile = async (id: number): Promise<FileWithMetadata | null> => {
     const row = await getFileDetail(id);
-    if (!row) {
-      setMissing(true);
-      setDetail(null);
-      return null;
+    // The user may have gone to another file meanwhile
+    if (id === shown_id.current) {
+      setMissing(!row);
+      setDetail(row);
     }
-    setDetail(row);
-    setMissing(false);
-    return file_detail_as_with_metadata(row);
+    return row && file_detail_as_with_metadata(row);
   };
 
   const copyPath = async () => {
@@ -167,11 +167,7 @@ export default function FileDetailPage({
     setActionError(null);
     try {
       await openWithDefaultPlayer(detail.file.id);
-      const row = await getFileDetail(detail.file.id);
-      if (row) {
-        setDetail(row);
-        setMissing(false);
-      }
+      await reloadFile(detail.file.id);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -200,10 +196,11 @@ export default function FileDetailPage({
     setActionError(null);
     try {
       await setFileRating(detail.file.id, value);
-      setDetail({
-        ...detail,
-        file: { ...detail.file, rating: value },
-      });
+      setDetail((prev) =>
+        prev?.file.id === detail.file.id
+          ? { ...prev, file: { ...prev.file, rating: value } }
+          : prev
+      );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -610,12 +607,7 @@ export default function FileDetailPage({
           reloadFile={reloadFile}
           onReloaded={(item) => {
             setDetail((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    ...item,
-                  }
-                : prev
+              prev?.file.id === item.file.id ? { ...prev, ...item } : prev
             );
           }}
         />

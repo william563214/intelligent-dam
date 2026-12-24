@@ -701,6 +701,29 @@ fn enqueue_pipeline_empty_noop_and_skips_unknown_file_ids() {
     assert_eq!(skipped.skipped, 1);
 }
 
+/// A drive that is not plugged in used to look like an empty folder
+#[tokio::test]
+async fn scan_reports_folders_it_could_not_read() {
+    let fx = Fixture::new();
+    let media = fx.temp().join("media");
+    fs::create_dir_all(&media).unwrap();
+    fs::write(media.join("a.mp4"), b"a").unwrap();
+    let gone = fx.temp().join("unplugged");
+    let settings = AppSettings {
+        scan_compute_phash: false,
+        scan_generate_cover: false,
+        scan_generate_sprite: false,
+        ..AppSettings::default()
+    };
+    let paths = [&gone, &media].map(|p| p.to_string_lossy().to_string());
+    let scan = scan_multiple_directories(paths.to_vec(), &fx.db, &fx.queue, &settings, None)
+        .await
+        .unwrap();
+    assert_eq!((scan.imported_count, scan.unreadable_count), (1, 1));
+    let logs = fx.db.lock().unwrap().list_error_logs(5).unwrap();
+    assert!(logs.iter().any(|l| l.message.contains("unplugged")), "{logs:?}");
+}
+
 #[test]
 fn enqueue_pipeline_queues_existing_on_disk_file() {
     let fx = Fixture::new();
@@ -840,6 +863,85 @@ fn resolve_suspected_confirm_ignore_and_errors() {
         "expected no pending error"
     );
     let _ = keeper2;
+}
+
+/// A plain `pub fn` command runs on the UI thread and freezes the window while it waits
+#[test]
+fn commands_waiting_for_the_database_stay_off_the_ui_thread() {
+    let source = include_str!("../src/commands.rs").replace("\r\n", "\n");
+    let signatures: Vec<&str> = source
+        .split("#[tauri::command]\npub fn ")
+        .skip(1)
+        .filter_map(|rest| rest.split('{').next())
+        .collect();
+    assert!(!signatures.is_empty());
+    for signature in signatures {
+        assert!(!signature.contains("Mutex<Database>"), "{signature}");
+    }
+}
+
+/// Commands run side by side, so a second click can arrive while the first one still moves
+#[test]
+fn resolving_one_collision_twice_at_once_moves_the_file_once() {
+    for _ in 0..20 {
+        let fx = Fixture::new();
+        let src = fx.temp().join("new.mp4");
+        let taken = fx.temp().join("taken.mp4");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&taken, b"old").unwrap();
+        let id = {
+            let db = fx.db.lock().unwrap();
+            let (id, _) = db.upsert_file(src.to_str().unwrap(), 3, None).unwrap();
+            db.mark_path_collision_atomic(id, taken.to_str().unwrap(), None).unwrap();
+            id
+        };
+        let start = std::sync::Barrier::new(2);
+        let resolve = || {
+            start.wait();
+            resolve_path_collision(&fx.db, &fx.queue, id, "suffix", false)
+        };
+        let results = std::thread::scope(|s| {
+            let other = s.spawn(resolve);
+            [resolve(), other.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        let refused = results.into_iter().find_map(Result::err).unwrap();
+        assert!(refused.contains("is not path_collision"), "{refused}");
+        let path = fx.db.lock().unwrap().get_file_by_id(id).unwrap().path;
+        assert!(Path::new(&path).is_file(), "{path}");
+    }
+}
+
+/// An offline drive turns the status into missing, and back into ready on return
+#[test]
+fn a_suspicion_can_still_be_ignored_after_the_drive_was_offline() {
+    for back_online in [false, true] {
+        let fx = Fixture::new();
+        let path = fx.temp().join("near.mp4");
+        fs::write(&path, b"n").unwrap();
+        let near = {
+            let db = fx.db.lock().unwrap();
+            let (keeper, _) = db
+                .upsert_file("/videos/keeper.mp4", 1, Some("0000000000000000".into()))
+                .unwrap();
+            let (near, _) = db
+                .upsert_file(path.to_str().unwrap(), 2, Some("000000000000000f".into()))
+                .unwrap();
+            db.mark_suspected_duplicate_atomic(near, keeper, 4, None).unwrap();
+            db.update_file_status(near, "missing").unwrap();
+            if back_online {
+                assert!(db.reconcile_file_missing_status(near).unwrap());
+            }
+            near
+        };
+
+        resolve_suspected_duplicate(&fx.db, &fx.queue, near, "ignore").expect("ignore");
+
+        let db = fx.db.lock().unwrap();
+        assert!(db.get_pending_suspected_duplicate(near).unwrap().is_none());
+        let status = db.get_file_by_id(near).unwrap().status;
+        assert_eq!(status, if back_online { "ready" } else { "missing" });
+    }
 }
 
 #[test]
@@ -1319,6 +1421,48 @@ fn path_collision_overwrite_requeries_when_occupant_already_moved() {
         stale.status, "missing",
         "stale occupant must not be marked missing"
     );
+}
+
+#[test]
+fn path_collision_overwrite_refuses_a_file_the_user_was_not_shown() {
+    let fx = Fixture::new();
+    let media = fx.temp().join("other_occ");
+    fs::create_dir_all(&media).expect("mkdir");
+    let occupied = media.join("Demo.mp4");
+    let incoming = media.join("incoming.mp4");
+    let moved_away = media.join("elsewhere.mp4");
+    fs::write(&incoming, b"new-bytes").expect("write incoming");
+    fs::write(&moved_away, b"shown").expect("write shown");
+
+    let (file_id, newcomer) = {
+        let db = fx.db.lock().expect("lock");
+        let (shown, _) = db
+            .upsert_file(occupied.to_str().expect("utf8"), 5, None)
+            .expect("shown");
+        let (id, _) = db
+            .upsert_file(incoming.to_str().expect("utf8"), 9, None)
+            .expect("incoming");
+        db.mark_path_collision_atomic(id, occupied.to_str().expect("utf8"), Some(shown))
+            .expect("mark");
+        // The shown file moved away and another one was organized to the same place
+        db.update_file_path(shown, moved_away.to_str().expect("utf8"))
+            .expect("move shown");
+        fs::write(&occupied, b"newcomer").expect("write newcomer");
+        let (newcomer, _) = db
+            .upsert_file(occupied.to_str().expect("utf8"), 8, None)
+            .expect("newcomer");
+        (id, newcomer)
+    };
+
+    let err = resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true)
+        .expect_err("must refuse");
+    assert!(err.contains(&format!("#{newcomer}")), "{err}");
+    assert_eq!(fs::read(&occupied).unwrap(), b"newcomer");
+    assert_eq!(fs::read(&incoming).unwrap(), b"new-bytes");
+
+    // The user has now been told which file it is
+    resolve_path_collision(&fx.db, &fx.queue, file_id, "overwrite", true).expect("overwrite");
+    assert_eq!(fs::read(&occupied).unwrap(), b"new-bytes");
 }
 
 #[test]

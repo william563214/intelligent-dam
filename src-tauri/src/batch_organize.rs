@@ -589,7 +589,8 @@ pub fn execute_batch_organize(
                 skipped += 1;
                 continue;
             }
-            if let Some(occupant) = guard.find_file_occupying_path(&dst_norm, file_id)? {
+            let occupant = guard.find_file_occupying_path(&dst_norm, file_id)?;
+            if let Some(occupant) = occupant.filter(|f| f.status != file_status::missing) {
                 guard.update_organize_batch_item_status(
                     item.id,
                     "skipped",
@@ -789,23 +790,20 @@ fn undo_one_item(
         return Ok(false);
     };
 
-    let current = {
-        let guard = db
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        match guard.get_file_by_id(file_id) {
-            Ok(f) => f,
-            Err(_) => {
-                refuse_undo(
-                    db,
-                    item,
-                    true,
-                    "undo refused: file row deleted",
-                    &format!("file_id={file_id}"),
-                )?;
-                return Ok(false);
-            }
-        }
+    // refuse_undo locks the database itself: never call it with the guard held
+    let found = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?
+        .get_file_by_id(file_id);
+    let Ok(current) = found else {
+        refuse_undo(
+            db,
+            item,
+            true,
+            "undo refused: file row deleted",
+            &format!("file_id={file_id}"),
+        )?;
+        return Ok(false);
     };
     let current_path = path_template::normalize_db_path(&current.path);
     let expected_dst = path_template::normalize_db_path(&item.dst_path);
@@ -836,6 +834,22 @@ fn undo_one_item(
 
     if !dest_matches_mover_identity(dest, item.size, item.phash.as_deref())? {
         let dest_size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        if dest_size == item.size && crate::phash::calculate_video_phash(dest).is_err() {
+            // No FFmpeg says nothing about the file, so this try does not count
+            let reason = "無法計算影片指紋來核對，請確認 FFmpeg 可用後再試一次";
+            let guard = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+            guard.update_organize_batch_item_status(item.id, "undo_refused", Some(reason))?;
+            let _ = guard.insert_error_log(
+                "batch_undo",
+                item.file_id,
+                Some(&item.dst_path),
+                reason,
+                None,
+            );
+            return Ok(false);
+        }
         refuse_undo(
             db,
             item,
@@ -861,21 +875,27 @@ fn undo_one_item(
         return Ok(false);
     }
 
-    {
+    let occupant = {
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        if let Some(occupant) = guard.find_file_occupying_path(&expected_src, file_id)? {
-            refuse_undo(
-                db,
-                item,
-                false,
-                "undo refused: source path occupied by another Files row",
-                &format!("occupant_id={} path={}", occupant.id, occupant.path),
-            )?;
-            return Ok(false);
+        let occupant = guard
+            .find_file_occupying_path(&expected_src, file_id)?
+            .filter(|f| f.status != file_status::missing);
+        if occupant.is_none() {
+            guard.update_organize_batch_item_status(item.id, "undoing", None)?;
         }
-        guard.update_organize_batch_item_status(item.id, "undoing", None)?;
+        occupant
+    };
+    if let Some(occupant) = occupant {
+        refuse_undo(
+            db,
+            item,
+            false,
+            "undo refused: source path occupied by another Files row",
+            &format!("occupant_id={} path={}", occupant.id, occupant.path),
+        )?;
+        return Ok(false);
     }
 
     let organized = OrganizedAtWrite::Restore(item.src_organized_at.clone());
@@ -1588,6 +1608,99 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Undo on its own thread: a lock taken twice would hang the test run
+    fn undo_or_panic_when_stuck(db: &Arc<Mutex<Database>>) -> OrganizeUndoResult {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let db = Arc::clone(db);
+        std::thread::spawn(move || {
+            let _ = tx.send(undo_last_organize_batch(&db, None));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("undo is stuck")
+            .expect("undo")
+    }
+
+    fn organize_one(label: &str) -> (PathBuf, Arc<Mutex<Database>>, PathBuf, i64) {
+        let root = temp_root(label);
+        let db = open_db(&root);
+        let src = root.join("inbox").join("a.mp4");
+        fs::create_dir_all(src.parent().unwrap()).expect("mkdir");
+        let id = seed_file(&db, &src, "Alpha");
+        let settings = settings_with_template("lib/{{title}}.{{ext}}");
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        let exec = execute_batch_organize(&db, &settings, plans_from_preview(&preview), None)
+            .expect("exec");
+        assert_eq!(exec.moved, 1);
+        (root, db, src, id)
+    }
+
+    #[test]
+    fn undo_is_refused_when_another_row_holds_the_original_path() {
+        let (root, db, src, _) = organize_one("undo-occupied-row");
+        // Imported later under the old name, then deleted in Explorer: only the row is left
+        db.lock().unwrap().insert_file(src.to_str().unwrap(), 5, None).expect("insert");
+        let undo = undo_or_panic_when_stuck(&db);
+        assert_eq!(undo.undone, 0);
+        assert!(!src.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A row whose file was deleted outside the app keeps its data but not the path
+    #[test]
+    fn a_missing_files_row_blocks_neither_organize_nor_undo() {
+        let root = temp_root("stale-row");
+        let db = open_db(&root);
+        let src = root.join("inbox").join("a.mp4");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let id = seed_file(&db, &src, "T");
+        let mut settings = AppSettings::default();
+        settings.organize_output_root = root.join("lib").to_string_lossy().to_string();
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        let dest = preview.items[0].dst_path.clone();
+        let add_missing = |path: &str| {
+            let guard = db.lock().unwrap();
+            let gone = guard.insert_file(path, 5, None).unwrap();
+            guard.set_file_rating(gone, Some(4)).unwrap();
+            guard.update_file_status(gone, crate::file_status::missing).unwrap();
+            gone
+        };
+
+        let gone = add_missing(&dest);
+        let exec =
+            execute_batch_organize(&db, &settings, plans_from_preview(&preview), None).expect("exec");
+        assert_eq!((exec.moved, exec.skipped, exec.failed), (1, 0, 0), "{:?}", exec.items);
+        assert!(Path::new(&dest).is_file());
+
+        let gone_too = add_missing(src.to_str().unwrap());
+        let undo = undo_last_organize_batch(&db, None).expect("undo");
+        assert_eq!(undo.undone, 1);
+        assert!(src.is_file());
+
+        let guard = db.lock().unwrap();
+        for id in [gone, gone_too] {
+            let row = guard.get_file_by_id(id).unwrap();
+            assert_eq!(row.status, crate::file_status::missing);
+            assert_eq!(row.rating, Some(4), "its data stays");
+            assert!(row.path.contains("#displaced-"), "{}", row.path);
+        }
+        drop(guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_is_refused_when_the_file_row_is_gone() {
+        let (root, db, _, id) = organize_one("undo-row-gone");
+        db.lock()
+            .unwrap()
+            .conn
+            .execute_batch(&format!(
+                "PRAGMA foreign_keys = OFF; DELETE FROM Files WHERE id = {id};"
+            ))
+            .unwrap();
+        assert_eq!(undo_or_panic_when_stuck(&db).undone, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn organized_file_can_be_deleted_with_batch_items() {
         let root = temp_root("delete-organized");
@@ -1915,6 +2028,32 @@ mod tests {
         assert_eq!(undo.refused, 0);
         assert!(src_ok.is_file());
         assert!(src_bad.is_file(), "skipped item must stay put");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Without FFmpeg the file cannot be compared, which says nothing about it
+    #[test]
+    fn undo_that_cannot_compare_fingerprints_can_always_be_retried() {
+        let root = temp_root("undo-no-ffmpeg");
+        let db = open_db(&root);
+        let src = root.join("inbox").join("one.mp4");
+        fs::create_dir_all(src.parent().unwrap()).expect("mkdir");
+        let id = seed_file(&db, &src, "One");
+        let hash = "0123456789abcdef";
+        db.lock().unwrap().update_file_phash(id, hash).expect("phash");
+        let settings = settings_with_template("lib/{{title}}.{{ext}}");
+        let preview = preview_batch_organize(&db, &settings, Some(vec![id])).expect("preview");
+        execute_batch_organize(&db, &settings, plans_from_preview(&preview), None).expect("exec");
+        assert!(!src.exists());
+
+        for _ in 0..=MAX_ORGANIZE_UNDO_ATTEMPTS {
+            let undo = undo_last_organize_batch(&db, None).expect("undo");
+            assert_eq!((undo.undone, undo.refused), (0, 1));
+            assert!(undo.can_retry, "{:?}", undo.items);
+        }
+        pipeline::heal_identity_override::arm_dest_phash(hash);
+        assert_eq!(undo_last_organize_batch(&db, None).expect("undo").undone, 1);
+        assert!(src.is_file());
         let _ = fs::remove_dir_all(&root);
     }
 

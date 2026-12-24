@@ -190,6 +190,8 @@ fn make_work_dir(file_path: &Path) -> Result<PathBuf> {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("video");
+    // A long video name would not fit in a folder name with the rest
+    let stem: String = stem.chars().take(40).collect();
     let unique = format!(
         "idam-phash-{}-{}",
         stem,
@@ -341,6 +343,15 @@ mod tests {
     fn solid_image(color: [u8; 3], w: u32, h: u32) -> DynamicImage {
         let img = RgbImage::from_fn(w, h, |_, _| Rgb(color));
         DynamicImage::ImageRgb8(img)
+    }
+
+    #[test]
+    fn work_dir_name_fits_the_longest_video_name() {
+        // 80 CJK characters already take 240 of the 255 bytes a name may have
+        for stem in ["片".repeat(80), "x".repeat(250)] {
+            let dir = make_work_dir(Path::new(&format!("/videos/{stem}.mp4"))).expect("work dir");
+            fs::remove_dir(&dir).unwrap();
+        }
     }
 
     #[test]

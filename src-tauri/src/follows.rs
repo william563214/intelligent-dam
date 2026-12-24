@@ -716,7 +716,7 @@ async fn check_list(
     let mut stopped: Option<String> = None;
     let mut requested = false;
     for follow in follows {
-        let outcome = if follow.endpoint != endpoint {
+        let outcome = if normalize_stashdb_graphql_url(&follow.endpoint) != endpoint {
             Err("StashDB 網址已變更，請取消後重新追蹤".to_string())
         } else if let Some(message) = &stopped {
             Err(message.clone())
@@ -944,6 +944,23 @@ mod tests {
         let releases = db.lock().unwrap().list_releases(ReleaseStatus::New, &[]).unwrap();
         assert_eq!(releases[0].followed, ["Ada"]);
         assert_eq!(releases[0].url.as_deref(), Some("https://stashdb.org/scenes/b"));
+    }
+
+    /// Requests now always use https, also for follows saved before that
+    #[test]
+    fn follows_saved_with_the_http_address_keep_working() {
+        let db = open();
+        let id = follow(&db, "Ada");
+        db.lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE Follows SET endpoint = 'http://stashdb.org/graphql' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        let (result, _) = check(&db, vec![page(&[])]);
+        assert_eq!(result.checked, 1, "{result:?}");
     }
 
     #[test]

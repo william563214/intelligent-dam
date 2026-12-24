@@ -356,7 +356,7 @@ pub fn run() {
                         }
                     }
                 }
-                db_backup::spawn_backup_scheduler(Arc::clone(&db), app_data_dir.clone());
+                db_backup::spawn_backup_scheduler(Arc::clone(&db), app.handle().clone());
                 follows::spawn_follow_scheduler(Arc::clone(&db), app_data_dir.clone());
             }
 
@@ -389,7 +389,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::scan_directory_command,
             commands::scan_multiple_directories_command,
             commands::get_all_files_command,
             commands::query_library_command,
@@ -414,7 +413,6 @@ pub fn run() {
             commands::apply_scrape_candidate_command,
             commands::update_file_metadata_command,
             commands::generate_preview_command,
-            commands::generate_thumbnail_command,
             commands::check_ffmpeg_available_command,
             commands::get_settings_command,
             commands::save_settings_command,
@@ -442,12 +440,9 @@ pub fn run() {
             commands::get_last_undoable_organize_batch_command,
             commands::unlock_metadata_field_command,
             commands::lock_metadata_field_command,
-            commands::undo_last_metadata_change_batch_command,
-            commands::undo_metadata_change_batch_command,
             commands::undo_metadata_change_batch_for_file_command,
             commands::list_metadata_merge_pending_command,
             commands::resolve_metadata_merge_pending_command,
-            commands::get_field_provenance_command,
             commands::list_field_provenance_command,
             commands::list_database_backups_command,
             commands::create_database_backup_command,

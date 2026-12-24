@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   applyScrapeCandidate,
   generatePreview,
@@ -44,7 +44,12 @@ interface MetadataEditorPanelProps {
   reloadFile: (fileId: number) => Promise<FileWithMetadata | null>;
 }
 
-export default function MetadataEditorPanel({
+/** One editor per file: edits and late answers never reach the next file */
+export default function MetadataEditorPanel(props: MetadataEditorPanelProps) {
+  return <MetadataEditor key={props.file.file.id} {...props} />;
+}
+
+function MetadataEditor({
   file,
   onReloaded,
   reloadFile,
@@ -52,11 +57,21 @@ export default function MetadataEditorPanel({
   const [selectedFile, setSelectedFile] = useState<FileWithMetadata>(file);
   const [scraping, setScraping] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [formData, setFormData] = useState<Partial<Metadata>>({});
+  /** Only what the user changed; the rest follows the library */
+  const [edits, setEdits] = useState<Partial<Metadata>>({});
+  const formData: Partial<Metadata> = { ...selectedFile.metadata, ...edits };
   const [pendingAll, setPendingAll] = useState<MetadataMergePending[]>([]);
   const [provenance, setProvenance] = useState<FieldProvenance[]>([]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [candidates, setCandidates] = useState<ScrapeCandidate[] | null>(null);
+
+  const mounted_ref = useRef(true);
+  useEffect(() => {
+    mounted_ref.current = true;
+    return () => {
+      mounted_ref.current = false;
+    };
+  }, []);
 
   const refreshPending = useCallback(async (fileId: number) => {
     try {
@@ -80,6 +95,9 @@ export default function MetadataEditorPanel({
   const applyReloaded = useCallback(
     async (fileId: number) => {
       const refreshed = await reloadFile(fileId);
+      if (!mounted_ref.current) {
+        return refreshed;
+      }
       if (refreshed) {
         setSelectedFile(refreshed);
         onReloaded?.(refreshed);
@@ -91,14 +109,9 @@ export default function MetadataEditorPanel({
     [onReloaded, refreshPending, refreshProvenance, reloadFile]
   );
 
-  // Only reset picker / edit mode when the file id changes
-  // Same-id reloads (after scrape) must keep candidates visible (#103 / B1)
   // Load durable multi-match parked by pipeline / prior scrape (#134)
   const file_id = file.file.id;
   useEffect(() => {
-    setSelectedFile(file);
-    setCandidates(null);
-    setEditing(false);
     let cancelled = false;
     void getScrapeChoicePending(file_id)
       .then((pending) => {
@@ -116,8 +129,6 @@ export default function MetadataEditorPanel({
     return () => {
       cancelled = true;
     };
-    // file is read when id changes; avoid clearing candidates on object identity churn
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file_id]);
 
   useEffect(() => {
@@ -125,20 +136,6 @@ export default function MetadataEditorPanel({
   }, [file]);
 
   useEffect(() => {
-    if (selectedFile.metadata) {
-      setFormData(selectedFile.metadata);
-    } else {
-      setFormData({
-        file_id: selectedFile.file.id,
-        title: null,
-        studio: null,
-        release_date: null,
-        summary: null,
-        cover_image: null,
-        sprite_sheet_path: null,
-        source_type: null,
-      });
-    }
     void refreshProvenance(selectedFile.file.id);
     void refreshPending(selectedFile.file.id);
   }, [selectedFile, refreshPending, refreshProvenance]);
@@ -153,7 +150,6 @@ export default function MetadataEditorPanel({
       setCandidates(null);
       const result = await scrapeFile(selectedFile.file.id);
       if (result.success && result.metadata) {
-        setFormData(result.metadata);
         await applyReloaded(selectedFile.file.id);
         const pendingN = result.pending_count ?? 0;
         const filledN = result.filled_count ?? 0;
@@ -175,7 +171,7 @@ export default function MetadataEditorPanel({
         alert(`刮削失敗: ${result.error || "未知錯誤"}`);
       }
     } catch (err) {
-      alert(`刮削錯誤: ${err instanceof Error ? err.message : "未知錯誤"}`);
+      alert(`刮削錯誤: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setScraping(false);
     }
@@ -187,7 +183,6 @@ export default function MetadataEditorPanel({
       const result = await applyScrapeCandidate(selectedFile.file.id, candidate);
       if (result.success && result.metadata) {
         setCandidates(null);
-        setFormData(result.metadata);
         await applyReloaded(selectedFile.file.id);
         const pendingN = result.pending_count ?? 0;
         const filledN = result.filled_count ?? 0;
@@ -202,7 +197,7 @@ export default function MetadataEditorPanel({
         alert(`寫入失敗: ${result.error || "未知錯誤"}`);
       }
     } catch (err) {
-      alert(`寫入錯誤: ${err instanceof Error ? err.message : "未知錯誤"}`);
+      alert(`寫入錯誤: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setScraping(false);
     }
@@ -215,7 +210,7 @@ export default function MetadataEditorPanel({
       await applyReloaded(selectedFile.file.id);
       alert("預覽生成成功！");
     } catch (err) {
-      alert(`生成預覽錯誤: ${err instanceof Error ? err.message : "未知錯誤"}`);
+      alert(`生成預覽錯誤: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setScraping(false);
     }
@@ -224,22 +219,28 @@ export default function MetadataEditorPanel({
   const handleSave = async () => {
     try {
       setScraping(true);
-      const metadata: Metadata = {
+      // Scrapes and previews may have filled other fields since this file was loaded
+      const latest = await reloadFile(selectedFile.file.id);
+      if (!latest) {
+        throw new Error("這個檔案已不在媒體庫");
+      }
+      const next: Partial<Metadata> = { ...latest.metadata, ...edits };
+      await updateFileMetadata(selectedFile.file.id, {
         file_id: selectedFile.file.id,
-        title: formData.title || null,
-        studio: formData.studio || null,
-        release_date: formData.release_date || null,
-        summary: formData.summary || null,
-        cover_image: formData.cover_image || null,
-        sprite_sheet_path: formData.sprite_sheet_path || null,
-        source_type: formData.source_type || null,
-      };
-      await updateFileMetadata(selectedFile.file.id, metadata);
+        title: next.title || null,
+        studio: next.studio || null,
+        release_date: next.release_date || null,
+        summary: next.summary || null,
+        cover_image: next.cover_image || null,
+        sprite_sheet_path: next.sprite_sheet_path || null,
+        source_type: next.source_type || null,
+      });
       await applyReloaded(selectedFile.file.id);
+      setEdits({});
       setEditing(false);
       setStatusMessage("儲存成功");
     } catch (err) {
-      alert(`儲存錯誤: ${err instanceof Error ? err.message : "未知錯誤"}`);
+      alert(`儲存錯誤: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setScraping(false);
     }
@@ -297,7 +298,7 @@ export default function MetadataEditorPanel({
       }
       // Pass reloaded object (#141 N-a) let selectedFile effect load provenance/pending once
       const refreshed = await reloadFile(selectedFile.file.id);
-      if (refreshed) {
+      if (refreshed && mounted_ref.current) {
         if (onReloaded) {
           onReloaded(refreshed);
         } else {
@@ -473,7 +474,7 @@ export default function MetadataEditorPanel({
               type="text"
               value={formData.title || ""}
               onChange={(e) =>
-                setFormData({ ...formData, title: e.target.value })
+                setEdits({ ...edits, title: e.target.value })
               }
               disabled={!editing}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
@@ -488,7 +489,7 @@ export default function MetadataEditorPanel({
               type="text"
               value={formData.studio || ""}
               onChange={(e) =>
-                setFormData({ ...formData, studio: e.target.value })
+                setEdits({ ...edits, studio: e.target.value })
               }
               disabled={!editing}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
@@ -503,8 +504,8 @@ export default function MetadataEditorPanel({
               type="text"
               value={formData.release_date || ""}
               onChange={(e) =>
-                setFormData({
-                  ...formData,
+                setEdits({
+                  ...edits,
                   release_date: e.target.value,
                 })
               }
@@ -520,7 +521,7 @@ export default function MetadataEditorPanel({
             <textarea
               value={formData.summary || ""}
               onChange={(e) =>
-                setFormData({ ...formData, summary: e.target.value })
+                setEdits({ ...edits, summary: e.target.value })
               }
               disabled={!editing}
               rows={4}
@@ -536,8 +537,8 @@ export default function MetadataEditorPanel({
               type="text"
               value={formData.cover_image || ""}
               onChange={(e) =>
-                setFormData({
-                  ...formData,
+                setEdits({
+                  ...edits,
                   cover_image: e.target.value,
                 })
               }
@@ -640,9 +641,7 @@ export default function MetadataEditorPanel({
                 <button
                   onClick={() => {
                     setEditing(false);
-                    if (selectedFile.metadata) {
-                      setFormData(selectedFile.metadata);
-                    }
+                    setEdits({});
                   }}
                   className="btn"
                 >

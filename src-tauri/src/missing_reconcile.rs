@@ -546,13 +546,8 @@ fn cleanup_missing_files_with_report(
             result.orphan_cache_skipped_busy = true;
             eprintln!("warn: skip orphan cache cleanup while media/scan work is active");
         } else {
-            let referenced = match collect_referenced_cache_keys(db) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("warn: orphan cache ref scan failed: {e:#}");
-                    HashSet::new()
-                }
-            };
+            let referenced = collect_referenced_cache_keys(db)
+                .context("無法確認哪些封面仍在使用，未清理快取")?;
             let orphans = scan_orphan_cache_files(app_data_dir, &referenced);
             let allowed: Vec<String> = cache_roots(app_data_dir)
                 .into_iter()
@@ -827,6 +822,55 @@ mod tests {
         assert!(kept.exists());
         assert!(outside.exists());
         orphan_age_override::clear();
+    }
+
+    #[test]
+    fn a_scraped_cover_waiting_for_the_users_choice_is_in_use() {
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        let id = db.insert_file("/v/a.mp4", 5, None).unwrap();
+        let cover = cover_output_dir(tmp.path()).join("cover_avdc_1.jpg");
+        let cover = cover.to_str().unwrap();
+        rusqlite::Connection::open(tmp.path().join("test.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO metadata_merge_pending
+                    (file_id, field, proposed_value, proposed_source, scrape_round_id, created_at)
+                 VALUES (?1, 'cover_image', ?2, 'avdc', 'r', '')",
+                rusqlite::params![id, cover],
+            )
+            .unwrap();
+        let used = collect_referenced_cache_keys(&db).unwrap();
+        assert!(used.contains(&normalize_db_path(cover)), "{used:?}");
+    }
+
+    #[test]
+    fn cleanup_keeps_every_cover_when_the_library_cannot_say_which_are_used() {
+        let tmp = TempDir::new().unwrap();
+        orphan_age_override::set(Some(Duration::from_secs(0)));
+        let db = open_db(tmp.path());
+        let used = cover_output_dir(tmp.path()).join("cover_used.jpg");
+        write_file(&used, b"used");
+        let video = tmp.path().join("alive.mp4");
+        write_file(&video, b"alive");
+        let id = db.insert_file(video.to_str().unwrap(), 5, None).unwrap();
+        db.set_cover_image(id, used.to_str().unwrap()).unwrap();
+        let report = check_missing_files(&db, tmp.path()).unwrap();
+        // A value that cannot be read as text fails the whole reference query
+        rusqlite::Connection::open(tmp.path().join("test.db"))
+            .unwrap()
+            .execute("UPDATE Metadata SET sprite_sheet_path = x'00'", [])
+            .unwrap();
+        collect_referenced_cache_keys(&db).expect_err("reference query fails");
+
+        let options = MissingCleanupOptions {
+            delete_orphan_cache: true,
+            delete_rows_without_personal_data: false,
+        };
+        let outcome = cleanup_missing_files_with_report(&db, tmp.path(), &options, report);
+        orphan_age_override::clear();
+        assert!(used.exists());
+        outcome.expect_err("the user must hear that nothing was cleaned");
     }
 
     #[test]

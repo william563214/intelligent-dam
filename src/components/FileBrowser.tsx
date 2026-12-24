@@ -291,7 +291,7 @@ export default function FileBrowser({
         ) {
           return;
         }
-        setError(err instanceof Error ? err.message : "Failed to load files");
+        setError(err instanceof Error ? err.message : String(err));
       } finally {
         if (should_apply_library_response(request_id, request_id_ref.current)) {
           setLoading(false);
@@ -559,12 +559,14 @@ export default function FileBrowser({
     try {
       setBatchBusy(true);
       setBatchMessage(null);
-      const ids = await listFilteredFileIds(
-        draft_to_library_query(filter_ref.current)
-      );
-      selection_scope_ref.current = library_selection_scope_key(
-        filter_ref.current
-      );
+      const asked = filter_ref.current;
+      const scope = library_selection_scope_key(asked);
+      const ids = await listFilteredFileIds(draft_to_library_query(asked));
+      if (library_selection_scope_key(filter_ref.current) !== scope) {
+        setBatchMessage("篩選已變更，未全選。請再按一次");
+        return;
+      }
+      selection_scope_ref.current = scope;
       setSelected(new Set(ids));
       setBatchMessage(`已全選目前篩選 ${ids.length} 部`);
     } catch (err) {

@@ -93,6 +93,25 @@ describe("MetadataEditorPanel B1", () => {
     vi.restoreAllMocks();
   });
 
+  it("shows why a scrape failed", async () => {
+    const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
+    scrapeFile.mockRejectedValue("找不到檔案");
+    const { default: MetadataEditorPanel } = await import(
+      "./MetadataEditorPanel"
+    );
+    const { el, unmount } = await mount(
+      h(MetadataEditorPanel, { file: sample_file(5, "A"), reloadFile: vi.fn() })
+    );
+    await act(async () => {
+      Array.from(el.querySelectorAll("button"))
+        .find((b) => (b.textContent || "").includes("網路刮削"))!
+        .click();
+    });
+    await flush();
+    expect(alert).toHaveBeenCalledWith("刮削錯誤: 找不到檔案");
+    await unmount();
+  });
+
   it("keeps scrape candidates after same-id reload (B1)", async () => {
     const initial = sample_file(5, "Before");
     const reloaded = sample_file(5, "After");

@@ -7,6 +7,7 @@
 //! CI covers Linux Windows and macOS for these offline probe tests.
 
 use crate::ffmpeg;
+use crate::scraper::normalize_stashdb_graphql_url;
 use crate::settings::{
     sanitize_error_message, settings_secrets, theporndb_url_insecure_scheme_warning,
     warn_theporndb_insecure_url_if_needed, AppSettings,
@@ -57,6 +58,9 @@ pub type JsonPostProbe = Box<
 >;
 
 #[allow(non_upper_case_globals)]
+const stashdb_insecure_url_warning: &str = "StashDB URL 未使用 https，API key 可能以明文傳送";
+
+#[allow(non_upper_case_globals)]
 const stashdb_version_query: &str = "{ version { version } }";
 
 pub fn reqwest_status_probe(timeout: Duration) -> Result<StatusProbe, String> {
@@ -95,25 +99,6 @@ pub fn reqwest_json_post_probe(timeout: Duration) -> Result<JsonPostProbe, Strin
             Ok((status, text))
         })
     }))
-}
-
-fn normalize_stashdb_graphql_url(api_url: &str) -> String {
-    let trimmed = api_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return "https://stashdb.org/graphql".to_string();
-    }
-    if trimmed.eq_ignore_ascii_case("https://stashdb.org")
-        || trimmed.eq_ignore_ascii_case("http://stashdb.org")
-    {
-        return format!("{}/graphql", trimmed);
-    }
-    if trimmed.ends_with("/graphql") {
-        return trimmed.to_string();
-    }
-    if !trimmed.contains("/graphql") {
-        return format!("{}/graphql", trimmed);
-    }
-    trimmed.to_string()
 }
 
 pub async fn check_all(settings: &AppSettings) -> ConnectivityReport {
@@ -234,10 +219,22 @@ pub async fn check_stashdb_with_probe(
     }
 
     let url = normalize_stashdb_graphql_url(trimmed);
+    let insecure = theporndb_url_insecure_scheme_warning(&url).is_some();
     let headers = vec![("ApiKey".to_string(), key.to_string())];
     let body = serde_json::json!({ "query": stashdb_version_query }).to_string();
 
-    match probe(url, headers, body).await {
+    let mut check = stashdb_answer(settings, probe(url, headers, body).await);
+    if insecure {
+        check.message = format!("{stashdb_insecure_url_warning}；{}", check.message);
+    }
+    check
+}
+
+fn stashdb_answer(
+    settings: &AppSettings,
+    answer: Result<(u16, String), String>,
+) -> ConnectivityCheck {
+    match answer {
         Ok((status, text)) => {
             if status == 401 || status == 403 {
                 return ConnectivityCheck {
@@ -522,6 +519,34 @@ mod tests {
         let body = body.lock().unwrap().clone();
         assert!(body.contains("version"));
         assert!(!r.message.contains("secret-key-xyz"));
+    }
+
+    #[test]
+    fn stashdb_check_warns_when_the_key_travels_in_the_clear() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (url, warned) in [
+            ("http://box.example", true),
+            ("https://box.example", false),
+            ("http://127.0.0.1:9999", false),
+        ] {
+            let settings = AppSettings {
+                stashdb_api_key: "secret-key-xyz".to_string(),
+                stashdb_url: url.to_string(),
+                ..AppSettings::default()
+            };
+            let probe = mock_post_probe(
+                Ok((200, r#"{"data":{}}"#.into())),
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(Mutex::new(String::new())),
+            );
+            let check = rt.block_on(check_stashdb_with_probe(&settings, &probe));
+            assert!(check.ok, "{}", check.message);
+            assert_eq!(check.message.contains("明文"), warned, "{url}");
+            assert!(!check.message.contains("secret-key-xyz"));
+        }
     }
 
     #[test]

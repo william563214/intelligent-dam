@@ -175,6 +175,50 @@ describe("FileDetailPage routing surface", () => {
     await unmount();
   });
 
+  it.each(["open", "rate"])(
+    "never shows the previous file after moving on (%s)",
+    async (action) => {
+      const other: FileDetail = {
+        ...sample_detail,
+        file: { ...sample_detail.file, id: 43, play_count: 9 },
+      };
+      getFileDetail.mockImplementation(async (id: number) =>
+        id === 43 ? other : sample_detail
+      );
+      // The player or the database takes a while
+      let finish = () => {};
+      const slow = () => new Promise<void>((resolve) => (finish = resolve));
+      openWithDefaultPlayer.mockImplementation(slow);
+      setFileRating.mockImplementation(slow);
+      const { default: FileDetailPage } = await import("./FileDetailPage");
+      const page = (fileId: number) =>
+        h(FileDetailPage, {
+          fileId,
+          detailTab: "overview",
+          library: default_library_filter_draft(),
+        });
+      const { el, root, unmount } = await mount(page(42));
+      await flush();
+      expect(el.textContent).toContain("播放次數：2");
+      await act(async () => {
+        (action === "rate"
+          ? (el.querySelector('button[aria-label="4 星"]') as HTMLElement)
+          : Array.from(el.querySelectorAll("button")).find((b) =>
+              b.textContent?.includes(open_with_default_player_label)
+            )!
+        ).click();
+      });
+      await act(async () => root.render(page(43)));
+      await flush();
+      expect(el.textContent).toContain("播放次數：9");
+
+      await act(async () => finish());
+      await flush();
+      expect(el.textContent).toContain("播放次數：9");
+      await unmount();
+    }
+  );
+
   it("sets rating from star buttons (#109)", async () => {
     getFileDetail.mockResolvedValue({
       ...sample_detail,

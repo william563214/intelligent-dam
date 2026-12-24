@@ -319,6 +319,8 @@ export interface AiTagBatch {
 
 export interface ScanResult {
   imported_count: number;
+  /** Folders or files the scan could not read; the reasons are in ErrorLog */
+  unreadable_count: number;
   file_ids: number[];
 }
 
