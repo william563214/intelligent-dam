@@ -18,7 +18,10 @@ describe("resolvePathCollision helpers", () => {
   });
 
   it("confirm_overwrite_message includes path", () => {
-    expect(confirm_overwrite_message("/lib/a.mp4")).toContain("/lib/a.mp4");
+    const message = confirm_overwrite_message("/lib/a.mp4");
+    expect(message).toContain("/lib/a.mp4");
+    expect(message).toContain("資源回收筒");
+    expect(message).not.toContain("不可復原");
   });
 
   it("collision_success_message covers actions", () => {
@@ -27,8 +30,11 @@ describe("resolvePathCollision helpers", () => {
       "/x_2.mp4"
     );
     expect(collision_success_message("overwrite", 3, "/x.mp4")).toContain(
-      "覆蓋"
+      "資源回收筒"
     );
+    const kept = collision_success_message("overwrite", 3, "/x.mp4", "/x.mp4.idam-bak");
+    expect(kept).toContain("/x.mp4.idam-bak");
+    expect(kept).not.toContain("已移到");
   });
 
   it("handle_resolve_path_collision cancels overwrite when dialog declines", async () => {

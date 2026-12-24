@@ -8925,6 +8925,15 @@ impl Database {
         }
     }
 
+    /// How many files a metadata change batch touched; undoing it restores all of them
+    pub fn metadata_change_batch_file_count(&self, batch_id: i64) -> SqliteResult<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(DISTINCT file_id) FROM MetadataChangeItems WHERE batch_id = ?1",
+            params![batch_id],
+            |row| row.get(0),
+        )
+    }
+
     /// Latest applied batch that still has items for this file
     pub fn latest_undoable_metadata_change_batch_for_file(
         &self,

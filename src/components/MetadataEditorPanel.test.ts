@@ -11,6 +11,8 @@ const getScrapeChoicePending = vi.fn();
 const resolveMetadataMergePending = vi.fn();
 const lockMetadataField = vi.fn();
 const unlockMetadataField = vi.fn();
+const getUndoableMetadataBatch = vi.fn();
+const undoMetadataChangeBatchForFile = vi.fn();
 
 vi.mock("../api", () => ({
   scrapeFile,
@@ -22,7 +24,9 @@ vi.mock("../api", () => ({
   lockMetadataField: (...args: unknown[]) => lockMetadataField(...args),
   unlockMetadataField: (...args: unknown[]) => unlockMetadataField(...args),
   resolveMetadataMergePending,
-  undoMetadataChangeBatchForFile: vi.fn(),
+  getUndoableMetadataBatch: (...args: unknown[]) => getUndoableMetadataBatch(...args),
+  undoMetadataChangeBatchForFile: (...args: unknown[]) =>
+    undoMetadataChangeBatchForFile(...args),
   updateFileMetadata: vi.fn(),
 }));
 
@@ -216,6 +220,51 @@ describe("MetadataEditorPanel B1", () => {
     expect(el.textContent).toContain("過期");
     expect(el.textContent).toContain("重新載入");
 
+    await unmount();
+  });
+
+  it("asks before an undo that also restores other videos", async () => {
+    const confirm = vi.spyOn(window, "confirm");
+    const { default: MetadataEditorPanel } = await import(
+      "./MetadataEditorPanel"
+    );
+    const { el, unmount } = await mount(
+      h(MetadataEditorPanel, {
+        file: sample_file(5, "Before"),
+        reloadFile: async () => sample_file(5, "Before"),
+      })
+    );
+    await flush();
+    const undo = async (fileCount: number | null, answer: boolean) => {
+      confirm.mockReset().mockReturnValue(Promise.resolve(answer) as never);
+      undoMetadataChangeBatchForFile.mockReset().mockResolvedValue(undefined);
+      getUndoableMetadataBatch
+        .mockReset()
+        .mockResolvedValue(fileCount && { id: 9, fileCount });
+      await act(async () => {
+        Array.from(el.querySelectorAll("button"))
+          .find((b) => b.textContent === "還原本檔上一批")!
+          .click();
+      });
+      await flush();
+      await flush();
+    };
+
+    await undo(3, false);
+    expect(confirm.mock.calls[0][0]).toContain("3 部影片");
+    expect(undoMetadataChangeBatchForFile).not.toHaveBeenCalled();
+
+    await undo(3, true);
+    expect(undoMetadataChangeBatchForFile).toHaveBeenCalledWith(5, 9);
+    expect(el.textContent).toContain("已還原 3 部影片");
+
+    await undo(1, true);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(undoMetadataChangeBatchForFile).toHaveBeenCalledWith(5, 9);
+
+    await undo(null, true);
+    expect(undoMetadataChangeBatchForFile).not.toHaveBeenCalled();
+    expect(el.textContent).toContain("沒有可還原的變更");
     await unmount();
   });
 

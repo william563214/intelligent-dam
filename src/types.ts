@@ -707,7 +707,13 @@ export type ResolveSuspectedOutcome =
 export type ResolvePathCollisionOutcome =
   | { kind: "suffix"; file: FileWithMetadata; newPath: string }
   | { kind: "skip"; file: FileWithMetadata }
-  | { kind: "overwrite"; file: FileWithMetadata; newPath: string };
+  | {
+      kind: "overwrite";
+      file: FileWithMetadata;
+      newPath: string;
+      /** Where the replaced file still is when it could not go to the recycle bin */
+      keptOldFile: string | null;
+    };
 
 export interface PreviewTemplateResult {
   renderedPath: string;

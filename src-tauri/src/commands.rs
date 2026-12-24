@@ -1016,18 +1016,22 @@ pub enum ResolvePathCollisionOutcome {
     Overwrite {
         file: Box<FileWithMetadata>,
         new_path: String,
+        /// Where the replaced file still is when it could not go to the recycle bin
+        kept_old_file: Option<String>,
     },
 }
 
 /// Resolve a pending path collision: `suffix` | `skip` | `overwrite`.
 ///
 /// Overwrite requires `confirmed == true` (frontend confirm dialog).
+/// `to_trash` takes the replaced file; if it fails, that file stays as `.idam-bak`.
 pub fn resolve_path_collision(
     db: &Arc<Mutex<Database>>,
     queue: &Arc<TaskQueue>,
     file_id: i64,
     action: &str,
     confirmed: bool,
+    to_trash: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<ResolvePathCollisionOutcome, String> {
     let action = action.trim().to_lowercase();
     if action != "suffix" && action != "skip" && action != "overwrite" {
@@ -1167,7 +1171,7 @@ pub fn resolve_path_collision(
             if !source.is_file() {
                 return Err(format!("Source is not a file: {source_path_str}"));
             }
-            // Overwriting deletes the file there for good: it must be the one the user saw
+            // Overwriting takes away the file there: it must be the one the user saw
             {
                 let guard = db
                     .lock()
@@ -1287,12 +1291,30 @@ pub fn resolve_path_collision(
                 return Err(format!("Failed to commit overwrite: {e}"));
             }
 
-            path_template::discard_overwrite_backup(outcome.backup.as_deref());
+            let mut kept_old_file = None;
+            if let Some(backup) = outcome.backup.as_deref() {
+                if let Err(reason) = to_trash(backup) {
+                    let kept = backup.display().to_string();
+                    if let Ok(guard) = db.lock() {
+                        if let Err(log_err) = guard.insert_error_log(
+                            "path_collision",
+                            Some(file_id),
+                            Some(&kept),
+                            "overwrite done, but the replaced file could not go to the recycle bin and stays here",
+                            Some(&reason),
+                        ) {
+                            eprintln!("commands: failed to write ErrorLog: {log_err}");
+                        }
+                    }
+                    kept_old_file = Some(kept);
+                }
+            }
             pipeline::move_subtitles_along(db, file_id, &source, &desired);
             let file = reload_file_with_metadata(db, file_id)?;
             Ok(ResolvePathCollisionOutcome::Overwrite {
                 file: Box::new(file),
                 new_path,
+                kept_old_file,
             })
         }
         _ => unreachable!(),
@@ -1498,6 +1520,7 @@ fn complete_crashed_overwrite(
     Ok(ResolvePathCollisionOutcome::Overwrite {
         file: Box::new(file),
         new_path,
+        kept_old_file: bak.map(|p| p.display().to_string()),
     })
 }
 
@@ -2014,7 +2037,14 @@ pub async fn resolve_path_collision_command(
     let queue = queue.inner().clone();
     // Can copy a whole video to another drive
     tokio::task::spawn_blocking(move || {
-        resolve_path_collision(&db, &queue, file_id, &action, confirmed.unwrap_or(false))
+        resolve_path_collision(
+            &db,
+            &queue,
+            file_id,
+            &action,
+            confirmed.unwrap_or(false),
+            crate::duplicate_reclaim::move_to_trash,
+        )
     })
     .await
     .map_err(|e| format!("resolve_path_collision join error: {e}"))?
@@ -2857,21 +2887,62 @@ pub async fn list_field_provenance_command(
     Ok(rows)
 }
 
+/// The batch "undo this file's last batch" would take back, and how many files it touched
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoableMetadataBatch {
+    pub id: i64,
+    pub file_count: i64,
+}
+
+fn undoable_metadata_batch(
+    db: &Database,
+    file_id: i64,
+) -> Result<Option<UndoableMetadataBatch>, String> {
+    db.latest_undoable_metadata_change_batch_for_file(file_id)
+        .and_then(|batch| {
+            batch
+                .map(|b| {
+                    Ok(UndoableMetadataBatch {
+                        id: b.id,
+                        file_count: db.metadata_change_batch_file_count(b.id)?,
+                    })
+                })
+                .transpose()
+        })
+        .map_err(|e| format!("Failed to load metadata change batch: {}", e))
+}
+
+/// `batch_id` is the one the user was shown; a newer one needs a new answer
+fn undo_metadata_batch(db: &Database, file_id: i64, batch_id: i64) -> Result<(), String> {
+    if undoable_metadata_batch(db, file_id)?.map(|b| b.id) != Some(batch_id) {
+        return Err("變更紀錄已更新，請再按一次還原".into());
+    }
+    db.undo_metadata_change_batch(batch_id)
+        .map_err(|e| format!("Failed to undo metadata change batch: {}", e))
+}
+
 #[tauri::command]
-pub async fn undo_metadata_change_batch_for_file_command(
+pub async fn get_undoable_metadata_batch_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
-) -> Result<i64, String> {
+) -> Result<Option<UndoableMetadataBatch>, String> {
     let db = db
         .lock()
         .map_err(|e| format!("Database lock error: {}", e))?;
-    let batch = db
-        .latest_undoable_metadata_change_batch_for_file(file_id)
-        .map_err(|e| format!("Failed to load metadata change batch: {}", e))?
-        .ok_or_else(|| "no undoable metadata change batch for file".to_string())?;
-    db.undo_metadata_change_batch(batch.id)
-        .map_err(|e| format!("Failed to undo metadata change batch: {}", e))?;
-    Ok(batch.id)
+    undoable_metadata_batch(&db, file_id)
+}
+
+#[tauri::command]
+pub async fn undo_metadata_change_batch_for_file_command(
+    file_id: i64,
+    batch_id: i64,
+    db: State<'_, Arc<Mutex<Database>>>,
+) -> Result<(), String> {
+    let db = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?;
+    undo_metadata_batch(&db, file_id, batch_id)
 }
 
 #[tauri::command]
@@ -3199,6 +3270,52 @@ pub async fn get_last_undoable_organize_batch_command(
 }
 
 #[cfg(test)]
+mod metadata_undo_tests {
+    use super::{undo_metadata_batch, undoable_metadata_batch, UndoableMetadataBatch};
+    use crate::database::{
+        BatchEditFilesMetadataRequest, Database, StudioEditMode, StudioEditOp,
+    };
+
+    fn set_studio(db: &Database, file_ids: Vec<i64>, name: &str) -> i64 {
+        db.batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+            file_ids,
+            tags: None,
+            actors: None,
+            studio: Some(StudioEditOp {
+                mode: StudioEditMode::Set,
+                value: Some(name.into()),
+            }),
+        })
+        .unwrap()
+        .change_batch_id
+        .unwrap()
+    }
+
+    #[test]
+    fn undo_says_how_many_files_and_only_takes_back_the_batch_shown() {
+        let db = Database::new(":memory:").unwrap();
+        let a = db.insert_file("/videos/a.mp4", 1, None).unwrap();
+        let b = db.insert_file("/videos/b.mp4", 1, None).unwrap();
+        let studio = |id| db.get_metadata(id).unwrap().and_then(|m| m.studio);
+        assert_eq!(undoable_metadata_batch(&db, a).unwrap(), None);
+
+        let both = set_studio(&db, vec![a, b], "Both");
+        let shown = undoable_metadata_batch(&db, a).unwrap();
+        assert_eq!(shown, Some(UndoableMetadataBatch { id: both, file_count: 2 }));
+
+        let only_a = set_studio(&db, vec![a], "OnlyA");
+        assert!(undo_metadata_batch(&db, a, both).is_err());
+        assert_eq!(studio(b).as_deref(), Some("Both"));
+        let shown = undoable_metadata_batch(&db, a).unwrap();
+        assert_eq!(shown, Some(UndoableMetadataBatch { id: only_a, file_count: 1 }));
+
+        undo_metadata_batch(&db, a, only_a).unwrap();
+        undo_metadata_batch(&db, a, both).unwrap();
+        assert_eq!((studio(a), studio(b)), (None, None));
+    }
+}
+
+#[cfg(test)]
 mod json_name_tests {
     use super::{ResolvePathCollisionOutcome, ResolveSuspectedOutcome};
     use crate::database::Database;
@@ -3224,8 +3341,19 @@ mod json_name_tests {
                 "pipelineEnqueued",
             ),
             (
-                serde_json::to_value(ResolvePathCollisionOutcome::Suffix { file, new_path }),
+                serde_json::to_value(ResolvePathCollisionOutcome::Suffix {
+                    file: file.clone(),
+                    new_path: new_path.clone(),
+                }),
                 "newPath",
+            ),
+            (
+                serde_json::to_value(ResolvePathCollisionOutcome::Overwrite {
+                    file,
+                    new_path,
+                    kept_old_file: None,
+                }),
+                "keptOldFile",
             ),
         ];
         for (json, key) in cases {

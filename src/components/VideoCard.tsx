@@ -405,7 +405,7 @@ export default function VideoCard({
               </span>
             </p>
             <p className="text-[11px] text-yellow-800/90 mb-2">
-              若曾中斷覆寫，同目錄可能留下{" "}
+              若曾中斷覆寫，或磁碟沒有資源回收筒，同目錄可能留下{" "}
               <code className="text-[10px]">.idam-bak</code>
               （原檔的備份）；請先確認目的地的影片能正常播放，再刪除備份，否則會擋住復原。
             </p>
