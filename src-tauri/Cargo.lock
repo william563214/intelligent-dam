@@ -2038,6 +2038,7 @@ name = "intelligent-dam"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "dirs",
  "encoding_rs",
  "fs2",
  "fs4",

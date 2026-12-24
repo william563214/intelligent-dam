@@ -230,6 +230,25 @@ npm run tauri build
 - 不開網路埠，只在本機以 stdio 溝通；回傳檔名與所在資料夾名稱，不提供完整路徑。
 - 本程式不會主動上傳資料，但 AI 助手查到的內容會交給它所連接的 AI 服務。使用雲端服務時，這些資料會離開這台電腦。
 
+### 15. 命令列工具（idam）
+
+`idam` 與主程式安裝在同一個資料夾，在該資料夾開啟終端機執行 `idam help` 可看完整用法。主程式至少要先開啟過一次。
+
+```bash
+idam search 海邊 --tag 收藏 --unplayed   # 搜尋；加上 --json 供腳本使用
+idam show 12                             # 影片詳情
+idam tag 海邊 12 15                      # 加標籤
+idam follow actor 名稱                   # 追蹤；idam check 立即檢查新作
+idam want ABC-123                        # 加入想要清單
+idam organize                            # 預覽整理，不搬移
+idam organize apply                      # 搬移；idam organize undo 還原上一批
+```
+
+- 查詢、標籤、追蹤與想要清單在主程式開啟時也能用。
+- 搬移與還原需先關閉主程式，並在終端機輸入檔案數確認；從管線或其他程式執行會被拒絕。搬移進行中也無法開啟主程式。
+- 不提供掃描、刮削與刪除。
+- 會顯示完整路徑。這個工具供你自己操作；要讓 AI 助手使用請改用上面的 AI 接口。
+
 ## 專案結構
 
 ```
@@ -252,6 +271,7 @@ intelligent-dam/
 │   │   ├── batch_organize.rs # 整批整理與還原
 │   │   ├── follows.rs        # 新作與想要清單
 │   │   ├── mcp_server.rs     # AI 接口
+│   │   ├── cli.rs            # 命令列工具 idam
 │   │   └── ffmpeg.rs         # FFmpeg 整合
 │   ├── tests/                # 整合測試
 │   └── Cargo.toml            # Rust 依賴
@@ -289,7 +309,7 @@ intelligent-dam/
 
 - **第一階段**: MVP 基礎建設 ✅
 - **第二階段**: 自動化與監控 ✅
-- **第三階段**: 開放 AI 接口（本機 MCP ✅；命令列工具尚未開始）
+- **第三階段**: 開放 AI 接口（本機 MCP ✅；命令列工具 ✅）
 
 詳細缺口、階段對照、建議優先序與 checklist 見 **[ROADMAP.md](./ROADMAP.md)**。
 
