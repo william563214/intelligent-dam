@@ -192,19 +192,46 @@ pub fn run() {
                 Err(e) => eprintln!("warn: could not lock the library for idam: {e}"),
             }
 
+            let settings_store = SettingsStore::new(&app_data_dir);
+            let upgrade_copy = db_backup::backup_before_upgrade(
+                &db_path,
+                &app_data_dir,
+                &settings_store.load().unwrap_or_default().backup_dir,
+            );
             let db = match Database::new(db_path.to_str().unwrap()) {
                 Ok(db) => db,
                 Err(e) => {
-                    show_database_init_error_and_exit(&db_path, &e);
+                    let mut message = e.to_string();
+                    if let Ok(Some(copy)) = &upgrade_copy {
+                        message += &format!("\n\n升級前的資料庫副本：{}", copy.display());
+                    }
+                    show_database_init_error_and_exit(&db_path, &message);
                 }
             };
-            let settings_store = SettingsStore::new(&app_data_dir);
             // #98: configure stderr / optional file logger before other startup work
             {
                 let boot_settings = settings_store.load().unwrap_or_default();
                 app_log::configure(&app_data_dir, &boot_settings);
                 error_report::report_panics();
                 app_log::info("intelligent-dam starting");
+            }
+
+            match upgrade_copy {
+                Ok(Some(copy)) => app_log::info(&format!(
+                    "library copied before its upgrade: {}",
+                    copy.display()
+                )),
+                Ok(None) => {}
+                Err(e) => {
+                    app_log::warn(&format!("library not copied before its upgrade: {e:#}"));
+                    let _ = db.insert_error_log(
+                        "backup",
+                        None,
+                        None,
+                        "database backup before upgrade failed",
+                        Some(&format!("{e:#}")),
+                    );
+                }
             }
 
             // Arc so Watcher ingest worker can share the same mutex
@@ -572,6 +599,14 @@ mod tests {
         let source = include_str!("lib.rs");
         let at = |code: &str| source.find(code).expect(code);
         assert!(at("app.manage(settings_managed)") < at("queue.resume_if_pending("));
+    }
+
+    /// Opening the library upgrades it, and an older version cannot open it afterwards
+    #[test]
+    fn an_older_library_is_copied_before_it_is_opened() {
+        let source = include_str!("lib.rs");
+        let at = |code: &str| source.find(code).expect(code);
+        assert!(at("db_backup::backup_before_upgrade(") < at("match Database::new(db_path"));
     }
 
     #[test]

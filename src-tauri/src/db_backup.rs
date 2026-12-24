@@ -21,6 +21,10 @@ const backup_filename_suffix: &str = ".db";
 #[allow(non_upper_case_globals)]
 const pre_restore_marker: &str = "-pre-restore";
 
+/// The only copies an older version of the program can still open
+#[allow(non_upper_case_globals)]
+const pre_upgrade_marker: &str = "-pre-upgrade";
+
 #[allow(non_upper_case_globals)]
 const default_backups_subdir: &str = "backups";
 
@@ -327,8 +331,11 @@ pub fn enforce_retention_excluding(
     let mut kept = 0usize;
     let mut deleted = 0usize;
     for old in list_backups(backup_dir)? {
-        // Never auto-delete pre-restore safety backups during aggressive cleanup
-        if old.file_name.contains(pre_restore_marker) {
+        // Never auto-delete safety backups during aggressive cleanup
+        if [pre_restore_marker, pre_upgrade_marker]
+            .iter()
+            .any(|marker| old.file_name.contains(marker))
+        {
             continue;
         }
         // Empty files are backups that never got written
@@ -611,6 +618,46 @@ pub fn create_backup(
         !pre_restore,
         &[],
     )
+}
+
+/// Copies a library that opening it is about to upgrade; `None` when it is new or up to
+/// date. Every step of an upgrade is saved on its own, so one that fails halfway leaves
+/// a library the old version cannot open: this copy is the only way back.
+pub fn backup_before_upgrade(
+    db_path: &Path,
+    app_data_dir: &Path,
+    backup_dir_setting: &str,
+) -> Result<Option<PathBuf>> {
+    // Opening a missing file would create it
+    if fs::metadata(db_path).map_or(true, |meta| meta.len() == 0) {
+        return Ok(None);
+    }
+    let version: i32 = Connection::open(db_path)?
+        .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= current_schema_user_version() {
+        return Ok(None);
+    }
+
+    let stamp = format_backup_timestamp(SystemTime::now());
+    let name = format!(
+        "{backup_filename_prefix}{stamp}{pre_upgrade_marker}-v{version}{backup_filename_suffix}"
+    );
+    let copy_into = |dir: PathBuf| -> Result<PathBuf> {
+        let copy = dir.join(&name);
+        let tmp = tmp_companion(&copy);
+        Database::online_backup_via_secondary(db_path, &tmp)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| Ok(fs::rename(&tmp, &copy)?))
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                e.context(format!("copy the library to {}", copy.display()))
+            })?;
+        Ok(copy)
+    };
+    // The chosen folder may be on a drive that is not connected right now
+    copy_into(resolve_backup_dir(app_data_dir, backup_dir_setting))
+        .or_else(|_| copy_into(resolve_backup_dir(app_data_dir, "")))
+        .map(Some)
 }
 
 fn sidecar_paths(db_path: &Path) -> (PathBuf, PathBuf) {
@@ -1136,6 +1183,90 @@ mod tests {
         for kept in regular.iter().chain(&safety) {
             assert!(Path::new(&kept.path).is_file(), "{} must stay", kept.path);
         }
+    }
+
+    fn read_version(path: &Path) -> i32 {
+        let conn = Connection::open(path).expect("open");
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version")
+    }
+
+    /// A library the previous version left behind, still open so that part of it is
+    /// only in the `-wal` file, as after a crash
+    fn older_library(path: &Path) -> Arc<Mutex<Database>> {
+        let db = seed_db(path);
+        let previous = current_schema_user_version() - 1;
+        db.lock()
+            .unwrap()
+            .conn
+            .execute_batch(&format!("PRAGMA user_version = {previous}"))
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn an_older_library_is_copied_once_before_its_upgrade() {
+        let dir = unique_dir("upgrade");
+        let live = dir.join("live.db");
+        let backups = dir.join("backups");
+        let _last_run = older_library(&live);
+
+        let copy = backup_before_upgrade(&live, &dir, "")
+            .expect("backup")
+            .expect("an older library needs a copy");
+        let upgraded = Arc::new(Mutex::new(Database::new(live.to_str().unwrap()).unwrap()));
+
+        assert_eq!(read_version(&live), current_schema_user_version());
+        assert_eq!(read_version(&copy), current_schema_user_version() - 1);
+        validate_backup_file(&copy).expect("complete");
+        let size: i64 = Connection::open(&copy)
+            .unwrap()
+            .query_row("SELECT size FROM Files", [], |row| row.get(0))
+            .expect("the library's one video");
+        assert_eq!(size, 1234);
+
+        // The next start has nothing to upgrade
+        assert_eq!(backup_before_upgrade(&live, &dir, "").unwrap(), None);
+
+        // Regular backups never push it out
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(5));
+            create_backup(&upgraded, &backups, 1, false).expect("backup");
+        }
+        assert!(copy.is_file());
+        assert_eq!(list_backups(&backups).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_new_library_gets_no_upgrade_copy() {
+        let dir = unique_dir("no_upgrade");
+        let live = dir.join("live.db");
+        assert_eq!(backup_before_upgrade(&live, &dir, "").unwrap(), None);
+        assert!(!live.exists(), "looking must not create it");
+        // What a crash right after creating the file leaves
+        fs::write(&live, b"").unwrap();
+        assert_eq!(backup_before_upgrade(&live, &dir, "").unwrap(), None);
+        assert!(!dir.join("backups").exists());
+    }
+
+    /// A chosen folder on a drive that is not connected must not cost the only way back
+    #[test]
+    fn the_upgrade_copy_uses_the_program_folder_when_the_chosen_one_is_gone() {
+        let dir = unique_dir("upgrade_unplugged");
+        let live = dir.join("live.db");
+        let _last_run = older_library(&live);
+        fs::write(dir.join("drive"), b"not a folder").unwrap();
+        let chosen = dir.join("drive").join("backups");
+        let copy = backup_before_upgrade(&live, &dir, chosen.to_str().unwrap())
+            .expect("backup")
+            .expect("copy");
+        assert_eq!(copy.parent(), Some(dir.join("backups").as_path()));
+
+        // Neither can be written: say so, and leave nothing half-written behind
+        fs::remove_dir_all(dir.join("backups")).unwrap();
+        fs::write(dir.join("backups"), b"not a folder either").unwrap();
+        assert!(backup_before_upgrade(&live, &dir, chosen.to_str().unwrap()).is_err());
+        assert_eq!(read_version(&live), current_schema_user_version() - 1);
     }
 
     #[test]

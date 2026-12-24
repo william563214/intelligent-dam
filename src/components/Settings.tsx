@@ -2887,7 +2887,7 @@ export default function Settings() {
           </label>
           <p className="mb-3 text-xs text-gray-500">
             使用 SQLite 線上備份
-            API，執行中不會鎖死應用程式。還原前會先自動備份目前資料庫。
+            API，執行中不會鎖死應用程式。還原前，以及新版程式升級資料庫前，都會先自動備份目前資料庫；這兩種備份不會自動刪除。
           </p>
           <div className="space-y-3">
             <div>
