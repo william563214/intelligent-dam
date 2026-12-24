@@ -13,7 +13,10 @@ vi.mock("../api", () => ({
   listTagCategories: (arg: unknown) => listTagCategories(arg),
   listActorCategories: (arg: unknown) => listActorCategories(arg),
   listStudioCategories: (arg: unknown) => listStudioCategories(arg),
-  listFollows: async () => [],
+  // A feed can have the title of a studio
+  listFollows: async () => [
+    { id: 9, kind: "studio", feed: true, name: "StudioX" },
+  ],
   followName: vi.fn(),
   searchFollowCandidates: vi.fn(),
   unfollow: vi.fn(),
@@ -111,6 +114,19 @@ describe("CategoryBrowser", () => {
     await flush();
     expect(mergeNames).toHaveBeenCalledWith("actor", ["安", "Ann"], "安");
     confirm.mockRestore();
+    await unmount();
+  });
+
+  it("does not take a feed for the studio of the same name", async () => {
+    const { default: CategoryBrowser } = await import("./CategoryBrowser");
+    const { el, unmount } = await mount(
+      h(CategoryBrowser, {
+        kind: "studios",
+        library: default_library_filter_draft(),
+      })
+    );
+    await flush();
+    expect(el.querySelector('[aria-label="追蹤 StudioX"]')).not.toBeNull();
     await unmount();
   });
 

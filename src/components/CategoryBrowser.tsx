@@ -302,7 +302,10 @@ export default function CategoryBrowser({
                           kind={merge_kind}
                           name={item.name}
                           follow={follows.find(
-                            (f) => f.kind === merge_kind && f.name === item.name
+                            (f) =>
+                              !f.feed &&
+                              f.kind === merge_kind &&
+                              f.name === item.name
                           )}
                           onChanged={() => {
                             loadFollows();

@@ -26,7 +26,9 @@ mod ai_access;
 mod mcp_server;
 mod name_aliases;
 mod number_rules;
+mod feeds;
 mod follows;
+mod subtitlecat;
 mod subtitles;
 mod taste;
 mod play_wall;
@@ -469,6 +471,8 @@ pub fn run() {
             library_commands::list_subtitles_command,
             library_commands::load_subtitle_command,
             library_commands::choose_subtitle_command,
+            library_commands::find_online_subtitles_command,
+            library_commands::download_online_subtitle_command,
             library_commands::library_data_version_command,
             library_commands::ai_connection_command,
             library_commands::list_ai_tag_batches_command,
@@ -478,6 +482,7 @@ pub fn run() {
             library_commands::follow_command,
             library_commands::unfollow_command,
             library_commands::check_follows_command,
+            library_commands::follow_feed_command,
             library_commands::list_releases_command,
             library_commands::count_new_releases_command,
             library_commands::set_release_status_command,

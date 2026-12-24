@@ -13,6 +13,7 @@ use crate::pipeline::PipelineOptions;
 use crate::play_wall::WallItem;
 use crate::settings::SettingsStore;
 use crate::task_queue::TaskQueue;
+use crate::subtitlecat::{self, OnlineSubtitle};
 use crate::subtitles::{self, Subtitle};
 use crate::taste::TasteProfile;
 use crate::ManagedDatabase;
@@ -317,6 +318,37 @@ pub async fn choose_subtitle_command(
     .await
 }
 
+fn web_get() -> Result<crate::theporndb::JsonGetProbe, String> {
+    crate::theporndb::reqwest_json_get_probe(std::time::Duration::from_secs(20))
+}
+
+#[tauri::command]
+pub async fn find_online_subtitles_command(
+    file_id: i64,
+    db: State<'_, ManagedDatabase>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<Vec<OnlineSubtitle>, String> {
+    let settings = get_settings(&settings_store)?;
+    let video = beside_video(db, file_id, |video| Ok(video.to_path_buf())).await?;
+    subtitlecat::search(&video, &settings, &web_get()?).await
+}
+
+/// Saves the file next to the video and returns its name
+#[tauri::command]
+pub async fn download_online_subtitle_command(
+    file_id: i64,
+    page: String,
+    db: State<'_, ManagedDatabase>,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<String, String> {
+    let settings = get_settings(&settings_store)?;
+    let (language, text) = subtitlecat::download(&page, &settings, &web_get()?).await?;
+    beside_video(db, file_id, move |video| {
+        subtitles::save_beside(video, language, &text)
+    })
+    .await
+}
+
 /// Lets the library page notice writes made through the AI interface
 #[tauri::command]
 pub async fn library_data_version_command(
@@ -420,7 +452,18 @@ pub async fn check_follows_command(
     db: State<'_, ManagedDatabase>,
 ) -> Result<FollowCheck, String> {
     let settings = get_settings(&settings_store)?;
-    follows::check_follows(&db, &settings, &follow_probe()?).await
+    follows::check_follows(&db, &settings, &follow_probe()?, &web_get()?).await
+}
+
+/// Follow a public RSS or Atom address (#85)
+#[tauri::command]
+pub async fn follow_feed_command(
+    url: String,
+    settings_store: State<'_, Mutex<SettingsStore>>,
+    db: State<'_, ManagedDatabase>,
+) -> Result<Follow, String> {
+    let settings = get_settings(&settings_store)?;
+    follows::follow_feed(&db, &url, &settings, &web_get()?).await
 }
 
 #[tauri::command]
@@ -454,10 +497,12 @@ pub async fn count_new_releases_command(
 pub async fn set_release_status_command(
     ids: Vec<i64>,
     status: ReleaseStatus,
+    settings_store: State<'_, Mutex<SettingsStore>>,
     db: State<'_, ManagedDatabase>,
 ) -> Result<usize, String> {
+    let rules = get_settings(&settings_store)?.number_rules;
     with_db(db, move |db| {
-        db.set_release_status(&ids, status)
+        db.set_release_status(&ids, status, &rules)
             .map_err(|e| format!("更新新作失敗: {e}"))
     })
     .await

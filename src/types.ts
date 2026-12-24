@@ -464,6 +464,8 @@ export interface AppSettings {
   logToFile: boolean;
   /** Look for new releases of followed names once a day (default off) */
   followCheckDaily: boolean;
+  /** Ask subtitlecat.com for subtitles from the player */
+  subtitlecatEnabled: boolean;
   /** User number rules, tried before the built-in ones (#80) */
   numberRules: NumberRule[];
   /** Let AI assistants on this computer use the MCP interface */
@@ -483,6 +485,13 @@ export interface WallVersion {
 export interface LinkNotice {
   ok: boolean;
   message: string;
+}
+
+/** One search result on SubtitleCat */
+export interface OnlineSubtitle {
+  title: string;
+  original: string | null;
+  page: string;
 }
 
 /** A subtitle file converted to WebVTT */
@@ -532,6 +541,8 @@ export interface FollowCandidate {
 export interface Follow {
   id: number;
   kind: NameKind;
+  /** An RSS or Atom address (`remoteId`), not a person or studio */
+  feed: boolean;
   name: string;
   remoteId: string;
   remoteName: string;
@@ -549,7 +560,8 @@ export interface Release {
   studio: string | null;
   releaseDate: string | null;
   followed: string[];
-  url: string | null;
+  /** One for each source of the same number */
+  links: { name: string; url: string }[];
   ownedFileId: number | null;
 }
 

@@ -52,6 +52,14 @@ export default function WallPlayer({
   const start_at = useRef(0);
   const counted = useRef(new Set<number>());
   const version = item.versions[index];
+  const shown_id = useRef(version.fileId);
+  shown_id.current = version.fileId;
+  /** Drop what arrives for a part that is no longer the one playing */
+  const for_this_part =
+    <T,>(take: (value: T) => void) =>
+    (value: T) => {
+      if (shown_id.current === version.fileId) take(value);
+    };
   const labels = version_labels(item.versions);
 
   useEffect(() => close_ref.current?.focus({ preventScroll: true }), []);
@@ -214,6 +222,7 @@ export default function WallPlayer({
         )}
         {panelOpen && (
           <SubtitlePanel
+            key={version.fileId}
             fileId={version.fileId}
             names={names}
             current={subtitle?.name ?? null}
@@ -221,13 +230,17 @@ export default function WallPlayer({
             prefs={prefs}
             onPrefs={change_prefs}
             onSelect={select_subtitle}
-            onChosen={(chosen) => {
+            onChosen={for_this_part((chosen) => {
               subtitle_request.current++;
               change_prefs({ ...prefs, enabled: true });
               setSubtitleError(null);
               setSubtitle(chosen);
-            }}
-            onError={setSubtitleError}
+            })}
+            onSaved={for_this_part((name) => {
+              setNames((prev) => [...prev, name]);
+              select_subtitle(name);
+            })}
+            onError={for_this_part(setSubtitleError)}
             onClose={() => {
               setPanelOpen(false);
               subtitle_button.current?.focus();

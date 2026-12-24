@@ -214,6 +214,9 @@ describe("Settings buttons that save on their own", () => {
 
   it("the save button still saves everything", async () => {
     await act(async () => {
+      section("線上字幕").querySelector("input")!.click();
+    });
+    await act(async () => {
       Array.from(el.querySelectorAll("button"))
         .find((node) => node.textContent === "儲存設定")!
         .click();
@@ -222,6 +225,7 @@ describe("Settings buttons that save on their own", () => {
     expect(saved()).toMatchObject({
       aiAccessEnabled: true,
       followCheckDaily: true,
+      subtitlecatEnabled: true,
     });
   });
 });

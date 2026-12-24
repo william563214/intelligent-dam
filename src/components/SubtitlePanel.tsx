@@ -1,12 +1,18 @@
 import { useState } from "react";
-import { chooseSubtitle } from "../api";
-import type { Subtitle } from "../types";
+import {
+  chooseSubtitle,
+  downloadOnlineSubtitle,
+  findOnlineSubtitles,
+} from "../api";
+import type { OnlineSubtitle, Subtitle } from "../types";
 import {
   subtitle_choices,
   type SubtitleChoice,
   type SubtitlePrefs,
 } from "../utils/subtitleStyle";
 
+const button_class =
+  "w-full rounded bg-neutral-700 px-2 py-1 enabled:hover:bg-neutral-600 disabled:opacity-60";
 const field_class =
   "w-full rounded border border-white/25 bg-neutral-800 px-2 py-1 text-white";
 
@@ -20,7 +26,9 @@ interface SubtitlePanelProps {
   /** null turns subtitles off */
   onSelect: (name: string | null) => void;
   onChosen: (subtitle: Subtitle) => void;
-  onError: (message: string) => void;
+  /** A file of this name is now next to the video */
+  onSaved: (name: string) => void;
+  onError: (message: string | null) => void;
   onClose: () => void;
 }
 
@@ -33,24 +41,45 @@ export default function SubtitlePanel({
   onPrefs,
   onSelect,
   onChosen,
+  onSaved,
   onError,
   onClose,
 }: SubtitlePanelProps) {
-  const [choosing, setChoosing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [online, setOnline] = useState<OnlineSubtitle[] | null>(null);
+  const [online_error, setOnlineError] = useState<string | null>(null);
   const listed =
     current && !names.includes(current) ? [...names, current] : names;
 
-  const choose = async () => {
-    setChoosing(true);
+  const run = async (
+    show_error: (message: string | null) => void,
+    work: () => Promise<void>
+  ) => {
+    setBusy(true);
+    show_error(null);
     try {
-      const subtitle = await chooseSubtitle(fileId);
-      if (subtitle) onChosen(subtitle);
+      await work();
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      show_error(err instanceof Error ? err.message : String(err));
     } finally {
-      setChoosing(false);
+      setBusy(false);
     }
   };
+
+  const choose = () =>
+    run(onError, async () => {
+      const subtitle = await chooseSubtitle(fileId);
+      if (subtitle) onChosen(subtitle);
+    });
+  const find_online = () =>
+    run(setOnlineError, async () =>
+      setOnline(await findOnlineSubtitles(fileId))
+    );
+  const download = (page: string) =>
+    run(setOnlineError, async () => {
+      onSaved(await downloadOnlineSubtitle(fileId, page));
+      setOnline(null);
+    });
 
   return (
     <div
@@ -84,16 +113,48 @@ export default function SubtitlePanel({
       )}
       <button
         type="button"
-        disabled={choosing}
+        disabled={busy}
         onClick={() => void choose()}
-        className="w-full rounded bg-neutral-700 px-2 py-1 enabled:hover:bg-neutral-600 disabled:opacity-60"
+        className={button_class}
       >
         選擇其他字幕檔…
       </button>
-      {error && (
-        <p role="alert" className="text-[#fca5a5]">
-          {error}
-        </p>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => void find_online()}
+        className={button_class}
+      >
+        線上找字幕（SubtitleCat）
+      </button>
+      {online && (
+        <div className="space-y-1">
+          <p role="status" className="text-neutral-300">
+            {online.length > 0
+              ? "可能為機器翻譯。選一份，中文版會存在影片旁。"
+              : "SubtitleCat 沒有這個番號的字幕。"}
+          </p>
+          {online.map((found) => (
+            <button
+              key={found.page}
+              type="button"
+              disabled={busy}
+              onClick={() => void download(found.page)}
+              className={`${button_class} break-words text-left`}
+            >
+              {found.title}
+              {found.original && `（譯自 ${found.original}）`}
+            </button>
+          ))}
+        </div>
+      )}
+      {[error, online_error].map(
+        (message, i) =>
+          message && (
+            <p key={i} role="alert" className="text-[#fca5a5]">
+              {message}
+            </p>
+          )
       )}
       <div className="grid grid-cols-2 gap-2">
         {(Object.keys(subtitle_choices) as SubtitleChoice[]).map((choice) => (
