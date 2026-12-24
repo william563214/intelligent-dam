@@ -16,9 +16,9 @@
 //!
 //! # While nothing was watching
 //! Every start first looks through the folders for videos that arrived meanwhile and
-//! takes them like new files. What was there before the first look, or arrived in bulk,
-//! is only counted: the user decides, and moves such a batch through the organize
-//! preview, which can be undone.
+//! takes them like new files. What was there before the first look, was hidden by an
+//! exclude rule, was in the library, or arrived in bulk is only counted: the user decides,
+//! and moves such a batch through the organize preview, which can be undone.
 //!
 //! # Events ignored (by design for this issue)
 //! - `Remove` / rename-from: left for later missing reconciliation
@@ -40,14 +40,16 @@ use crate::file_stability::{
 };
 use crate::path_suppression::PathSuppression;
 use crate::pipeline::{self, PipelineOptions};
-use crate::path_template::normalize_db_path;
+use crate::path_template::{disk_number, normalize_db_path};
 use crate::scanner::{self, ScanWalk, ScanWalkOptions, ScannedFile};
-use crate::settings::AppSettings;
+use crate::settings::{
+    compile_scan_exclude_patterns, path_matches_compiled_scan_exclude, AppSettings,
+};
 use crate::task_queue::TaskQueue;
 use anyhow::{Context, Result};
 use notify::event::{Event, EventKind, ModifyKind, RenameMode};
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
-use rusqlite::{params, Result as SqliteResult};
+use rusqlite::{params, OptionalExtension, Result as SqliteResult};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -546,16 +548,26 @@ fn lock_db(db: &Mutex<Database>) -> Result<MutexGuard<'_, Database>> {
 /// What the watcher remembers of its folders, to tell new videos from old ones when it
 /// starts again. File dates cannot: a moved or unpacked video keeps its old one.
 impl Database {
-    /// `folder`: looked through before. `waiting`: an old video the user has not decided
-    /// about; `gone` when it was not there the last time. `left`: stays where it is without
-    /// being in the library, as a duplicate or because the user said so
+    /// `folder`: looked through before, with the number of its disk as `size` and the
+    /// exclude rules of that time. `waiting`: an old video the user has not decided about.
+    /// `gone`: an old video that was not there the last time, or left the library. `left`:
+    /// stays where it is without being in the library, as a duplicate or because the user
+    /// said so. A video in the library needs no row
     pub(crate) fn install_watch_seen_schema(&self) -> SqliteResult<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS WatchSeen (
                 path TEXT PRIMARY KEY,
-                size INTEGER NOT NULL,
-                state TEXT NOT NULL CHECK (state IN ('folder', 'waiting', 'gone', 'left'))
-            );",
+                size INTEGER,
+                state TEXT NOT NULL CHECK (state IN ('folder', 'waiting', 'gone', 'left')),
+                exclude_rules TEXT
+            );
+            CREATE TRIGGER IF NOT EXISTS watch_seen_ai_files AFTER INSERT ON Files BEGIN
+                DELETE FROM WatchSeen WHERE path = NEW.path;
+            END;
+            CREATE TRIGGER IF NOT EXISTS watch_seen_ad_files AFTER DELETE ON Files BEGIN
+                INSERT OR IGNORE INTO WatchSeen (path, size, state)
+                VALUES (OLD.path, OLD.size, 'gone');
+            END;",
         )
     }
 
@@ -563,6 +575,14 @@ impl Database {
         self.conn.execute(
             "INSERT OR REPLACE INTO WatchSeen (path, size, state) VALUES (?1, ?2, ?3)",
             params![normalize_db_path(path), size as i64, state],
+        )?;
+        Ok(())
+    }
+
+    fn set_watched_state(&self, video: &Path, state: &str) -> SqliteResult<()> {
+        self.conn.execute(
+            "UPDATE WatchSeen SET state = ?2 WHERE path = ?1",
+            params![video.to_string_lossy(), state],
         )?;
         Ok(())
     }
@@ -586,10 +606,7 @@ impl Database {
     fn leave_waiting_videos(&self, folders: &[String]) -> SqliteResult<()> {
         let tx = self.immediate_tx()?;
         for video in self.waiting_videos(folders)? {
-            tx.execute(
-                "UPDATE WatchSeen SET state = 'left' WHERE path = ?1",
-                [video.to_string_lossy()],
-            )?;
+            self.set_watched_state(&video, "left")?;
         }
         tx.commit()
     }
@@ -603,11 +620,30 @@ impl Database {
         found.is_ok()
     }
 
-    /// Compares what is in `folder` with the last look and returns the new videos. On the
-    /// first look all of them are old and wait for the user.
-    fn new_since_last_look(&self, folder: &str, walk: ScanWalk) -> SqliteResult<Vec<ScannedFile>> {
+    /// Compares what is in `folder` with the last look and returns the new videos. Those
+    /// that look could not see are old and wait for the user: the ones an exclude rule hid,
+    /// and all of them when it is the first look at this folder or at this disk.
+    fn new_since_last_look(
+        &self,
+        folder: &str,
+        disk: u64,
+        rules: &[String],
+        walk: ScanWalk,
+    ) -> SqliteResult<Vec<ScannedFile>> {
+        let root = Path::new(folder);
         let folder = normalize_db_path(folder);
         let tx = self.immediate_tx()?;
+        let rules_then: Option<String> = tx
+            .query_row(
+                "SELECT exclude_rules FROM WatchSeen
+                 WHERE path = ?1 AND size = ?2 AND state = 'folder'",
+                params![folder, disk as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let rules_then = rules_then.map(|rules| {
+            compile_scan_exclude_patterns(&rules.lines().map(String::from).collect::<Vec<_>>())
+        });
         let in_library = tx
             .prepare("SELECT path FROM Files")?
             .query_map([], |row| row.get(0))?
@@ -619,7 +655,6 @@ impl Database {
             )?
             .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
             .collect::<SqliteResult<HashMap<String, (Option<i64>, String)>>>()?;
-        let first_look = !seen.contains_key(&folder);
 
         let mut new = Vec::new();
         for file in walk.files {
@@ -630,13 +665,17 @@ impl Database {
             if in_library.contains(&path) {
                 continue;
             }
-            let old = match known {
-                Some((_, state)) if state == "waiting" => continue,
-                Some((_, state)) if state == "gone" => true,
+            let same = |size: Option<i64>| size.is_none_or(|size| size == file.size as i64);
+            let old = match known.as_ref().map(|(size, state)| (*size, state.as_str())) {
+                Some((_, "waiting")) => true,
                 // Another size is another video under a name that was used before
-                Some((size, _)) if size.is_none_or(|size| size == file.size as i64) => continue,
+                Some((size, "left")) if same(size) => continue,
+                Some((size, "gone")) if same(size) => true,
                 // An empty file is a download that has only just begun
-                _ => first_look && file.size > 0,
+                _ if file.size == 0 => false,
+                _ => rules_then.as_ref().is_none_or(|rules| {
+                    path_matches_compiled_scan_exclude(&file.path, Some(root), rules)
+                }),
             };
             if old {
                 self.remember_watched(&path, file.size, "waiting")?;
@@ -646,11 +685,15 @@ impl Database {
         }
         for (path, (_, state)) in seen {
             if state == "waiting" && Path::new(&path).starts_with(&folder) {
-                self.remember_watched(&path, 0, "gone")?;
+                self.set_watched_state(Path::new(&path), "gone")?;
             }
         }
         if !walk.cut_short {
-            self.remember_watched(&folder, 0, "folder")?;
+            tx.execute(
+                "INSERT OR REPLACE INTO WatchSeen (path, size, state, exclude_rules)
+                 VALUES (?1, ?2, 'folder', ?3)",
+                params![folder, disk as i64, rules.join("\n")],
+            )?;
         }
         tx.commit()?;
         Ok(new)
@@ -664,9 +707,10 @@ fn missed_videos(
     options: &ScanWalkOptions,
     stop: &AtomicBool,
 ) -> Result<Vec<ScannedFile>> {
-    let mut missed = Vec::new();
+    let mut walks = Vec::new();
     for folder in folders {
         // Takes a while for a large folder, so without the lock
+        let disk = disk_number(Path::new(folder));
         let walk = scanner::scan_directories_with_options(std::slice::from_ref(folder), options);
         for problem in walk.unreadable.iter().take(20) {
             app_log::warn(&format!("watcher: could not read {problem}"));
@@ -674,10 +718,14 @@ fn missed_videos(
         if stop.load(Ordering::SeqCst) {
             return Ok(Vec::new());
         }
-        missed.extend(lock_db(db)?.new_since_last_look(folder, walk)?);
+        walks.push((folder, disk, walk));
+    }
+    let guard = lock_db(db)?;
+    let mut missed = Vec::new();
+    for (folder, disk, walk) in walks {
+        missed.extend(guard.new_since_last_look(folder, disk, &options.exclude_patterns, walk)?);
     }
     if missed.iter().filter(|file| file.size > 0).count() > max_unasked_videos {
-        let guard = lock_db(db)?;
         let tx = guard.immediate_tx()?;
         for file in missed.iter().filter(|file| file.size > 0) {
             guard.remember_watched(&file.path.to_string_lossy(), file.size, "waiting")?;
@@ -745,7 +793,7 @@ fn ingest_worker(
                         if path.is_file() {
                             in_folder.push_back(DetectedPath { path, kind: waiting_kind });
                         } else if let Ok(guard) = db.lock() {
-                            let _ = guard.remember_watched(&path.to_string_lossy(), 0, "gone");
+                            let _ = guard.set_watched_state(&path, "gone");
                         }
                     }
                 }
@@ -1481,36 +1529,111 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn waiting_in(db: &Mutex<Database>, dir: &Path) -> usize {
+        let folders = [dir.to_string_lossy().to_string()];
+        db.lock().unwrap().waiting_videos(&folders).unwrap().len()
+    }
+
+    /// The watcher starts: how many videos in `dir` are new, and how many wait
+    fn look(db: &Mutex<Database>, dir: &Path, excluded: &[&str]) -> (usize, usize) {
+        let folders = [dir.to_string_lossy().to_string()];
+        let options = ScanWalkOptions {
+            exclude_patterns: excluded.iter().map(|rule| rule.to_string()).collect(),
+        };
+        let new = missed_videos(&folders, db, &options, &AtomicBool::new(false)).unwrap();
+        (new.len(), waiting_in(db, dir))
+    }
+
     /// Taking old videos for new ones would move them without asking
     #[test]
     fn an_old_video_is_not_new_because_it_was_out_of_sight() {
         let temp = unique_temp_dir("look");
         let dir = temp.join("drive");
         let (old, away) = (dir.join("old.mp4"), temp.join("away.mp4"));
-        let folders = [dir.to_string_lossy().to_string()];
         let db = Mutex::new(Database::new(":memory:").unwrap());
-        // How many are new, and how many wait
-        let look = || {
-            let options = ScanWalkOptions::default();
-            let new = missed_videos(&folders, &db, &options, &AtomicBool::new(false)).unwrap();
-            (new.len(), db.lock().unwrap().waiting_videos(&folders).unwrap().len())
-        };
 
-        assert_eq!(look(), (0, 0), "the drive went away");
+        assert_eq!(look(&db, &dir, &[]), (0, 0), "the drive went away");
         fs::create_dir_all(&dir).unwrap();
         fs::write(&old, b"old").unwrap();
-        assert_eq!(look(), (0, 1), "still the first look");
+        assert_eq!(look(&db, &dir, &[]), (0, 1), "still the first look");
         fs::rename(&old, &away).unwrap();
-        assert_eq!(look(), (0, 0));
+        assert_eq!(look(&db, &dir, &[]), (0, 0));
         fs::rename(&away, &old).unwrap();
         fs::write(dir.join("new.mp4"), b"new").unwrap();
-        assert_eq!(look(), (1, 1));
+        assert_eq!(look(&db, &dir, &[]), (1, 1));
 
         // The user scanned the folder and found it to be a duplicate
         let path = old.to_string_lossy();
         db.lock().unwrap().insert_duplicate_tombstone(&path, 3, None, None).unwrap();
-        assert_eq!(look(), (1, 0));
+        assert_eq!(look(&db, &dir, &[]), (1, 0));
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    /// Taking them in and organizing them is what the settings page suggests
+    #[test]
+    fn an_organized_video_does_not_wait_again() {
+        let dir = unique_temp_dir("organized");
+        let old = dir.join("old.mp4");
+        fs::write(&old, b"old").unwrap();
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+        assert_eq!(look(&db, &dir, &[]), (0, 1));
+
+        let guard = db.lock().unwrap();
+        let (id, _) = guard.upsert_file(&old.to_string_lossy(), 3, None).unwrap();
+        guard.update_file_path(id, "/library/old.mp4").unwrap();
+        drop(guard);
+        assert_eq!(waiting_in(&db, &dir), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_video_that_was_in_the_library_is_not_new() {
+        let dir = unique_temp_dir("removed");
+        let video = dir.join("video.mp4");
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+        assert_eq!(look(&db, &dir, &[]), (0, 0));
+        let in_library_and_removed = || {
+            let guard = db.lock().unwrap();
+            let (id, _) = guard.upsert_file(&video.to_string_lossy(), 5, None).unwrap();
+            guard.delete_file_record(id).unwrap();
+        };
+
+        in_library_and_removed();
+        fs::write(&video, b"video").unwrap();
+        assert_eq!(look(&db, &dir, &[]), (0, 1));
+
+        in_library_and_removed();
+        fs::write(&video, b"another video under the same name").unwrap();
+        assert_eq!(look(&db, &dir, &[]), (1, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_video_that_an_exclude_rule_hid_is_not_new() {
+        let dir = unique_temp_dir("hidden");
+        let archive = dir.join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join("old.mp4"), b"old").unwrap();
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+        assert_eq!(look(&db, &dir, &["**/archive/**", "*.avi"]), (0, 0));
+
+        fs::write(dir.join("new.mp4"), b"new").unwrap();
+        assert_eq!(look(&db, &dir, &["*.avi"]), (1, 1), "the other one was never hidden");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Windows gives the letter of an unplugged drive to the next one
+    #[test]
+    fn videos_of_another_drive_in_the_same_place_are_not_new() {
+        let dir = unique_temp_dir("other_drive");
+        assert_eq!(disk_number(&dir) != 0, cfg!(windows));
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+        assert_eq!(look(&db, &dir, &[]), (0, 0));
+        let other_drive = "UPDATE WatchSeen SET size = size + 1 WHERE state = 'folder'";
+        db.lock().unwrap().conn.execute(other_drive, []).unwrap();
+        fs::write(dir.join("old.mp4"), b"old").unwrap();
+        assert_eq!(look(&db, &dir, &[]), (0, 1));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

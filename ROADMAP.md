@@ -27,7 +27,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 ## 建議下一步（2026-12-24 審視）
 
 1. 在 Windows 實機測試 v0.3.0：掃描、整理與還原、播放牆、`idam://` 連結。自動測試已找到唯讀檔的問題（見「已知缺口」），修正後發布 v0.3.1
-2. 在 Windows 實機測試「開啟程式時自動開始監控」：磁碟沒接上時的提示、補處理程式關閉期間新增的影片、第一次監控時的詢問。這項功能把資料庫升到 schema 22，升級前會自動留副本
+2. 在 Windows 實機測試「開啟程式時自動開始監控」：磁碟沒接上時的提示、補處理程式關閉期間新增的影片、第一次監控或同一個磁碟代號換了磁碟時的詢問。這項功能把資料庫升到 schema 22，升級前會自動留副本
 3. 建立 Sentry 專案，把 DSN 設為 repository variable `IDAM_SENTRY_DSN`，錯誤回報（[#81](https://github.com/william563214/intelligent-dam/issues/81)）才會出現在之後的安裝檔
 
 ---

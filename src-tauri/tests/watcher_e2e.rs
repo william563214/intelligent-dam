@@ -929,7 +929,9 @@ fn a_duplicate_added_while_closed_is_looked_at_once() {
     fx.close();
     assert!(!fx.has_file_named("copy.mp4") && fx.path("copy.mp4").exists());
 
-    fx.open_for_a_while();
+    fx.open();
+    thread::sleep(quiet_time);
+    assert_eq!(fx.waiting(), 0, "nothing to ask about it either");
     assert_eq!(fx.all_jobs().len(), 2, "{:?}", fx.all_jobs());
 }
 
@@ -1030,7 +1032,11 @@ fn taking_old_videos_in_can_be_called_off() {
 fn a_video_that_left_the_library_is_new_again() {
     let fx = Fixture::watched_before("again");
     let id = get_all_files(&fx.db).expect("list")[0].file.id;
-    fx.db.lock().expect("lock").delete_file_record(id).expect("remove");
+    {
+        let db = fx.db.lock().expect("lock");
+        db.update_file_path(id, "/library/first.mp4").expect("organize");
+        db.delete_file_record(id).expect("remove");
+    }
     fx.open();
     assert!(wait_until(ingest_timeout, || fx.has_file_named("first.mp4")));
 }
