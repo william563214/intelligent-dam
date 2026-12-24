@@ -45,6 +45,7 @@ import type {
   Follow,
   FollowCandidate,
   FollowCheck,
+  FollowSearch,
   NumberRule,
   NumberRuleTest,
   PreviewTemplateResult,
@@ -643,7 +644,7 @@ export async function listFollows(): Promise<Follow[]> {
 export async function searchFollowCandidates(
   kind: NameKind,
   name: string
-): Promise<FollowCandidate[]> {
+): Promise<FollowSearch> {
   return await invoke("search_follow_candidates_command", { kind, name });
 }
 

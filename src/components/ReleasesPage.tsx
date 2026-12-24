@@ -9,6 +9,7 @@ import {
   unfollow,
 } from "../api";
 import type { Follow, Release, ReleaseStatus } from "../types";
+import { source_names } from "./FollowButton";
 import {
   notify_library_changed,
   on_library_changed,
@@ -253,16 +254,19 @@ export default function ReleasesPage({
                 <p className="font-medium text-gray-900">
                   {follow.name}
                   <span className="ml-2 text-xs font-normal text-gray-500">
-                    {follow.feed
+                    {follow.source === "feed"
                       ? "RSS"
-                      : follow.kind === "actor"
-                        ? "演員"
-                        : "廠商"}
-                    {follow.remoteName !== follow.name &&
-                      `・StashDB：${follow.remoteName}`}
+                      : [
+                          follow.kind === "actor" ? "演員" : "廠商",
+                          source_names[follow.source],
+                          follow.remoteName !== follow.name &&
+                            follow.remoteName,
+                        ]
+                          .filter(Boolean)
+                          .join("・")}
                   </span>
                 </p>
-                {follow.feed && (
+                {follow.source === "feed" && (
                   <p className="break-all text-xs text-gray-500">
                     {follow.remoteId}
                   </p>
@@ -387,7 +391,7 @@ export default function ReleasesPage({
       )}
 
       <p className="text-xs text-gray-500">
-        檢查時會把追蹤對象的 ID 傳到你設定的 StashDB，並讀取你加入的
+        檢查時會把追蹤對象的 ID 傳到它的來源（StashDB 或 ThePornDB），並讀取你加入的
         RSS 網址。這裡只列出與記錄作品，不會下載影片。
       </p>
     </div>

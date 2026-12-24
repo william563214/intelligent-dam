@@ -15,7 +15,7 @@ vi.mock("../api", () => ({
   listStudioCategories: (arg: unknown) => listStudioCategories(arg),
   // A feed can have the title of a studio
   listFollows: async () => [
-    { id: 9, kind: "studio", feed: true, name: "StudioX" },
+    { id: 9, kind: "studio", source: "feed", name: "StudioX" },
   ],
   followName: vi.fn(),
   searchFollowCandidates: vi.fn(),

@@ -301,9 +301,9 @@ export default function CategoryBrowser({
                         <FollowButton
                           kind={merge_kind}
                           name={item.name}
-                          follow={follows.find(
+                          follows={follows.filter(
                             (f) =>
-                              !f.feed &&
+                              f.source !== "feed" &&
                               f.kind === merge_kind &&
                               f.name === item.name
                           )}

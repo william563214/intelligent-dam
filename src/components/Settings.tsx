@@ -2195,8 +2195,8 @@ export default function Settings() {
             每天自動檢查追蹤對象的新作
           </label>
           <p className="mt-1 text-xs text-gray-500">
-            程式開啟時才會檢查，並把追蹤對象的 ID 傳到上方設定的
-            StashDB、讀取你加入的 RSS 網址。只列出新作，不會下載影片。
+            程式開啟時才會檢查，並把追蹤對象的 ID 傳到它的來源
+            （StashDB 或 ThePornDB）、讀取你加入的 RSS 網址。只列出新作，不會下載影片。
           </p>
         </section>
 

@@ -216,6 +216,25 @@ async fn get_json(
     Ok((status, text))
 }
 
+/// The `data` list of a catalogue query; any other answer is a failure, not an empty list
+pub(crate) async fn list(
+    settings: &AppSettings,
+    probe: &JsonGetProbe,
+    path: &str,
+    params: &[(&str, &str)],
+) -> Result<Vec<serde_json::Value>, SourceFailure> {
+    let url = reqwest::Url::parse_with_params(&format!("{}/{path}", base_url(settings)), params)
+        .map_err(|_| SourceFailure::new(source_key, "ThePornDB 網址格式不正確", false))?;
+    let (status, text) = get_json(settings, probe, url.into()).await?;
+    let unreadable =
+        || SourceFailure::new(source_key, "ThePornDB 回傳的格式無法辨識", false).with_status(status);
+    let mut json: serde_json::Value = serde_json::from_str(&text).map_err(|_| unreadable())?;
+    match json["data"].take() {
+        serde_json::Value::Array(items) => Ok(items),
+        _ => Err(unreadable()),
+    }
+}
+
 fn json_string<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     value
         .get(key)

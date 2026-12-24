@@ -531,18 +531,25 @@ export interface TasteProfile {
   }[];
 }
 
-/** A person or studio found on StashDB */
+/** A person or studio found on StashDB or ThePornDB */
 export interface FollowCandidate {
+  source: "stashdb" | "theporndb";
   remoteId: string;
   name: string;
   note: string;
 }
 
+export interface FollowSearch {
+  found: FollowCandidate[];
+  /** Why a source could not be searched, while another one answered */
+  problems: string[];
+}
+
 export interface Follow {
   id: number;
   kind: NameKind;
-  /** An RSS or Atom address (`remoteId`), not a person or studio */
-  feed: boolean;
+  /** `feed` is an RSS or Atom address (`remoteId`), not a person or studio */
+  source: FollowCandidate["source"] | "feed";
   name: string;
   remoteId: string;
   remoteName: string;
