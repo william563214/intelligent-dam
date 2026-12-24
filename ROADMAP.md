@@ -63,7 +63,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 |------|------|------|
 | v0.3.0 尚未由人實際操作 | 掃描、播放牆、`idam://` 連結與 MSI 安裝檔未在 Windows 測試；NSIS 安裝檔的安裝、啟動與升級由發布流程自動測試 | 見「建議下一步」 |
 | 唯讀檔跨磁碟搬移失敗，並留下副本（v0.3.0 以前） | `main` 已修正，待下一版發布 | [v0.3.0 實測](https://github.com/william563214/intelligent-dam/actions/runs/51548926050) |
-| 唯讀檔跨磁碟「覆蓋」失敗 | 每次失敗都留下一份與影片同大小的 `.idam-tmp-*`；原檔與目的地的檔案不受影響 | 尚未修正；[v0.3.0 實測](https://github.com/william563214/intelligent-dam/actions/runs/51549536241) |
+| 唯讀檔跨磁碟「覆蓋」失敗，並留下 `.idam-tmp-*`（v0.3.0 以前） | `main` 已修正，待下一版發布；已留下的 `.idam-tmp-*` 需手動刪除 | [v0.3.0 實測](https://github.com/william563214/intelligent-dam/actions/runs/51549536241) |
 | ThePornDB 新作來源未實際連線測試 | 依官方 API 規格完成，只用模擬回應測試 | 需用真實 token 確認；Issue [#78](https://github.com/william563214/intelligent-dam/issues/78) |
 | `idam` 多數指令未用安裝後的程式測試 | 發布流程會確認安裝檔帶有 `idam.exe`，並執行 `search` 與 `health`；其他指令只有 CI 的 `cargo test`。不提供掃描與刮削 | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
 | 錯誤回報未實際送到 Sentry | 以本機假伺服器測試傳送內容與格式 | 需建立 Sentry 專案並設定 `IDAM_SENTRY_DSN`；Issue [#81](https://github.com/william563214/intelligent-dam/issues/81) |

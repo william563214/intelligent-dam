@@ -1544,13 +1544,13 @@ pub fn restore_overwrite_files(
                     bak_path_hint(backup)
                 );
             }
-            let _ = fs::remove_file(dest);
+            let _ = remove_file_even_read_only(dest);
         }
     }
     if let Some(bak) = backup {
         if bak.exists() {
             if dest.exists() && !is_same_file_identity(bak, dest) {
-                let _ = fs::remove_file(dest);
+                let _ = remove_file_even_read_only(dest);
             }
             fs::rename(bak, dest).with_context(|| {
                 format!(
@@ -1616,7 +1616,7 @@ pub fn discard_unfinished_copies(dest: &Path) {
     };
     for entry in entries.flatten() {
         if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            if let Err(e) = fs::remove_file(entry.path()) {
+            if let Err(e) = remove_file_even_read_only(&entry.path()) {
                 eprintln!("warn: unfinished copy {} not removed: {e}", entry.path().display());
             }
         }
@@ -1720,7 +1720,7 @@ fn restore_overwrite_after_fs_error(
     }
     // Clean partial dest / temp leftovers then put backup back
     if dest.exists() {
-        let _ = fs::remove_file(dest);
+        let _ = remove_file_even_read_only(dest);
     }
     if let Some(bak) = backup {
         if bak.exists() {
@@ -1744,10 +1744,17 @@ fn copy_sync_rename_then_remove(source: &Path, dest: &Path) -> Result<()> {
         fs::copy(source, &tmp)
             .with_context(|| format!("Copy to temp {} failed", tmp.display()))?;
         {
+            // The copy of a read-only file is read-only too, and could not be opened to sync it
+            let read_only = clear_read_only(&tmp)
+                .with_context(|| format!("Failed to make temp {} writable", tmp.display()))?;
             let file = fs::OpenOptions::new()
                 .write(true)
                 .open(&tmp)
                 .with_context(|| format!("Failed to open temp {} for sync", tmp.display()))?;
+            if let Some(read_only) = read_only {
+                file.set_permissions(read_only)
+                    .with_context(|| format!("Failed to set permissions on {}", tmp.display()))?;
+            }
             file.sync_all()
                 .with_context(|| format!("Failed to sync_all temp {}", tmp.display()))?;
         }
@@ -1758,7 +1765,7 @@ fn copy_sync_rename_then_remove(source: &Path, dest: &Path) -> Result<()> {
                 dest.display()
             )
         })?;
-        fs::remove_file(source).with_context(|| {
+        remove_file_even_read_only(source).with_context(|| {
             format!(
                 "Copied to {} but failed to remove source {}",
                 dest.display(),
@@ -1769,7 +1776,7 @@ fn copy_sync_rename_then_remove(source: &Path, dest: &Path) -> Result<()> {
     })();
 
     if copy_outcome.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_file_even_read_only(&tmp);
         // If rename into dest succeeded but source delete failed, leave dest
         // caller restores backup / source as needed
     }
@@ -1817,21 +1824,32 @@ fn move_file_inner(source: &Path, dest: &Path, force_copy: bool) -> Result<()> {
     copy_then_remove(source, dest, None)
 }
 
+/// Let the owner write to a read-only file; returns the permissions to put back
+fn clear_read_only(path: &Path) -> std::io::Result<Option<fs::Permissions>> {
+    let read_only = fs::metadata(path)?.permissions();
+    if !read_only.readonly() {
+        return Ok(None);
+    }
+    let mut writable = read_only.clone();
+    #[cfg(unix)]
+    std::os::unix::fs::PermissionsExt::set_mode(&mut writable, 0o600);
+    // The lint is about Unix, where this would let everyone write
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    fs::set_permissions(path, writable)?;
+    Ok(Some(read_only))
+}
+
 /// Windows refuses to delete read-only files, though renaming them is fine
 fn remove_file_even_read_only(path: &Path) -> std::io::Result<()> {
     let refused = match fs::remove_file(path) {
         Err(e) if cfg!(windows) => e,
         done => return done,
     };
-    let read_only = fs::metadata(path)?.permissions();
-    if !read_only.readonly() {
+    let Some(read_only) = clear_read_only(path)? else {
         return Err(refused);
-    }
-    let mut writable = read_only.clone();
-    // The lint is about Unix, where this would let everyone write
-    #[allow(clippy::permissions_set_readonly_false)]
-    writable.set_readonly(false);
-    fs::set_permissions(path, writable)?;
+    };
     fs::remove_file(path).inspect_err(|_| {
         let _ = fs::set_permissions(path, read_only);
     })
@@ -1952,7 +1970,7 @@ fn copy_then_remove(
         })
     });
     if let Err(e) = placed {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_file_even_read_only(&tmp);
         return Err(e);
     }
 
@@ -2514,6 +2532,82 @@ mod tests {
         assert!(!dest.exists());
         assert!(fs::metadata(&src).unwrap().permissions().readonly());
         drop(player);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let entries = fs::read_dir(dir).unwrap();
+        let mut names: Vec<_> =
+            entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn overwrite_by_copy_moves_a_read_only_file_and_keeps_it_read_only() {
+        let dir = unique_temp_dir("ovw_readonly");
+        let src = dir.join("new.mp4");
+        let dest = dir.join("old.mp4");
+        read_only_file(&src);
+        fs::write(&dest, b"old-bytes").unwrap();
+        let outcome = move_file_overwrite_via_copy(&src, &dest).expect("overwrite");
+        assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+        assert!(fs::metadata(&dest).unwrap().permissions().readonly());
+        assert_eq!(fs::read(outcome.backup.unwrap()).unwrap(), b"old-bytes");
+        assert_eq!(file_names(&dir), ["old.mp4", "old.mp4.idam-bak"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_overwrite_of_a_read_only_file_in_use_changes_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = unique_temp_dir("ovw_readonlybusy");
+        let src = dir.join("new.mp4");
+        let dest = dir.join("old.mp4");
+        read_only_file(&src);
+        fs::write(&dest, b"old-bytes").unwrap();
+        // Others may read it but not delete it, like a video player
+        let player = fs::OpenOptions::new().read(true).share_mode(1).open(&src).unwrap();
+        move_file_overwrite_via_copy(&src, &dest).expect_err("in use");
+        assert_eq!(file_names(&dir), ["new.mp4", "old.mp4"]);
+        assert_eq!(fs::read(&src).unwrap(), b"whole-video");
+        assert!(fs::metadata(&src).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&dest).unwrap(), b"old-bytes");
+        drop(player);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_temp_copies_never_stay_behind() {
+        let dir = unique_temp_dir("readonlytmp");
+        let src = dir.join("a.mp4");
+        read_only_file(&src);
+        // Copying works, but the final rename fails: no disk takes a name this long
+        let dest = dir.join("x".repeat(300));
+        move_file_via_copy(&src, &dest).expect_err("name too long");
+        assert_eq!(file_names(&dir), ["a.mp4"]);
+        move_file_overwrite_via_copy(&src, &dest).expect_err("name too long");
+        assert_eq!(file_names(&dir), ["a.mp4"]);
+        // Left by a crash
+        read_only_file(&allocate_temp_path(&dest));
+        discard_unfinished_copies(&dest);
+        assert_eq!(file_names(&dir), ["a.mp4"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_overwrite_files_replaces_a_read_only_copy() {
+        let dir = unique_temp_dir("ovw_readonlyrestore");
+        let src = dir.join("new.mp4");
+        let dest = dir.join("old.mp4");
+        let bak = dir.join("old.mp4.idam-bak");
+        read_only_file(&src);
+        read_only_file(&dest);
+        fs::write(&bak, b"old-bytes").unwrap();
+        restore_overwrite_files(&src, &dest, Some(&bak)).expect("restore");
+        assert_eq!(fs::read(&dest).unwrap(), b"old-bytes");
+        assert_eq!(file_names(&dir), ["new.mp4", "old.mp4"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
