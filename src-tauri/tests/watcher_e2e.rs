@@ -168,14 +168,9 @@ fn held_degrade_partial_ingest_then_modify_updates_same_row() {
 
     let mid = dest.with_extension("mid");
     let _ = fs::remove_file(&mid);
-    let pause_ms = 1800u64;
     let mut writer = KillChildOnDrop(
         Command::new(env!("CARGO_BIN_EXE_idam_pause_writer"))
-            .args([
-                dest.to_str().expect("utf8 dest"),
-                &half.to_string(),
-                &pause_ms.to_string(),
-            ])
+            .args([dest.to_str().expect("utf8 dest"), &half.to_string()])
             .spawn()
             .expect("spawn pause writer"),
     );
@@ -211,6 +206,7 @@ fn held_degrade_partial_ingest_then_modify_updates_same_row() {
     }
 
     fs::write(&sidecar, final_hash).expect("final sidecar");
+    fs::write(dest.with_extension("go"), b"1").expect("let the writer go on");
 
     let status = writer.0.wait().expect("writer wait");
     assert!(status.success(), "pause writer exit {status}");
@@ -257,14 +253,9 @@ fn paused_then_resumed_write_ingests_only_after_completion() {
     let mid = dest.with_extension("mid");
     let _ = fs::remove_file(&mid);
 
-    let pause_ms = 1800u64;
     let mut writer = KillChildOnDrop(
         Command::new(env!("CARGO_BIN_EXE_idam_pause_writer"))
-            .args([
-                dest.to_str().expect("utf8 dest"),
-                &half.to_string(),
-                &pause_ms.to_string(),
-            ])
+            .args([dest.to_str().expect("utf8 dest"), &half.to_string()])
             .spawn()
             .expect("spawn cross-process pause writer"),
     );
@@ -293,6 +284,7 @@ fn paused_then_resumed_write_ingests_only_after_completion() {
         thread::sleep(poll_interval);
     }
     assert!(samples >= 10, "need enough pause samples, got {samples}");
+    fs::write(dest.with_extension("go"), b"1").expect("let the writer go on");
 
     let status = writer.0.wait().expect("writer wait");
     assert!(status.success(), "pause writer exit {status}");
@@ -470,6 +462,21 @@ fn rename_into_watch_dir_ingests() {
     assert!(
         wait_until(ingest_timeout, || fx.queued_job_count() >= 1),
         "rename ingest should enqueue"
+    );
+}
+
+#[test]
+fn folder_moved_into_watch_dir_ingests_its_videos() {
+    let fx = Fixture::new("folder");
+    let outside = fx.temp.path().join("staging");
+    fs::create_dir_all(outside.join("disc")).expect("staging");
+    fs::write(outside.join("disc").join("one.mp4"), b"first").expect("write outside");
+    fs::write(outside.join("two.mp4"), b"second one").expect("write outside");
+    fs::rename(&outside, fx.path("Album")).expect("move folder into watch");
+    assert!(
+        wait_until(ingest_timeout, || fx.file_count() == 2),
+        "got {} of 2",
+        fx.file_count()
     );
 }
 

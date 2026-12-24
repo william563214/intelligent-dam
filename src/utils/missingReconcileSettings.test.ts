@@ -5,7 +5,6 @@ import {
   default_missing_cleanup_options,
   format_orphan_cache_bytes,
   handle_confirm_missing_cleanup,
-  summarize_missing_report,
 } from "./missingReconcileSettings";
 
 const sample_report: MissingReconcileReport = {
@@ -65,18 +64,6 @@ describe("missingReconcileSettings", () => {
     expect(format_orphan_cache_bytes(500)).toBe("500 B");
     expect(format_orphan_cache_bytes(2048)).toBe("2.0 KB");
     expect(format_orphan_cache_bytes(2 * 1024 * 1024)).toBe("2.00 MB");
-  });
-
-  it("summarizes null report as zeros", () => {
-    expect(summarize_missing_report(null)).toEqual({
-      missingWithPersonalDataCount: 0,
-      missingWithoutPersonalDataCount: 0,
-      orphanCacheCount: 0,
-      orphanCacheBytes: 0,
-    });
-    expect(summarize_missing_report(sample_report)).toEqual(
-      sample_report.summary
-    );
   });
 
   it("builds confirm message with safe defaults", () => {

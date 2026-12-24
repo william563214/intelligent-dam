@@ -191,6 +191,8 @@ pub fn cache_roots(app_data_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn path_exists_on_disk(path: &str) -> bool {
+    #[cfg(test)]
+    tests::on_disk_look(path);
     Path::new(path).exists()
 }
 
@@ -350,6 +352,7 @@ fn build_report_from_parts(
 }
 
 /// Read-only check: list missing files and orphan caches. Never writes.
+#[cfg(any(test, feature = "test-support"))]
 pub fn check_missing_files(db: &Database, app_data_dir: &Path) -> Result<MissingReconcileReport> {
     let snapshots = db
         .list_file_personal_snapshots()
@@ -386,8 +389,29 @@ fn safe_delete_cache_file(path: &str, allowed_roots: &[String]) -> Result<u64> {
     Ok(size)
 }
 
-fn try_mark_missing(db: &Database, file_id: i64, status: &str) -> Result<bool> {
-    if status == file_status::missing {
+/// Bring missing and ready up to date with the disk. That can take minutes on a slow
+/// drive, so the library is only locked to read the list and to change a row
+pub fn reconcile_missing_files(db: &Arc<Mutex<Database>>) -> Result<usize> {
+    let lock = || {
+        db.lock()
+            .map_err(|e| anyhow::anyhow!("database lock error: {e}"))
+    };
+    let rows = lock()?.list_file_paths_and_status()?;
+    let mut changed = 0;
+    for (id, path, status) in rows {
+        let stale = path_exists_on_disk(&path) == (status == file_status::missing);
+        // Reads the row again: it may have moved meanwhile
+        if stale && lock()?.reconcile_file_missing_status(id)? {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Reads the row again: the check ran without the lock, so the file may have moved
+fn try_mark_missing(db: &Database, file_id: i64) -> Result<bool> {
+    let file = db.get_file_by_id(file_id)?;
+    if file.status == file_status::missing || path_exists_on_disk(&file.path) {
         return Ok(false);
     }
     db.update_file_status(file_id, file_status::missing)
@@ -409,6 +433,7 @@ fn row_blocks_hard_delete(snap: &FilePersonalSnapshot) -> bool {
 }
 
 /// Confirmed cleanup after a read-only check. Protected rows are only marked missing.
+#[cfg(any(test, feature = "test-support"))]
 pub fn cleanup_missing_files(
     db: &Database,
     app_data_dir: &Path,
@@ -441,12 +466,12 @@ pub fn cleanup_missing_files_locked(
     app_data_dir: &Path,
     options: &MissingCleanupOptions,
 ) -> Result<MissingCleanupResult> {
-    // Prefer a fresh check under the write lock so cleanup_missing_files stays
-    // the single mutation entry used by both tests and the Tauri command.
+    // Only the files found missing are looked at again under the lock
+    let report = check_missing_files_locked(db, app_data_dir)?;
     let guard = db
         .lock()
         .map_err(|e| anyhow::anyhow!("database lock error: {e}"))?;
-    cleanup_missing_files(&guard, app_data_dir, options)
+    cleanup_missing_files_with_report(&guard, app_data_dir, options, report)
 }
 
 fn cleanup_missing_files_with_report(
@@ -461,7 +486,7 @@ fn cleanup_missing_files_with_report(
     };
 
     for entry in &report.missing_with_personal_data {
-        match try_mark_missing(db, entry.file_id, &entry.status) {
+        match try_mark_missing(db, entry.file_id) {
             Ok(true) => result.marked_missing_count += 1,
             Ok(false) => {}
             Err(e) => eprintln!("warn: mark protected missing failed: {e:#}"),
@@ -472,7 +497,7 @@ fn cleanup_missing_files_with_report(
         for entry in &report.missing_without_personal_data {
             // Offline volume: parent unreachable → never hard-delete (#74 B4)
             if !source_parent_reachable(Path::new(&entry.path)) {
-                match try_mark_missing(db, entry.file_id, &entry.status) {
+                match try_mark_missing(db, entry.file_id) {
                     Ok(true) => result.marked_missing_count += 1,
                     Ok(false) => {}
                     Err(e) => eprintln!("warn: mark offline missing failed: {e:#}"),
@@ -495,7 +520,7 @@ fn cleanup_missing_files_with_report(
             };
 
             if row_blocks_hard_delete(&snap) {
-                match try_mark_missing(db, entry.file_id, &snap.status) {
+                match try_mark_missing(db, entry.file_id) {
                     Ok(true) => result.marked_missing_count += 1,
                     Ok(false) => {}
                     Err(e) => eprintln!("warn: mark protected-on-recheck failed: {e:#}"),
@@ -510,7 +535,7 @@ fn cleanup_missing_files_with_report(
                 continue;
             }
             if !source_parent_reachable(Path::new(&snap.path)) {
-                match try_mark_missing(db, entry.file_id, &snap.status) {
+                match try_mark_missing(db, entry.file_id) {
                     Ok(true) => result.marked_missing_count += 1,
                     Ok(false) => {}
                     Err(e) => eprintln!("warn: mark offline-on-recheck failed: {e:#}"),
@@ -526,13 +551,13 @@ fn cleanup_missing_files_with_report(
                         "warn: delete empty missing file_id={} skipped: {e}",
                         entry.file_id
                     );
-                    let _ = try_mark_missing(db, entry.file_id, &snap.status);
+                    let _ = try_mark_missing(db, entry.file_id);
                 }
             }
         }
     } else {
         for entry in &report.missing_without_personal_data {
-            match try_mark_missing(db, entry.file_id, &entry.status) {
+            match try_mark_missing(db, entry.file_id) {
                 Ok(true) => result.marked_missing_count += 1,
                 Ok(false) => {}
                 Err(e) => eprintln!("warn: mark empty missing failed: {e:#}"),
@@ -592,6 +617,74 @@ mod tests {
         }
         let mut f = fs::File::create(path).unwrap();
         f.write_all(bytes).unwrap();
+    }
+
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static watched: std::cell::RefCell<Option<Arc<Mutex<Database>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called for every look at the disk; the library must be free meanwhile
+    pub(super) fn on_disk_look(path: &str) {
+        watched.with_borrow(|db| {
+            if let Some(db) = db.as_ref().filter(|_| !path.contains("gone")) {
+                assert!(db.try_lock().is_ok(), "library is locked while looking at {path}");
+            }
+        });
+    }
+
+    fn library_with_a_missing_file(dir: &Path) -> (Arc<Mutex<Database>>, i64) {
+        let db = open_db(dir);
+        for name in ["a.mp4", "b.mp4"] {
+            let path = dir.join(name);
+            write_file(&path, b"x");
+            db.insert_file(path.to_str().unwrap(), 1, None).unwrap();
+        }
+        let gone = db.insert_file(dir.join("gone.mp4").to_str().unwrap(), 1, None).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        watched.set(Some(Arc::clone(&db)));
+        (db, gone)
+    }
+
+    #[test]
+    fn looking_at_the_disk_leaves_the_library_free() {
+        let tmp = TempDir::new().unwrap();
+        let (db, gone) = library_with_a_missing_file(tmp.path());
+        assert_eq!(reconcile_missing_files(&db).unwrap(), 1);
+        let status = |id| db.lock().unwrap().get_file_by_id(id).unwrap().status;
+        assert_eq!(status(gone), file_status::missing);
+        write_file(&tmp.path().join("gone.mp4"), b"x");
+        assert_eq!(reconcile_missing_files(&db).unwrap(), 1);
+        assert_eq!(status(gone), file_status::ready);
+        assert_eq!(reconcile_missing_files(&db).unwrap(), 0);
+
+        fs::remove_file(tmp.path().join("gone.mp4")).unwrap();
+        let options = MissingCleanupOptions {
+            delete_rows_without_personal_data: true,
+            ..Default::default()
+        };
+        let result = cleanup_missing_files_locked(&db, tmp.path(), &options).unwrap();
+        assert_eq!(result.deleted_row_count, 1);
+        watched.set(None);
+    }
+
+    #[test]
+    fn a_file_that_moved_during_the_check_is_not_marked_missing() {
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        let old = tmp.path().join("old.mp4");
+        let id = db.insert_file(old.to_str().unwrap(), 1, None).unwrap();
+        let report = check_missing_files(&db, tmp.path()).unwrap();
+        assert_eq!(report.missing_without_personal_data.len(), 1);
+        let new = tmp.path().join("new.mp4");
+        write_file(&new, b"x");
+        db.update_file_path(id, new.to_str().unwrap()).unwrap();
+        let options = MissingCleanupOptions::default();
+        let result =
+            cleanup_missing_files_with_report(&db, tmp.path(), &options, report).unwrap();
+        assert_eq!(result.marked_missing_count, 0);
+        assert_eq!(db.get_file_by_id(id).unwrap().status, file_status::ready);
     }
 
     #[test]
@@ -898,53 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn reattach_moved_path_by_size_and_phash_preserves_personal_data() {
-        let tmp = TempDir::new().unwrap();
-        let db = open_db(tmp.path());
-        let old_path = tmp.path().join("old.mp4");
-        let new_path = tmp.path().join("moved").join("new.mp4");
-        write_file(&old_path, b"payload-bytes");
-        let id = db
-            .insert_file(
-                old_path.to_str().unwrap(),
-                13,
-                Some("deadbeefdeadbeef".into()),
-            )
-            .unwrap();
-        db.set_file_rating(id, Some(5)).unwrap();
-        let tag = db
-            .get_or_create_tag("fav", Some(metadata_merge::tag_category.into()))
-            .unwrap();
-        db.add_file_tag(id, tag, 1.0).unwrap();
-        db.lock_metadata_field_manual(id, "title").unwrap();
-        db.update_file_status(id, file_status::missing).unwrap();
-        fs::remove_file(&old_path).unwrap();
-
-        write_file(&new_path, b"payload-bytes");
-        let reattached = db
-            .reattach_missing_by_identity(
-                new_path.to_str().unwrap(),
-                13,
-                "deadbeefdeadbeef",
-                Some(123),
-            )
-            .unwrap();
-        assert_eq!(reattached, Some(id));
-
-        let row = db.get_file_by_id(id).unwrap();
-        assert_eq!(row.status, file_status::ready);
-        assert_eq!(row.rating, Some(5));
-        assert_eq!(
-            normalize_db_path(&row.path),
-            normalize_db_path(new_path.to_str().unwrap())
-        );
-        assert_eq!(db.get_file_tags(id).unwrap().len(), 1);
-        let prov = db.get_field_provenance(id, "title").unwrap().unwrap();
-        assert!(prov.locked);
-    }
-
-    #[test]
-    fn reattach_refuses_zero_size_and_ambiguous_matches() {
+    fn absorb_refuses_zero_size_and_ambiguous_matches() {
         let tmp = TempDir::new().unwrap();
         let db = open_db(tmp.path());
         let a = tmp.path().join("a.mp4");
@@ -957,25 +1004,31 @@ mod tests {
         let id_b = db
             .insert_file(b.to_str().unwrap(), 10, Some("samehashsamehash".into()))
             .unwrap();
-        db.update_file_status(id_a, file_status::missing).unwrap();
-        db.update_file_status(id_b, file_status::missing).unwrap();
+        // Gone too, and its size is not known
+        let empty = tmp.path().join("empty.mp4");
+        let id_empty = db
+            .insert_file(empty.to_str().unwrap(), 0, Some("emptyhashemptyha".into()))
+            .unwrap();
+        for id in [id_a, id_b, id_empty] {
+            db.update_file_status(id, file_status::missing).unwrap();
+        }
         fs::remove_file(&a).unwrap();
         fs::remove_file(&b).unwrap();
 
         let new_path = tmp.path().join("c.mp4");
         write_file(&new_path, b"z");
-        assert_eq!(
-            db.reattach_missing_by_identity(new_path.to_str().unwrap(), 10, "samehashsamehash", None)
-                .unwrap(),
-            None,
-            "ambiguous missing twins must not reattach"
-        );
-        assert_eq!(
-            db.reattach_missing_by_identity(new_path.to_str().unwrap(), 0, "samehashsamehash", None)
-                .unwrap(),
-            None,
-            "size 0 must not reattach"
-        );
+        let absorb = |size, hash: &str| {
+            let new = db
+                .insert_file(new_path.to_str().unwrap(), size, Some(hash.into()))
+                .unwrap();
+            let survivor = db.absorb_provisional_into_missing(new).unwrap();
+            db.delete_file_record(new).unwrap();
+            survivor
+        };
+        assert_eq!(absorb(10, "samehashsamehash"), None, "ambiguous missing twins");
+        assert_eq!(absorb(0, "emptyhashemptyha"), None, "size 0");
+        db.delete_file_record(id_b).unwrap();
+        assert_eq!(absorb(10, "samehashsamehash"), Some(id_a), "only one left");
     }
 
     #[test]
@@ -992,6 +1045,11 @@ mod tests {
             )
             .unwrap();
         db.set_file_rating(missing_id, Some(3)).unwrap();
+        let tag = db
+            .get_or_create_tag("fav", Some(metadata_merge::tag_category.into()))
+            .unwrap();
+        db.add_file_tag(missing_id, tag, 1.0).unwrap();
+        db.lock_metadata_field_manual(missing_id, "title").unwrap();
         db.record_file_play(missing_id).unwrap();
         db.update_file_status(missing_id, file_status::missing)
             .unwrap();
@@ -1012,10 +1070,49 @@ mod tests {
         assert_eq!(row.status, file_status::ready);
         assert_eq!(row.rating, Some(3));
         assert!(row.play_count >= 1);
+        assert_eq!(db.get_file_tags(missing_id).unwrap().len(), 1);
+        let title = db.get_field_provenance(missing_id, "title").unwrap().unwrap();
+        assert!(title.locked);
         assert_eq!(
             normalize_db_path(&row.path),
             normalize_db_path(new_path.to_str().unwrap())
         );
+    }
+
+    /// Files are marked missing at the end of a scan, after the new names are hashed
+    #[test]
+    fn a_file_renamed_outside_the_app_keeps_its_row() {
+        use crate::scanner::{write_phashes, PhashApplyOutcome};
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        let hash = "abcdabcdabcdabcd";
+        let (old, new) = (tmp.path().join("old.mp4"), tmp.path().join("new.mp4"));
+        write_file(&old, b"same");
+        let known = db.insert_file(old.to_str().unwrap(), 4, Some(hash.into())).unwrap();
+        db.set_file_rating(known, Some(5)).unwrap();
+
+        // Both on disk: a real second copy is still dropped
+        write_file(&new, b"same");
+        let copy = db.insert_file(new.to_str().unwrap(), 4, None).unwrap();
+        let out = write_phashes(&db, &[(copy, Some(hash.into()))], None, 4).unwrap();
+        assert!(matches!(out[0].1, PhashApplyOutcome::SkippedDuplicate { .. }));
+
+        // A move of our own is under way: the old path is gone for a moment
+        fs::remove_file(&old).unwrap();
+        db.set_pending_move_to(known, new.to_str().unwrap(), None).unwrap();
+        let moving = db.insert_file(new.to_str().unwrap(), 4, None).unwrap();
+        db.update_file_phash(moving, hash).unwrap();
+        assert_eq!(db.absorb_provisional_into_missing(moving).unwrap(), None);
+        assert_eq!(db.get_file_by_id(known).unwrap().status, file_status::ready);
+        db.clear_pending_move_to(known).unwrap();
+        db.delete_file_record(moving).unwrap();
+
+        let renamed = db.insert_file(new.to_str().unwrap(), 4, None).unwrap();
+        write_phashes(&db, &[(renamed, Some(hash.into()))], None, 4).unwrap();
+        let row = db.get_file_by_id(known).unwrap();
+        assert_eq!(normalize_db_path(&row.path), normalize_db_path(new.to_str().unwrap()));
+        assert_eq!((row.status.as_str(), row.rating), (file_status::ready, Some(5)));
+        assert_eq!(db.count_files().unwrap(), 1);
     }
 
     #[test]

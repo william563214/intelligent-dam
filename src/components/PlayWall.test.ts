@@ -94,18 +94,26 @@ describe("PlayWall", () => {
     await click(button(el, "播放 Two parts"));
     expect(api.preparePlayback).toHaveBeenLastCalledWith(1);
     let video = el.querySelector("video")!;
-    const at = async (seconds: number) => {
-      Object.defineProperty(video, "currentTime", {
-        value: seconds,
-        writable: true,
-        configurable: true,
-      });
+    const at = async (seconds: number, played = seconds) => {
+      const values = {
+        currentTime: seconds,
+        duration: 600,
+        played: { length: 1, start: () => seconds - played, end: () => seconds },
+      };
+      for (const [name, value] of Object.entries(values)) {
+        Object.defineProperty(video, name, {
+          value,
+          writable: true,
+          configurable: true,
+        });
+      }
       await act(async () => {
         video.dispatchEvent(new Event("timeupdate", { bubbles: true }));
       });
     };
     await at(5);
-    expect(api.recordPlay).not.toHaveBeenCalled();
+    await at(300, 5);
+    expect(api.recordPlay, "jumping ahead is not watching").not.toHaveBeenCalled();
     await at(12);
     await at(13);
     expect(api.recordPlay.mock.calls).toEqual([[1]]);
@@ -116,9 +124,16 @@ describe("PlayWall", () => {
     expect(api.preparePlayback).toHaveBeenLastCalledWith(2);
     expect(button(el, "CD2").getAttribute("aria-pressed")).toBe("true");
     video = el.querySelector("video")!;
-    await act(async () => {
-      video.dispatchEvent(new Event("ended", { bubbles: true }));
-    });
+    await at(600, 2);
+    const end = () =>
+      act(async () => {
+        video.dispatchEvent(new Event("ended", { bubbles: true }));
+      });
+    await end();
+    expect(api.recordPlay.mock.calls, "dragged to the end").toEqual([[1]]);
+    await at(5);
+    Object.defineProperty(video, "duration", { value: 5 });
+    await end();
     expect(api.recordPlay.mock.calls).toEqual([[1], [2]]);
     // The replaced video had the focus; Escape must still work from the page
     await act(async () => {

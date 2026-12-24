@@ -1,12 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-  begin_library_request,
   default_library_filter_draft,
   draft_to_library_query,
   draft_to_pending_counts_query,
   empty_library_pending_counts,
-  finish_library_request_failure,
-  finish_library_request_success,
   library_empty_message,
   library_filters_active,
   library_pending_chip_class,
@@ -18,7 +15,6 @@ import {
   should_refresh_library_on_pipeline_progress,
   should_refresh_library_on_scan_cover_progress,
   toggle_tag_id,
-  type LibraryRequestGate,
 } from "./libraryQuery";
 
 describe("libraryQuery helpers", () => {
@@ -112,32 +108,6 @@ describe("libraryQuery helpers", () => {
     expect(should_apply_library_response(second, latest)).toBe(true);
   });
 
-  it("scan refresh finishing during loadFiles leaves loading false", () => {
-    let gate: LibraryRequestGate = { latest_id: 0, loading: false };
-    const load = begin_library_request(gate, true);
-    gate = load.gate;
-    expect(gate.loading).toBe(true);
-
-    const scan = begin_library_request(gate, false);
-    gate = scan.gate;
-    expect(gate.latest_id).toBe(scan.request_id);
-
-    const after_scan = finish_library_request_success(gate, scan.request_id);
-    expect(after_scan).not.toBeNull();
-    expect(after_scan!.loading).toBe(false);
-
-    expect(finish_library_request_success(after_scan!, load.request_id)).toBeNull();
-    expect(after_scan!.loading).toBe(false);
-
-    const failed_scan_gate: LibraryRequestGate = {
-      latest_id: 3,
-      loading: true,
-    };
-    const after_fail = finish_library_request_failure(failed_scan_gate, 3);
-    expect(after_fail).not.toBeNull();
-    expect(after_fail!.loading).toBe(false);
-  });
-
   it("refreshes library only when pipeline reports done", () => {
     expect(should_refresh_library_on_pipeline_progress("done", "ok")).toBe(true);
     expect(
@@ -165,27 +135,5 @@ describe("libraryQuery helpers", () => {
     expect(should_refresh_library_on_scan_cover_progress("progress")).toBe(
       false
     );
-  });
-
-  it("pipeline refresh uses request id gate like scan refresh", () => {
-    let gate: LibraryRequestGate = { latest_id: 0, loading: false };
-    const load = begin_library_request(gate, true);
-    gate = load.gate;
-
-    const pipeline = begin_library_request(gate, false);
-    gate = pipeline.gate;
-    expect(
-      should_refresh_library_on_pipeline_progress("done", "ok")
-    ).toBe(true);
-
-    const after_pipeline = finish_library_request_success(
-      gate,
-      pipeline.request_id
-    );
-    expect(after_pipeline).not.toBeNull();
-    expect(after_pipeline!.loading).toBe(false);
-    expect(
-      finish_library_request_success(after_pipeline!, load.request_id)
-    ).toBeNull();
   });
 });

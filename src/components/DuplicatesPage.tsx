@@ -11,6 +11,7 @@ import type {
   DuplicateReport,
   DuplicateSide,
 } from "../types";
+import { ask } from "../utils/ask";
 import { format_file_size } from "../utils/fileDetail";
 import { path_to_asset_url } from "../utils/spritePreview";
 import {
@@ -100,11 +101,11 @@ export default function DuplicatesPage({ onOpenFile }: DuplicatesPageProps) {
     }
   };
 
-  const keep = (kept: DuplicateSide, removed: DuplicateSide) => {
+  const keep = async (kept: DuplicateSide, removed: DuplicateSide) => {
     const keep_seen = kept.disk;
     const remove_seen = removed.disk;
     if (!keep_seen || !remove_seen) return;
-    const ok = window.confirm(
+    const ok = await ask(
       `要移到資源回收筒：\n${removed.file.path}\n（${format_file_size(remove_seen.size)}）\n\n` +
         `保留：\n${kept.file.path}\n（${format_file_size(keep_seen.size)}）\n\n` +
         "評分、播放紀錄與標籤會併入保留的影片。"
@@ -117,10 +118,10 @@ export default function DuplicatesPage({ onOpenFile }: DuplicatesPageProps) {
     );
   };
 
-  const recycle = (item: DuplicateLeftover) => {
+  const recycle = async (item: DuplicateLeftover) => {
     const seen = item.disk;
     if (!seen) return;
-    const ok = window.confirm(
+    const ok = await ask(
       `要移到資源回收筒：\n${item.path}\n（${format_file_size(seen.size)}）\n\n保留：\n${item.keeperPath}`
     );
     if (!ok) return;
@@ -156,7 +157,7 @@ export default function DuplicatesPage({ onOpenFile }: DuplicatesPageProps) {
       <button
         type="button"
         disabled={busy || !side.disk || !other.disk}
-        onClick={() => keep(side, other)}
+        onClick={() => void keep(side, other)}
         className={
           side.file.id === pair.recommendedKeepId ? "btn-primary" : "btn"
         }
@@ -275,7 +276,7 @@ export default function DuplicatesPage({ onOpenFile }: DuplicatesPageProps) {
                 <button
                   type="button"
                   disabled={busy || !!item.blocked}
-                  onClick={() => recycle(item)}
+                  onClick={() => void recycle(item)}
                   className="btn shrink-0"
                 >
                   移到資源回收筒

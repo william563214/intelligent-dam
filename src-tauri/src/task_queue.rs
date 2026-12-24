@@ -332,6 +332,31 @@ impl Scheduler {
         })
     }
 
+    /// `wanted` without what the queued and running jobs of this file already do.
+    /// Moving uses what scraping found, so one job must do both; the preview stands alone.
+    pub fn steps_left(&self, file_id: i64, wanted: &PipelineOptions) -> PipelineOptions {
+        let active: Vec<&PipelineOptions> = self
+            .jobs
+            .values()
+            .filter(|j| j.state == JobState::Queued || j.state == JobState::Running)
+            .filter_map(|j| match &j.kind {
+                JobKind::Pipeline { file_id: id, options } if *id == file_id => Some(options),
+                _ => None,
+            })
+            .collect();
+        let mut left = wanted.clone();
+        if active.iter().any(|o| o.enable_preview) {
+            left.enable_preview = false;
+        }
+        if active.iter().any(|o| {
+            o.enable_scrape >= wanted.enable_scrape && o.enable_move >= wanted.enable_move
+        }) {
+            left.enable_scrape = false;
+            left.enable_move = false;
+        }
+        left
+    }
+
     /// Claim **exactly one** eligible job for a worker.
     ///
     /// Marks that job `Running` only when returned. Same-file-blocked jobs stay
@@ -1055,6 +1080,19 @@ impl TaskQueue {
             .lock()
             .map_err(|e| format!("queue lock: {}", e))?;
         Ok(guard.scheduler.has_active_pipeline(file_id))
+    }
+
+    /// See [`Scheduler::steps_left`]
+    pub fn steps_left(
+        &self,
+        file_id: i64,
+        wanted: &PipelineOptions,
+    ) -> Result<PipelineOptions, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|e| format!("queue lock: {}", e))?;
+        Ok(guard.scheduler.steps_left(file_id, wanted))
     }
 
     pub fn enqueue_phash(

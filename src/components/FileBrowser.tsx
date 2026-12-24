@@ -39,6 +39,7 @@ import {
   collision_success_message,
   handle_resolve_path_collision,
 } from "../utils/resolvePathCollision";
+import { ask } from "../utils/ask";
 import {
   handle_confirm_batch_organize,
   handle_confirm_batch_undo,
@@ -95,6 +96,8 @@ import SmartListBar from "./SmartListBar";
 import VideoCard from "./VideoCard";
 import VideoListRow from "./VideoListRow";
 import VideoWallTile from "./VideoWallTile";
+
+const page_size_chosen_key = "idam.pageSizeChosen";
 
 function normalize_library_draft(
   library?: LibraryFilterDraft
@@ -169,8 +172,18 @@ export default function FileBrowser({
     serialize_library_draft(normalize_library_draft(library))
   );
 
+  // An answer that arrives after leaving must not write its filter over the new one
+  const mounted_ref = useRef(true);
+  useEffect(() => {
+    mounted_ref.current = true;
+    return () => {
+      mounted_ref.current = false;
+    };
+  }, []);
+
   const applyLibraryResult = useCallback(
     (result: LibraryQueryResult) => {
+      if (!mounted_ref.current) return;
       setFiles(result.items);
       setTotal(result.total);
       const next: LibraryFilterDraft = {
@@ -201,6 +214,7 @@ export default function FileBrowser({
         listStudios(),
         getSettings(),
       ]);
+      if (!mounted_ref.current) return;
       setAvailableTags(tags);
       setAvailableStudios(studios);
       setScanRoots(settings.scanDirectories || []);
@@ -218,11 +232,13 @@ export default function FileBrowser({
           ? hash.slice(hash.indexOf("?") + 1)
           : "";
         const url_has_page_size = new URLSearchParams(query).has("pageSize");
+        // The address leaves out 40, so a chosen 40 is noted on its own
         let session_has_page_size = false;
         try {
           const raw = sessionStorage.getItem(library_filter_storage_key);
           session_has_page_size =
-            !!raw && new URLSearchParams(raw).has("pageSize");
+            sessionStorage.getItem(page_size_chosen_key) != null ||
+            (!!raw && new URLSearchParams(raw).has("pageSize"));
         } catch {
           session_has_page_size = false;
         }
@@ -696,9 +712,9 @@ export default function FileBrowser({
 
   const handleOneClickOrganize = async () => {
     if (
-      !confirm(
+      !(await ask(
         "對媒體庫中所有可整理檔案執行刮削 → 模板搬運 → 預覽？已完成步驟會自動略過。"
-      )
+      ))
     ) {
       return;
     }
@@ -1322,12 +1338,17 @@ export default function FileBrowser({
             <select
               aria-label="每頁數量"
               value={filter.pageSize}
-              onChange={(e) =>
+              onChange={(e) => {
+                try {
+                  sessionStorage.setItem(page_size_chosen_key, "1");
+                } catch {
+                  // Private mode: the setting applies again next time
+                }
                 applyFilterPatch({
                   pageSize: Number(e.target.value) || 40,
                   page: 1,
-                })
-              }
+                });
+              }}
               className="rounded border border-gray-300 px-2 py-1 text-sm"
             >
               {library_page_size_options.map((size) => (
@@ -1396,11 +1417,11 @@ export default function FileBrowser({
           <button
             type="button"
             disabled={batchBusy}
-            onClick={() => {
+            onClick={async () => {
               if (
-                !confirm(
+                !(await ask(
                   `對已選的 ${selected.size} 部影片刮削、搬移並產生預覽？`
-                )
+                ))
               ) {
                 return;
               }

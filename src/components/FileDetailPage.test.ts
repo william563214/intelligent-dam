@@ -13,7 +13,6 @@ import {
   rating_clear_label,
   reveal_in_explorer_label,
 } from "../utils/fileDetail";
-import { file_detail_hash } from "./FileDetailPage";
 import { flush, h, mount } from "../test/domRender";
 import type { FileDetail } from "../types";
 
@@ -27,6 +26,9 @@ vi.mock("../api", () => ({
   openWithDefaultPlayer: (...args: unknown[]) => openWithDefaultPlayer(...args),
   revealInExplorer: (...args: unknown[]) => revealInExplorer(...args),
   setFileRating: (...args: unknown[]) => setFileRating(...args),
+  getScrapeChoicePending: async () => null,
+  listFieldProvenance: async () => [],
+  listMetadataMergePending: async () => [],
 }));
 
 const sample_detail: FileDetail = {
@@ -66,9 +68,12 @@ describe("FileDetailPage routing surface", () => {
     setFileRating.mockReset();
   });
 
-  it("builds deep-link hashes for a file id", () => {
-    expect(file_detail_hash(12)).toBe("#/files/12");
-    expect(file_detail_hash(12, "metadata")).toBe("#/files/12?tab=metadata");
+  it("builds short links for a file", () => {
+    const library = default_library_filter_draft();
+    const link = (detailTab: "overview" | "metadata") =>
+      format_app_route({ kind: "file", fileId: 12, detailTab, library });
+    expect(link("overview")).toBe("#/files/12");
+    expect(link("metadata")).toBe("#/files/12?tab=metadata");
   });
 
   it("keeps library filters on the detail hash for back navigation", () => {
@@ -133,7 +138,9 @@ describe("FileDetailPage routing surface", () => {
     await flush();
 
     expect(el.textContent).toContain("播放次數：2");
-    expect(el.textContent).toContain("上次觀看：2024-04-01 12:00:00");
+    expect(el.textContent).toContain(
+      `上次觀看：${new Date(Date.UTC(2024, 3, 1, 12)).toLocaleString()}`
+    );
     expect(el.textContent).toContain(rating_clear_label);
 
     const buttons = Array.from(el.querySelectorAll("button"));
@@ -164,7 +171,9 @@ describe("FileDetailPage routing surface", () => {
     await flush();
     expect(openWithDefaultPlayer).toHaveBeenCalledWith(42);
     expect(el.textContent).toContain("播放次數：3");
-    expect(el.textContent).toContain("上次觀看：2024-04-02 08:00:00");
+    expect(el.textContent).toContain(
+      `上次觀看：${new Date(Date.UTC(2024, 3, 2, 8)).toLocaleString()}`
+    );
 
     await act(async () => {
       revealBtn!.click();
@@ -218,6 +227,48 @@ describe("FileDetailPage routing surface", () => {
       await unmount();
     }
   );
+
+  it("keeps unsaved edits while looking at another tab", async () => {
+    getFileDetail.mockImplementation(async (id: number) => ({
+      ...sample_detail,
+      file: { ...sample_detail.file, id },
+    }));
+    const { default: FileDetailPage } = await import("./FileDetailPage");
+    const page = (detailTab: string, fileId = 42) =>
+      h(FileDetailPage, {
+        fileId,
+        detailTab,
+        library: default_library_filter_draft(),
+      });
+    const { el, root, unmount } = await mount(page("metadata"));
+    const show = async (tab: string, fileId?: number) => {
+      await act(async () => root.render(page(tab, fileId)));
+      await flush();
+      await flush();
+    };
+    await flush();
+    const title = () => el.querySelector("input[type=text]") as HTMLInputElement;
+    await act(async () => {
+      Array.from(el.querySelectorAll("button"))
+        .find((b) => b.textContent === "編輯")!
+        .click();
+    });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value"
+      )!.set!.call(title(), "Half written");
+      title().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await show("overview");
+    expect(title().closest("[hidden]")).toBeTruthy();
+    await show("metadata");
+    expect(title().value).toBe("Half written");
+    expect(title().closest("[hidden]")).toBeNull();
+    await show("overview", 43);
+    expect(title(), "another file starts without an editor").toBeNull();
+    await unmount();
+  });
 
   it("sets rating from star buttons (#109)", async () => {
     getFileDetail.mockResolvedValue({

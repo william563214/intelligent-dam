@@ -63,7 +63,7 @@ export function organize_batch_label(
   batchAt: string | null | undefined
 ): string | null {
   if (batchId == null) return null;
-  if (batchAt) return `#${batchId}（${batchAt}）`;
+  if (batchAt) return `#${batchId}（${local_time(batchAt)}）`;
   return `#${batchId}`;
 }
 
@@ -89,5 +89,11 @@ export function format_last_played_at(
   value: string | null | undefined
 ): string {
   if (!value || !value.trim()) return "尚未觀看";
-  return value.trim();
+  return local_time(value);
+}
+
+/** The database keeps UTC as `YYYY-MM-DD HH:MM:SS`, without saying so */
+export function local_time(value: string): string {
+  const time = new Date(`${value.trim().replace(" ", "T")}Z`);
+  return Number.isNaN(time.getTime()) ? value.trim() : time.toLocaleString();
 }

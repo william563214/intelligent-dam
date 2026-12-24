@@ -297,6 +297,9 @@ pub fn run() {
 
             let queue_settings = settings_store.load().unwrap_or_default();
             let queue = Arc::new(TaskQueue::from_settings(&queue_settings));
+            // Workers read it, so it comes before the first job
+            let settings_managed: ManagedSettingsStore = Mutex::new(settings_store);
+            app.manage(settings_managed);
             // #34 recover running→queued once after DB init, then resume if work remains
             match queue.bind_database(Arc::clone(&db)) {
                 Ok(()) => {
@@ -363,10 +366,8 @@ pub fn run() {
             }
 
             let db: ManagedDatabase = db;
-            let settings_managed: ManagedSettingsStore = Mutex::new(settings_store);
             let queue: ManagedTaskQueue = queue;
             app.manage(db);
-            app.manage(settings_managed);
             app.manage(WatcherManager::new());
             app.manage(queue);
 
@@ -493,6 +494,20 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
+/// A folder for the running test. Each test has its own thread, and the folder goes
+/// with it, also when the test fails
+#[cfg(test)]
+pub(crate) fn test_dir() -> std::path::PathBuf {
+    thread_local! {
+        #[allow(non_upper_case_globals)]
+        static folder: tempfile::TempDir = tempfile::Builder::new()
+            .prefix("idam-test-")
+            .tempdir()
+            .expect("tempdir");
+    }
+    folder.with(|dir| dir.path().to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -528,6 +543,24 @@ mod tests {
         );
     }
 
+    /// A job resumed before this would run with default settings and move files elsewhere
+    #[test]
+    fn settings_are_ready_before_unfinished_jobs_resume() {
+        let source = include_str!("lib.rs");
+        let at = |code: &str| source.find(code).expect(code);
+        assert!(at("app.manage(settings_managed)") < at("queue.resume_if_pending("));
+    }
+
+    #[test]
+    fn a_test_leaves_no_files_behind() {
+        let left = std::thread::spawn(|| {
+            let dir = crate::test_dir();
+            std::fs::write(dir.join("clip.mp4"), b"x").expect("write");
+            dir
+        });
+        assert!(!left.join().expect("test thread").exists());
+    }
+
     #[test]
     fn format_database_init_error_includes_path_and_error() {
         let path = PathBuf::from("/tmp/broken.db");
@@ -539,9 +572,7 @@ mod tests {
 
     #[test]
     fn database_new_fails_on_garbage_file() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.temp/tests");
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join(format!(
+        let path = crate::test_dir().join(format!(
             "corrupt-{}.db",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

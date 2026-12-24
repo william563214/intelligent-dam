@@ -278,30 +278,33 @@ async fn finish_scan_import(
         }
     }
 
-    // Only-new vs force-rescan (#96)
-    let scanned = {
-        let db = db
-            .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        scanner::filter_scanned_for_rescan_mode(&db, &scanned, settings.scan_force_rescan)
-            .map_err(|e| format!("Scan filter failed: {}", e))?
-    };
-
-    // Short lock: insert rows (null phash ok; COALESCE keeps existing).
-    // Pass compute_phash so disabled mode never marks processing (#96 B2).
-    let (imported, jobs) = {
-        let db = db
-            .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        scanner::import_files_pending_phash(
-            &db,
-            &scanned,
-            supp_ref,
-            max_distance,
-            settings.scan_compute_phash,
-        )
-        .map_err(|e| format!("Import failed: {}", e))?
-    };
+    // Short locks: a large library takes many seconds, and everything else waits
+    let (mut imported, mut jobs) = (Vec::new(), Vec::new());
+    let mut hashing = std::collections::HashSet::new();
+    for part in scanned.chunks(100) {
+        {
+            let db = db
+                .lock()
+                .map_err(|e| format!("Database lock error: {}", e))?;
+            // Only-new vs force-rescan (#96)
+            let part =
+                scanner::filter_scanned_for_rescan_mode(&db, part, settings.scan_force_rescan)
+                    .map_err(|e| format!("Scan filter failed: {}", e))?;
+            // Insert rows (null phash ok; COALESCE keeps existing).
+            // Pass compute_phash so disabled mode never marks processing (#96 B2).
+            let (rows, hashes) = scanner::import_files_pending_phash(
+                &db,
+                &part,
+                supp_ref,
+                settings.scan_compute_phash,
+            )
+            .map_err(|e| format!("Import failed: {}", e))?;
+            imported.extend(rows);
+            jobs.extend(hashes.into_iter().filter(|job| hashing.insert(job.file_id)));
+        }
+        // The lock is not fair: without a pause the next part takes it right back
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
 
     // ffprobe media info outside the async runtime; failures leave fields empty (#130)
     {
@@ -627,11 +630,12 @@ async fn finish_scan_import(
 
     // Light missing/ready reconcile after scan so query paths stay read-only (#136 N3)
     {
-        let db = db
-            .lock()
-            .map_err(|e| format!("Database lock error: {}", e))?;
-        if let Err(e) = db.reconcile_missing_files() {
-            eprintln!("warn: post-scan missing reconcile failed: {e}");
+        let db = Arc::clone(db);
+        let reconcile = move || crate::missing_reconcile::reconcile_missing_files(&db);
+        match tokio::task::spawn_blocking(reconcile).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => eprintln!("warn: post-scan missing reconcile failed: {e:#}"),
+            Err(e) => eprintln!("warn: post-scan missing reconcile join failed: {e}"),
         }
     }
 
@@ -1489,6 +1493,7 @@ fn complete_crashed_overwrite(
             )),
         );
     }
+    pipeline::move_subtitles_along(db, file_id, source, desired);
     let file = reload_file_with_metadata(db, file_id)?;
     Ok(ResolvePathCollisionOutcome::Overwrite {
         file: Box::new(file),
@@ -3060,12 +3065,12 @@ pub fn enqueue_pipeline_jobs(
             continue;
         }
 
-        match queue.has_active_pipeline(file_id) {
-            Ok(true) => {
+        let options = match queue.steps_left(file_id, &options) {
+            Ok(left) if left.is_noop() => {
                 skipped += 1;
                 continue;
             }
-            Ok(false) => {}
+            Ok(left) => left,
             Err(e) => {
                 log_command_error(
                     db,
@@ -3077,7 +3082,7 @@ pub fn enqueue_pipeline_jobs(
                 skipped += 1;
                 continue;
             }
-        }
+        };
 
         match queue.enqueue_pipeline(file_id, options, None) {
             Ok(id) => job_ids.push(id),

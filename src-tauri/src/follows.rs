@@ -107,7 +107,8 @@ pub struct ReleaseLink {
     pub url: String,
 }
 
-fn release_link(source: &str, remote_id: &str) -> Option<ReleaseLink> {
+/// `endpoint` is the GraphQL address of the follow that found it, when it still exists
+fn release_link(source: &str, remote_id: &str, endpoint: Option<&str>) -> Option<ReleaseLink> {
     if source == source_feed {
         let url = reqwest::Url::parse(remote_id).ok()?;
         return Some(ReleaseLink {
@@ -115,7 +116,18 @@ fn release_link(source: &str, remote_id: &str) -> Option<ReleaseLink> {
             url: remote_id.to_string(),
         });
     }
-    scrape_source_public_url(source, remote_id).map(|url| ReleaseLink {
+    let url = scrape_source_public_url(source, remote_id)?;
+    // A stash-box other than the public one
+    let own = endpoint
+        .and_then(|endpoint| reqwest::Url::parse(endpoint).ok())
+        .filter(|endpoint| endpoint.host_str() != Some("stashdb.org"));
+    if let Some(endpoint) = own {
+        return Some(ReleaseLink {
+            name: endpoint.host_str()?.to_string(),
+            url: endpoint.join(&format!("scenes/{remote_id}")).ok()?.to_string(),
+        });
+    }
+    Some(ReleaseLink {
         name: "StashDB".into(),
         url,
     })
@@ -270,7 +282,18 @@ impl Database {
     ) -> SqliteResult<usize> {
         let (follow_id, baseline) = (follow.id, !follow.baseline_done);
         let source = if follow.feed { source_feed } else { source_stashdb };
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_tx()?;
+        // Old works that were only catalogued later are not news
+        let floor: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT date(created_at, '-60 days') FROM Follows WHERE id = ?1",
+                [follow_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // Unfollowed while the source was answering
+        let Some(floor) = floor else { return Ok(0) };
         // The same work from another source keeps what the user decided about it.
         // What a feed listed when it was added was never shown, so it decides nothing.
         let mut decided: HashMap<String, String> = HashMap::new();
@@ -279,12 +302,6 @@ impl Database {
                 decided.insert(row.key, row.status);
             }
         }
-        // Old works that were only catalogued later are not news
-        let floor: String = self.conn.query_row(
-            "SELECT date(created_at, '-60 days') FROM Follows WHERE id = ?1",
-            [follow_id],
-            |row| row.get(0),
-        )?;
         let mut added = 0;
         for scene in scenes {
             let recent = scene.release_date.as_deref().is_none_or(|date| {
@@ -429,12 +446,9 @@ impl Database {
         status: ReleaseStatus,
         rules: &[NumberRule],
     ) -> SqliteResult<Vec<Release>> {
-        let mut followed: HashMap<i64, Vec<String>> = HashMap::new();
-        let names: HashMap<i64, String> = self
-            .list_follows()?
-            .into_iter()
-            .map(|f| (f.id, f.name))
-            .collect();
+        let mut followed: HashMap<i64, Vec<&Follow>> = HashMap::new();
+        let follows = self.list_follows()?;
+        let follows: HashMap<i64, &Follow> = follows.iter().map(|f| (f.id, f)).collect();
         let mut stmt = self.conn.prepare(
             "SELECT rf.release_id, rf.follow_id FROM ReleaseFollows rf
              JOIN Releases r ON r.id = rf.release_id WHERE r.status = ?1",
@@ -443,8 +457,8 @@ impl Database {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         })? {
             let (release_id, follow_id) = row?;
-            if let Some(name) = names.get(&follow_id) {
-                followed.entry(release_id).or_default().push(name.clone());
+            if let Some(follow) = follows.get(&follow_id) {
+                followed.entry(release_id).or_default().push(follow);
             }
         }
 
@@ -487,14 +501,16 @@ impl Database {
                     owned.numbers.get(&number_key(number.as_deref()?)).copied()
                 });
                 let key = number.as_deref().map(number_key);
+                let from = followed.remove(&id).unwrap_or_default();
+                let endpoint = from.first().map(|f| f.endpoint.as_str());
                 let release = Release {
                     id,
                     number: number.or(code),
                     title,
                     studio,
                     release_date,
-                    followed: followed.remove(&id).unwrap_or_default(),
-                    links: release_link(&source, &remote_id).into_iter().collect(),
+                    followed: from.iter().map(|f| f.name.clone()).collect(),
+                    links: release_link(&source, &remote_id, endpoint).into_iter().collect(),
                     owned_file_id,
                 };
                 (key, release)
@@ -540,7 +556,7 @@ impl Database {
         status: ReleaseStatus,
         rules: &[NumberRule],
     ) -> SqliteResult<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_tx()?;
         let numbered = self.numbered_releases(&NumberFinder::new(rules))?;
         let mut ids: HashSet<i64> = ids.iter().copied().collect();
         let keys: HashSet<&str> = numbered
@@ -1286,6 +1302,65 @@ mod tests {
         drop(guard);
         assert_eq!(numbers(&db, ReleaseStatus::Wanted), ["BBB-002"]);
         assert!(numbers(&db, ReleaseStatus::New).is_empty());
+    }
+
+    #[test]
+    fn saving_waits_while_another_process_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let open = || Database::new(path.to_str().unwrap()).unwrap();
+        let db = Arc::new(Mutex::new(open()));
+        follow(&db, "Ada");
+        let old = page(&[scene("old", "OLD-001", "2099-01-01")]);
+        check(&db, vec![old.clone()]);
+        let busy = |work: &dyn Fn()| {
+            let other = open();
+            other.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                other.conn.execute_batch("COMMIT").unwrap();
+            });
+            work();
+            writer.join().unwrap();
+        };
+        let new = scene("new", "NEW-001", "2099-01-02");
+        busy(&|| assert_eq!(check(&db, vec![page(&[new.clone()])]).0.added, 1));
+        busy(&|| {
+            let guard = db.lock().unwrap();
+            let id = guard.list_releases(ReleaseStatus::New, &[]).unwrap()[0].id;
+            guard.set_release_status(&[id], ReleaseStatus::Wanted, &[]).unwrap();
+        });
+        assert_eq!(numbers(&db, ReleaseStatus::Wanted), ["NEW-001"]);
+    }
+
+    #[test]
+    fn a_follow_removed_during_its_check_does_not_stop_the_others() {
+        let db = open();
+        let gone = follow(&db, "Ada");
+        follow(&db, "Bea");
+        let follows = db.lock().unwrap().list_follows().unwrap();
+        let during = Arc::clone(&db);
+        let probe: JsonPostProbe = Box::new(move |_url, _headers, _body| {
+            during.lock().unwrap().remove_follow(gone).unwrap();
+            Box::pin(async { Ok(page(&[scene("s", "ABC-123", "2099-01-01")])) })
+        });
+        let result = run(check_list(&db, follows, &settings(), &probe)).unwrap();
+        assert_eq!((result.checked, result.failed), (2, 0));
+        let left = db.lock().unwrap().list_follows().unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].last_checked_at.is_some(), "Bea was checked");
+    }
+
+    #[test]
+    fn a_release_links_to_the_box_it_came_from() {
+        let link = |endpoint| release_link(source_stashdb, "id-1", endpoint).unwrap();
+        let public = link(Some("https://stashdb.org/graphql"));
+        assert_eq!(public.url, "https://stashdb.org/scenes/id-1");
+        assert_eq!((public.name.as_str(), link(None)), ("StashDB", public.clone()));
+        let own = link(Some("http://box.test:9999/sub/graphql"));
+        assert_eq!(own.url, "http://box.test:9999/sub/scenes/id-1");
+        assert_eq!(own.name, "box.test");
+        assert_eq!(release_link(source_manual, "ABC123", Some("https://box.test/graphql")), None);
     }
 
     /// For tests that take the process-wide check guard

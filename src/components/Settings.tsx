@@ -90,13 +90,13 @@ import {
   refresh_tombstone_list,
   remove_tombstone_and_refresh,
 } from "../utils/tombstoneSettings";
+import { ask } from "../utils/ask";
 import AiAccessPanel from "./AiAccessPanel";
 import NumberRulesPanel from "./NumberRulesPanel";
 import {
   clamp_min_free_disk_mb,
   default_min_free_disk_mb,
   default_thumbnail_density,
-  parse_min_free_disk_mb_input,
   parse_thumbnail_density,
   thumbnail_density_options,
 } from "../utils/thumbnailMediaSettings";
@@ -238,6 +238,33 @@ const settings_sections = [
   "備份與還原",
   "AI 接口",
 ];
+
+/** Text may be empty or out of range while typing; the setting only gets numbers */
+function NumberField({
+  value,
+  onNumber,
+  ...input
+}: {
+  value: number;
+  onNumber: (value: number) => void;
+  min: number;
+  max?: number;
+  className: string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <input
+      {...input}
+      type="number"
+      value={draft ?? value}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        if (e.target.value !== "") onNumber(Number(e.target.value));
+      }}
+      onBlur={() => setDraft(null)}
+    />
+  );
+}
 
 export default function Settings() {
   const [settings, setSettings] = useState<AppSettings>(default_settings);
@@ -515,6 +542,7 @@ export default function Settings() {
     let unlistenQueue: (() => void) | undefined;
     let unlistenScan: (() => void) | undefined;
     let unlistenMediaBackfill: (() => void) | undefined;
+    let queue_timer: ReturnType<typeof setTimeout> | undefined;
 
     listen<WatcherFileEvent>("watcher-file-detected", (event) => {
       const payload = event.payload;
@@ -562,7 +590,11 @@ export default function Settings() {
       setQueueMessage(
         `佇列 job #${p.jobId} file #${p.fileId} [${p.kind}/${p.state}] attempt ${p.attempt}${detail}${failHint}`
       );
-      void refreshQueueStatus();
+      // Every status lists all jobs, and a long queue sends many events
+      queue_timer ??= setTimeout(() => {
+        queue_timer = undefined;
+        void refreshQueueStatus();
+      }, 500);
     })
       .then((fn) => {
         settle_listen_promise(cancelled, fn, (u) => {
@@ -608,6 +640,7 @@ export default function Settings() {
 
     return () => {
       cancelled = true;
+      clearTimeout(queue_timer);
       if (unlistenFile) {
         unlistenFile();
       }
@@ -808,7 +841,7 @@ export default function Settings() {
     if (loadError) {
       return;
     }
-    if (!window.confirm("確定清除已儲存的 StashDB API key？")) {
+    if (!(await ask("確定清除已儲存的 StashDB API key？"))) {
       return;
     }
     try {
@@ -827,7 +860,7 @@ export default function Settings() {
     if (loadError) {
       return;
     }
-    if (!window.confirm("確定清除已儲存的 ThePornDB Bearer token？")) {
+    if (!(await ask("確定清除已儲存的 ThePornDB Bearer token？"))) {
       return;
     }
     try {
@@ -1500,17 +1533,14 @@ export default function Settings() {
                 <label className="block text-xs text-gray-600 mb-1">
                   最小剩餘磁碟空間（MB，0＝停用）
                 </label>
-                <input
-                  type="number"
+                <NumberField
                   min={0}
                   max={1048576}
                   value={settings.minFreeDiskMb}
-                  onChange={(e) =>
+                  onNumber={(value) =>
                     setSettings({
                       ...settings,
-                      minFreeDiskMb: parse_min_free_disk_mb_input(
-                        e.target.value
-                      ),
+                      minFreeDiskMb: clamp_min_free_disk_mb(value),
                     })
                   }
                   className="w-full px-3 py-2 border border-gray-300 rounded-md"
@@ -1759,17 +1789,14 @@ export default function Settings() {
                 <label className="block text-xs text-gray-600 mb-1">
                   並行度（1–16）
                 </label>
-                <input
-                  type="number"
+                <NumberField
                   min={1}
                   max={16}
                   value={settings.queueConcurrency}
-                  onChange={(e) =>
+                  onNumber={(value) =>
                     setSettings({
                       ...settings,
-                      queueConcurrency: clamp_queue_concurrency(
-                        Number(e.target.value)
-                      ),
+                      queueConcurrency: clamp_queue_concurrency(value),
                     })
                   }
                   className="w-24 px-3 py-2 border border-gray-300 rounded-md text-sm"
@@ -1779,17 +1806,14 @@ export default function Settings() {
                 <label className="block text-xs text-gray-600 mb-1">
                   最大重試次數（1–10）
                 </label>
-                <input
-                  type="number"
+                <NumberField
                   min={1}
                   max={10}
                   value={settings.queueMaxAttempts}
-                  onChange={(e) =>
+                  onNumber={(value) =>
                     setSettings({
                       ...settings,
-                      queueMaxAttempts: clamp_queue_max_attempts(
-                        Number(e.target.value)
-                      ),
+                      queueMaxAttempts: clamp_queue_max_attempts(value),
                     })
                   }
                   className="w-24 px-3 py-2 border border-gray-300 rounded-md text-sm"
@@ -1897,19 +1921,18 @@ export default function Settings() {
                 </label>
                 <label className="text-xs text-gray-600">
                   間隔 ms
-                  <input
-                    type="number"
+                  <NumberField
                     min={0}
                     max={60000}
                     value={settings.avdcSource.requestIntervalMs}
-                    onChange={(e) =>
+                    onNumber={(value) =>
                       setSettings({
                         ...settings,
                         avdcSource: {
                           ...settings.avdcSource,
                           requestIntervalMs: Math.max(
                             0,
-                            Math.min(60000, Number(e.target.value) || 0)
+                            Math.min(60000, value)
                           ),
                         },
                       })
@@ -1970,19 +1993,18 @@ export default function Settings() {
                 </label>
                 <label className="text-xs text-gray-600">
                   間隔 ms
-                  <input
-                    type="number"
+                  <NumberField
                     min={0}
                     max={60000}
                     value={settings.stashdbSource.requestIntervalMs}
-                    onChange={(e) =>
+                    onNumber={(value) =>
                       setSettings({
                         ...settings,
                         stashdbSource: {
                           ...settings.stashdbSource,
                           requestIntervalMs: Math.max(
                             0,
-                            Math.min(60000, Number(e.target.value) || 0)
+                            Math.min(60000, value)
                           ),
                         },
                       })
@@ -2066,19 +2088,18 @@ export default function Settings() {
                 </label>
                 <label className="text-xs text-gray-600">
                   間隔 ms
-                  <input
-                    type="number"
+                  <NumberField
                     min={0}
                     max={60000}
                     value={settings.theporndbSource.requestIntervalMs}
-                    onChange={(e) =>
+                    onNumber={(value) =>
                       setSettings({
                         ...settings,
                         theporndbSource: {
                           ...settings.theporndbSource,
                           requestIntervalMs: Math.max(
                             0,
-                            Math.min(60000, Number(e.target.value) || 0)
+                            Math.min(60000, value)
                           ),
                         },
                       })
@@ -2880,16 +2901,13 @@ export default function Settings() {
                 <label className="block text-xs text-gray-600 mb-1">
                   保留份數（最新 N 份）
                 </label>
-                <input
-                  type="number"
+                <NumberField
                   min={1}
                   value={settings.backupRetentionCount}
-                  onChange={(e) =>
+                  onNumber={(value) =>
                     setSettings((prev) => ({
                       ...prev,
-                      backupRetentionCount: clamp_backup_retention_count(
-                        Number(e.target.value)
-                      ),
+                      backupRetentionCount: clamp_backup_retention_count(value),
                     }))
                   }
                   className="w-28 px-3 py-2 border border-gray-300 rounded-md text-sm"

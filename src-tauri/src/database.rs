@@ -1606,11 +1606,12 @@ impl Database {
             }
             found
         };
-        if !has_organized_at {
-            self.conn
-                .execute("ALTER TABLE Files ADD COLUMN organized_at DATETIME", [])?;
+        // Only once: later on, found data or tags do not mean the file was moved
+        if has_organized_at {
+            return Ok(());
         }
-        // Backfill semantics unchanged (#54 tracks rule changes separately).
+        self.conn
+            .execute("ALTER TABLE Files ADD COLUMN organized_at DATETIME", [])?;
         // Jobs may be absent on incomplete mid-flight DBs — guard the subquery.
         let jobs_clause = if self.table_exists("Jobs")? {
             "
@@ -2937,6 +2938,8 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_metadata_change_items_batch
                 ON MetadataChangeItems(batch_id);
+            CREATE INDEX IF NOT EXISTS idx_metadata_change_items_file
+                ON MetadataChangeItems(file_id);
             CREATE INDEX IF NOT EXISTS idx_metadata_change_batches_created
                 ON MetadataChangeBatches(created_at DESC);
             ",
@@ -3035,6 +3038,8 @@ impl Database {
                 "
                 CREATE INDEX IF NOT EXISTS idx_organize_batch_items_batch
                     ON OrganizeBatchItems(batch_id);
+                CREATE INDEX IF NOT EXISTS idx_organize_batch_items_file
+                    ON OrganizeBatchItems(file_id);
                 CREATE INDEX IF NOT EXISTS idx_organize_batches_created
                     ON OrganizeBatches(created_at DESC);
                 ",
@@ -3122,6 +3127,8 @@ impl Database {
             "
             CREATE INDEX IF NOT EXISTS idx_organize_batch_items_batch
                 ON OrganizeBatchItems(batch_id);
+            CREATE INDEX IF NOT EXISTS idx_organize_batch_items_file
+                ON OrganizeBatchItems(file_id);
             CREATE INDEX IF NOT EXISTS idx_organize_batches_created
                 ON OrganizeBatches(created_at DESC);
             ",
@@ -4232,10 +4239,8 @@ impl Database {
             .transpose()
     }
 
-    /// Organized = Files.organized_at set, or Metadata / FileTags still present.
-    ///
-    /// `organized_at` is the durable signal (survives Jobs prune). Metadata/FileTags
-    /// remain as live signals for rows organized before the column existed.
+    /// Files.organized_at set (moved into place), or Metadata / FileTags present:
+    /// automatic clean-up must leave the file alone in all of these cases.
     pub fn is_organized_file(&self, file_id: i64) -> SqliteResult<bool> {
         if self.file_has_organized_at(file_id)? {
             return Ok(true);
@@ -4264,7 +4269,7 @@ impl Database {
         self.file_has_organized_at(file_id)
     }
 
-    /// Persist organized marker (scrape/move success). Idempotent.
+    /// Persist organized marker (the file was moved into place). Idempotent.
     pub fn mark_file_organized(&self, file_id: i64) -> SqliteResult<()> {
         self.conn.execute(
             "UPDATE Files SET organized_at = COALESCE(organized_at, CURRENT_TIMESTAMP)
@@ -4441,7 +4446,7 @@ impl Database {
         Ok(())
     }
 
-    /// Atomically write phash (optional), upsert pending suspicion, set status.
+    /// Atomically upsert pending suspicion, set status.
     ///
     /// Decision: `scrape_failed` / `missing` are **not** transitioned to
     /// `suspected_duplicate` (keep failure / missing semantics). Near-phash
@@ -4451,7 +4456,6 @@ impl Database {
         file_id: i64,
         keeper_id: i64,
         distance: u32,
-        phash_hex: Option<&str>,
     ) -> SqliteResult<()> {
         let current = self.get_file_by_id(file_id)?.status;
         if current == file_status::scrape_failed || current == file_status::missing {
@@ -4465,12 +4469,6 @@ impl Database {
 
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<()> {
-            if let Some(hash) = phash_hex {
-                self.conn.execute(
-                    "UPDATE Files SET phash = ?1 WHERE id = ?2",
-                    params![hash, file_id],
-                )?;
-            }
             self.upsert_suspected_duplicate(file_id, keeper_id, distance)?;
             // If row is ignored/confirmed, upsert did not reset it — do not flip status
             let resolution: Option<String> = self
@@ -4625,14 +4623,24 @@ impl Database {
         file_id: i64,
         desired_path: &str,
     ) -> SqliteResult<bool> {
+        self.has_resolved_path_collision(file_id, desired_path, "skip")
+    }
+
+    /// What the user last chose for this file, if it was about the same desired path
+    pub fn has_resolved_path_collision(
+        &self,
+        file_id: i64,
+        desired_path: &str,
+        resolution: &str,
+    ) -> SqliteResult<bool> {
         let desired_path = normalize_db_path(desired_path);
         let mut stmt = self.conn.prepare(
             "SELECT 1 FROM PathCollisions
-             WHERE file_id = ?1 AND resolution = 'skip' AND desired_path = ?2
+             WHERE file_id = ?1 AND resolution = ?3 AND desired_path = ?2
              LIMIT 1",
         )?;
         let found = stmt
-            .query_row(params![file_id, desired_path], |_| Ok(()))
+            .query_row(params![file_id, desired_path, resolution], |_| Ok(()))
             .optional()?;
         Ok(found.is_some())
     }
@@ -7665,26 +7673,10 @@ impl Database {
         Ok(cleared)
     }
 
-    /// 依磁碟路徑存在與否調整 missing / ready
-    /// 不覆寫 processing 或 scrape_failed 除非路徑已消失
-    pub fn reconcile_missing_files(&self) -> SqliteResult<usize> {
+    pub fn list_file_paths_and_status(&self) -> SqliteResult<Vec<(i64, String, String)>> {
         let mut stmt = self.conn.prepare("SELECT id, path, status FROM Files")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-
-        let mut changed = 0usize;
-        for row in rows {
-            let (id, path, status) = row?;
-            if self.apply_missing_status(id, &path, &status)? {
-                changed += 1;
-            }
-        }
-        Ok(changed)
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect()
     }
 
     /// Reconcile missing/ready for a single file id (detail page; S4)
@@ -7702,6 +7694,8 @@ impl Database {
         self.apply_missing_status(file_id, &row.0, &row.1)
     }
 
+    /// 依磁碟路徑存在與否調整 missing / ready
+    /// 不覆寫 processing 或 scrape_failed 除非路徑已消失
     fn apply_missing_status(&self, id: i64, path: &str, status: &str) -> SqliteResult<bool> {
         let exists = Path::new(path).exists();
         if !exists && status != file_status::missing {
@@ -7868,113 +7862,6 @@ impl Database {
         Ok(true)
     }
 
-    /// Reattach a missing row to a new on-disk path matched by size + phash (#74)
-    ///
-    /// Returns the reattached file id when a unique missing match is found and the
-    /// destination path is free. Preserves rating tags locks and play stats.
-    pub fn reattach_missing_by_identity(
-        &self,
-        new_path: &str,
-        size: u64,
-        phash: &str,
-        mtime: Option<i64>,
-    ) -> SqliteResult<Option<i64>> {
-        let new_path = normalize_db_path(new_path);
-        let phash = phash.trim();
-        if phash.is_empty() || size == 0 {
-            return Ok(None);
-        }
-        if self.get_file_by_path(&new_path)?.is_some() {
-            return Ok(None);
-        }
-
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path FROM Files
-             WHERE status = ?1
-               AND size = ?2
-               AND phash IS NOT NULL AND lower(phash) = lower(?3)
-             ORDER BY id ASC",
-        )?;
-        let matches: Vec<(i64, String)> = stmt
-            .query_map(
-                params![file_status::missing, size as i64, phash],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?
-            .collect::<SqliteResult<Vec<_>>>()?;
-        // Ambiguous multi-match → refuse rather than guess
-        if matches.len() != 1 {
-            return Ok(None);
-        }
-        let (file_id, old_path) = matches[0].clone();
-        // Old path still present → not a moved reappear
-        if Path::new(&old_path).exists() {
-            return Ok(None);
-        }
-
-        self.conn.execute("BEGIN IMMEDIATE", [])?;
-        let tx_result = (|| -> SqliteResult<i64> {
-            if self.get_file_by_path(&new_path)?.is_some() {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "destination path occupied during reattach".into(),
-                ));
-            }
-            let current = self.get_file_by_id(file_id)?;
-            if current.status != file_status::missing {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "reattach target is no longer missing".into(),
-                ));
-            }
-            if Path::new(&current.path).exists() {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "reattach refused: old path exists again".into(),
-                ));
-            }
-            if !file_status::can_transition(file_status::missing, file_status::ready) {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "illegal status transition missing -> ready".into(),
-                ));
-            }
-            let lookup = path_lookup_key(&new_path);
-            self.conn.execute(
-                "UPDATE Files SET path = ?1,
-                     path_lookup_key = ?2,
-                     size = ?3,
-                     phash = COALESCE(?4, phash),
-                     mtime = COALESCE(?5, mtime),
-                     status = ?6,
-                     pending_move_to = NULL,
-                     pending_source_vol = NULL,
-                     pending_source_idx = NULL
-                 WHERE id = ?7",
-                params![
-                    new_path,
-                    lookup,
-                    size as i64,
-                    phash,
-                    mtime,
-                    file_status::ready,
-                    file_id
-                ],
-            )?;
-            self.conn.execute("COMMIT", [])?;
-            Ok(file_id)
-        })();
-
-        match tx_result {
-            Ok(id) => Ok(Some(id)),
-            Err(e) => {
-                if let Err(rb) = self.conn.execute("ROLLBACK", []) {
-                    eprintln!("warn: ROLLBACK failed after reattach_missing_by_identity: {rb}");
-                }
-                // Occupied / race → soft miss rather than hard error for import path
-                if matches!(&e, rusqlite::Error::InvalidParameterName(_)) {
-                    return Ok(None);
-                }
-                Err(e)
-            }
-        }
-    }
-
     /// After a provisional import gains a phash, absorb it into a missing twin (#74)
     ///
     /// Deletes the provisional row only when it has no personal data / metadata /
@@ -8000,6 +7887,22 @@ impl Database {
         let phash = phash.trim();
         if phash.is_empty() {
             return Ok(None);
+        }
+
+        // A file renamed outside the app is otherwise marked missing only when the scan ends
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, status FROM Files
+             WHERE status != ?1 AND id != ?2 AND size = ?3 AND lower(phash) = lower(?4)
+               AND pending_move_to IS NULL",
+        )?;
+        let twins: Vec<(i64, String, String)> = stmt
+            .query_map(
+                params![file_status::missing, provisional_id, provisional.size as i64, phash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        for (id, path, status) in twins {
+            self.apply_missing_status(id, &path, &status)?;
         }
 
         let mut stmt = self.conn.prepare(
@@ -9517,7 +9420,6 @@ impl Database {
             }
 
             self.update_file_status(file_id, request.status)?;
-            self.mark_file_organized(file_id)?;
             let tags = self.get_file_tags(file_id)?;
             Ok(ScrapeMergePersistResult {
                 metadata: plan.metadata.clone(),
@@ -9541,7 +9443,7 @@ impl Database {
         }
     }
 
-    /// 刮削成功後在同一交易寫入 metadata tags、status 與 organized_at
+    /// 刮削成功後在同一交易寫入 metadata tags 與 status
     ///
     /// Legacy helper used by older tests; production scrape path uses
     /// [`Self::plan_and_persist_scrape_merge`] (ADR 0002).
@@ -9566,7 +9468,6 @@ impl Database {
                 self.upsert_scrape_source_id(metadata.file_id, source, remote_id)?;
             }
             self.update_file_status(metadata.file_id, status)?;
-            self.mark_file_organized(metadata.file_id)?;
             self.get_file_tags(metadata.file_id)
         })();
         match outcome {
@@ -10033,18 +9934,8 @@ mod tests {
             .expect("pragma foreign_keys")
     }
 
-    fn ensure_temp_tests_dir() -> PathBuf {
-        // Join components so Windows does not keep literal `/` in the path string
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join(".temp")
-            .join("tests");
-        std::fs::create_dir_all(&dir).expect("mkdir .temp/tests");
-        dir
-    }
-
     fn temp_db_path(label: &str) -> PathBuf {
-        ensure_temp_tests_dir().join(format!(
+        crate::test_dir().join(format!(
             "tags-mig-{label}-{}.db",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -11550,10 +11441,37 @@ mod tests {
         assert_eq!(file.status, file_status::scrape_failed);
     }
 
+    /// Without these, removing one file reads the whole history of all files
+    #[test]
+    fn file_history_is_found_by_file() {
+        let path = temp_db_path("history-index");
+        let plans = |db: &Database| {
+            ["MetadataChangeItems", "OrganizeBatchItems"].map(|table| {
+                let sql = format!("EXPLAIN QUERY PLAN SELECT id FROM {table} WHERE file_id = 1");
+                db.conn.query_row(&sql, [], |row| row.get::<_, String>(3)).unwrap()
+            })
+        };
+        let all_indexed = |plans: [String; 2]| plans.iter().all(|p| p.contains("USING"));
+        let db = Database::new(path.to_str().unwrap()).unwrap();
+        assert!(all_indexed(plans(&db)), "{:?}", plans(&db));
+        // A library from an earlier version gets them on the next start
+        db.conn
+            .execute_batch(
+                "DROP INDEX idx_metadata_change_items_file;
+                 DROP INDEX idx_organize_batch_items_file;",
+            )
+            .unwrap();
+        drop(db);
+        let db = Database::new(path.to_str().unwrap()).unwrap();
+        assert!(all_indexed(plans(&db)), "{:?}", plans(&db));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn reconcile_marks_absent_path_missing_and_restores_ready() {
         let db = open_memory_db();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-status-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -11572,16 +11490,14 @@ mod tests {
         );
 
         std::fs::remove_file(&path).expect("unlink");
-        let changed = db.reconcile_missing_files().expect("reconcile");
-        assert_eq!(changed, 1);
+        assert!(db.reconcile_file_missing_status(file_id).expect("reconcile"));
         assert_eq!(
             db.get_file_by_id(file_id).unwrap().status,
             file_status::missing
         );
 
         std::fs::write(&path, b"x").expect("restore");
-        let changed = db.reconcile_missing_files().expect("reconcile again");
-        assert_eq!(changed, 1);
+        assert!(db.reconcile_file_missing_status(file_id).expect("again"));
         assert_eq!(
             db.get_file_by_id(file_id).unwrap().status,
             file_status::ready
@@ -11598,8 +11514,7 @@ mod tests {
             .expect("insert");
         db.update_file_status(file_id, file_status::processing)
             .expect("processing");
-        let changed = db.reconcile_missing_files().expect("reconcile");
-        assert_eq!(changed, 1);
+        assert!(db.reconcile_file_missing_status(file_id).expect("reconcile"));
         assert_eq!(
             db.get_file_by_id(file_id).unwrap().status,
             file_status::missing
@@ -11609,7 +11524,7 @@ mod tests {
     #[test]
     fn insert_conflict_clears_missing_when_rescanned() {
         let db = open_memory_db();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam-rescan-status-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -12225,7 +12140,7 @@ mod tests {
         assert_eq!(tags.len(), 1);
         assert!(
             db.is_organized_file(1).expect("organized"),
-            "scrape success marks organized_at"
+            "scraped data protects the file"
         );
         let _ = std::fs::remove_file(&path);
     }
@@ -15694,7 +15609,7 @@ mod tests {
         let db = Database::new(":memory:").expect("db");
         let (keeper, _) = db.upsert_file("/v/a.mp4", 1, Some("0000000000000000".into())).unwrap();
         let (near, _) = db.upsert_file("/v/b.mp4", 2, Some("000000000000000f".into())).unwrap();
-        db.mark_suspected_duplicate_atomic(near, keeper, 4, None).unwrap();
+        db.mark_suspected_duplicate_atomic(near, keeper, 4).unwrap();
         db.conn
             .execute_batch(
                 "CREATE TRIGGER fail_status BEFORE UPDATE OF status ON Files
@@ -15729,7 +15644,7 @@ mod tests {
             db.insert_file(&format!("/v/{name}.mp4"), 1, Some("0f".repeat(8))).unwrap()
         };
         let (keeper, near, collided) = (add("keeper"), add("near"), add("collided"));
-        db.mark_suspected_duplicate_atomic(near, keeper, 4, None).unwrap();
+        db.mark_suspected_duplicate_atomic(near, keeper, 4).unwrap();
         db.mark_path_collision_atomic(collided, "/v/taken.mp4", Some(keeper)).unwrap();
         db.mark_file_organized(keeper).unwrap();
         db.apply_scraped_tags(keeper, &["演員".into()], &["標籤".into()]).unwrap();
@@ -15757,7 +15672,7 @@ mod tests {
         let gone = add("gone", "0000000000000000");
         db.update_file_status(gone, file_status::missing).unwrap();
         let reverse = add("reverse", "0000000000000001");
-        db.mark_suspected_duplicate_atomic(reverse, probe, 1, None).unwrap();
+        db.mark_suspected_duplicate_atomic(reverse, probe, 1).unwrap();
         add("broken", "not-a-hash");
 
         let find = |max| {
@@ -15774,7 +15689,7 @@ mod tests {
 
     #[test]
     fn find_file_occupying_path_matches_native_join_and_rendered() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam_occ_native_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -16082,7 +15997,7 @@ mod tests {
         assert_ne!(nfd.as_bytes(), nfc.as_bytes());
 
         let dir = {
-            let mut d = std::env::temp_dir();
+            let mut d = crate::test_dir();
             d.push(format!(
                 "idam-nfd-{}-{}",
                 std::process::id(),
@@ -16227,7 +16142,7 @@ mod tests {
     #[test]
     fn query_library_filters_sorts_and_paginates() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "lib-query-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -16495,7 +16410,7 @@ mod tests {
     #[test]
     fn category_lists_counts_sort_filter_and_match_query_library() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "cat-list-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -16686,7 +16601,7 @@ mod tests {
     fn studio_filter_and_lists_fold_case_variants() {
         // #128 / #136: vendor filter options and queries are case-insensitive
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "studio-case-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -16792,7 +16707,7 @@ mod tests {
             "v13 scrape_choice_pending must exist on fresh DB"
         );
 
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "lib-pending-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -16940,7 +16855,7 @@ mod tests {
         db.upsert_scrape_choice_pending(both_id, "theporndb", &[candidate])
             .expect("both cand");
 
-        db.mark_suspected_duplicate_atomic(dup_id, dup_keeper, 3, None)
+        db.mark_suspected_duplicate_atomic(dup_id, dup_keeper, 3)
             .expect("dup");
         db.upsert_path_collision(coll_id, &dir.join("occupied.mp4").to_string_lossy(), None)
             .expect("coll");
@@ -17363,7 +17278,7 @@ mod tests {
     fn query_library_path_prefix_respects_separator_boundary() {
         // movies/a must not match movies/ab (#100)
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "prefix-bound-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -17418,7 +17333,7 @@ mod tests {
     #[test]
     fn folder_tree_counts_match_query_library_path_prefix() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "folder-tree-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -17499,7 +17414,7 @@ mod tests {
     #[test]
     fn query_library_path_prefix_matches_filesystem_root() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "lib-root-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -19284,7 +19199,7 @@ mod tests {
     fn get_file_detail_reconciles_only_requested_file_id() {
         // #141 N-c: single-file reconcile must not scan the whole library
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "detail-reconcile-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -19340,7 +19255,7 @@ mod tests {
     fn reconcile_file_missing_status_only_touches_one_id() {
         // #141 N-c unit: single-id reconcile marks missing/ready for that row only
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "single-reconcile-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -19390,7 +19305,7 @@ mod tests {
     #[test]
     fn get_file_detail_returns_metadata_and_organize_fields() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "file-detail-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -19474,7 +19389,7 @@ mod tests {
     #[test]
     fn query_library_includes_card_flags_media_and_actors() {
         let db = open_memory_db();
-        let root = ensure_temp_tests_dir().join(format!(
+        let root = crate::test_dir().join(format!(
             "lib-card-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

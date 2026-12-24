@@ -7,15 +7,14 @@
 //! CI covers Linux Windows and macOS for these offline probe tests.
 
 use crate::ffmpeg;
-use crate::scraper::normalize_stashdb_graphql_url;
+use crate::scraper::{normalize_stashdb_graphql_url, reqwest_json_post_probe, JsonPostProbe};
 use crate::settings::{
     sanitize_error_message, settings_secrets, theporndb_url_insecure_scheme_warning,
     warn_theporndb_insecure_url_if_needed, AppSettings,
 };
+use crate::theporndb::{reqwest_json_get_probe, JsonGetProbe};
 use serde::Serialize;
-use std::future::Future;
 use std::path::Path;
-use std::pin::Pin;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,73 +35,14 @@ pub struct ConnectivityReport {
     pub scrape_order: Vec<String>,
 }
 
-/// Headers + URL GET probe returning HTTP status (or transport error).
-pub type StatusProbe = Box<
-    dyn Fn(
-            String,
-            Vec<(String, String)>,
-        ) -> Pin<Box<dyn Future<Output = Result<u16, String>> + Send>>
-        + Send
-        + Sync,
->;
-
-/// JSON POST probe for StashDB GraphQL connectivity (status + body).
-pub type JsonPostProbe = Box<
-    dyn Fn(
-            String,
-            Vec<(String, String)>,
-            String,
-        ) -> Pin<Box<dyn Future<Output = Result<(u16, String), String>> + Send>>
-        + Send
-        + Sync,
->;
-
 #[allow(non_upper_case_globals)]
 const stashdb_insecure_url_warning: &str = "StashDB URL 未使用 https，API key 可能以明文傳送";
 
 #[allow(non_upper_case_globals)]
 const stashdb_version_query: &str = "{ version { version } }";
 
-pub fn reqwest_status_probe(timeout: Duration) -> Result<StatusProbe, String> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| format!("無法建立 HTTP 客戶端: {}", e))?;
-    Ok(Box::new(move |url, headers| {
-        let client = client.clone();
-        Box::pin(async move {
-            let mut req = client.get(&url);
-            for (name, value) in &headers {
-                req = req.header(name, value);
-            }
-            let resp = req.send().await.map_err(|e| e.to_string())?;
-            Ok(resp.status().as_u16())
-        })
-    }))
-}
-
-pub fn reqwest_json_post_probe(timeout: Duration) -> Result<JsonPostProbe, String> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| format!("無法建立 HTTP 客戶端: {}", e))?;
-    Ok(Box::new(move |url, headers, body| {
-        let client = client.clone();
-        Box::pin(async move {
-            let mut req = client.post(&url).header("Content-Type", "application/json");
-            for (name, value) in &headers {
-                req = req.header(name, value);
-            }
-            let resp = req.body(body).send().await.map_err(|e| e.to_string())?;
-            let status = resp.status().as_u16();
-            let text = resp.text().await.map_err(|e| e.to_string())?;
-            Ok((status, text))
-        })
-    }))
-}
-
 pub async fn check_all(settings: &AppSettings) -> ConnectivityReport {
-    let get_probe = reqwest_status_probe(Duration::from_secs(8));
+    let get_probe = reqwest_json_get_probe(Duration::from_secs(8));
     let post_probe = reqwest_json_post_probe(Duration::from_secs(8));
     match (get_probe, post_probe) {
         (Ok(get), Ok(post)) => check_all_with_probes(settings, &get, &post).await,
@@ -128,7 +68,7 @@ pub async fn check_all(settings: &AppSettings) -> ConnectivityReport {
 
 pub async fn check_all_with_probes(
     settings: &AppSettings,
-    get_probe: &StatusProbe,
+    get_probe: &JsonGetProbe,
     post_probe: &JsonPostProbe,
 ) -> ConnectivityReport {
     ConnectivityReport {
@@ -260,23 +200,28 @@ fn stashdb_answer(
                     ),
                 };
             }
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
-                    if !errors.is_empty() {
-                        let msg = errors
-                            .iter()
-                            .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        return ConnectivityCheck {
-                            ok: false,
-                            message: sanitize_conn_message(
-                                settings,
-                                format!("StashDB GraphQL 錯誤: {}", msg),
-                            ),
-                        };
-                    }
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
+                if !errors.is_empty() {
+                    let msg = errors
+                        .iter()
+                        .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return ConnectivityCheck {
+                        ok: false,
+                        message: sanitize_conn_message(
+                            settings,
+                            format!("StashDB GraphQL 錯誤: {}", msg),
+                        ),
+                    };
                 }
+            }
+            if !json["data"].is_object() {
+                return ConnectivityCheck {
+                    ok: false,
+                    message: "這個網址有回應，但不是 StashDB，請確認 URL".to_string(),
+                };
             }
             ConnectivityCheck {
                 ok: true,
@@ -298,7 +243,7 @@ fn stashdb_answer(
 
 pub async fn check_theporndb_with_probe(
     settings: &AppSettings,
-    probe: &StatusProbe,
+    probe: &JsonGetProbe,
 ) -> ConnectivityCheck {
     if !settings.theporndb_source.enabled {
         return ConnectivityCheck {
@@ -335,19 +280,22 @@ pub async fn check_theporndb_with_probe(
     )];
 
     let mut check = match probe(url, headers).await {
-        Ok(status) => {
-            if (500..600).contains(&status) {
-                ConnectivityCheck {
-                    ok: false,
-                    message: sanitize_conn_message(
-                        settings,
-                        format!("ThePornDB 回應錯誤 HTTP {}", status),
-                    ),
-                }
-            } else if status == 401 || status == 403 {
+        Ok((status, text, _)) => {
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            if status == 401 || status == 403 {
                 ConnectivityCheck {
                     ok: false,
                     message: format!("ThePornDB 認證失敗 HTTP {}", status),
+                }
+            } else if !(200..300).contains(&status) {
+                ConnectivityCheck {
+                    ok: false,
+                    message: format!("ThePornDB 回應錯誤 HTTP {}", status),
+                }
+            } else if json.get("data").is_none() {
+                ConnectivityCheck {
+                    ok: false,
+                    message: "這個網址有回應，但不是 ThePornDB，請確認 URL".to_string(),
                 }
             } else {
                 ConnectivityCheck {
@@ -381,12 +329,19 @@ mod tests {
     fn mock_get_probe(
         status: Result<u16, String>,
         captured: Arc<Mutex<Vec<(String, String)>>>,
-    ) -> StatusProbe {
-        let status = Arc::new(Mutex::new(status));
+    ) -> JsonGetProbe {
+        mock_get_answer(status.map(|status| (status, r#"{"data":[]}"#)), captured)
+    }
+
+    fn mock_get_answer(
+        answer: Result<(u16, &str), String>,
+        captured: Arc<Mutex<Vec<(String, String)>>>,
+    ) -> JsonGetProbe {
+        let answer = answer.map(|(status, text)| (status, text.to_string(), None));
         Box::new(move |_url, headers| {
             *captured.lock().unwrap() = headers;
-            let status = status.lock().unwrap().clone();
-            Box::pin(async move { status })
+            let answer = answer.clone();
+            Box::pin(async move { answer })
         })
     }
 
@@ -564,6 +519,32 @@ mod tests {
             let r = rt.block_on(check_stashdb_with_probe(&settings, &probe));
             assert!(!r.ok, "status {}", code);
             assert!(r.message.contains("認證失敗"));
+        }
+    }
+
+    /// A page that answers is not yet the source
+    #[test]
+    fn a_wrong_address_is_not_a_connection() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut settings = AppSettings::default();
+        settings.stashdb_api_key = "key".to_string();
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_api_token = "tok".to_string();
+        let page = "<html>Welcome</html>";
+        for (status, text) in [(200, page), (200, "{}"), (404, r#"{"data":{}}"#), (302, "")] {
+            let post = mock_post_probe(
+                Ok((status, text.into())),
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(Mutex::new(String::new())),
+            );
+            let check = rt.block_on(check_stashdb_with_probe(&settings, &post));
+            assert!(!check.ok, "{status} {text}: {}", check.message);
+            let get = mock_get_answer(Ok((status, text)), Arc::new(Mutex::new(Vec::new())));
+            let check = rt.block_on(check_theporndb_with_probe(&settings, &get));
+            assert!(!check.ok, "{status} {text}: {}", check.message);
         }
     }
 

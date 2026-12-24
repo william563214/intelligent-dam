@@ -161,6 +161,37 @@ async fn scan_skips_excluded_and_unchanged_without_force() {
     assert_eq!(forced.imported_count, 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_library_stays_usable_during_a_large_scan() {
+    let fx = Fixture::new();
+    let media = fx.temp().join("large");
+    fs::create_dir_all(&media).expect("mkdir");
+    let total = 1000;
+    for i in 0..total {
+        fs::write(media.join(format!("video-{i}.mp4")), b"x").expect("write");
+    }
+    let mut settings = AppSettings::default();
+    settings.scan_compute_phash = false;
+    settings.scan_generate_cover = false;
+    settings.scan_generate_sprite = false;
+
+    let db = Arc::clone(&fx.db);
+    let reader = std::thread::spawn(move || loop {
+        let count = db.lock().expect("lock").list_indexed_file_paths().expect("list").len();
+        if count > 0 {
+            return count;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    });
+    let media = media.to_string_lossy().to_string();
+    let scan = scan_directory(media, &fx.db, &fx.queue, &settings, None)
+        .await
+        .expect("scan");
+    assert_eq!(scan.imported_count, total);
+    let first_seen = reader.join().expect("reader");
+    assert!(first_seen < total, "waited for all {first_seen} files");
+}
+
 #[tokio::test]
 async fn scan_restores_missing_file_when_only_new() {
     // External drive unplug/replug: missing row must return to ready (#96 B3)
@@ -771,6 +802,25 @@ fn enqueue_pipeline_queues_existing_on_disk_file() {
     .expect("skip active");
     assert_eq!(again.enqueued, 0);
     assert_eq!(again.skipped, 1);
+
+    // The waiting preview does not organize, so this request still counts
+    let all = PipelineOptions {
+        enable_scrape: true,
+        enable_move: false,
+        enable_preview: true,
+    };
+    let request = || {
+        let settings = AppSettings::default();
+        enqueue_pipeline_jobs(None, &fx.db, &fx.queue, &settings, vec![file_id], all.clone())
+            .expect("organize")
+    };
+    let organize = request();
+    assert_eq!((organize.enqueued, organize.skipped), (1, 0));
+    let jobs = fx.db.lock().unwrap().list_jobs_with_status(&["queued"]).expect("jobs");
+    let added = jobs.iter().find(|j| j.id == organize.job_ids[0] as i64).expect("job");
+    assert!(added.payload.contains("\"enable_scrape\":true"), "{}", added.payload);
+    assert!(added.payload.contains("\"enable_preview\":false"), "made twice: {}", added.payload);
+    assert_eq!(request().enqueued, 0, "both jobs together already do it");
 }
 
 #[test]
@@ -790,7 +840,7 @@ fn resolve_suspected_confirm_ignore_and_errors() {
         let (near, _) = db
             .upsert_file(&near_path_str, 2, Some("000000000000000f".into()))
             .expect("near");
-        db.mark_suspected_duplicate_atomic(near, keeper, 4, None)
+        db.mark_suspected_duplicate_atomic(near, keeper, 4)
             .expect("mark");
         (keeper, near)
     };
@@ -834,7 +884,7 @@ fn resolve_suspected_confirm_ignore_and_errors() {
         let (near2, _) = db
             .upsert_file(&near2_path_str, 4, Some("fffffffffffffffc".into()))
             .expect("n2");
-        db.mark_suspected_duplicate_atomic(near2, keeper2, 2, None)
+        db.mark_suspected_duplicate_atomic(near2, keeper2, 2)
             .expect("mark2");
         (keeper2, near2)
     };
@@ -927,7 +977,7 @@ fn a_suspicion_can_still_be_ignored_after_the_drive_was_offline() {
             let (near, _) = db
                 .upsert_file(path.to_str().unwrap(), 2, Some("000000000000000f".into()))
                 .unwrap();
-            db.mark_suspected_duplicate_atomic(near, keeper, 4, None).unwrap();
+            db.mark_suspected_duplicate_atomic(near, keeper, 4).unwrap();
             db.update_file_status(near, "missing").unwrap();
             if back_online {
                 assert!(db.reconcile_file_missing_status(near).unwrap());
@@ -967,7 +1017,7 @@ fn confirm_failure_rolls_back_to_recoverable_state() {
                 Some("000000000000000f".into()),
             )
             .expect("n");
-        db.mark_suspected_duplicate_atomic(near, keeper, 4, None)
+        db.mark_suspected_duplicate_atomic(near, keeper, 4)
             .expect("mark");
         (keeper, near)
     };
@@ -1039,7 +1089,7 @@ fn ignore_enqueues_pipeline_when_options_enabled() {
                 Some("fffffffffffffffc".into()),
             )
             .expect("n");
-        db.mark_suspected_duplicate_atomic(near, keeper, 2, None)
+        db.mark_suspected_duplicate_atomic(near, keeper, 2)
             .expect("mark");
         near
     };
@@ -1088,7 +1138,7 @@ fn deleting_keeper_restores_flagged_file_to_ready() {
             Some("000000000000000f".into()),
         )
         .expect("near");
-    db.mark_suspected_duplicate_atomic(near, keeper, 4, None)
+    db.mark_suspected_duplicate_atomic(near, keeper, 4)
         .expect("mark");
     assert_eq!(
         db.get_file_by_id(near).unwrap().status,
@@ -1509,6 +1559,7 @@ fn path_collision_overwrite_crash_before_commit_recovers_on_restart() {
     let bak = media.join("Demo.mp4.idam-bak");
     fs::rename(&occupied, &bak).expect("bak");
     fs::rename(&incoming, &occupied).expect("mover to dest");
+    fs::write(media.join("incoming.srt"), "text").expect("subtitle");
     {
         let db = fx.db.lock().expect("lock");
         let dest_id = read_fs_file_id(&occupied).unwrap().expect("dest id");
@@ -1531,6 +1582,7 @@ fn path_collision_overwrite_crash_before_commit_recovers_on_restart() {
     }
     assert!(bak.exists(), "bak must be kept for manual cleanup (B1)");
     assert_eq!(fs::read(&bak).unwrap(), b"old-bytes");
+    assert!(media.join("Demo.srt").exists(), "subtitle must follow the video");
     let db = fx.db.lock().expect("lock");
     let mover = db.get_file_by_id(file_id).expect("mover");
     assert_eq!(Path::new(&mover.path), occupied.as_path());
@@ -2031,16 +2083,11 @@ fn missing_reconcile_check_cleanup_and_reattach_roundtrip() {
     fs::write(&moved, b"rated-bytes").expect("moved");
     {
         let db = fx.db.lock().expect("lock");
-        let id = db
-            .reattach_missing_by_identity(
-                moved.to_str().unwrap(),
-                11,
-                "aabbccdd11223344",
-                None,
-            )
-            .expect("reattach")
-            .expect("matched");
-        assert_eq!(id, rated_id);
+        let (new, _) = db
+            .upsert_file(moved.to_str().unwrap(), 11, Some("aabbccdd11223344".into()))
+            .expect("insert moved");
+        let kept = db.absorb_provisional_into_missing(new).expect("absorb");
+        assert_eq!(kept, Some(rated_id));
         let row = db.get_file_by_id(rated_id).unwrap();
         assert_eq!(row.status, "ready");
         assert_eq!(row.rating, Some(5));

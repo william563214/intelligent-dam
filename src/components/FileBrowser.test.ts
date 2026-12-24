@@ -10,6 +10,8 @@ const queryLibraryPendingCounts = vi.fn();
 const listFilteredFileIds = vi.fn();
 const batchEditFilesMetadata = vi.fn();
 const previewBatchOrganize = vi.fn();
+const enqueuePipelineJobs = vi.fn();
+const organizeEligibleFiles = vi.fn();
 const listTags = vi.fn(
   async (): Promise<{ id: number; name: string; category: string }[]> => []
 );
@@ -41,9 +43,9 @@ vi.mock("../api", () => ({
   getLibraryDataVersion: async () => 1,
   getSettings: () => getSettings(),
   getLastUndoableOrganizeBatch: () => getLastUndoableOrganizeBatch(),
-  enqueuePipelineJobs: vi.fn(),
+  enqueuePipelineJobs: (...args: unknown[]) => enqueuePipelineJobs(...args),
   executeBatchOrganize: vi.fn(),
-  organizeEligibleFiles: vi.fn(),
+  organizeEligibleFiles: () => organizeEligibleFiles(),
   previewBatchOrganize: () => previewBatchOrganize(),
   undoLastOrganizeBatch: vi.fn(),
 }));
@@ -93,6 +95,7 @@ async function settle_browser() {
 
 function reset_browser_mocks() {
   localStorage.clear();
+  sessionStorage.clear();
   document.body.innerHTML = "";
   listen_handlers.clear();
   listen.mockClear();
@@ -325,6 +328,43 @@ describe("FileBrowser view modes", () => {
     await flush();
     expect(queryLibrary.mock.calls.length).toBe(calls_before);
     expect(el.querySelector("[data-testid=library-view-wall]")).toBeTruthy();
+    await unmount();
+  });
+
+  it("organizes nothing until the user says yes", async () => {
+    let answer = false;
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation((async () => answer) as never);
+    enqueuePipelineJobs.mockResolvedValue({ enqueued: 1, skipped: 0 });
+    organizeEligibleFiles.mockResolvedValue({ enqueued: 2, skipped: 0 });
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const click = async (text: string) => {
+      await act(async () =>
+        Array.from(el.querySelectorAll("button"))
+          .find((node) => node.textContent?.trim().startsWith(text))!
+          .click()
+      );
+      await settle_browser();
+    };
+    await act(async () =>
+      el
+        .querySelector<HTMLInputElement>(
+          "[data-testid=library-view-grid] input[type=checkbox]"
+        )!
+        .click()
+    );
+    for (answer of [false, true]) {
+      await click("整理搬移");
+      expect(enqueuePipelineJobs).toHaveBeenCalledTimes(answer ? 1 : 0);
+      await click("整理");
+      await click("一鍵整理");
+      expect(organizeEligibleFiles).toHaveBeenCalledTimes(answer ? 1 : 0);
+    }
+    expect(confirm).toHaveBeenCalledTimes(4);
+    confirm.mockRestore();
     await unmount();
   });
 
@@ -690,6 +730,70 @@ describe("FileBrowser library query follow-up (#136)", () => {
         (call) => (call[0] as { page?: number }).page === 2
       )
     ).toBe(true);
+    await unmount();
+  });
+
+  it("an answer that arrives after leaving does not change the filter", async () => {
+    let answer = (_: unknown) => {};
+    let settings = (_: unknown) => {};
+    queryLibrary.mockReturnValue(new Promise((done) => (answer = done)));
+    getSettings.mockReturnValue(
+      new Promise((done) => (settings = done)) as never
+    );
+    const onLibraryChange = vi.fn();
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { unmount } = await mount(h(FileBrowser, { onLibraryChange }));
+    await settle_browser();
+    await unmount();
+    answer({ items: [], total: 0, page: 1, pageSize: 40 });
+    settings({ scanDirectories: [], defaultPageSize: 100 });
+    await settle_browser();
+    expect(onLibraryChange).not.toHaveBeenCalled();
+  });
+
+  it("keeps a chosen 40 per page when the setting is another number", async () => {
+    getSettings.mockResolvedValue({
+      scanDirectories: [],
+      defaultPageSize: 100,
+    } as never);
+    queryLibrary.mockImplementation(async (query) => ({
+      items: [sample_item(1, "Alpha")],
+      total: 500,
+      page: query.page,
+      pageSize: query.pageSize,
+    }));
+    const { default: FileBrowser } = await import("./FileBrowser");
+    let library = default_library_filter_draft();
+    const open = async () => {
+      const shown = await mount(
+        h(FileBrowser, {
+          library,
+          onLibraryChange: (next: typeof library) => (library = next),
+        })
+      );
+      await settle_browser();
+      return shown;
+    };
+    let { el, unmount } = await open();
+    expect(library.pageSize).toBe(100);
+    const size = el.querySelector(
+      'select[aria-label="每頁數量"]'
+    ) as HTMLSelectElement;
+    await act(async () => {
+      size.value = "40";
+      size.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle_browser();
+    await act(async () => {
+      Array.from(el.querySelectorAll("button"))
+        .find((node) => node.textContent?.trim() === "下一頁")!
+        .click();
+    });
+    await settle_browser();
+    expect(library).toMatchObject({ pageSize: 40, page: 2 });
+    await unmount();
+    ({ unmount } = await open());
+    expect(library).toMatchObject({ pageSize: 40, page: 2 });
     await unmount();
   });
 

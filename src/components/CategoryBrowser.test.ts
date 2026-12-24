@@ -87,7 +87,11 @@ describe("CategoryBrowser", () => {
     };
     previewNameMerge.mockResolvedValue(outcome);
     mergeNames.mockResolvedValue(outcome);
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    // As in the app, where the dialog plugin answers with a Promise
+    let answer = false;
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation((async () => answer) as never);
     const { default: CategoryBrowser } = await import("./CategoryBrowser");
     const { el, unmount } = await mount(
       h(CategoryBrowser, {
@@ -109,7 +113,7 @@ describe("CategoryBrowser", () => {
     expect(confirm.mock.calls[0][0]).toContain("更新 4 部影片");
     expect(mergeNames).not.toHaveBeenCalled();
 
-    confirm.mockReturnValue(true);
+    answer = true;
     await act(async () => merge()?.click());
     await flush();
     expect(mergeNames).toHaveBeenCalledWith("actor", ["安", "Ann"], "安");

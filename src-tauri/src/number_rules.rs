@@ -46,6 +46,14 @@ fn builtin_regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Rege
     cell.get_or_init(|| Regex::new(pattern).expect("built-in number regex"))
 }
 
+/// `1080p` in `Road Trip 1080p`
+fn is_resolution(digits: &str, rest: &str) -> bool {
+    let mut rest = rest.chars();
+    ["480", "540", "576", "720", "1080", "1440", "2160", "4320"].contains(&digits)
+        && matches!(rest.next(), Some('p' | 'P' | 'i' | 'I'))
+        && !rest.next().is_some_and(char::is_alphanumeric)
+}
+
 fn builtin_match(stem: &str) -> Option<NumberMatch> {
     #[allow(non_upper_case_globals)]
     static fc2: OnceLock<Regex> = OnceLock::new();
@@ -98,6 +106,7 @@ fn builtin_match(stem: &str) -> Option<NumberMatch> {
             || (digits.len() == 2 && separator != "-")
             || year
             || not_a_maker.contains(&maker.as_str())
+            || is_resolution(digits, rest)
             || site.is_match(rest)
         {
             continue;
@@ -257,6 +266,17 @@ mod tests {
             ("Part 12", None),
             ("IMG_20230101", None),
             ("vacation_beach", None),
+            // A resolution is not a number
+            ("Road Trip 1080p", None),
+            ("Family_trip_720p", None),
+            ("Name 2019 BluRay 1080p", None),
+            ("Movie WEB-DL 2160P x265", None),
+            ("Concert 1080i", None),
+            ("Trip 1080p SSNI-644", Some("SSNI-644")),
+            ("SSNI-644 1080p", Some("SSNI-644")),
+            ("SSNI-720", Some("SSNI-720")),
+            ("SSNI-720_1080p", Some("SSNI-720")),
+            ("SSNI-1080 Part 1", Some("SSNI-1080")),
         ] {
             assert_eq!(extract_number(stem, &[]).as_deref(), expected, "{stem}");
         }

@@ -125,9 +125,25 @@ pub type JsonPostProbe = Box<
         + Sync,
 >;
 
+/// The API key is a plain header, which reqwest would also hand to another host
+fn same_host_only() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let (to, before) = (attempt.url(), attempt.previous());
+        let same = before.last().is_some_and(|from| {
+            from.host_str() == to.host_str() && (to.scheme() == "https" || from.scheme() == "http")
+        });
+        if same && before.len() < 10 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 pub fn reqwest_json_post_probe(timeout: Duration) -> Result<JsonPostProbe, String> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(same_host_only())
         .build()
         .map_err(|e| format!("無法建立 HTTP 客戶端: {}", e))?;
     Ok(Box::new(move |url, headers, body| {
@@ -139,8 +155,7 @@ pub fn reqwest_json_post_probe(timeout: Duration) -> Result<JsonPostProbe, Strin
             }
             let resp = req.body(body).send().await.map_err(|e| e.to_string())?;
             let status = resp.status().as_u16();
-            let text = resp.text().await.map_err(|e| e.to_string())?;
-            Ok((status, text))
+            Ok((status, theporndb::read_answer(resp).await?))
         })
     }))
 }
@@ -816,6 +831,89 @@ pub async fn scrape_metadata_with_probes(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// Answers every request with `response` and hands over what was sent
+    fn serve(response: Vec<u8>) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                let (mut sent, mut part) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let n = stream.read(&mut part).unwrap_or(0);
+                    sent.extend_from_slice(&part[..n]);
+                    let text = String::from_utf8_lossy(&sent);
+                    // Every body these tests send is one JSON object
+                    if n == 0 || (text.contains("\r\n\r\n") && !text.starts_with("POST")) || text.ends_with('}') {
+                        break;
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&sent).into_owned());
+                let _ = stream.write_all(&response);
+            }
+        });
+        (port, rx)
+    }
+
+    fn answer(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let length = body.len();
+        let head = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n"
+        );
+        [head.as_bytes(), body].concat()
+    }
+
+    fn post(port: u16) -> Result<(u16, String), String> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let probe = reqwest_json_post_probe(Duration::from_secs(10)).unwrap();
+            let headers = vec![("ApiKey".to_string(), "secret".to_string())];
+            probe(format!("http://127.0.0.1:{port}/graphql"), headers, "{}".into()).await
+        })
+    }
+
+    #[test]
+    fn the_api_key_stays_on_the_host_the_user_entered() {
+        let (target, received) = serve(answer("200 OK", "", b"{}"));
+        let redirect = |host: &str| {
+            let to = format!("Location: http://{host}:{target}/graphql\r\n");
+            post(serve(answer("307 Temporary Redirect", &to, b"")).0).unwrap()
+        };
+        assert_eq!(redirect("localhost").0, 307, "another host is not asked");
+        assert!(received.try_recv().is_err());
+        // Such as http to https on a stash-box of one's own
+        assert_eq!(redirect("127.0.0.1").0, 200);
+        assert!(received.recv().unwrap().to_lowercase().contains("apikey: secret"));
+    }
+
+    #[test]
+    fn an_endless_answer_is_cut_off() {
+        let (port, _) = serve(answer("200 OK", "", &vec![b' '; 33 << 20]));
+        let failed = post(port).map(|(status, _)| status).unwrap_err();
+        assert!(failed.contains("32 MB"), "{failed}");
+    }
+
+    #[test]
+    fn an_answer_is_read_in_its_own_encoding() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let xml = "<?xml version=\"1.0\" encoding='Big5'?><rss>影片</rss>";
+        let (big5, ..) = encoding_rs::BIG5.encode(xml);
+        let mislabelled = "<?xml version=\"1.0\" encoding=\"utf-16\"?><rss>影片</rss>";
+        for (headers, body, want) in [
+            ("Content-Type: text/xml\r\n", &big5[..], xml),
+            ("Content-Type: text/html; charset=\"big5\"\r\n", &big5[..], xml),
+            ("", "影片".as_bytes(), "影片"),
+            // Common mistake of .NET feeds: readable as ASCII, so it is not UTF-16
+            ("", mislabelled.as_bytes(), mislabelled),
+        ] {
+            let (port, _) = serve(answer("200 OK", headers, body));
+            let get = reqwest_json_get_probe(Duration::from_secs(10)).unwrap();
+            let url = format!("http://127.0.0.1:{port}/rss");
+            assert_eq!(rt.block_on(get(url, Vec::new())).unwrap().1, want, "{headers}");
+        }
+    }
 
     #[test]
     fn parse_nfo_content_extracts_title_tags_and_actors() {

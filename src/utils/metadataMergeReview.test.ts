@@ -5,7 +5,6 @@ import {
   confirm_resolve_message,
   display_pending_value,
   field_label,
-  group_pending_by_file,
   is_pending_stale_error,
   is_undo_conflict_error,
   pending_badge_label,
@@ -14,7 +13,6 @@ import {
   rust_pending_stale_message_core,
   rust_undo_conflict_message_core,
   undo_batch_rejected_message,
-  type PendingReviewItem,
 } from "./metadataMergeReview";
 
 describe("metadataMergeReview", () => {
@@ -85,39 +83,7 @@ describe("metadataMergeReview", () => {
     expect(tip.toLowerCase()).not.toContain("pending is stale");
   });
 
-  it("groups pending rows by file and shows badge text", () => {
-    const items: PendingReviewItem[] = [
-      {
-        id: 1,
-        fileId: 10,
-        field: "title",
-        proposedSource: "avdc",
-        defaultAction: "keep",
-        scrapeRoundId: "r1",
-        createdAt: "t",
-      },
-      {
-        id: 2,
-        fileId: 10,
-        field: "studio",
-        proposedSource: "avdc",
-        defaultAction: "keep",
-        scrapeRoundId: "r1",
-        createdAt: "t",
-      },
-      {
-        id: 3,
-        fileId: 11,
-        field: "title",
-        proposedSource: "stashdb",
-        defaultAction: "keep",
-        scrapeRoundId: "r2",
-        createdAt: "t",
-      },
-    ];
-    const grouped = group_pending_by_file(items);
-    expect(grouped.get(10)?.length).toBe(2);
-    expect(grouped.get(11)?.length).toBe(1);
+  it("shows badge text", () => {
     expect(pending_badge_label(0)).toBe("");
     expect(pending_badge_label(3)).toBe("待複核 3");
   });

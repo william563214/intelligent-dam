@@ -14,6 +14,7 @@ import {
   on_library_changed,
 } from "../utils/libraryChanged";
 import { safe_external_href } from "../utils/appRoute";
+import { ask } from "../utils/ask";
 import BrowserAddHelp from "./BrowserAddHelp";
 
 type View = "new" | "wanted" | "follows";
@@ -222,8 +223,8 @@ export default function ReleasesPage({
           type="button"
           className="btn"
           disabled={busy}
-          onClick={() => {
-            if (window.confirm(`略過目前列出的 ${releases.length} 部新作？`)) {
+          onClick={async () => {
+            if (await ask(`略過目前列出的 ${releases.length} 部新作？`)) {
               void mark(
                 releases.map((r) => r.id),
                 "ignored"
@@ -286,9 +287,9 @@ export default function ReleasesPage({
                 className="btn"
                 disabled={busy}
                 aria-label={`取消追蹤 ${follow.name}`}
-                onClick={() => {
+                onClick={async () => {
                   if (
-                    window.confirm(
+                    await ask(
                       `取消追蹤「${follow.name}」？\n只屬於它的新作會移除，想要清單保留。`
                     )
                   ) {

@@ -8,7 +8,6 @@ import {
 import type { FileDetail, FileWithMetadata, Tag } from "../types";
 import {
   file_detail_missing_message,
-  format_app_route,
   navigate_app_route,
   safe_external_href,
   type FileDetailTab,
@@ -22,6 +21,7 @@ import {
   format_file_size,
   format_last_played_at,
   format_play_count,
+  local_time,
   open_with_default_player_label,
   open_with_default_player_title,
   organize_batch_label,
@@ -62,6 +62,9 @@ export default function FileDetailPage({
   const detail_request_id = useRef(0);
   const shown_id = useRef(fileId);
   shown_id.current = fileId;
+  // Once opened, the editor stays so unsaved edits survive a look at another tab
+  const edited_id = useRef<number | null>(null);
+  if (detailTab === "metadata") edited_id.current = fileId;
 
   const loadDetail = useCallback(async () => {
     const request_id = detail_request_id.current + 1;
@@ -567,11 +570,17 @@ export default function FileDetailPage({
             </div>
             <div>
               <div className="text-gray-500">匯入時間</div>
-              <div>{detail.file.created_at || "—"}</div>
+              <div>
+                {detail.file.created_at
+                  ? local_time(detail.file.created_at)
+                  : "—"}
+              </div>
             </div>
             <div>
               <div className="text-gray-500">整理時間</div>
-              <div>{detail.organizedAt || "—"}</div>
+              <div>
+                {detail.organizedAt ? local_time(detail.organizedAt) : "—"}
+              </div>
             </div>
             <div>
               <div className="text-gray-500">整理批次</div>
@@ -601,27 +610,19 @@ export default function FileDetailPage({
         </div>
       )}
 
-      {detailTab === "metadata" && editor_file && (
-        <MetadataEditorPanel
-          file={editor_file}
-          reloadFile={reloadFile}
-          onReloaded={(item) => {
-            setDetail((prev) =>
-              prev?.file.id === item.file.id ? { ...prev, ...item } : prev
-            );
-          }}
-        />
+      {edited_id.current === fileId && editor_file && (
+        <div hidden={detailTab !== "metadata"}>
+          <MetadataEditorPanel
+            file={editor_file}
+            reloadFile={reloadFile}
+            onReloaded={(item) => {
+              setDetail((prev) =>
+                prev?.file.id === item.file.id ? { ...prev, ...item } : prev
+              );
+            }}
+          />
+        </div>
       )}
     </div>
   );
-}
-
-/** Exported for static markup tests */
-export function file_detail_hash(fileId: number, tab?: FileDetailTab): string {
-  return format_app_route({
-    kind: "file",
-    fileId,
-    detailTab: tab || "overview",
-    library: default_library_filter_draft(),
-  });
 }

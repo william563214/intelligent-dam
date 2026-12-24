@@ -194,6 +194,54 @@ pub fn lacks_organize_metadata(meta: Option<&Metadata>) -> bool {
     })
 }
 
+fn is_rootless(settings: &AppSettings) -> bool {
+    settings.organize_output_root.trim().is_empty()
+        && !path_template::is_absolute_template(settings.output_template.trim())
+}
+
+/// Where the template puts this file. Without an output root the folders are made next to
+/// the file, so one that is already inside them only gets its new name.
+pub fn template_destination(
+    settings: &AppSettings,
+    ctx: &TemplateContext,
+    source: &Path,
+    base_dir: &Path,
+) -> Result<PathBuf> {
+    let template = settings.output_template.trim();
+    if is_rootless(settings) {
+        let relative = render_output_path(template, ctx, Path::new(""))?;
+        if let (Some(folders), Some(name), Some(current)) =
+            (relative.parent(), relative.file_name(), source.parent())
+        {
+            if path_ends_with_folded(current, folders) {
+                return Ok(current.join(name));
+            }
+        }
+    }
+    render_output_path(template, ctx, base_dir)
+}
+
+/// `T_2.mp4` stands for `T.mp4` when the user chose the numbered name over a collision
+fn is_chosen_numbered_name(
+    db: &Database,
+    file_id: i64,
+    source: &Path,
+    desired: &Path,
+) -> Result<bool> {
+    let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
+    let (Some(folder), Some(name), Some(plain)) = (source.parent(), stem(source), stem(desired))
+    else {
+        return Ok(false);
+    };
+    let numbered = name
+        .strip_prefix(&plain)
+        .and_then(|rest| rest.strip_prefix('_'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    Ok(numbered
+        && desired.parent().is_some_and(|d| path_template::paths_equal(folder, d))
+        && db.has_resolved_path_collision(file_id, &desired.to_string_lossy(), "suffix")?)
+}
+
 /// True when template render already equals the file's current path (move no-op)
 ///
 /// Absolute templates compare full paths Relative templates also treat a path
@@ -239,12 +287,13 @@ pub fn destination_equals_source(
         first_actor,
         &settings.number_rules,
     );
-    let desired = render_output_path(template, &ctx, &base_dir)?;
-    if path_template::paths_equal(&source, &desired) {
+    let desired = template_destination(settings, &ctx, &source, &base_dir)?;
+    if path_template::paths_equal(&source, &desired)
+        || is_chosen_numbered_name(db, file_id, &source, &desired)?
+    {
         return Ok(true);
     }
-    let rootless = settings.organize_output_root.trim().is_empty()
-        && !path_template::is_absolute_template(template);
+    let rootless = is_rootless(settings);
     if !lacks_organize_metadata(meta.as_ref())
         && path_template::is_in_template_layout(
             template,
@@ -1170,6 +1219,7 @@ fn heal_move_after_crash(
         }
     }
 
+    move_subtitles_along(db, file_id, source, desired);
     Ok(MoveStepOutcome::Moved(desired.to_path_buf()))
 }
 
@@ -1377,6 +1427,15 @@ fn recover_one_pending_move(
         return Ok(false);
     }
 
+    commit_recovered_move(db, row)?;
+    move_subtitles_along(db, row.file_id, source, dest);
+    Ok(true)
+}
+
+fn commit_recovered_move(
+    db: &Arc<Mutex<Database>>,
+    row: &crate::database::PendingMoveRow,
+) -> Result<()> {
     let guard = db
         .lock()
         .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
@@ -1394,11 +1453,11 @@ fn recover_one_pending_move(
             "completed overwrite from pending_move_to on startup recovery",
             Some(&format!("source={} dest={}", row.path, row.pending_move_to)),
         );
-        return Ok(true);
+        return Ok(());
     }
 
     guard.heal_moved_path(row.file_id, &row.path, &row.pending_move_to)?;
-    Ok(true)
+    Ok(())
 }
 
 /// The interrupted move was the user's "overwrite", not a plain move
@@ -1501,7 +1560,7 @@ fn step_move(
         (source, ctx, base_dir)
     };
 
-    let desired = render_output_path(template, &ctx, &base_dir)?;
+    let desired = template_destination(settings, &ctx, &source, &base_dir)?;
     // If rendered path is the source itself skip (no collision / no move)
     if path_template::paths_equal(&source, &desired) {
         if source.is_file() {
@@ -1761,6 +1820,20 @@ pub fn move_subtitles_along(
     }
 }
 
+/// Making a preview takes minutes: a status set by something else meanwhile stays
+fn restore_status_after_preview(
+    db: &Database,
+    file_id: i64,
+    previous: &str,
+    next: &str,
+) -> Result<()> {
+    let now = db.get_file_by_id(file_id)?.status;
+    if now == file_status::processing || now == previous {
+        db.update_file_status(file_id, next)?;
+    }
+    Ok(())
+}
+
 /// Make one preview into `sprite_dir`; a failure goes to ErrorLog
 pub fn generate_preview(
     db: &Arc<Mutex<Database>>,
@@ -1822,7 +1895,8 @@ fn step_preview(
         .and_then(|()| disk_space::ensure_min_free_disk(sprite_dir, media_options.min_free_disk_mb))
     {
         if let Ok(guard) = db.lock() {
-            let _ = guard.update_file_status(file_id, &previous_status);
+            let _ =
+                restore_status_after_preview(&guard, file_id, &previous_status, &previous_status);
         }
         anyhow::bail!("{msg}");
     }
@@ -1839,7 +1913,8 @@ fn step_preview(
             let guard = db.lock().map_err(|lock_err| {
                 anyhow::anyhow!("preview failed ({}); lock: {}", e, lock_err)
             })?;
-            let _ = guard.update_file_status(file_id, &previous_status);
+            let _ =
+                restore_status_after_preview(&guard, file_id, &previous_status, &previous_status);
             return Err(e);
         }
     };
@@ -1851,7 +1926,7 @@ fn step_preview(
         let replaced = guard.get_metadata(file_id)?.and_then(|m| m.sprite_sheet_path);
         guard.set_sprite_sheet_path(file_id, &vtt_path_str)?;
         let next = file_status::after_transient_work(&previous_status);
-        guard.update_file_status(file_id, next)?;
+        restore_status_after_preview(&guard, file_id, &previous_status, next)?;
         // Only ever clean up inside our own folder
         let ours = |p: &PathBuf| p.parent() == Some(sprite_dir);
         if let Some(old) = replaced.map(PathBuf::from).filter(ours) {
@@ -1868,22 +1943,6 @@ fn fs_create_dir_all(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to create directory {}", path.display()))
 }
 
-/// Pure step-order helper used by unit tests
-#[cfg(test)]
-pub fn planned_steps(options: &PipelineOptions) -> Vec<&'static str> {
-    let mut steps = Vec::new();
-    if options.enable_scrape {
-        steps.push("scrape");
-    }
-    if options.enable_move {
-        steps.push("move");
-    }
-    if options.enable_preview {
-        steps.push("preview");
-    }
-    steps
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1896,7 +1955,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_dir().join(format!(
             "idam_pipe_{}_{}_{}",
             label,
             std::process::id(),
@@ -1962,21 +2021,14 @@ mod tests {
     }
 
     #[test]
-    fn planned_steps_respect_flags() {
-        let full = PipelineOptions::default();
-        assert_eq!(planned_steps(&full), vec!["scrape", "move", "preview"]);
-
-        let mut skip_scrape = PipelineOptions::default();
-        skip_scrape.enable_scrape = false;
-        assert_eq!(planned_steps(&skip_scrape), vec!["move", "preview"]);
-
+    fn a_run_without_any_step_is_a_noop() {
+        assert!(!PipelineOptions::default().is_noop());
         let noop = PipelineOptions {
             enable_scrape: false,
             enable_move: false,
             enable_preview: false,
         };
         assert!(noop.is_noop());
-        assert!(planned_steps(&noop).is_empty());
     }
 
     #[test]
@@ -2467,6 +2519,7 @@ mod tests {
         fs::create_dir_all(desired.parent().unwrap()).unwrap();
         // Crash mid-move: bytes already at dest, DB still points at source
         fs::rename(&src, &desired).unwrap();
+        fs::write(dir.join("ABC-100.srt"), "text").unwrap();
         assert!(!src.exists());
         assert!(desired.exists());
 
@@ -2479,6 +2532,7 @@ mod tests {
         assert!(desired.exists(), "must not re-move or delete dest");
         assert!(!src.exists());
         assert_eq!(fs::read(&desired).unwrap(), payload);
+        assert!(desired.with_extension("srt").exists());
 
         let guard = arc.lock().unwrap();
         let file = guard.get_file_by_id(file_id).unwrap();
@@ -2687,8 +2741,7 @@ mod tests {
         fs::create_dir_all(desired.parent().unwrap()).unwrap();
         fs::rename(&src, &desired).unwrap();
 
-        let n = db.reconcile_missing_files().expect("reconcile");
-        assert!(n >= 1);
+        assert!(db.reconcile_file_missing_status(file_id).expect("reconcile"));
         assert_eq!(
             db.get_file_by_id(file_id).unwrap().status,
             file_status::missing
@@ -2853,6 +2906,62 @@ mod tests {
             drop(guard);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Found data used to count as organized, so the user's folders never became tags
+    #[test]
+    fn only_a_move_marks_a_file_organized_and_its_folders_become_tags() {
+        let dir = unique_temp_dir("scraped_then_moved");
+        let src = dir.join("in").join("戶外").join("a.mp4");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, b"video").unwrap();
+        let db_path = dir.join("t.db");
+        let open = || Database::new(db_path.to_str().unwrap()).unwrap();
+
+        let db = open();
+        let file_id = db.insert_file(src.to_str().unwrap(), 5, None).unwrap();
+        db.plan_and_persist_scrape_merge(crate::database::ScrapeMergePersistRequest {
+            file_id,
+            scraped: crate::metadata_merge::ScrapeMergeInput {
+                title: Some("Demo".into()),
+                studio: Some("StudioA".into()),
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec!["found".into()],
+                actors: vec![],
+                proposed_source: "scraped".into(),
+                source_type: "scraped".into(),
+                existing_sprite: None,
+            },
+            source_remote: None,
+            scrape_round_id: "r",
+            status: file_status::ready,
+        })
+        .unwrap();
+        assert_eq!(db.get_file_organized_at(file_id).unwrap(), None, "still where it was");
+        assert!(!db.may_auto_act_on_self(file_id).unwrap(), "kept safe all the same");
+        drop(db);
+
+        let db = open();
+        assert_eq!(db.get_file_organized_at(file_id).unwrap(), None, "after a restart too");
+        let settings = AppSettings {
+            output_template: "{{studio}}/{{title}}.{{ext}}".to_string(),
+            organize_output_root: dir.join("out").to_str().unwrap().to_string(),
+            scan_directories: vec![dir.join("in").to_str().unwrap().to_string()],
+            ..AppSettings::default()
+        };
+        let arc = Arc::new(Mutex::new(db));
+        let outcome = step_move(&arc, file_id, &settings, None).unwrap();
+        assert!(matches!(outcome, MoveStepOutcome::Moved(_)), "{outcome:?}");
+        let guard = arc.lock().unwrap();
+        assert!(guard.get_file_organized_at(file_id).unwrap().is_some());
+        let mut tags: Vec<_> =
+            guard.get_file_tags(file_id).unwrap().into_iter().map(|t| t.name).collect();
+        tags.sort();
+        assert_eq!(tags, ["found", "戶外"]);
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3167,6 +3276,7 @@ mod tests {
         let dest = dir.join("StudioA").join("2024-06-01_Demo.mp4");
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::rename(&src, &dest).unwrap();
+        fs::write(dir.join("ABC-100.zh.srt"), "text").unwrap();
         let dest_id = path_template::read_fs_file_id(&dest)
             .unwrap()
             .expect("dest id");
@@ -3183,8 +3293,32 @@ mod tests {
             dest.as_path()
         );
         assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert!(dest.with_file_name("2024-06-01_Demo.zh.srt").exists());
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The user can resolve a card, or a scan can flag the file, while the preview is made
+    #[test]
+    fn a_finished_preview_keeps_a_newer_status() {
+        use file_status::{missing, path_collision, processing, ready, scrape_failed};
+        for (before, meanwhile, after) in [
+            (ready, processing, ready),
+            (scrape_failed, processing, scrape_failed),
+            (path_collision, path_collision, path_collision),
+            (missing, missing, ready),
+            (path_collision, ready, ready),
+            (ready, path_collision, path_collision),
+            (scrape_failed, missing, missing),
+        ] {
+            let db = open_db();
+            let id = db.insert_file("/tmp/idam-newer-status.mp4", 1, None).unwrap();
+            db.update_file_status(id, meanwhile).unwrap();
+            restore_status_after_preview(&db, id, before, file_status::after_transient_work(before))
+                .unwrap();
+            let now = db.get_file_by_id(id).unwrap().status;
+            assert_eq!(now, after, "{before}, meanwhile {meanwhile}");
+        }
     }
 
     #[test]
