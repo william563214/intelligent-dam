@@ -1,4 +1,5 @@
-# Build Windows NSIS (.exe) and MSI installers and upload them to an existing GitHub Release
+# Build Windows NSIS (.exe) and MSI installers, test the NSIS one like a user would, then upload
+# both to an existing GitHub Release. Run it by hand without a tag to build and test only
 # Does not create tags or releases and does not edit release notes or draft state
 name: Release Windows
 
@@ -6,9 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to build from and upload assets to
-        required: true
-        default: v0.3.0
+        description: Existing release tag to build, test and upload to. Empty builds and tests the selected branch without uploading
+        required: false
         type: string
   release:
     types: [published]
@@ -17,12 +17,13 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-windows-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+  group: release-windows-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     permissions:
       contents: write
     env:
@@ -33,6 +34,7 @@ jobs:
     steps:
       # Only the steps that call gh get the token, not npm or build scripts
       - name: Verify target release exists
+        if: env.RELEASE_TAG != ''
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -41,7 +43,7 @@ jobs:
           echo "Target tag: ${RELEASE_TAG}"
           gh release view "${RELEASE_TAG}" --json tagName,isDraft,url
 
-      - name: Checkout tag commit
+      - name: Checkout tag commit, or the selected branch without a tag
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ env.RELEASE_TAG }}
@@ -87,7 +89,28 @@ jobs:
           IDAM_SENTRY_DSN: ${{ vars.IDAM_SENTRY_DSN }}
         run: npx tauri build --bundles nsis,msi -- --locked
 
+      - name: Setup Node.js for the install test
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          # SQLite and WebSocket are built in
+          node-version: "24"
+
+      - name: Install, start and upgrade the app
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $new = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe"
+          $old = "$env:RUNNER_TEMP/v0.1.1-setup.exe"
+          Invoke-WebRequest "https://github.com/$env:GH_REPO/releases/download/v0.1.1/Intelligent.DAM_0.1.1_x64-setup.exe" -OutFile $old
+          if ((Get-FileHash $old).Hash -ne "dbebbb3beba53d094480114821b35361dbfe424912628501dd769081b59a5580") {
+            throw "This is not the v0.1.1 installer that was released"
+          }
+          node scripts/windows-install-test.mjs $new.FullName $old
+
       - name: Upload installers and SHA256SUMS-windows.txt
+        # Skipped when anything above failed
+        if: env.RELEASE_TAG != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
