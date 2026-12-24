@@ -137,6 +137,30 @@ describe("Settings buttons that save on their own", () => {
     expect(still_checked.checked).toBe(true);
   });
 
+  it("offers error reports only when this build can send them", async () => {
+    const boxes = () =>
+      section("日誌").querySelectorAll<HTMLInputElement>("input[type=checkbox]");
+    expect(boxes()).toHaveLength(1);
+    await unmount();
+
+    api.getSettings.mockResolvedValue({
+      ...on_disk,
+      errorReportsAvailable: true,
+    });
+    const { default: Settings } = await import("./Settings");
+    ({ el, unmount } = await mount(h(Settings)));
+    await settle();
+    expect(boxes()).toHaveLength(2);
+    expect(boxes()[1].checked).toBe(false);
+    await act(async () => boxes()[1].click());
+    const save = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("儲存設定")
+    )!;
+    await act(async () => save.click());
+    await settle();
+    expect(saved().errorReportsEnabled).toBe(true);
+  });
+
   it("shows why a scan or clearing a key failed", async () => {
     api.scanMultipleDirectories.mockRejectedValue("磁碟離線");
     await press("掃描與產生", "掃描 1 個目錄");

@@ -108,6 +108,7 @@ fn chrono_like_now() -> String {
 
 /// Configure logger from app settings (startup + after save)
 pub fn configure(app_data_dir: &Path, settings: &AppSettings) {
+    crate::error_report::configure(settings.error_reports_enabled);
     let level = clamp_log_level(settings.log_level);
     let (log_path, rotated_path) = resolve_log_paths(app_data_dir);
     let secrets: Vec<String> = settings_secrets(settings)

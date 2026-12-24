@@ -146,6 +146,7 @@ const default_settings: AppSettings = {
   defaultPageSize: 40,
   logLevel: "info",
   logToFile: false,
+  errorReportsEnabled: false,
   followCheckDaily: false,
   subtitlecatEnabled: false,
   numberRules: [],
@@ -212,6 +213,7 @@ function settings_from_response(loaded: AppSettings): AppSettings {
     ),
     logLevel: parse_app_log_level(loaded.logLevel) as AppLogLevelSetting,
     logToFile: Boolean(loaded.logToFile),
+    errorReportsEnabled: Boolean(loaded.errorReportsEnabled),
     followCheckDaily: Boolean(loaded.followCheckDaily),
     subtitlecatEnabled: Boolean(loaded.subtitlecatEnabled),
     numberRules: loaded.numberRules ?? [],
@@ -325,6 +327,7 @@ export default function Settings() {
   );
   const [connectivityBusy, setConnectivityBusy] = useState(false);
   const [hasStashdbApiKey, setHasStashdbApiKey] = useState(false);
+  const [errorReportsAvailable, setErrorReportsAvailable] = useState(false);
   const [hasTheporndbApiToken, setHasTheporndbApiToken] = useState(false);
   const [tombstones, setTombstones] = useState<DuplicateTombstone[]>([]);
   const [tombstoneBusyId, setTombstoneBusyId] = useState<number | null>(null);
@@ -713,6 +716,7 @@ export default function Settings() {
       setEffectiveNearPhash(
         loaded.effectiveNearPhashMaxDistance ?? loaded.nearPhashMaxDistance
       );
+      setErrorReportsAvailable(Boolean(loaded.errorReportsAvailable));
       setHasStashdbApiKey(Boolean(loaded.hasStashdbApiKey));
       setHasTheporndbApiToken(Boolean(loaded.hasTheporndbApiToken));
       setQueueConcurrencyEnvOverride(
@@ -2510,6 +2514,28 @@ export default function Settings() {
               將日誌寫入檔案
             </label>
           </div>
+          {errorReportsAvailable && (
+            <>
+              <label className="mt-3 flex items-center gap-2 text-sm text-gray-700">
+                <input
+                  type="checkbox"
+                  checked={settings.errorReportsEnabled}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      errorReportsEnabled: e.target.checked,
+                    }))
+                  }
+                />
+                發生錯誤時自動回報給開發者
+              </label>
+              <p className="mt-1 text-xs text-gray-500">
+                透過 Sentry
+                傳送程式版本、作業系統、錯誤類別與程式自己的錯誤文字。不含檔案路徑、檔名、片名與名稱；連線時
+                Sentry 會看到你的 IP 位址。
+              </p>
+            </>
+          )}
         </section>
 
         <section data-section="重複判定">

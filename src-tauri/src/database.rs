@@ -6944,6 +6944,9 @@ impl Database {
         level: &str,
     ) -> SqliteResult<i64> {
         let level = normalize_error_log_level(level).unwrap_or("error");
+        if level == "error" {
+            crate::error_report::report(category, message);
+        }
         // Baseline / pre-v15 DBs may still lack the column during startup cleanup
         if self.error_log_column_exists("level")? {
             self.conn.execute(

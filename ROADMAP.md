@@ -28,7 +28,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 
 1. 以預先發行版發布 **v0.3.0**
 2. 在 Windows 實機測試 v0.3.0：從 v0.1.1 升級、掃描、整理與還原、資源回收筒、播放牆、`idam://` 連結。通過後轉為正式版；有問題則修正後發布 v0.3.1
-3. 之後：[#81](https://github.com/william563214/intelligent-dam/issues/81) 遙測
+3. 建立 Sentry 專案，把 DSN 設為 repository variable `IDAM_SENTRY_DSN`，錯誤回報（[#81](https://github.com/william563214/intelligent-dam/issues/81)）才會出現在之後的安裝檔
 
 ---
 
@@ -66,6 +66,7 @@ SPECIFICATION / README 使用「第 N 階段」；本檔的 wrap-up / automation
 | 唯讀檔跨磁碟搬移可能留下副本 | 複製後刪不掉唯讀的來源檔 | 待 Windows 實機確認 |
 | ThePornDB 新作來源未實際連線測試 | 依官方 API 規格完成，只用模擬回應測試 | 需用真實 token 確認；Issue [#78](https://github.com/william563214/intelligent-dam/issues/78) |
 | `idam` 未在 Windows 與正式安裝檔中測試 | 指令在本機以自動測試確認；安裝檔是否帶上 `idam.exe` 需實際打包確認。不提供掃描與刮削 | Issue [#87](https://github.com/william563214/intelligent-dam/issues/87) |
+| 錯誤回報未實際送到 Sentry | 以本機假伺服器測試傳送內容與格式 | 需建立 Sentry 專案並設定 `IDAM_SENTRY_DSN`；Issue [#81](https://github.com/william563214/intelligent-dam/issues/81) |
 | 無 tauri-driver E2E | 已有 command 層與 Watcher 整合測試；未涵蓋真實視窗操作 | 於 [#35](https://github.com/william563214/intelligent-dam/issues/35) 決定延後 |
 
 ---
@@ -187,7 +188,7 @@ Checklist **項目編號 = Issue 編號**（修正舊稿 item 7/8 與 Issue #7/#
 - [x] **83. 播放牆挑片**（完成於 `feat/play-wall`） — Issue [#83](https://github.com/william563214/intelligent-dam/issues/83)：全螢幕可拖動封面牆、原位播放、版本／分卷切換（前置 #80）
 - [x] **84. 播放器字幕** — Issue [#84](https://github.com/william563214/intelligent-dam/issues/84)：本地 SRT／ASS 與樣式（`feat/local-subtitles`）、SubtitleCat 來源（`feat/online-subtitles`，預設關閉，標示可能為機器翻譯）
 - [x] **87. MCP 與 CLI 操控**（MCP 初版完成於 `feat/library-tools`；`idam` 完成於 `feat/idam-cli`，不含掃描與刮削） — Issue [#87](https://github.com/william563214/intelligent-dam/issues/87)：`idam-core` → CLI／MCP（stdio、僅本機）；設計見 [ADR 0001](./docs/adr/0001-mcp-cli.md)（MCP 初版採並行方案 A）
-- [ ] **81. Sentry 遙測** — Issue [#81](https://github.com/william563214/intelligent-dam/issues/81)：預設關閉、自選開啟、遮蔽檔案路徑
+- [x] **81. Sentry 錯誤回報**（完成於 `feat/error-reports`，未使用 Sentry SDK，因其最新版需要 Rust 1.89） — Issue [#81](https://github.com/william563214/intelligent-dam/issues/81)：預設關閉、自選開啟、遮蔽檔案路徑
 - **82. 人臉偵測（ONNX）** — Issue [#82](https://github.com/william563214/intelligent-dam/issues/82)：**不做**（2026-12-24 關閉，與「明確不做」的內建 ONNX 一致）
 
 > 播放牆（#83）與字幕（#84）放 Phase 4 而非 v0.2：兩者都是新增 UI 功能而非既有流程的安全／正確性修補，且 #83 依賴 #80 番號規則、#84 含外部來源外掛，規模超出 v0.2「小到中」範圍。

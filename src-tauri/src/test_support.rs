@@ -21,6 +21,7 @@ pub use crate::commands::{
     ResolveSuspectedOutcome, ScanResult,
 };
 pub use crate::commands::resolve_path_collision as resolve_path_collision_with_trash;
+pub use crate::error_report::configure_with as configure_error_reports;
 pub use crate::folder_tree::{build_folder_tree, FolderTreeNode};
 
 /// Deletes the replaced file: tests must not fill the real recycle bin

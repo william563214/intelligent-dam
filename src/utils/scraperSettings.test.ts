@@ -40,6 +40,7 @@ const base_settings: AppSettings = {
   defaultPageSize: 40,
   logLevel: "info",
   logToFile: false,
+  errorReportsEnabled: false,
   followCheckDaily: false,
   subtitlecatEnabled: false,
   numberRules: [],

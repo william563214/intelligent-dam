@@ -2061,6 +2061,9 @@ pub struct SettingsResponse {
     /// True when a ThePornDB Bearer token is stored locally.
     #[serde(default)]
     pub has_theporndb_api_token: bool,
+    /// This build knows where to send error reports (#81)
+    #[serde(default)]
+    pub error_reports_available: bool,
     /// Present when `IDAM_NEAR_PHASH_MAX_DISTANCE` is set and valid.
     pub near_phash_env_override: Option<u32>,
     pub effective_near_phash_max_distance: u32,
@@ -2097,6 +2100,7 @@ pub fn get_settings_command(
         settings: public,
         has_stashdb_api_key,
         has_theporndb_api_token,
+        error_reports_available: crate::error_report::is_available(),
         near_phash_env_override: env_override,
         effective_near_phash_max_distance: effective,
         queue_concurrency_env_override,
