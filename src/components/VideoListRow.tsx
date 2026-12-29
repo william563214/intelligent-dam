@@ -261,7 +261,7 @@ export default function VideoListRow({
         </div>
       </div>
 
-      {file.status === "suspected_duplicate" && suspectedDuplicate && (
+      {file.status !== "missing" && suspectedDuplicate && (
         <div
           className="mt-2 flex flex-wrap items-center gap-2 border-t border-orange-100 pt-2"
           data-testid="video-list-row-suspected"
@@ -281,18 +281,21 @@ export default function VideoListRow({
           </p>
           {onResolveSuspected && (
             <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={resolveBusy}
-                data-testid="video-list-row-confirm-duplicate"
-                onClick={(e) => {
-                  stop_row_nav(e);
-                  void onResolveSuspected(file.id, "confirm");
-                }}
-                className="px-2 py-1 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
-              >
-                確認重複
-              </button>
+              {/* An offline drive can turn the status into ready; then only 忽略 works */}
+              {file.status === "suspected_duplicate" && (
+                <button
+                  type="button"
+                  disabled={resolveBusy}
+                  data-testid="video-list-row-confirm-duplicate"
+                  onClick={(e) => {
+                    stop_row_nav(e);
+                    void onResolveSuspected(file.id, "confirm");
+                  }}
+                  className="px-2 py-1 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
+                >
+                  確認重複
+                </button>
+              )}
               <button
                 type="button"
                 disabled={resolveBusy}
@@ -310,7 +313,7 @@ export default function VideoListRow({
         </div>
       )}
 
-      {file.status === "path_collision" && pathCollision && (
+      {file.status !== "missing" && pathCollision && (
         <div
           className="mt-2 flex flex-wrap items-center gap-2 border-t border-yellow-100 pt-2"
           data-testid="video-list-row-collision"

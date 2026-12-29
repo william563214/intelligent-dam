@@ -9,6 +9,7 @@ use crate::disk_space::{self, disk_space_error_category};
 use crate::ffmpeg;
 use crate::file_status;
 use crate::folder_tags;
+use crate::moving::{self, Work};
 use crate::path_suppression::PathSuppression;
 use crate::path_template::{
     self, destination_collides, move_file, render_output_path, rollback_move, TemplateContext,
@@ -1334,6 +1335,7 @@ pub fn recover_pending_moves(db: &Arc<Mutex<Database>>) -> Result<usize> {
 /// #66 S2: recover only one file's pending intent (step_move / overwrite)
 ///
 /// Avoids racing other workers' in-flight moves by not scanning the whole table.
+/// The caller holds the [`moving`] claim of this file.
 pub fn recover_pending_move_for(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<bool> {
     let row = {
         let guard = db
@@ -1515,6 +1517,10 @@ fn step_move(
         anyhow::bail!("output_template is empty");
     }
 
+    // A batch may be copying this file: what looks like a crash leftover is still in use.
+    // Failing instead would use up the retries, which come without a pause.
+    let _moving = moving::claim(db, Work::File(file_id));
+
     let (source, ctx, base_dir) = {
         let guard = db
             .lock()
@@ -1668,6 +1674,16 @@ fn step_move(
     Ok(MoveStepOutcome::Moved(desired))
 }
 
+/// What a queue worker does; true when it moved the file
+#[cfg(test)]
+pub fn step_move_for_test(
+    db: &Arc<Mutex<Database>>,
+    file_id: i64,
+    settings: &AppSettings,
+) -> Result<bool> {
+    Ok(matches!(step_move(db, file_id, settings, None)?, MoveStepOutcome::Moved(_)))
+}
+
 /// Perform filesystem move + Files.path update (shared by pipeline and collision resolve)
 pub fn finalize_move(
     db: &Arc<Mutex<Database>>,
@@ -1740,6 +1756,10 @@ fn finalize_move_inner(
     if let Err(e) = move_file(source, dest)
         .with_context(|| format!("Failed to move {} → {}", source.display(), dest.display()))
     {
+        // The new file may be the only one left: recovery finishes the move later
+        if path_template::copy_was_kept(&e) {
+            return Err(e);
+        }
         // Pre-FS failure: drop intent so startup does not try to complete a no-op
         if let Ok(guard) = db.lock() {
             let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
@@ -3223,6 +3243,40 @@ mod tests {
         assert_eq!(left, vec![other]);
         assert_eq!(fs::read(&src).unwrap(), b"whole-video");
         assert_eq!(arc.lock().unwrap().get_pending_move_to(file_id).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The drive went away while the source was deleted: the copy may be the only file left
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_stays_and_is_recovered_when_the_source_cannot_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("source_unknown");
+        let drive = dir.join("drive");
+        fs::create_dir_all(&drive).unwrap();
+        let (src, dest) = (drive.join("a.mp4"), dir.join("lib").join("a.mp4"));
+        fs::write(&src, b"whole-video").unwrap();
+        let db = open_db();
+        let file_id = db.insert_file(src.to_str().unwrap(), 11, None).expect("insert");
+        let db = Arc::new(Mutex::new(db));
+        let (gone, offline) = (src.clone(), drive.clone());
+        path_template::copy_fault::arm_copy(move || {
+            fs::remove_file(gone).unwrap();
+            fs::set_permissions(offline, fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        let moved = finalize_move(&db, file_id, &src, &dest, None);
+        fs::set_permissions(&drive, fs::Permissions::from_mode(0o755)).unwrap();
+        moved.unwrap_err();
+        assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+        {
+            let guard = db.lock().unwrap();
+            assert!(guard.get_pending_move_to(file_id).unwrap().is_some());
+            // This test has one drive only; between two, file ids do not compare
+            guard.set_pending_move_to(file_id, dest.to_str().unwrap(), None).unwrap();
+        }
+        assert_eq!(recover_pending_moves(&db).unwrap(), 1);
+        let path = db.lock().unwrap().get_file_by_id(file_id).unwrap().path;
+        assert!(path_template::paths_equal(Path::new(&path), &dest));
         let _ = fs::remove_dir_all(&dir);
     }
 

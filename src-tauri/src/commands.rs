@@ -8,6 +8,7 @@ use crate::folder_tree::FolderTreeNode;
 use crate::ffmpeg;
 use crate::file_open::{resolve_existing_library_path, PathOpener, SystemPathOpener};
 use crate::file_status;
+use crate::moving::{self, Work};
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{
@@ -192,6 +193,8 @@ pub async fn scan_multiple_directories(
     if paths.is_empty() {
         return Err("No directories provided".to_string());
     }
+    let _scanning = moving::try_claim(db, Work::Scan)
+        .map_err(|_| "正在還原備份，請等它完成後再掃描".to_string())?;
 
     let walk = scan_walk_options_from_settings(settings);
     // Directory walk off the async runtime; no DB lock held.
@@ -440,6 +443,8 @@ async fn finish_scan_import(
         let cover_dir = resolve_cover_output_dir(app);
         let media_options = MediaGenOptions::from(settings);
         let total = ids_for_cover.len();
+        // The scan returns before the covers are done, and they are saved by file id
+        let scanning = moving::try_claim(db, Work::Scan).ok();
         emit_scan_cover_progress(
             app,
             ScanCoverProgressEvent {
@@ -450,6 +455,7 @@ async fn finish_scan_import(
             },
         );
         tokio::task::spawn_blocking(move || {
+            let _scanning = scanning;
             // Emit failed on panic / early unwind so FileBrowser still refreshes
             struct CoverEmitGuard {
                 app: Option<AppHandle>,
@@ -1048,6 +1054,9 @@ pub fn resolve_path_collision(
     static resolving: Mutex<()> = Mutex::new(());
     let _resolving = resolving.lock().unwrap_or_else(|e| e.into_inner());
 
+    let _moving = moving::try_claim(db, Work::File(file_id))
+        .map_err(|_| "這個檔案正在搬移，請等它完成後再試一次".to_string())?;
+
     let suppressions = queue.path_suppressions().ok();
 
     let (source, desired, source_path_str, mover_size, mover_phash, shown_occupant) = {
@@ -1057,16 +1066,26 @@ pub fn resolve_path_collision(
         let file = guard
             .get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
-        if file.status != file_status::path_collision {
+        let pending = guard
+            .get_pending_path_collision(file_id)
+            .map_err(|e| format!("Failed to read path collision: {}", e))?;
+        // An offline drive replaces the status with missing, then ready.
+        // Put it back: crash recovery of an overwrite looks at it.
+        let restore_status = pending.is_some()
+            && (file.status == file_status::ready || file.status == file_status::scrape_failed);
+        if file.status != file_status::path_collision && !restore_status {
             return Err(format!(
                 "file {} is not path_collision (status={})",
                 file_id, file.status
             ));
         }
-        let pending = guard
-            .get_pending_path_collision(file_id)
-            .map_err(|e| format!("Failed to read path collision: {}", e))?
-            .ok_or_else(|| format!("no pending path collision for file {file_id}"))?;
+        let pending =
+            pending.ok_or_else(|| format!("no pending path collision for file {file_id}"))?;
+        if restore_status {
+            guard
+                .update_file_status(file_id, file_status::path_collision)
+                .map_err(|e| format!("Failed to restore path collision status: {e}"))?;
+        }
         let source = PathBuf::from(&file.path);
         (
             source,
@@ -1209,13 +1228,17 @@ pub fn resolve_path_collision(
             let outcome = match path_template::move_file_overwrite(&source, &desired) {
                 Ok(o) => o,
                 Err(e) => {
-                    if let Ok(guard) = db.lock() {
-                        let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
+                    // The new file may be the only one left: the next try finishes the move
+                    let kept = path_template::copy_was_kept(&e);
+                    if !kept {
+                        if let Ok(guard) = db.lock() {
+                            let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
+                        }
                     }
                     let detail = format!("{e:#}");
                     let message = format!("Failed to overwrite move: {detail}");
                     // Occupant may sit in .idam-bak — surface bak path + ErrorLog
-                    if detail.contains("restore also failed") {
+                    if kept || detail.contains("restore also failed") {
                         let path_for_log = desired.to_str().or_else(|| source.to_str());
                         if let Ok(guard) = db.lock() {
                             if let Err(log_err) = guard.insert_error_log(
@@ -2421,11 +2444,32 @@ pub async fn create_database_backup_command(
         .map_err(|e| format!("{e:#}"))
 }
 
+/// Refuses while jobs wait or run: they are kept in memory and would go on in the
+/// restored library with file ids of the current one
+pub fn restore_database_backup(
+    db: &Arc<Mutex<Database>>,
+    queue: &TaskQueue,
+    backup_path: &std::path::Path,
+    dir: &std::path::Path,
+    retention: u32,
+) -> Result<crate::db_backup::BackupResult, String> {
+    let status = queue.status()?;
+    let jobs = status.pending + status.running;
+    if jobs > 0 {
+        return Err(format!(
+            "還有 {jobs} 個背景工作，尚未還原備份。請等它們完成後再試一次"
+        ));
+    }
+    crate::db_backup::restore_from_backup(db, backup_path, dir, retention)
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// Restore library database from a validated backup file
 #[tauri::command]
 pub async fn restore_database_backup_command(
     path: String,
     db: State<'_, Arc<Mutex<Database>>>,
+    queue: State<'_, Arc<TaskQueue>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<crate::db_backup::BackupResult, String> {
     let trimmed = path.trim();
@@ -2435,13 +2479,12 @@ pub async fn restore_database_backup_command(
     let backup_path = PathBuf::from(crate::path_template::normalize_db_path(trimmed));
     let dir = backup_dir_from_store(&settings_store)?;
     let retention = backup_retention_from_store(&settings_store)?;
-    let db = db.inner().clone();
+    let (db, queue) = (db.inner().clone(), queue.inner().clone());
     tokio::task::spawn_blocking(move || {
-        crate::db_backup::restore_from_backup(&db, &backup_path, &dir, retention)
+        restore_database_backup(&db, &queue, &backup_path, &dir, retention)
     })
     .await
     .map_err(|e| format!("restore_database_backup join error: {e}"))?
-    .map_err(|e| format!("{e:#}"))
 }
 
 /// #74: read-only missing-file / orphan-cache report (zero writes)
@@ -3634,5 +3677,133 @@ mod path_tests {
         assert!(!has_tpdb);
         assert!(public.stashdb_api_key.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+    use crate::path_template::{copy_fault, paths_equal, primary_idam_bak_path};
+    use std::fs;
+    use std::path::Path;
+
+    struct Collision {
+        _dir: tempfile::TempDir,
+        db: Arc<Mutex<Database>>,
+        queue: Arc<TaskQueue>,
+        id: i64,
+        source: PathBuf,
+        desired: PathBuf,
+    }
+
+    /// `drive/new.mp4` wants the place of `lib/old.mp4`
+    fn collision() -> Collision {
+        let dir = tempfile::tempdir_in(crate::test_dir()).unwrap();
+        let source = dir.path().join("drive").join("new.mp4");
+        let desired = dir.path().join("lib").join("old.mp4");
+        for (path, bytes) in [(&source, b"new"), (&desired, b"old")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let db = Database::new(dir.path().join("t.db").to_str().unwrap()).unwrap();
+        let id = db.insert_file(source.to_str().unwrap(), 3, None).unwrap();
+        db.mark_path_collision_atomic(id, desired.to_str().unwrap(), None).unwrap();
+        Collision {
+            _dir: dir,
+            db: Arc::new(Mutex::new(db)),
+            queue: Arc::new(TaskQueue::with_concurrency(1)),
+            id,
+            source,
+            desired,
+        }
+    }
+
+    impl Collision {
+        fn resolve(&self, action: &str) -> Result<ResolvePathCollisionOutcome, String> {
+            resolve_path_collision(&self.db, &self.queue, self.id, action, true, |_| Ok(()))
+        }
+
+        fn status(&self) -> String {
+            self.db.lock().unwrap().get_file_by_id(self.id).unwrap().status
+        }
+    }
+
+    #[test]
+    fn a_collision_can_be_resolved_after_its_drive_was_offline() {
+        for action in ["suffix", "skip", "overwrite"] {
+            let c = collision();
+            let drive = c.source.parent().unwrap();
+            let away = drive.with_file_name("away");
+            fs::rename(drive, &away).unwrap();
+            c.db.lock().unwrap().update_file_status(c.id, file_status::missing).unwrap();
+            c.resolve(action).expect_err("the file is not there");
+            fs::rename(&away, drive).unwrap();
+            c.db.lock().unwrap().update_file_status(c.id, file_status::ready).unwrap();
+
+            c.resolve(action).unwrap_or_else(|e| panic!("{action}: {e}"));
+            assert_eq!(c.status(), file_status::ready, "{action}");
+            assert!(c.db.lock().unwrap().get_pending_path_collision(c.id).unwrap().is_none());
+            c.resolve(action).expect_err("only once");
+        }
+    }
+
+    #[test]
+    fn a_file_being_moved_is_left_alone() {
+        let c = collision();
+        let moving = moving::claim(&c.db, Work::File(c.id));
+        let err = c.resolve("overwrite").unwrap_err();
+        assert!(err.contains("正在搬移"), "{err}");
+        assert_eq!(fs::read(&c.desired).unwrap(), b"old");
+        drop(moving);
+        c.resolve("overwrite").unwrap();
+        assert_eq!(fs::read(&c.desired).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_backup_cannot_be_restored_while_jobs_or_a_scan_run() {
+        let c = collision();
+        let dir = c.desired.with_file_name("backups");
+        let backup = crate::db_backup::create_backup(&c.db, &dir, 5, false).unwrap();
+        let restore =
+            || restore_database_backup(&c.db, &c.queue, Path::new(&backup.path), &dir, 5);
+
+        let scan = moving::claim(&c.db, Work::Scan);
+        assert!(restore().unwrap_err().contains("正在掃描"));
+        drop(scan);
+        restore().unwrap();
+        c.queue.bind_database(Arc::clone(&c.db)).unwrap();
+        c.queue.enqueue_pipeline(c.id, PipelineOptions::default(), None).unwrap();
+        assert!(restore().unwrap_err().contains("1 個背景工作"));
+    }
+
+    /// The drive went away while the source was deleted: the new file may be the only one left
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_keeps_both_files_when_the_source_cannot_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = collision();
+        let drive = c.source.parent().unwrap().to_path_buf();
+        let (gone, offline) = (c.source.clone(), drive.clone());
+        copy_fault::arm_copy(move || {
+            fs::remove_file(gone).unwrap();
+            fs::set_permissions(offline, fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        let result = c.resolve("overwrite");
+        fs::set_permissions(&drive, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.unwrap_err();
+        let bak = primary_idam_bak_path(&c.desired);
+        assert!(err.contains(bak.to_str().unwrap()), "{err}");
+        assert_eq!(fs::read(&c.desired).unwrap(), b"new");
+        assert_eq!(fs::read(&bak).unwrap(), b"old");
+        {
+            let guard = c.db.lock().unwrap();
+            assert!(guard.get_pending_move_to(c.id).unwrap().is_some());
+            // This test has one drive only; between two, file ids do not compare
+            guard.set_pending_move_to(c.id, c.desired.to_str().unwrap(), None).unwrap();
+        }
+        c.resolve("overwrite").expect("the next try finishes it");
+        let path = c.db.lock().unwrap().get_file_by_id(c.id).unwrap().path;
+        assert!(paths_equal(Path::new(&path), &c.desired));
+        assert_eq!(fs::read(&bak).unwrap(), b"old");
     }
 }

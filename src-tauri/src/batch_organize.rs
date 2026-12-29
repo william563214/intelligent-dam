@@ -9,6 +9,7 @@ use crate::database::{
 };
 use crate::file_status;
 use crate::folder_tags;
+use crate::moving::{self, Work};
 use crate::path_suppression::PathSuppression;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, dest_matches_mover_identity};
@@ -377,6 +378,7 @@ pub fn execute_batch_organize(
     if plans.is_empty() {
         anyhow::bail!("execute plan is empty");
     }
+    let _organizing = moving::claim(db, Work::Organize);
     let template = settings.output_template.trim();
     if template.is_empty() {
         anyhow::bail!("output_template is empty");
@@ -571,6 +573,16 @@ pub fn execute_batch_organize(
             continue;
         };
 
+        // Released after the path is saved, at the end of this round
+        let Ok(_moving) = moving::try_claim(db, Work::File(file_id)) else {
+            let guard = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+            guard.update_organize_batch_item_status(item.id, "skipped", Some(file_busy))?;
+            skipped += 1;
+            continue;
+        };
+
         let source = PathBuf::from(&item.src_path);
         let dest = PathBuf::from(&item.dst_path);
         let dst_norm = path_template::normalize_db_path(&item.dst_path);
@@ -664,6 +676,7 @@ pub fn undo_last_organize_batch(
     db: &Arc<Mutex<Database>>,
     suppressions: Option<&PathSuppression>,
 ) -> Result<OrganizeUndoResult> {
+    let _organizing = moving::claim(db, Work::Organize);
     let batch = {
         let guard = db
             .lock()
@@ -786,6 +799,11 @@ fn undo_one_item(
             "undo refused: file row deleted",
             "file_id is NULL",
         )?;
+        return Ok(false);
+    };
+
+    let Ok(_moving) = moving::try_claim(db, Work::File(file_id)) else {
+        undo_later(db, item, file_busy)?;
         return Ok(false);
     };
 
@@ -915,6 +933,9 @@ fn undo_one_item(
     }
     Ok(true)
 }
+
+#[allow(non_upper_case_globals)]
+const file_busy: &str = "背景工作或路徑碰撞處理正在搬移這個檔案，請稍後再試一次";
 
 #[allow(non_upper_case_globals)]
 const drive_missing: &str = "找不到檔案所在的資料夾，請確認硬碟已接上後再試一次";
@@ -1068,6 +1089,94 @@ mod tests {
             "{template} rooted={rooted} title={title:?}: {} -> {}",
             second.items[0].src_path, second.items[0].dst_path
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// One video whose move copies like between drives; `during` runs in the middle of it
+    fn organize_with(
+        label: &str,
+        during: impl FnOnce(Arc<Mutex<Database>>, i64, AppSettings) + 'static,
+    ) -> (PathBuf, Arc<Mutex<Database>>, i64, OrganizeExecuteResult) {
+        let root = temp_root(label);
+        let db = open_db(&root);
+        let src = root.join("inbox").join("a.mp4");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let id = seed_file(&db, &src, "T");
+        let mut settings = settings_with_template("{{studio}}/{{title}}.{{ext}}");
+        settings.organize_output_root = root.join("lib").to_string_lossy().to_string();
+        let plans = plans_from_preview(&preview_batch_organize(&db, &settings, None).unwrap());
+        let (db2, settings2) = (Arc::clone(&db), settings.clone());
+        path_template::copy_fault::arm_copy(move || during(db2, id, settings2));
+        let done = execute_batch_organize(&db, &settings, plans, None).unwrap();
+        (root, db, id, done)
+    }
+
+    #[test]
+    fn the_queue_waits_for_a_file_the_batch_is_copying() {
+        let (send, worker) = std::sync::mpsc::channel();
+        let (root, db, id, done) = organize_with("queue_race", move |db, id, settings| {
+            let thread = std::thread::spawn(move || {
+                pipeline::step_move_for_test(&db, id, &settings).map_err(|e| format!("{e:#}"))
+            });
+            // Long enough for the worker to reach the file
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            send.send(thread).unwrap();
+        });
+        assert_eq!((done.moved, done.failed), (1, 0), "{:?}", done.items);
+        let worker = worker.recv().unwrap().join().unwrap();
+        assert_eq!(worker, Ok(false), "nothing left to move");
+        let dest = root.join("lib").join("Studio").join("T.mp4");
+        assert!(dest.is_file());
+        let path = db.lock().unwrap().get_file_by_id(id).unwrap().path;
+        assert!(path_template::paths_equal(Path::new(&path), &dest));
+        assert_eq!(undo_last_organize_batch(&db, None).unwrap().undone, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_batch_and_undo_skip_a_file_the_queue_is_moving() {
+        let root = temp_root("busy");
+        let db = open_db(&root);
+        let src = root.join("a.mp4");
+        let id = seed_file(&db, &src, "T");
+        let settings = settings_with_template("{{studio}}/{{title}}.{{ext}}");
+        let plans = plans_from_preview(&preview_batch_organize(&db, &settings, None).unwrap());
+        let queue_moves = moving::claim(&db, Work::File(id));
+        let done = execute_batch_organize(&db, &settings, plans.clone(), None).unwrap();
+        assert_eq!((done.moved, done.skipped, done.failed), (0, 1, 0));
+        assert_eq!(done.items[0].error.as_deref(), Some(file_busy));
+        assert!(src.is_file());
+        drop(queue_moves);
+
+        assert_eq!(execute_batch_organize(&db, &settings, plans, None).unwrap().moved, 1);
+        let queue_moves = moving::claim(&db, Work::File(id));
+        let undo = undo_last_organize_batch(&db, None).unwrap();
+        assert_eq!((undo.undone, undo.can_retry), (0, true));
+        drop(queue_moves);
+        assert_eq!(undo_last_organize_batch(&db, None).unwrap().undone, 1);
+        assert!(src.is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_backup_cannot_be_restored_while_files_are_organized() {
+        let (send, restored) = std::sync::mpsc::channel();
+        let (root, db, _, done) = organize_with("restore_race", move |db, _, _| {
+            let dir = Path::new(db.lock().unwrap().path()).with_file_name("backups");
+            let backup = crate::db_backup::create_backup(&db, &dir, 5, false).unwrap();
+            let restore = || {
+                crate::db_backup::restore_from_backup(&db, Path::new(&backup.path), &dir, 5)
+            };
+            send.send(restore().map_err(|e| format!("{e:#}"))).unwrap();
+        });
+        let refused = restored.recv().unwrap().unwrap_err();
+        assert!(refused.contains("還原上一批"), "{refused}");
+        assert_eq!(done.moved, 1);
+        assert_eq!(undo_last_organize_batch(&db, None).unwrap().undone, 1);
+        let backups = root.join("backups");
+        let list = crate::db_backup::list_backups(&backups).unwrap();
+        crate::db_backup::restore_from_backup(&db, Path::new(&list[0].path), &backups, 5)
+            .expect("allowed again afterwards");
         let _ = fs::remove_dir_all(&root);
     }
 
