@@ -50,7 +50,7 @@ use crate::settings::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -62,7 +62,12 @@ const queue_event_name: &str = "task-queue-progress";
 #[allow(non_upper_case_globals)]
 const error_log_category_queue: &str = "queue";
 
-/// Cap retained terminal jobs (succeeded / failed / cancelled) to bound memory
+/// Told for a job that would have moved its video when the settings were reset
+#[allow(non_upper_case_globals)]
+const stopped_by_reset: &str = "設定已重設，影片還在原位。請先重新設定，再重試";
+
+/// Cap retained terminal jobs (succeeded / failed / cancelled) to bound memory.
+/// Failures that can be retried do not count: only the user can bring them back
 #[allow(non_upper_case_globals)]
 pub const max_terminal_jobs: usize = 200;
 
@@ -88,6 +93,10 @@ impl JobKind {
             JobKind::Pipeline { file_id, .. } => *file_id,
             JobKind::Phash { file_id, .. } => *file_id,
         }
+    }
+
+    fn moves(&self) -> bool {
+        matches!(self, JobKind::Pipeline { options, .. } if options.enable_move)
     }
 
     pub fn label(&self) -> &'static str {
@@ -197,6 +206,19 @@ pub struct JobRecord {
     pub stop_flag: Option<Arc<AtomicBool>>,
     /// Why an earlier attempt found nothing. Automatic retries do not ask the sources again
     pub failed_scrape: Option<String>,
+    /// Set by a reset of the settings while this job may still be waiting for them
+    stopped_by_reset: Arc<AtomicBool>,
+}
+
+impl JobRecord {
+    /// The same condition is in `Database::prune_terminal_jobs`
+    fn waits_for_retry(&self) -> bool {
+        self.state == JobState::Failed && self.retryable
+    }
+
+    fn was_stopped(&self) -> bool {
+        self.stopped_by_reset.load(Ordering::SeqCst)
+    }
 }
 
 /// Frontend / observer payload (extends progress surface alongside pipeline events)
@@ -292,6 +314,7 @@ impl Scheduler {
             max_attempts: max_attempts.max(1),
             stop_flag,
             failed_scrape: None,
+            stopped_by_reset: Arc::default(),
         });
         id
     }
@@ -345,6 +368,40 @@ impl Scheduler {
                 } if *fid == file_id
             ) && (j.state == JobState::Queued || j.state == JobState::Running)
         })
+    }
+
+    /// Failed pipeline jobs of this file that wait for a retry by hand
+    fn failed_pipelines(&self, file_id: i64) -> Vec<u64> {
+        self.jobs
+            .values()
+            .filter(|j| j.waits_for_retry() && j.kind.file_id() == file_id)
+            .filter(|j| matches!(j.kind, JobKind::Pipeline { .. }))
+            .map(|j| j.id)
+            .collect()
+    }
+
+    /// The settings are about to be reset: no job that waits for them may move a video by
+    /// the default rules. Returns the jobs that were queued, now failed and open to a retry,
+    /// and the running ones, which look at their flag once they have the settings
+    fn stop_moves(&mut self) -> (Vec<JobRecord>, Vec<JobRecord>) {
+        let (mut queued, mut running) = (Vec::new(), Vec::new());
+        for job in self.jobs.values_mut().filter(|j| j.kind.moves()) {
+            match job.state {
+                JobState::Queued => {
+                    job.state = JobState::Failed;
+                    job.error = Some(stopped_by_reset.to_string());
+                    job.retryable = true;
+                    queued.push(job.clone());
+                }
+                JobState::Running => {
+                    job.stopped_by_reset.store(true, Ordering::SeqCst);
+                    running.push(job.clone());
+                }
+                _ => {}
+            }
+        }
+        self.pending.retain(|id| !queued.iter().any(|job| job.id == *id));
+        (queued, running)
     }
 
     /// `wanted` without what the queued and running jobs of this file already do.
@@ -499,7 +556,7 @@ impl Scheduler {
                 matches!(
                     j.state,
                     JobState::Succeeded | JobState::Failed | JobState::Cancelled
-                )
+                ) && !j.waits_for_retry()
             })
             .map(|j| j.id)
             .collect();
@@ -535,6 +592,7 @@ impl Scheduler {
         // Manual retry always gets a fresh attempt budget (auto-retry may have exhausted)
         job.attempts = 0;
         job.failed_scrape = None;
+        job.stopped_by_reset = Arc::default();
         job.state = JobState::Queued;
         job.error = None;
         self.pending.push_back(id);
@@ -605,6 +663,8 @@ pub struct TaskQueue {
     db: Mutex<Option<Arc<Mutex<Database>>>>,
     /// Startup recovery runs once after DB bind, before workers start
     recovered: AtomicBool,
+    /// Last file one-click organize had room for; the next click goes on after it
+    pub(crate) last_organized: AtomicI64,
     /// Default max_attempts for newly enqueued jobs (mutable via settings #96)
     max_attempts: AtomicU32,
     /// Injected execute failures for tests (`test-support` / arm_fault)
@@ -649,6 +709,7 @@ impl TaskQueue {
             app: Mutex::new(None),
             db: Mutex::new(None),
             recovered: AtomicBool::new(false),
+            last_organized: AtomicI64::new(0),
             max_attempts: AtomicU32::new(max_attempts),
             execute_fault: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "test-support")]
@@ -941,6 +1002,7 @@ impl TaskQueue {
                         max_attempts: row.max_attempts.max(1),
                         stop_flag: None,
                         failed_scrape: None,
+                        stopped_by_reset: Arc::default(),
                     });
                 }
             }
@@ -983,6 +1045,7 @@ impl TaskQueue {
             max_attempts: row.max_attempts.max(1),
             stop_flag: None,
             failed_scrape: None,
+            stopped_by_reset: Arc::default(),
         })
     }
 
@@ -1066,18 +1129,34 @@ impl TaskQueue {
     ) -> Result<u64, String> {
         let max_attempts = self.max_attempts();
         let payload = kind.to_payload_json()?;
+        // The new job takes their place, or they would pile up
+        let replaced = match &kind {
+            JobKind::Pipeline { file_id, .. } => self
+                .inner
+                .lock()
+                .map_err(|e| format!("queue lock: {}", e))?
+                .scheduler
+                .failed_pipelines(*file_id),
+            JobKind::Phash { .. } => Vec::new(),
+        };
+        let replaced_rows: Vec<i64> = replaced.iter().map(|id| *id as i64).collect();
         let id = self.with_db(|db| {
-            db.insert_job(&crate::database::NewJobRow {
-                status: JobState::Queued.as_str(),
-                job_type: kind.label(),
-                payload: &payload,
-                attempts: 0,
-                max_attempts,
-                error: None,
-                retryable: true,
-            })
-            .map(|id| id as u64)
-            .map_err(|e| format!("insert job: {}", e))
+            let insert = || {
+                let tx = db.immediate_tx()?;
+                let id = db.insert_job(&crate::database::NewJobRow {
+                    status: JobState::Queued.as_str(),
+                    job_type: kind.label(),
+                    payload: &payload,
+                    attempts: 0,
+                    max_attempts,
+                    error: None,
+                    retryable: true,
+                })?;
+                db.delete_jobs_by_ids(&replaced_rows)?;
+                tx.commit()?;
+                Ok(id as u64)
+            };
+            insert().map_err(|e: rusqlite::Error| format!("insert job: {}", e))
         })?;
 
         {
@@ -1095,7 +1174,11 @@ impl TaskQueue {
                 max_attempts,
                 stop_flag,
                 failed_scrape: None,
+                stopped_by_reset: Arc::default(),
             });
+            for old in &replaced {
+                guard.scheduler.jobs.remove(old);
+            }
         }
         self.emit_queue_event(&kind, id, JobState::Queued, 0, None, true);
         self.wake_workers();
@@ -1237,6 +1320,36 @@ impl TaskQueue {
         Ok(job_id)
     }
 
+    /// Call before the settings are reset, while nobody can read them. Returns how many
+    /// waiting jobs were stopped; the user retries them once the settings are back
+    pub fn stop_moves_before_reset(&self) -> Result<usize, String> {
+        let (queued, running) = self
+            .inner
+            .lock()
+            .map_err(|e| format!("queue lock: {}", e))?
+            .scheduler
+            .stop_moves();
+        self.with_db(|db| {
+            let persist = || {
+                let tx = db.immediate_tx()?;
+                // A running job writes its own end; until then a restart must not queue it again
+                for job in queued.iter().chain(&running) {
+                    let failed = JobState::Failed.as_str();
+                    let error = Some(stopped_by_reset);
+                    db.update_job_state(job.id as i64, failed, job.attempts, error, true)?;
+                }
+                tx.commit()
+            };
+            persist().map_err(|e: rusqlite::Error| format!("stop waiting jobs: {}", e))
+        })?;
+        // One is enough: the page asks for the whole status
+        if let Some(job) = queued.last() {
+            let message = job.error.clone();
+            self.emit_queue_event(&job.kind, job.id, job.state, job.attempts, message, true);
+        }
+        Ok(queued.len())
+    }
+
     pub fn status(&self) -> Result<TaskQueueStatus, String> {
         let guard = self
             .inner
@@ -1312,11 +1425,18 @@ fn apply_exec_outcome(
             Some((rec, pruned)) => (Some(rec), pruned, false),
             None => (None, Vec::new(), false),
         },
-        ExecOutcome::ScrapeFailed { error } => match scheduler.complete_failed(job.id, error, true)
+        ExecOutcome::LeftToUser { error } => match scheduler.complete_failed(job.id, error, true)
         {
             Some((rec, pruned)) => (Some(rec), pruned, false),
             None => (None, Vec::new(), false),
         },
+        ExecOutcome::NotReady { .. } if job.was_stopped() => {
+            let error = stopped_by_reset.to_string();
+            match scheduler.complete_failed(job.id, error, true) {
+                Some((rec, pruned)) => (Some(rec), pruned, false),
+                None => (None, Vec::new(), false),
+            }
+        }
         ExecOutcome::NotReady { reason } => {
             (scheduler.put_back(job.id, reason), Vec::new(), false)
         }
@@ -1490,8 +1610,9 @@ enum ExecOutcome {
         failed_scrape: Option<String>,
     },
     /// Everything else is done. Only the user asks the sources again, with a manual retry:
-    /// a moment later they would say the same, or be asked too often. Already logged
-    ScrapeFailed { error: String },
+    /// a moment later they would say the same, or be asked too often. Already logged.
+    /// The same goes for a job that was stopped by a reset of the settings
+    LeftToUser { error: String },
     /// Not the fault of the job: it stays queued
     NotReady { reason: String },
     Cancelled { message: Option<String> },
@@ -1563,6 +1684,10 @@ fn execute_job(
                     }
                 }
             };
+            // Reset while this job waited for them: these are the defaults
+            if job.was_stopped() {
+                return ExecOutcome::LeftToUser { error: stopped_by_reset.to_string() };
+            }
             // Re-soften from DB on every run (including retry) so already-moved /
             // already-previewed rows do not re-run the full chain
             let mut effective = pipeline::options_without_lock(
@@ -1580,7 +1705,7 @@ fn execute_job(
             }
             if effective.is_noop() {
                 return match earlier_scrape {
-                    Some(error) => ExecOutcome::ScrapeFailed { error },
+                    Some(error) => ExecOutcome::LeftToUser { error },
                     None => ExecOutcome::Success,
                 };
             }
@@ -1685,7 +1810,7 @@ fn outcome_of(
     let failed_scrape = earlier_scrape.clone().or(result.scrape_error.filter(|_| !choice_waits));
     match (only_scrape, failed_scrape) {
         (true, None) => ExecOutcome::Success,
-        (true, Some(error)) => ExecOutcome::ScrapeFailed { error },
+        (true, Some(error)) => ExecOutcome::LeftToUser { error },
         (false, failed_scrape) => ExecOutcome::Failed {
             error: earlier_scrape.into_iter().chain(result.errors).collect::<Vec<_>>().join("; "),
             retryable: true,
@@ -2246,6 +2371,136 @@ mod tests {
         assert_eq!(done, ids.len() - 1);
     }
 
+    fn move_kind(file_id: i64) -> JobKind {
+        let options =
+            PipelineOptions { enable_scrape: false, enable_move: true, enable_preview: false };
+        JobKind::Pipeline { file_id, options }
+    }
+
+    fn reloaded(db: &Arc<Mutex<Database>>) -> TaskQueue {
+        let queue = TaskQueue::with_concurrency(3);
+        queue.bind_database(Arc::clone(db)).unwrap();
+        queue
+    }
+
+    /// The defaults do not know the output folder or the excluded folders of the user
+    #[test]
+    fn resetting_the_settings_stops_the_moves_that_wait_for_them() {
+        let dir = crate::test_dir();
+        std::fs::write(dir.join("settings.json"), "{broken").unwrap();
+        let settings = Mutex::new(crate::settings::SettingsStore::new(&dir));
+        let (db, files) = library_with(7);
+        let queue = reloaded(&db);
+        let moves: Vec<u64> =
+            files[..6].iter().map(|id| queue.enqueue(move_kind(*id), None).unwrap()).collect();
+        let harmless = queue.enqueue(pipeline_kind(files[6]), None).unwrap();
+
+        // One worker has just been told that there are no settings, another one still asks
+        let claim = || queue.inner.lock().unwrap().scheduler.dispatch_one().unwrap();
+        let (told, asking) = (claim(), claim());
+        let run = |job: &JobRecord| {
+            let load = || settings.lock().unwrap().load();
+            execute_job(job, None, &load, &db, &PathSuppression::default(), &AtomicBool::new(false))
+        };
+        let not_ready = run(&told);
+        assert!(matches!(not_ready, ExecOutcome::NotReady { .. }));
+
+        let reset = crate::commands::reset_broken_settings(&settings, &queue).unwrap();
+        assert_eq!(reset.stopped_jobs, 4);
+        assert!(reset.kept.unwrap().ends_with("settings.json.bak"));
+        // Closed right now, and all jobs done: nothing moves in either case
+        let snapshot = reloaded(&db).status().unwrap();
+        assert_eq!((snapshot.pending, snapshot.failed), (1, 6));
+        for (job, outcome) in [(&told, not_ready), (&asking, run(&asking))] {
+            let mut guard = queue.inner.lock().unwrap();
+            let (done, _, logs) = apply_exec_outcome(&mut guard.scheduler, job, outcome);
+            assert!(!logs);
+            persist_job_state(&db, &done.unwrap()).unwrap();
+        }
+        let store = settings.lock().unwrap();
+        assert_eq!(run_next(&queue, &db, &store).unwrap().id, harmless);
+        assert!(run_next(&queue, &db, &store).is_none());
+        for queue in [&queue, &reloaded(&db)] {
+            for id in &moves {
+                let guard = queue.inner.lock().unwrap();
+                let job = guard.scheduler.get(*id).unwrap();
+                assert!(job.waits_for_retry());
+                assert_eq!(job.error.as_deref(), Some(stopped_by_reset));
+            }
+        }
+
+        // With the settings back the user retries them
+        for id in &moves {
+            queue.retry(*id).unwrap();
+            let job = run_next(&queue, &db, &store).unwrap();
+            assert_ne!(job.error.as_deref(), Some(stopped_by_reset));
+        }
+    }
+
+    #[test]
+    fn moves_keep_waiting_when_the_broken_settings_file_is_deleted() {
+        let dir = crate::test_dir();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{broken").unwrap();
+        let (db, files) = library_with(1);
+        reloaded(&db).enqueue(move_kind(files[0]), None).unwrap();
+        // Another queue and store each time, as after a restart
+        let look = || {
+            let settings = crate::settings::SettingsStore::new(&dir);
+            run_next(&reloaded(&db), &db, &settings).unwrap()
+        };
+        assert_eq!(look().state, JobState::Queued);
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..2 {
+            let waiting = look();
+            assert_eq!(waiting.state, JobState::Queued);
+            assert!(waiting.error.unwrap().contains("不見了"));
+        }
+        std::fs::write(&path, "{}").unwrap();
+        let started = look().error;
+        assert!(!started.unwrap_or_default().contains("設定檔"), "it runs again");
+    }
+
+    #[test]
+    fn failures_the_user_can_retry_are_kept_until_the_file_gets_a_new_job() {
+        let (db, files) = library_with(max_terminal_jobs + 50);
+        let queue = reloaded(&db);
+        let fail = |id: u64, retryable: bool| {
+            let mut guard = queue.inner.lock().unwrap();
+            guard.scheduler.pending.retain(|pending| *pending != id);
+            let (job, pruned) =
+                guard.scheduler.complete_failed(id, "busy".into(), retryable).unwrap();
+            persist_job_state(&db, &job).unwrap();
+            delete_pruned_job_ids(&db, &pruned).unwrap();
+        };
+        let failed: Vec<u64> =
+            files.iter().map(|id| queue.enqueue(pipeline_kind(*id), None).unwrap()).collect();
+        failed.iter().for_each(|id| fail(*id, true));
+        // Those that are really over do not push them out, and are still limited
+        for id in &files {
+            let phash = JobKind::Phash { file_id: *id, path: PathBuf::from("/gone.mp4") };
+            fail(queue.enqueue(phash, None).unwrap(), false);
+        }
+        let after_restart = reloaded(&db);
+        for queue in [&queue, &after_restart] {
+            let guard = queue.inner.lock().unwrap();
+            assert!(failed.iter().all(|id| guard.scheduler.get(*id).is_some()));
+            assert_eq!(guard.scheduler.jobs.len(), failed.len() + max_terminal_jobs);
+        }
+
+        // Selected again instead of retried
+        let new = after_restart.enqueue(pipeline_kind(files[0]), None).unwrap();
+        for queue in [&after_restart, &reloaded(&db)] {
+            let guard = queue.inner.lock().unwrap();
+            assert!(guard.scheduler.get(failed[0]).is_none());
+            assert!(guard.scheduler.get(new).is_some() && guard.scheduler.get(failed[1]).is_some());
+        }
+        for id in &failed[1..] {
+            after_restart.retry(*id).unwrap();
+        }
+        assert_eq!(after_restart.status().unwrap().pending, files.len());
+    }
+
     fn pipeline_result(scrape: Option<&str>, others: &[&str]) -> pipeline::PipelineResult {
         pipeline::PipelineResult {
             scrape_ok: scrape.map(|_| false),
@@ -2289,7 +2544,7 @@ mod tests {
         let load = || settings.load();
         let outcome =
             execute_job(&job, None, &load, &db, &PathSuppression::default(), &AtomicBool::new(false));
-        assert!(matches!(&outcome, ExecOutcome::ScrapeFailed { error } if error == "scrape: busy"));
+        assert!(matches!(&outcome, ExecOutcome::LeftToUser { error } if error == "scrape: busy"));
 
         // Several matches wait for the user, which is no failure
         let outcome = outcome_of(pipeline_result(Some("scrape: choose"), &[]), None, true);

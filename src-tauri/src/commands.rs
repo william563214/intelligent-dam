@@ -2165,18 +2165,41 @@ pub async fn save_settings_command(
     Ok(())
 }
 
-/// The user gives up on a settings file that cannot be read. Returns where it is kept.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsReset {
+    /// Where the broken file is now; `None` when it was already gone
+    pub kept: Option<String>,
+    /// Waiting jobs that would have moved videos by the default rules
+    pub stopped_jobs: usize,
+}
+
+/// The user gives up on a settings file that cannot be read
 #[tauri::command(async)]
 pub fn reset_broken_settings_command(
     settings_store: State<'_, Mutex<SettingsStore>>,
-) -> Result<String, String> {
+    queue: State<'_, Arc<TaskQueue>>,
+) -> Result<SettingsReset, String> {
+    reset_broken_settings(&settings_store, &queue)
+}
+
+pub(crate) fn reset_broken_settings(
+    settings_store: &Mutex<SettingsStore>,
+    queue: &TaskQueue,
+) -> Result<SettingsReset, String> {
+    // Held to the end: workers waiting for it must find their jobs stopped
     let store = settings_store
         .lock()
         .map_err(|e| format!("Settings lock error: {}", e))?;
-    store
-        .set_broken_file_aside()
-        .map(|kept| kept.to_string_lossy().into_owned())
-        .map_err(|e| format!("{e:#}"))
+    let stopped_jobs = match store.load() {
+        Ok(_) => 0,
+        Err(_) => queue.stop_moves_before_reset()?,
+    };
+    let kept = store.set_broken_file_aside().map_err(|e| format!("{e:#}"))?;
+    Ok(SettingsReset {
+        kept: kept.map(|path| path.to_string_lossy().into_owned()),
+        stopped_jobs,
+    })
 }
 
 /// Write a settings problem to app_log + ErrorLog once (#122)
@@ -3077,7 +3100,8 @@ pub fn organize_eligible_files_command(
     queue: State<'_, Arc<TaskQueue>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<EnqueueResult, String> {
-    organize_eligible_files(Some(&app), &db, &queue, &get_settings(&settings_store)?)
+    let settings = get_settings(&settings_store)?;
+    organize_eligible_files(Some(&app), &db, &queue, &settings, batch_enqueue_limit())
 }
 
 fn organize_eligible_files(
@@ -3085,6 +3109,7 @@ fn organize_eligible_files(
     db: &Arc<Mutex<Database>>,
     queue: &Arc<TaskQueue>,
     settings: &AppSettings,
+    limit: usize,
 ) -> Result<EnqueueResult, String> {
     let file_ids = {
         let guard = db
@@ -3095,10 +3120,24 @@ fn organize_eligible_files(
             .map_err(|e| format!("Failed to list files: {}", e))?
     };
     // #124 skip excluded paths for one-click organize
-    let file_ids = crate::batch_organize::filter_organize_file_ids(db, settings, file_ids)
+    let mut file_ids = crate::batch_organize::filter_organize_file_ids(db, settings, file_ids)
         .map_err(|e| format!("Failed to filter excluded paths: {e}"))?;
+    // Some files stay eligible forever, so go on where the last click had no more room
+    let last = queue.last_organized.load(Ordering::SeqCst);
+    let start = file_ids.partition_point(|id| *id <= last);
+    file_ids.rotate_left(start);
 
-    enqueue_pipeline_jobs(app, db, queue, settings, file_ids, PipelineOptions::default())
+    let options = PipelineOptions {
+        enable_scrape: settings.has_usable_source(),
+        ..PipelineOptions::default()
+    };
+    let result =
+        enqueue_files(app, db, queue, settings, file_ids.clone(), options, false, limit)?;
+    if let Some(left) = result.not_queued.first() {
+        let done = file_ids.iter().take_while(|id| *id != left).last();
+        queue.last_organized.store(*done.unwrap_or(&last), Ordering::SeqCst);
+    }
+    Ok(result)
 }
 
 /// Enqueue pipeline jobs for files the app picked itself. A failed scrape is not
@@ -3113,7 +3152,7 @@ pub fn enqueue_pipeline_jobs(
     file_ids: Vec<i64>,
     base: PipelineOptions,
 ) -> Result<EnqueueResult, String> {
-    enqueue_files(app, db, queue, settings, file_ids, base, false)
+    enqueue_files(app, db, queue, settings, file_ids, base, false, batch_enqueue_limit())
 }
 
 /// Enqueue pipeline jobs for files the user selected: a failed scrape is tried again
@@ -3125,9 +3164,10 @@ pub fn enqueue_selected_files(
     file_ids: Vec<i64>,
     base: PipelineOptions,
 ) -> Result<EnqueueResult, String> {
-    enqueue_files(app, db, queue, settings, file_ids, base, true)
+    enqueue_files(app, db, queue, settings, file_ids, base, true, batch_enqueue_limit())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_files(
     app: Option<&AppHandle>,
     db: &Arc<Mutex<Database>>,
@@ -3136,6 +3176,7 @@ fn enqueue_files(
     file_ids: Vec<i64>,
     base: PipelineOptions,
     retry_failed: bool,
+    limit: usize,
 ) -> Result<EnqueueResult, String> {
     if file_ids.is_empty() {
         return Ok(EnqueueResult {
@@ -3152,7 +3193,6 @@ fn enqueue_files(
         return Err("Pipeline options disable all steps".to_string());
     }
 
-    let limit = batch_enqueue_limit();
     let mut job_ids = Vec::new();
     let mut skipped = 0usize;
     let mut not_queued = Vec::new();
@@ -3782,6 +3822,56 @@ mod enqueue_tests {
     }
 
     #[test]
+    fn one_click_organize_gets_to_the_files_after_the_limit() {
+        let mut settings = AppSettings { scan_generate_sprite: false, ..AppSettings::default() };
+        for by_hand in [true, false] {
+            let lib = Library::new();
+            let files: Vec<i64> = (0..4).map(|n| lib.add(&format!("{n}.mp4"))).collect();
+            // Sources that never have an answer, or none at all and the details typed in
+            settings.stashdb_api_key = if by_hand { "" } else { "key" }.to_string();
+            for id in files.iter().filter(|_| by_hand) {
+                let details = Metadata {
+                    file_id: *id,
+                    title: Some(format!("Title {id}")),
+                    studio: Some("Studio".to_string()),
+                    release_date: None,
+                    summary: None,
+                    cover_image: None,
+                    sprite_sheet_path: None,
+                    source_type: None,
+                };
+                lib.db.lock().unwrap().update_metadata(&details).unwrap();
+            }
+            // Gives the files it chose, whose jobs then end without changing anything
+            let click = || {
+                let done =
+                    organize_eligible_files(None, &lib.db, &lib.queue, &settings, 2).unwrap();
+                let jobs = lib.queue.status().unwrap().jobs;
+                let chosen = |job: &u64| jobs.iter().find(|j| j.job_id == *job).unwrap().file_id;
+                let chosen: Vec<i64> = done.job_ids.iter().map(chosen).collect();
+                lib.queue.drain_for_test().unwrap();
+                chosen
+            };
+            assert_eq!(click(), files[..2]);
+            assert_eq!(click(), files[2..]);
+            assert_eq!(click(), files[..2], "from the front again");
+            if by_hand {
+                let plans = preview_batch_organize(&lib.db, &settings, None)
+                    .unwrap()
+                    .items
+                    .into_iter()
+                    .map(|item| crate::batch_organize::OrganizeExecutePlanItem {
+                        file_id: item.file_id,
+                        dst_path: item.dst_path,
+                    })
+                    .collect();
+                execute_batch_organize(&lib.db, &lib.queue, &settings, plans).unwrap();
+                assert_eq!(click(), [0i64; 0], "there is nothing left to do");
+            }
+        }
+    }
+
+    #[test]
     fn the_database_is_free_while_one_click_organize_applies_the_exclude_folders() {
         let lib = Library::new();
         std::fs::create_dir_all(lib.dir.join("no")).unwrap();
@@ -3794,7 +3884,7 @@ mod enqueue_tests {
         let seen = Arc::clone(&lib.db);
         let done = disk_hook::during(
             move || assert!(seen.try_lock().is_ok(), "locked while asking the disk"),
-            || organize_eligible_files(None, &lib.db, &lib.queue, &settings).unwrap(),
+            || organize_eligible_files(None, &lib.db, &lib.queue, &settings, 9).unwrap(),
         );
         assert_eq!((done.enqueued, done.skipped), (1, 0));
     }

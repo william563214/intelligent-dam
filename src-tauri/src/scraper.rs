@@ -34,7 +34,7 @@ pub enum ScrapeRunResult {
 /// Told once for the whole library, since it is not about one video
 #[allow(non_upper_case_globals)]
 pub(crate) const no_source_set_up: &str =
-    "尚未設定刮削來源，請到「設定」填入 AVDC 路徑、StashDB 或 ThePornDB 的金鑰";
+    "沒有可用的刮削來源，請到「設定」開啟至少一個來源，並填入它的路徑或金鑰";
 
 /// No source had a match
 #[derive(Debug)]
@@ -833,13 +833,7 @@ pub async fn scrape_metadata_with_probes(
     // Defer multi-match choice so later sources (AVDC / StashDB) can still win.
     let mut deferred_choice: Option<(String, Vec<ScrapeCandidate>)> = None;
     let order = settings.ordered_enabled_sources();
-    let is_set_up = |source: &str| match source {
-        "avdc" => !settings.avdc_path.trim().is_empty(),
-        "stashdb" => !settings.stashdb_api_key.trim().is_empty(),
-        "theporndb" => !settings.theporndb_api_token.trim().is_empty(),
-        _ => false,
-    };
-    if !order.iter().any(|source| is_set_up(source)) {
+    if !settings.has_usable_source() {
         return Err(ScrapeFailed {
             message: no_source_set_up.to_string(),
             no_answer: true,
@@ -850,7 +844,7 @@ pub async fn scrape_metadata_with_probes(
 
     // Whether a source has what it needs to be asked about this file
     let can_ask = |source: &str| {
-        is_set_up(source)
+        settings.source_is_set_up(source)
             && (source != "stashdb"
                 || phash.as_deref().is_some_and(|hash| !hash.trim().is_empty())
                 || known_source_ids.iter().any(|(source, _)| source == "stashdb"))
@@ -1501,6 +1495,60 @@ mod tests {
         assert!(asked[2] >= Duration::from_millis(400), "{asked:?}");
     }
 
+    /// A new installation with only a StashDB key: the wait for AVDC used to slow it down
+    #[test]
+    fn two_workers_keep_the_interval_and_sources_not_set_up_take_no_turn() {
+        let source = "https://two-workers.test";
+        let mut settings = AppSettings::default();
+        settings.stashdb_url = source.to_string();
+        settings.stashdb_api_key = "key".to_string();
+        settings.stashdb_source.request_interval_ms = 150;
+        assert!(settings.avdc_source.enabled && settings.avdc_path.is_empty());
+        settings.avdc_source.request_interval_ms = 60_000;
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_source.request_interval_ms = 60_000;
+        settings.theporndb_url = "https://no-turn-taken.test".to_string();
+        let asked: Arc<Mutex<Vec<Instant>>> = Arc::default();
+        let scrape = |settings: &AppSettings| {
+            let asked = Arc::clone(&asked);
+            let post: JsonPostProbe = Box::new(move |_, _, _| {
+                asked.lock().unwrap().push(Instant::now());
+                Box::pin(async { Ok((500, String::new())) })
+            });
+            let get: JsonGetProbe =
+                Box::new(|_, _| Box::pin(async { Ok((404, String::new(), None)) }));
+            let run = scrape_metadata_with_probes(
+                Path::new("/videos/clip.mp4"),
+                Some("abcd".to_string()),
+                settings,
+                &[],
+                &post,
+                &get,
+                None,
+            );
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), run).await })
+                .expect("waited for a source that is not set up")
+                .expect_err("no match")
+        };
+        let started = Instant::now();
+        std::thread::scope(|workers| {
+            for _ in 0..2 {
+                workers.spawn(|| (0..3).for_each(|_| drop(scrape(&settings))));
+            }
+        });
+        let times = asked.lock().unwrap().clone();
+        assert_eq!(times.len(), 6);
+        for (n, at) in times.iter().enumerate() {
+            let since = at.duration_since(started);
+            assert!(since >= Duration::from_millis(150 * n as u64), "{n}: {since:?}");
+        }
+        // Its first turn is still free: it has booked nothing for the next minute
+        settings.theporndb_source.request_interval_ms = 0;
+        settings.theporndb_api_token = "token".to_string();
+        scrape(&settings);
+    }
+
     #[test]
     fn after_a_refusal_the_next_file_waits_as_long_as_the_source_asked() {
         let refusal = answer("429 Too Many Requests", "Retry-After: 3\r\n", b"");
@@ -1892,7 +1940,12 @@ input("Press enter key exit")
         assert_eq!(nothing_set_up.to_string(), no_source_set_up);
         assert!(nothing_set_up.no_answer);
 
+        // A key alone is not enough, and the message says so
+        settings.theporndb_source.enabled = false;
         settings.theporndb_api_token = "token".to_string();
+        let not_enabled = scrape(settings.clone(), hash.clone()).await.to_string();
+        assert!(not_enabled.contains("開啟至少一個來源"), "{not_enabled}");
+        settings.theporndb_source.enabled = true;
         assert!(!scrape(settings.clone(), hash).await.no_answer, "ThePornDB had no match");
 
         // StashDB needs the phash, which this video does not have yet

@@ -832,7 +832,8 @@ fn ingest_worker(
     // The folders are being watched by now, so nothing slips in between. Looked through
     // again after a time without settings, when new videos were left where they are
     let mut next_look = Some(Instant::now());
-    let mut waiting_again = false;
+    // The user has already said yes to these, but not to what came since
+    let mut waiting_again: Vec<PathBuf> = Vec::new();
 
     while !stop_flag.load(Ordering::SeqCst) {
         if next_look.is_some_and(|at| at <= Instant::now()) {
@@ -857,8 +858,8 @@ fn ingest_worker(
                         )),
                     }
                     lock_text(&settings_problem).take();
-                    if std::mem::take(&mut waiting_again) {
-                        import_waiting.store(true, Ordering::SeqCst);
+                    for path in waiting_again.drain(..) {
+                        in_folder.push_back(DetectedPath { path, kind: waiting_kind });
                     }
                     if let Some(app) = app.as_ref().filter(|_| !stop_flag.load(Ordering::SeqCst)) {
                         tell_waiting(app, &db, &folders);
@@ -1035,7 +1036,7 @@ fn ingest_worker(
                 next_look.get_or_insert(Instant::now() + options.settings_retry_delay);
                 if detected.kind == waiting_kind {
                     // A look leaves these to the user, who has already answered
-                    waiting_again = true;
+                    waiting_again.push(detected.path.clone());
                 }
                 let _ = emit_event(
                     app.as_ref(),
@@ -1860,13 +1861,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn videos_that_arrive_while_the_settings_are_broken_are_taken_in_afterwards() {
-        let dir = unique_temp_dir("broken_settings");
+    /// Runs `ingest_worker` on a folder whose settings the test can break
+    fn with_ingest_worker(
+        label: &str,
+        test: impl FnOnce(&Path, &SessionFlags, &Arc<Mutex<Database>>, &mpsc::Sender<DetectedPath>),
+    ) {
+        let dir = unique_temp_dir(label);
         let videos = dir.join("videos");
         fs::create_dir_all(&videos).unwrap();
-        let settings = dir.join("settings.json");
-        fs::write(&settings, "{}").unwrap();
+        fs::write(dir.join("settings.json"), "{}").unwrap();
         let db = Database::new(dir.join("library.db").to_str().unwrap()).unwrap();
         let db = Arc::new(Mutex::new(db));
         let queue = Arc::new(TaskQueue::with_concurrency(1));
@@ -1884,11 +1887,6 @@ mod tests {
             }),
         };
         let (tx, rx) = mpsc::channel();
-        let arrive = |name: &str| {
-            let path = videos.join(name);
-            fs::write(&path, name).unwrap();
-            tx.send(DetectedPath { path, kind: "created" }).unwrap();
-        };
         let worker = {
             let (flags, db) = (flags.clone(), Arc::clone(&db));
             let folders = vec![videos.to_string_lossy().to_string()];
@@ -1897,25 +1895,93 @@ mod tests {
                 ingest_worker(rx, flags, folders, None, db, suppressions, queue, options)
             })
         };
-        let count = || db.lock().unwrap().count_files().unwrap();
-        let problem = || lock_text(&flags.settings_problem).clone();
-        arrive("before.mp4");
-        eventually("the first video", || count() == 1);
-        assert_eq!(problem(), None);
-
-        fs::write(&settings, "{broken").unwrap();
-        arrive("during.mp4");
-        eventually("the status tells", || problem().is_some());
-        assert!(problem().unwrap().contains("補收"));
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(count(), 1, "its exclude rules are not known");
-
-        fs::write(&settings, "{}").unwrap();
-        eventually("the video is caught up on", || count() == 2);
-        assert_eq!(problem(), None);
+        test(&dir, &flags, &db, &tx);
         flags.stop.store(true, Ordering::SeqCst);
         worker.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn add_videos(dir: &Path, names: std::ops::Range<usize>) -> Vec<PathBuf> {
+        let add = |n| {
+            let path = dir.join("videos").join(format!("{n}.mp4"));
+            fs::write(&path, format!("video {n}")).unwrap();
+            path
+        };
+        names.map(add).collect()
+    }
+
+    /// Videos that wait for the user, who then says yes
+    fn answer_for(paths: &[PathBuf], flags: &SessionFlags, db: &Arc<Mutex<Database>>) {
+        let guard = db.lock().unwrap();
+        for path in paths {
+            guard.remember_watched(&path.to_string_lossy(), 7, "waiting").unwrap();
+        }
+        flags.import_waiting.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn an_answer_is_not_used_for_videos_that_came_after_it() {
+        with_ingest_worker("later_videos", |dir, flags, db, _| {
+            let folders = [dir.join("videos").to_string_lossy().to_string()];
+            let imported_and_waiting = || {
+                let guard = db.lock().unwrap();
+                let waiting = guard.waiting_videos(&folders).unwrap().len();
+                (guard.count_files().unwrap(), waiting)
+            };
+            thread::sleep(Duration::from_millis(200));
+            fs::write(dir.join("settings.json"), "{broken").unwrap();
+            answer_for(&add_videos(dir, 0..2), flags, db);
+            eventually("the status tells", || lock_text(&flags.settings_problem).is_some());
+            // More than are taken in without asking
+            add_videos(dir, 2..62);
+
+            fs::write(dir.join("settings.json"), "{}").unwrap();
+            eventually("the two are imported", || imported_and_waiting().0 >= 2);
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(imported_and_waiting(), (2, 60));
+        });
+    }
+
+    #[test]
+    fn a_short_break_leaves_none_of_the_answered_videos_behind() {
+        with_ingest_worker("short_break", |dir, flags, db, _| {
+            let count = || db.lock().unwrap().count_files().unwrap();
+            thread::sleep(Duration::from_millis(200));
+            answer_for(&add_videos(dir, 0..14), flags, db);
+            eventually("some are imported", || count() >= 3);
+            fs::write(dir.join("settings.json"), "{broken").unwrap();
+            eventually("the status tells", || lock_text(&flags.settings_problem).is_some());
+            fs::write(dir.join("settings.json"), "{}").unwrap();
+            eventually("all are imported", || count() == 14);
+        });
+    }
+
+    #[test]
+    fn videos_that_arrive_while_the_settings_are_broken_are_taken_in_afterwards() {
+        with_ingest_worker("broken_settings", |dir, flags, db, tx| {
+            let settings = dir.join("settings.json");
+            let arrive = |name: &str| {
+                let path = dir.join("videos").join(name);
+                fs::write(&path, name).unwrap();
+                tx.send(DetectedPath { path, kind: "created" }).unwrap();
+            };
+            let count = || db.lock().unwrap().count_files().unwrap();
+            let problem = || lock_text(&flags.settings_problem).clone();
+            arrive("before.mp4");
+            eventually("the first video", || count() == 1);
+            assert_eq!(problem(), None);
+
+            fs::write(&settings, "{broken").unwrap();
+            arrive("during.mp4");
+            eventually("the status tells", || problem().is_some());
+            assert!(problem().unwrap().contains("補收"));
+            thread::sleep(Duration::from_millis(200));
+            assert_eq!(count(), 1, "its exclude rules are not known");
+
+            fs::write(&settings, "{}").unwrap();
+            eventually("the video is caught up on", || count() == 2);
+            assert_eq!(problem(), None);
+        });
     }
 
     #[test]

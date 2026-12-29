@@ -350,7 +350,10 @@ describe("Settings buttons that save on their own", () => {
       );
       await settle();
     };
-    api.resetBrokenSettings.mockResolvedValue("C:/data/settings.json.bak");
+    api.resetBrokenSettings.mockResolvedValue({
+      kept: "C:/data/settings.json.bak",
+      stoppedJobs: 6,
+    });
     vi.mocked(window.confirm).mockReturnValue(false);
     await reset();
     expect(api.resetBrokenSettings).not.toHaveBeenCalled();
@@ -361,7 +364,7 @@ describe("Settings buttons that save on their own", () => {
     expect(api.resetBrokenSettings).toHaveBeenCalledTimes(1);
     expect(el.textContent).not.toContain("載入設定失敗");
     expect(window.alert).toHaveBeenLastCalledWith(
-      expect.stringContaining("settings.json.bak")
+      expect.stringMatching(/settings\.json\.bak[^]*停下 6 個[^]*先重新設定[^]*重試失敗任務/)
     );
   });
 

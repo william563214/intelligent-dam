@@ -7105,15 +7105,18 @@ impl Database {
         stmt.execute(rusqlite::params_from_iter(ids.iter()))
     }
 
-    /// Keep newest terminal jobs; delete older succeeded/failed/cancelled rows
+    /// Keep newest terminal jobs; delete older succeeded/failed/cancelled rows.
+    /// Failures the user can retry are neither counted nor deleted
     pub fn prune_terminal_jobs(&self, keep: usize) -> SqliteResult<usize> {
         let keep = keep.max(1) as i64;
         let n = self.conn.execute(
             "DELETE FROM Jobs
              WHERE status IN ('succeeded', 'failed', 'cancelled')
+               AND NOT (status = 'failed' AND retryable)
                AND id NOT IN (
                    SELECT id FROM Jobs
                    WHERE status IN ('succeeded', 'failed', 'cancelled')
+                     AND NOT (status = 'failed' AND retryable)
                    ORDER BY id DESC
                    LIMIT ?1
                )",

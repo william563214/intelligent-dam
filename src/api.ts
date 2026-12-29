@@ -58,6 +58,7 @@ import type {
   ScrapeCandidate,
   ScrapeResult,
   SaveSettingsOptions,
+  SettingsReset,
   SettingsResponse,
   Metadata,
   Tag,
@@ -503,8 +504,8 @@ export async function getSettings(): Promise<SettingsResponse> {
   return await invoke("get_settings_command");
 }
 
-/** Keep a settings file that cannot be read under another name; returns its path */
-export async function resetBrokenSettings(): Promise<string> {
+/** Keep a settings file that cannot be read under another name and stop waiting moves */
+export async function resetBrokenSettings(): Promise<SettingsReset> {
   return await invoke("reset_broken_settings_command");
 }
 

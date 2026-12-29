@@ -669,6 +669,13 @@ export interface MissingCleanupResult {
   orphanCacheSkippedBusy?: boolean;
 }
 
+export interface SettingsReset {
+  /** Where the broken file is now; null when it was already gone */
+  kept: string | null;
+  /** Waiting moves that were stopped; they can be retried */
+  stoppedJobs: number;
+}
+
 /** get_settings_command response (flatten AppSettings + env override metadata) */
 export interface SettingsResponse extends AppSettings {
   /** Backend never returns the raw StashDB ApiKey — only this flag (#97) */

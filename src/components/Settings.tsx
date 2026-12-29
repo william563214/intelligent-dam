@@ -781,15 +781,20 @@ export default function Settings() {
 
   const handleResetBrokenSettings = async () => {
     const sure = await ask(
-      "要備份壞掉的設定檔並重設嗎？掃描目錄、API 金鑰與整理規則都會回到預設值，需要重新設定。原檔會改名保留。"
+      "要備份壞掉的設定檔並重設嗎？掃描目錄、API 金鑰與整理規則都會回到預設值，需要重新設定。等待中的搬移工作會先停下。原檔會改名保留。"
     );
     if (!sure) {
       return;
     }
     try {
-      const kept = await resetBrokenSettings();
-      await loadSettings();
-      alert(`設定已重設。原檔保留在：${kept}`);
+      const { kept, stoppedJobs } = await resetBrokenSettings();
+      await Promise.all([loadSettings(), refreshQueueStatus()]);
+      const file = kept ? `原檔保留在：${kept}` : "原檔已經不在。";
+      const stopped =
+        stoppedJobs > 0
+          ? `\n已停下 ${stoppedJobs} 個等待搬移的工作，影片還在原位。請先重新設定，再按「重試失敗任務」。`
+          : "";
+      alert(`設定已重設。${file}${stopped}`);
     } catch (e) {
       alert(`重設失敗: ${e instanceof Error ? e.message : String(e)}`);
     }
