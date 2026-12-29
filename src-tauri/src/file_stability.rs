@@ -19,7 +19,9 @@
 //!      (https://github.com/william563214/intelligent-dam/issues/68)
 //!    - If size+mtime stay stable for `held_degrade_after` while the probe
 //!      remains Held, degrade to stable with a warn (avoid 120s TimedOut /
-//!      missed ingest). Zero disables degrade. Shared by Windows share probe,
+//!      missed ingest). The caller is told, since the content may be incomplete:
+//!      copy tools and downloaders often set the final size first, and NTFS keeps
+//!      the mtime until the writer is done. Zero disables degrade. Shared by Windows share probe,
 //!      macOS lsof probe, and advisory flock Held (#54)
 //!
 //! # Platform / filesystem notes
@@ -340,8 +342,8 @@ pub struct StableOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileSample {
-    size: u64,
+pub(crate) struct FileSample {
+    pub(crate) size: u64,
     /// None when the filesystem does not expose mtime
     mtime: Option<SystemTime>,
 }
@@ -499,7 +501,7 @@ enum LockProbe {
     Unavailable,
 }
 
-fn sample_file(path: &Path) -> io::Result<Option<FileSample>> {
+pub(crate) fn sample_file(path: &Path) -> io::Result<Option<FileSample>> {
     match fs::metadata(path) {
         Ok(meta) => {
             if meta.is_file() {
@@ -516,6 +518,11 @@ fn sample_file(path: &Path) -> io::Result<Option<FileSample>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// True while a program still has the file open for writing, as far as the system tells
+pub(crate) fn is_held(path: &Path) -> bool {
+    matches!(try_confirm_ready(path), LockProbe::Held)
 }
 
 fn try_confirm_ready(path: &Path) -> LockProbe {

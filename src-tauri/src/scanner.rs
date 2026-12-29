@@ -196,13 +196,33 @@ const video_extensions: &[&str] = &[
 
 /// Deleted files and system data at the top of a drive
 fn is_system_folder(name: &std::ffi::OsStr) -> bool {
-    ["$RECYCLE.BIN", "System Volume Information", ".Trashes"]
-        .iter()
-        .any(|folder| name.eq_ignore_ascii_case(folder))
+    // Windows and macOS, then the trash of Synology and QNAP, then Synology's own small copies
+    [
+        "$RECYCLE.BIN",
+        "System Volume Information",
+        ".Trashes",
+        "#recycle",
+        "@Recycle",
+        "@eaDir",
+    ]
+    .iter()
+    .any(|folder| name.eq_ignore_ascii_case(folder))
+        // Linux: one for each user, as in .Trash-1000
+        || starts_with_ignore_case(name, b".Trash-")
+}
+
+fn starts_with_ignore_case(name: &std::ffi::OsStr, start: &[u8]) -> bool {
+    name.as_encoded_bytes()
+        .get(..start.len())
+        .is_some_and(|found| found.eq_ignore_ascii_case(start))
 }
 
 /// True when path has a known video extension (case-insensitive) and was not deleted.
 pub fn is_video_path(path: &Path) -> bool {
+    // macOS keeps extra data of ABC.mp4 in ._ABC.mp4 on drives of other systems
+    if path.file_name().is_some_and(|name| starts_with_ignore_case(name, b"._")) {
+        return false;
+    }
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| video_extensions.contains(&ext.to_lowercase().as_str()))
@@ -346,6 +366,9 @@ pub fn calculate_phash(file_path: &Path) -> Result<String> {
 /// The row that is kept is the one whose phash finished first, not necessarily the
 /// lower id.
 /// Phash tombstone: only provisional rows without Metadata (still only `file_id`).
+/// Rows the user rated, played or locked are never deleted.
+/// A match whose file is gone is marked missing and does not count.
+/// A file the library pointed at before is flagged even when it matches exactly.
 /// Already-ignored (victim, keeper) pairs are treated as Distinct.
 fn apply_near_phash_policy(
     db: &Database,
@@ -364,7 +387,7 @@ fn apply_near_phash_policy(
                     "phash dedup: skip phash tombstone for keeper file_id {} (tombstone id={})",
                     file_id, ts.id
                 );
-            } else if !db.has_metadata_row(file_id)? {
+            } else if !db.has_metadata_row(file_id)? && !db.has_personal_marks(file_id)? {
                 let orphan = db.get_file_by_id(file_id)?;
                 let orphan_path = orphan.path;
                 eprintln!(
@@ -387,30 +410,32 @@ fn apply_near_phash_policy(
         }
     }
 
-    match db.find_near_phash_duplicate(file_id, phash_hex, max_distance)? {
-        Some((other, distance)) => {
-            match phash::classify_phash_distance(distance, max_distance) {
-                phash::PhashMatchKind::Exact => {
-                    apply_exact_dedup(
-                        db,
-                        file_id,
-                        other.id,
-                        distance,
-                        suppressions,
-                    )
-                }
-                phash::PhashMatchKind::Suspected => {
-                    apply_near_suspect(
-                        db,
-                        file_id,
-                        other.id,
-                        distance,
-                    )
-                }
-                phash::PhashMatchKind::Distinct => Ok(None),
-            }
+    loop {
+        let Some((other, distance)) =
+            db.find_near_phash_duplicate(file_id, phash_hex, max_distance)?
+        else {
+            return Ok(None);
+        };
+        // Rows are otherwise marked missing only when a scan ends. A file we are moving
+        // ourselves is only gone for a moment
+        if db.get_pending_move_to(other.id)?.is_none()
+            && !Path::new(&other.path).exists()
+            && db.reconcile_file_missing_status(other.id)?
+        {
+            continue;
         }
-        None => Ok(None),
+        return match phash::classify_phash_distance(distance, max_distance) {
+            phash::PhashMatchKind::Exact if db.was_relinked_from(&db.get_file_by_id(file_id)?)? => {
+                apply_near_suspect(db, file_id, other.id, distance)
+            }
+            phash::PhashMatchKind::Exact => {
+                apply_exact_dedup(db, file_id, other.id, distance, suppressions)
+            }
+            phash::PhashMatchKind::Suspected => {
+                apply_near_suspect(db, file_id, other.id, distance)
+            }
+            phash::PhashMatchKind::Distinct => Ok(None),
+        };
     }
 }
 
@@ -425,6 +450,14 @@ fn apply_exact_dedup(
     if !db.may_auto_act_on_self(file_id)? {
         eprintln!(
             "phash dedup: exact match file_id {} other {} — just-phashed row organized/running; \
+             no automatic action",
+            file_id, other_id
+        );
+        return Ok(None);
+    }
+    if db.has_personal_marks(file_id)? {
+        eprintln!(
+            "phash dedup: exact match file_id {} other {} — rated, played or locked by the user; \
              no automatic action",
             file_id, other_id
         );
@@ -677,7 +710,7 @@ pub struct MediaProbeResult {
     /// True when probe produced at least one media field
     pub filled: bool,
     pub error: Option<String>,
-    /// False when the probe tool itself is unavailable (SF2: do not stamp)
+    /// False when the probe tool (SF2) or the file is unavailable: the file was not judged
     pub should_stamp: bool,
     /// True when classification is spawn / tool-missing (batch ErrorLog once)
     pub tool_unavailable: bool,
@@ -746,9 +779,11 @@ where
                 Err(e) => {
                     let unavailable = e.is_tool_unavailable();
                     let msg = e.to_string();
-                    if unavailable {
+                    // Checked after the probe: the drive may have gone away during it
+                    let unreachable = std::fs::metadata(&job.path).is_err();
+                    if unavailable || unreachable {
                         eprintln!(
-                            "media info tool error for {:?}: {} (no stamp)",
+                            "media info: tool or file unavailable for {:?}: {} (no stamp)",
                             job.path, msg
                         );
                     } else {
@@ -757,7 +792,7 @@ where
                             job.path, msg
                         );
                     }
-                    (MediaInfo::default(), Some(msg), !unavailable, unavailable)
+                    (MediaInfo::default(), Some(msg), !unavailable && !unreachable, unavailable)
                 }
             }
         };
@@ -810,6 +845,22 @@ fn media_codec_for_write(probe_ok: bool, codec: &Option<String>) -> Option<Strin
     }
 }
 
+/// One ErrorLog for all files that were not there, which says nothing about the files
+fn log_unreachable_media(db: &Database, files: usize) {
+    if files == 0 {
+        return;
+    }
+    if let Err(log_err) = db.insert_error_log(
+        "ffprobe",
+        None,
+        None,
+        "files not reachable; media probe left for later",
+        Some(&format!("files={files}")),
+    ) {
+        eprintln!("warn: ErrorLog after unreachable media files: {log_err}");
+    }
+}
+
 /// Persist probe stamps + media fields in short batched transactions (#130 S3).
 /// Returns count of rows that gained at least one media field (not mtime-only stamps).
 pub fn write_media_info(db: &Database, results: &[MediaProbeResult]) -> Result<usize> {
@@ -831,6 +882,11 @@ pub fn write_media_info(db: &Database, results: &[MediaProbeResult]) -> Result<u
             eprintln!("warn: ErrorLog after ffprobe unavailable: {log_err}");
         }
     }
+
+    log_unreachable_media(
+        db,
+        results.iter().filter(|r| !r.should_stamp && !r.tool_unavailable).count(),
+    );
 
     let updates: Vec<(i64, FileMediaInfoUpdate, bool)> = results
         .iter()
@@ -927,19 +983,39 @@ pub fn backfill_media_info_with_progress<F>(
 where
     F: FnMut(ScanMediaInfoProgressEvent),
 {
-    let jobs = {
+    let candidates = {
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
-        guard
-            .list_files_needing_media_info(limit)?
-            .into_iter()
-            .map(|(file_id, path)| MediaInfoJob {
-                file_id,
-                path: PathBuf::from(path),
-            })
-            .collect::<Vec<_>>()
+        let mut files = guard.list_files_needing_media_info(i64::MAX as usize)?;
+        // Once more, but after the others: most of them are damaged
+        files.extend(guard.list_files_without_any_media_info()?);
+        files
     };
+    // Files of an unplugged drive must not use up the limit every time
+    let mut jobs: Vec<MediaInfoJob> = Vec::new();
+    let mut unreachable = 0;
+    for (file_id, path) in candidates {
+        if jobs.len() >= limit || cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let path = PathBuf::from(path);
+        // Changed since the failed probe: in both lists
+        if jobs.iter().any(|job| job.file_id == file_id) {
+            continue;
+        }
+        if path.exists() {
+            jobs.push(MediaInfoJob { file_id, path });
+        } else {
+            unreachable += 1;
+        }
+    }
+    if unreachable > 0 {
+        let guard = db
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
+        log_unreachable_media(&guard, unreachable);
+    }
     if jobs.is_empty() {
         return Ok(MediaInfoBackfillResult {
             filled: 0,
@@ -2051,6 +2127,13 @@ mod tests {
         Database::new(":memory:").expect("open memory db")
     }
 
+    /// Path of a file that is there: others are only duplicates of such a file
+    fn on_disk(name: &str) -> String {
+        let path = crate::test_dir().join(name);
+        fs::write(&path, name).expect("write");
+        path.to_str().expect("utf8").to_string()
+    }
+
     fn ffmpeg_command() -> Command {
         let mut cmd = Command::new("ffmpeg");
         // Match ffmpeg.rs: pin cwd so Windows Chocolatey shim survives parallel chdir tests
@@ -2750,7 +2833,7 @@ mod tests {
         let supp = PathSuppression::new(Duration::from_secs(60));
         let keeper = db
             .insert_file(
-                "/tmp/write-keeper.mp4",
+                &on_disk("write-keeper.mp4"),
                 1,
                 Some("ffffffffffffffff".into()),
             )
@@ -2808,7 +2891,7 @@ mod tests {
         let supp = PathSuppression::new(Duration::from_secs(60));
         let keeper = db
             .insert_file(
-                "/tmp/write-keeper-near.mp4",
+                &on_disk("write-keeper-near.mp4"),
                 1,
                 Some("ffffffffffffffff".into()),
             )
@@ -2854,7 +2937,7 @@ mod tests {
         let db = open_memory_db();
         let keeper = db
             .insert_file(
-                "/tmp/case-keeper.mp4",
+                &on_disk("case-keeper.mp4"),
                 1,
                 Some("0000000000000000".into()),
             )
@@ -2922,7 +3005,7 @@ mod tests {
         let db = open_memory_db();
         let a = db
             .insert_file(
-                "/tmp/far-a.mp4",
+                &on_disk("far-a.mp4"),
                 1,
                 Some("0000000000000000".into()),
             )
@@ -3531,10 +3614,10 @@ mod tests {
     fn write_phashes_acts_only_on_just_phashed_regardless_of_id_order() {
         let db = open_memory_db();
         let older = db
-            .insert_file("/tmp/order-older.mp4", 1, None)
+            .insert_file(&on_disk("order-older.mp4"), 1, None)
             .expect("older");
         let newer = db
-            .insert_file("/tmp/order-newer.mp4", 2, None)
+            .insert_file(&on_disk("order-newer.mp4"), 2, None)
             .expect("newer");
         assert!(newer > older);
 
@@ -3566,10 +3649,10 @@ mod tests {
         );
 
         let older2 = db
-            .insert_file("/tmp/order-older2.mp4", 3, None)
+            .insert_file(&on_disk("order-older2.mp4"), 3, None)
             .expect("older2");
         let newer2 = db
-            .insert_file("/tmp/order-newer2.mp4", 4, None)
+            .insert_file(&on_disk("order-newer2.mp4"), 4, None)
             .expect("newer2");
         let near_a = "0000000000000000";
         let near_b = "000000000000000f"; // distance 4
@@ -3628,10 +3711,10 @@ mod tests {
     fn defensive_ignored_pair_skip_on_rescan() {
         let db = open_memory_db();
         let a = db
-            .insert_file("/tmp/ign-a.mp4", 1, Some("0000000000000000".into()))
+            .insert_file(&on_disk("ign-a.mp4"), 1, Some("0000000000000000".into()))
             .expect("a");
         let b = db
-            .insert_file("/tmp/ign-b.mp4", 2, Some("000000000000000f".into()))
+            .insert_file(&on_disk("ign-b.mp4"), 2, Some("000000000000000f".into()))
             .expect("b");
         db.mark_suspected_duplicate_atomic(b, a, 4).expect("mark");
         db.resolve_suspected_duplicate(b, "ignored").expect("ignore");
@@ -3651,11 +3734,11 @@ mod tests {
     fn exact_deletes_just_phashed_provisional_keeps_organized_other() {
         let db = open_memory_db();
         let older = db
-            .insert_file("/tmp/org-older.mp4", 1, None)
+            .insert_file(&on_disk("org-older.mp4"), 1, None)
             .expect("older");
         let newer = db
             .insert_file(
-                "/tmp/org-newer.mp4",
+                &on_disk("org-newer.mp4"),
                 2,
                 Some("aaaaaaaaaaaaaaaa".into()),
             )
@@ -3694,10 +3777,10 @@ mod tests {
         // Just-phashed is organized → no action; other (provisional) untouched.
         let db = open_memory_db();
         let provisional = db
-            .insert_file("/tmp/other-prov.mp4", 1, Some("bbbbbbbbbbbbbbbb".into()))
+            .insert_file(&on_disk("other-prov.mp4"), 1, Some("bbbbbbbbbbbbbbbb".into()))
             .expect("prov");
         let just = db
-            .insert_file("/tmp/just-org.mp4", 2, None)
+            .insert_file(&on_disk("just-org.mp4"), 2, None)
             .expect("just");
         db.mark_file_organized(just).expect("org");
         let out = write_phashes(
@@ -3718,10 +3801,10 @@ mod tests {
     fn exact_organized_just_phashed_takes_no_action() {
         let db = open_memory_db();
         let a = db
-            .insert_file("/tmp/both-a.mp4", 1, Some("cccccccccccccccc".into()))
+            .insert_file(&on_disk("both-a.mp4"), 1, Some("cccccccccccccccc".into()))
             .expect("a");
         let b = db
-            .insert_file("/tmp/both-b.mp4", 2, None)
+            .insert_file(&on_disk("both-b.mp4"), 2, None)
             .expect("b");
         db.mark_file_organized(b).expect("org");
         // b already hashed? No — first write. But organized → no delete/flag.
@@ -3746,7 +3829,7 @@ mod tests {
         let db = open_memory_db();
         let older = db
             .insert_file(
-                "/tmp/busy-older.mp4",
+                &on_disk("busy-older.mp4"),
                 1,
                 Some("dddddddddddddddd".into()),
             )
@@ -3791,11 +3874,11 @@ mod tests {
     fn near_flags_just_phashed_not_organized_other() {
         let db = open_memory_db();
         let older = db
-            .insert_file("/tmp/near-org-older.mp4", 1, None)
+            .insert_file(&on_disk("near-org-older.mp4"), 1, None)
             .expect("older");
         let newer = db
             .insert_file(
-                "/tmp/near-org-newer.mp4",
+                &on_disk("near-org-newer.mp4"),
                 2,
                 Some("0000000000000000".into()),
             )
@@ -3862,7 +3945,7 @@ mod tests {
         let db = open_memory_db();
         let keeper = db
             .insert_file(
-                "/tmp/keeper-q.mp4",
+                &on_disk("keeper-q.mp4"),
                 1,
                 Some("ffffffffffffffff".into()),
             )
@@ -3903,7 +3986,7 @@ mod tests {
         let db = open_memory_db();
         let keeper = db
             .insert_file(
-                "/tmp/run-keeper.mp4",
+                &on_disk("run-keeper.mp4"),
                 1,
                 Some("0123456789abcdef".into()),
             )
@@ -3940,7 +4023,7 @@ mod tests {
         let db = open_memory_db();
         let keeper = db
             .insert_file(
-                "/tmp/prune-keeper.mp4",
+                &on_disk("prune-keeper.mp4"),
                 1,
                 Some("fedcba9876543210".into()),
             )
@@ -3998,7 +4081,7 @@ mod tests {
         let db = open_memory_db();
         let keeper = db
             .insert_file(
-                "/tmp/rescan-k.mp4",
+                &on_disk("rescan-k.mp4"),
                 1,
                 Some("0000000000000000".into()),
             )
@@ -4083,13 +4166,13 @@ mod tests {
         // THE RULE: act only on just-phashed self — even when self is older/smaller.
         let db = open_memory_db();
         let older = db
-            .insert_file("/tmp/surv-older.mp4", 1, None)
+            .insert_file(&on_disk("surv-older.mp4"), 1, None)
             .expect("older");
         db.update_file_status(older, file_status::processing)
             .expect("processing");
         let newer = db
             .insert_file(
-                "/tmp/surv-newer.mp4",
+                &on_disk("surv-newer.mp4"),
                 2,
                 Some("eeeeeeeeeeeeeeee".into()),
             )
@@ -4226,7 +4309,7 @@ mod tests {
         let db = open_memory_db();
         let keeper = db
             .insert_file(
-                "/tmp/ignore-keeper.mp4",
+                &on_disk("ignore-keeper.mp4"),
                 1,
                 Some("0000000000000000".into()),
             )
@@ -4792,5 +4875,149 @@ mod tests {
             "one file should remain needing media info after cancel"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Trash of a NAS or of Linux, copies a NAS makes itself, and side files of macOS
+    #[test]
+    fn nas_trash_and_side_files_are_not_videos() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["#recycle", "@Recycle", ".Trash-1000/files", "@eaDir/a.mp4", "Trash-1"] {
+            let folder = dir.path().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("a.mp4"), b"a").unwrap();
+            let kept = folder.ends_with("Trash-1");
+            assert_eq!(is_video_path(&folder.join("a.mp4")), kept, "{folder:?}");
+        }
+        fs::write(dir.path().join("._b.mp4"), b"side").unwrap();
+        fs::write(dir.path().join("_.b.mp4"), b"real").unwrap();
+        let mut found: Vec<_> = walk(dir.path(), &ScanWalkOptions::default())
+            .files
+            .iter()
+            .map(|f| f.path.strip_prefix(dir.path()).unwrap().to_path_buf())
+            .collect();
+        found.sort();
+        assert_eq!(found, [Path::new("Trash-1").join("a.mp4"), PathBuf::from("_.b.mp4")]);
+    }
+
+    const HASH: &str = "abcdabcdabcdabcd";
+    const NEAR_HASH: &str = "abcdabcdabcdabce";
+
+    /// A file on disk with its row
+    fn add(db: &Database, path: &Path, content: &[u8], phash: Option<&str>) -> i64 {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+        db.insert_file(path.to_str().unwrap(), content.len() as u64, phash.map(String::from))
+            .unwrap()
+    }
+
+    fn hashed(db: &Database, id: i64, phash: &str) -> PhashApplyOutcome {
+        let results = [(id, Some(phash.to_string()))];
+        write_phashes(db, &results, None, test_near_phash_max_distance).unwrap()[0].1.clone()
+    }
+
+    #[test]
+    fn a_file_is_no_duplicate_of_files_that_are_gone() {
+        for hash in [HASH, NEAR_HASH] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_memory_db();
+            let gone: Vec<i64> = ["clip.mkv", "older.avi"]
+                .iter()
+                .map(|name| {
+                    let id = add(&db, &dir.path().join(name), name.as_bytes(), Some(HASH));
+                    fs::remove_file(dir.path().join(name)).unwrap();
+                    id
+                })
+                .collect();
+            let new = add(&db, &dir.path().join("clip.mp4"), b"remuxed", None);
+            assert_eq!(hashed(&db, new, hash), PhashApplyOutcome::Written);
+            assert_eq!(db.get_file_by_id(new).unwrap().status, file_status::ready);
+            for id in gone {
+                assert_eq!(db.get_file_by_id(id).unwrap().status, file_status::missing);
+            }
+            // One that is there still counts
+            let there = add(&db, &dir.path().join("there.mp4"), b"another one", None);
+            assert_ne!(hashed(&db, there, HASH), PhashApplyOutcome::Written);
+        }
+    }
+
+    #[test]
+    fn a_file_we_are_moving_still_counts_as_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_memory_db();
+        let moving = dir.path().join("moving.mp4");
+        let keeper = add(&db, &moving, b"moving", Some(HASH));
+        fs::remove_file(&moving).unwrap();
+        db.set_pending_move_to(keeper, "/library/moving.mp4", None).unwrap();
+        let copy = add(&db, &dir.path().join("copy.mp4"), b"a copy", None);
+        assert!(matches!(hashed(&db, copy, HASH), PhashApplyOutcome::SkippedDuplicate { .. }));
+        assert_eq!(db.get_file_by_id(keeper).unwrap().status, file_status::ready);
+    }
+
+    #[test]
+    fn a_rated_or_played_file_is_never_removed_as_a_duplicate() {
+        let marks: [fn(&Database, i64); 2] = [
+            |db, id| db.set_file_rating(id, Some(5)).unwrap(),
+            |db, id| db.record_file_play(id).map(|_| ()).unwrap(),
+        ];
+        for mark in marks {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_memory_db();
+            add(&db, &dir.path().join("keeper.mp4"), b"keeper", Some(HASH));
+            let marked = add(&db, &dir.path().join("marked.mp4"), b"marked", None);
+            mark(&db, marked);
+            assert_eq!(hashed(&db, marked, HASH), PhashApplyOutcome::Written);
+            assert!(db.get_file_by_id(marked).is_ok());
+
+            // The same for a hash the user confirmed as a duplicate before
+            let other = "1111222233334444";
+            db.insert_duplicate_tombstone("/gone.mp4", 9, Some(other), None).unwrap();
+            let marked = add(&db, &dir.path().join("marked-2.mp4"), b"marked 2", None);
+            mark(&db, marked);
+            assert_eq!(hashed(&db, marked, other), PhashApplyOutcome::Written);
+            assert!(db.get_file_by_id(marked).is_ok());
+        }
+    }
+
+    /// Needs ffprobe or a stand-in that fails for files that are not there
+    #[test]
+    fn a_file_out_of_reach_is_probed_again_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let away = dir.path().join("away.mp4");
+        let id = {
+            let guard = db.lock().unwrap();
+            let path = away.to_str().unwrap();
+            guard.upsert_file_with_mtime(path, 1, None, Some(42)).unwrap().0
+        };
+        let jobs = [MediaInfoJob { file_id: id, path: away.clone() }];
+        let (results, _) = compute_media_info_jobs_with_probe_gate(&jobs, |_| {}, true, || false);
+        assert!(!results[0].should_stamp, "{results:?}");
+        write_media_info(&db.lock().unwrap(), &results).unwrap();
+        assert!(db.lock().unwrap().file_needs_media_info(id).unwrap());
+
+        // The backfill does not spend its limit on it, and says so once
+        let there = dir.path().join("there.mp4");
+        fs::write(&there, b"x").unwrap();
+        let path = there.to_str().unwrap();
+        db.lock().unwrap().upsert_file_with_mtime(path, 1, None, Some(42)).unwrap();
+        let run = || {
+            let cancel = AtomicBool::new(false);
+            backfill_media_info_with_progress(&db, 1, &cancel, |_| {}).unwrap().processed
+        };
+        assert_eq!(run(), 1);
+        let logs = db.lock().unwrap().list_error_logs(20).unwrap();
+        assert!(logs.iter().any(|log| log.message.contains("not reachable")), "{logs:?}");
+        assert!(logs.iter().all(|log| log.file_id != Some(id)), "{logs:?}");
+
+        // Stamped without any result by an earlier version, while the drive was away
+        let nothing = FileMediaInfoUpdate {
+            mtime: Some(42),
+            media_probed_mtime: Some(42),
+            ..FileMediaInfoUpdate::default()
+        };
+        db.lock().unwrap().update_file_media_info(id, &nothing).unwrap();
+        fs::write(&away, b"x").unwrap();
+        fs::remove_file(&there).unwrap();
+        assert_eq!(run(), 1);
     }
 }

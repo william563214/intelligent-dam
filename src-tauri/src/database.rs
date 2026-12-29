@@ -160,6 +160,14 @@ pub struct CodecCount {
     pub count: u64,
 }
 
+/// `D:/Videos/a.mp4` → `/Videos/a.mp4`; other paths stay as they are
+fn without_drive_letter(path: &str) -> &str {
+    match path.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    }
+}
+
 /// SQL expression that maps a codec column into N4 buckets without schema bump.
 /// Unprobed / probe-failed / confirmed-absent stay distinct from real codec names.
 fn codec_bucket_sql(codec_column: &str) -> String {
@@ -1060,7 +1068,8 @@ pub struct Database {
 /// 20 = AiTagBatches / AiTagItems (tags added through the AI interface)
 /// 21 = Follows / Releases / ReleaseFollows (new releases and wanted list)
 /// 22 = WatchSeen (folders the watcher looked through, videos that wait or stay)
-const SCHEMA_USER_VERSION: i32 = 22;
+/// 23 = RelinkedPaths (where a library row pointed before another copy took it over)
+const SCHEMA_USER_VERSION: i32 = 23;
 
 /// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
 pub fn current_schema_user_version() -> i32 {
@@ -1807,6 +1816,7 @@ impl Database {
             20 => self.run_migration_in_tx(20, Self::install_ai_access_schema),
             21 => self.run_migration_in_tx(21, Self::install_follows_schema),
             22 => self.run_migration_in_tx(22, Self::install_watch_seen_schema),
+            23 => self.run_migration_in_tx(23, Self::install_relinked_paths_schema),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -4110,6 +4120,22 @@ impl Database {
         LIMIT ?2
     ";
 
+    /// Probed files that gave no media field at all. Mostly damaged files, but also files
+    /// whose drive went away during the probe. In any order, so that the same damaged files
+    /// do not take every turn.
+    pub fn list_files_without_any_media_info(&self) -> SqliteResult<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, path FROM Files
+             WHERE status != ?1 AND ({}) = '{codec_bucket_probe_failed}'
+             ORDER BY random()",
+            codec_bucket_sql("video_codec")
+        ))?;
+        let rows = stmt.query_map(params![file_status::missing], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect()
+    }
+
     /// Paths still needing a probe attempt for background / command backfill (#130 SF3).
     pub fn list_files_needing_media_info(&self, limit: usize) -> SqliteResult<Vec<(i64, String)>> {
         let limit = limit.max(1) as i64;
@@ -4239,6 +4265,17 @@ impl Database {
         }
         best.map(|(id, dist)| Ok((self.get_file_by_id(id)?, dist)))
             .transpose()
+    }
+
+    /// Rating, plays or locked fields: things only the user can have put there, and that
+    /// would be gone with the row
+    pub fn has_personal_marks(&self, file_id: i64) -> SqliteResult<bool> {
+        Ok(self.get_file_personal_snapshot(file_id)?.is_some_and(|snap| {
+            snap.rating.is_some()
+                || snap.play_count > 0
+                || snap.last_played_at.is_some()
+                || snap.has_locked_fields
+        }))
     }
 
     /// Files.organized_at set (moved into place), or Metadata / FileTags present:
@@ -7867,6 +7904,41 @@ impl Database {
         Ok(true)
     }
 
+    fn install_relinked_paths_schema(&self) -> SqliteResult<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS RelinkedPaths (
+                path TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                phash TEXT NOT NULL
+            );",
+        )
+    }
+
+    /// True when a library row pointed at this very file before another copy took the row
+    /// over, for example because its drive was unplugged. The drive may have got another
+    /// letter since.
+    pub fn was_relinked_from(&self, file: &FileRecord) -> SqliteResult<bool> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM RelinkedPaths WHERE size = ?1 AND phash = lower(?2)",
+        )?;
+        let paths = stmt
+            .query_map(params![file.size as i64, file.phash.as_deref().map(str::trim)], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        let path = without_drive_letter(&file.path);
+        Ok(paths.iter().any(|old| without_drive_letter(old) == path))
+    }
+
+    /// Forget what was read from a file whose content was not complete at that time
+    pub(crate) fn clear_content_info(&self, file_id: i64) -> SqliteResult<()> {
+        self.conn.execute(
+            "UPDATE Files SET phash = NULL, media_probed_mtime = NULL WHERE id = ?1",
+            params![file_id],
+        )?;
+        Ok(())
+    }
+
     /// After a provisional import gains a phash, absorb it into a missing twin (#74)
     ///
     /// Deletes the provisional row only when it has no personal data / metadata /
@@ -7986,6 +8058,16 @@ impl Database {
                     file_status::ready,
                     missing_id
                 ],
+            )?;
+            // The old file may only be out of reach. When it returns, the user decides
+            self.conn.execute(
+                "INSERT OR REPLACE INTO RelinkedPaths (path, size, phash)
+                 VALUES (?1, ?2, lower(?3))",
+                params![missing.path, missing.size as i64, phash],
+            )?;
+            self.conn.execute(
+                "DELETE FROM RelinkedPaths WHERE path = ?1",
+                params![absorbed_path],
             )?;
             self.conn.execute("COMMIT", [])?;
             Ok(missing_id)
@@ -12451,7 +12533,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -12835,7 +12917,7 @@ mod tests {
     fn fresh_db_lands_at_schema_v17() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
         assert!(
             db.table_exists("scrape_choice_pending").expect("scp"),
             "fresh DB must have scrape_choice_pending"
@@ -13436,7 +13518,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -13576,7 +13658,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
 
         for table in [
             "field_provenance",

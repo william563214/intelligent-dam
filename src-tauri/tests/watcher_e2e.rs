@@ -233,95 +233,122 @@ fn write_chunked(path: &Path, chunks: usize, chunk_bytes: usize, pause: Duration
     }
 }
 
+/// #54: a file that is still open after a while is listed, but only read when it is done,
+/// also when its size was final from the start
 #[test]
-fn held_degrade_partial_ingest_then_modify_updates_same_row() {
-    // #54: held-degrade mid-pause partial ingest, then resume write grows the
-    // file so Modify(Data) refreshes the same Files row (final size + phash).
-    let mut opts = WatcherOptions::for_tests();
-    opts.stability.held_degrade_after = Duration::from_millis(250);
-    opts.stability.timeout = Duration::from_secs(12);
-    let fx = Fixture::with_options("partial_update", opts);
+fn a_file_accepted_while_it_was_open_is_read_when_it_is_done() {
+    for mode in [None, Some("same-size")] {
+        let mut opts = WatcherOptions::for_tests();
+        opts.stability.held_degrade_after = Duration::from_millis(250);
+        opts.stability.timeout = Duration::from_secs(12);
+        let fx = Fixture::with_options("partial_update", opts);
 
-    let dest = fx.path("partial-update.mp4");
-    let half = 512usize;
-    let total = half * 2;
-    let partial_hash = "aaaaaaaaaaaaaaaa";
-    let final_hash = "bbbbbbbbbbbbbbbb";
-    let sidecar = PathBuf::from(format!("{}.phash", dest.display()));
-    fs::write(&sidecar, partial_hash).expect("partial sidecar");
+        let dest = fx.path("partial-update.mp4");
+        let half = 512u64;
+        let sidecar = PathBuf::from(format!("{}.phash", dest.display()));
+        fs::write(&sidecar, "aaaaaaaaaaaaaaaa").expect("partial sidecar");
 
-    let mid = dest.with_extension("mid");
-    let _ = fs::remove_file(&mid);
-    let mut writer = KillChildOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_idam_pause_writer"))
-            .args([dest.to_str().expect("utf8 dest"), &half.to_string()])
-            .spawn()
-            .expect("spawn pause writer"),
-    );
+        let mut writer = KillChildOnDrop(
+            Command::new(env!("CARGO_BIN_EXE_idam_pause_writer"))
+                .args([dest.to_str().expect("utf8 dest"), &half.to_string()])
+                .args(mode)
+                .spawn()
+                .expect("spawn pause writer"),
+        );
+        assert!(
+            wait_until(ingest_timeout, || fx.file_count() == 1),
+            "listed during the pause"
+        );
+        let partial = get_all_files(&fx.db).expect("list").remove(0).file;
+        assert_eq!(partial.size, half);
+        thread::sleep(quiet_time);
+        assert_eq!(fx.all_jobs().len(), 0, "nothing is read from half a file");
 
-    assert!(
-        wait_until(ingest_timeout, || mid.exists()),
-        "writer should reach mid-pause"
-    );
-    assert!(
-        wait_until(ingest_timeout, || fx.file_count() == 1),
-        "held degrade should ingest partial size during pause"
-    );
-    let (file_id, partial_size) = {
+        fs::write(&sidecar, "bbbbbbbbbbbbbbbb").expect("final sidecar");
+        fs::write(dest.with_extension("go"), b"1").expect("let the writer go on");
+        let status = writer.0.wait().expect("writer wait");
+        assert!(status.success(), "pause writer exit {status}");
+
+        assert!(wait_until(ingest_timeout, || fx.queued_job_count() == 1), "{mode:?}");
+        fx.queue.drain_for_test().expect("drain");
         let files = get_all_files(&fx.db).expect("list");
-        assert_eq!(files.len(), 1);
-        (files[0].file.id, files[0].file.size)
-    };
-    assert_eq!(partial_size, half as u64, "partial ingest size");
-
-    assert!(
-        wait_until(ingest_timeout, || fx.queued_job_count() >= 1),
-        "phash job after partial ingest"
-    );
-    let _ = fx.queue.drain_for_test().expect("drain partial phash");
-    {
-        let row = fx
-            .db
-            .lock()
-            .expect("lock")
-            .get_file_by_id(file_id)
-            .expect("partial row");
-        assert_eq!(row.phash.as_deref(), Some(partial_hash));
+        assert_eq!(files.len(), 1, "must not duplicate Files rows");
+        let done = &files[0].file;
+        assert_eq!(done.id, partial.id);
+        assert_eq!(done.size, if mode.is_some() { half } else { half * 2 });
+        assert_eq!(done.phash.as_deref(), Some("bbbbbbbbbbbbbbbb"));
     }
+}
 
-    fs::write(&sidecar, final_hash).expect("final sidecar");
-    fs::write(dest.with_extension("go"), b"1").expect("let the writer go on");
+/// The folder goes away like a drive that is unplugged, and comes back
+#[test]
+fn watching_goes_on_when_a_lost_folder_is_back() {
+    let fx = Fixture::watched_before("lost");
+    let other = fx.temp.path().join("other");
+    fs::create_dir_all(&other).expect("mkdir");
+    fx.open_with(&[&fx.watch_dir, &other], WatcherOptions::for_tests());
+    assert_eq!(fx.watcher.status().problem, None);
 
-    let status = writer.0.wait().expect("writer wait");
-    assert!(status.success(), "pause writer exit {status}");
+    let away = fx.temp.path().join("unplugged");
+    fs::rename(&fx.watch_dir, &away).expect("unplug");
+    assert!(wait_until(ingest_timeout, || fx.watcher.status().problem.is_some()));
+    let status = fx.watcher.status();
+    let problem = status.problem.expect("says why");
+    assert!(problem.contains(&fx.watch_dir.display().to_string()), "{problem}");
+    assert!(!problem.contains(&other.display().to_string()), "{problem}");
+    assert!(status.running, "the other folder is still watched");
 
-    assert!(
-        wait_until(ingest_timeout, || {
-            get_all_files(&fx.db)
-                .ok()
-                .and_then(|files| {
-                    (files.len() == 1
-                        && files[0].file.id == file_id
-                        && files[0].file.size == total as u64)
-                        .then_some(())
-                })
-                .is_some()
-        }),
-        "final size must update the same Files row via Modify(Data)"
-    );
+    fs::write(away.join("meanwhile.mp4"), b"added elsewhere").expect("write");
+    fs::rename(&away, &fx.watch_dir).expect("plug in");
+    assert!(wait_until(ingest_timeout, || fx.watcher.status().problem.is_none()));
+    assert!(fx.watcher.is_running());
+    assert!(wait_until(ingest_timeout, || fx.has_file_named("meanwhile.mp4")));
+    fx.add("later.mp4", "1111111111111111");
+    assert!(wait_until(ingest_timeout, || fx.has_file_named("later.mp4")));
 
-    assert!(
-        wait_until(ingest_timeout, || fx.queued_job_count() >= 1),
-        "size growth must enqueue a fresh phash job"
-    );
-    let drained = fx.queue.drain_for_test().expect("drain final phash");
-    assert!(drained >= 1, "expected final phash drain, got {drained}");
+    // Not started again behind the user's back
+    fs::rename(&fx.watch_dir, &away).expect("unplug");
+    assert!(wait_until(ingest_timeout, || fx.watcher.status().problem.is_some()));
+    fx.watcher.stop().expect("stop");
+    fs::rename(&away, &fx.watch_dir).expect("plug in");
+    thread::sleep(quiet_time);
+    assert!(!fx.watcher.is_running());
+    assert_eq!(fx.watcher.status().problem, None);
+}
 
+/// Like a recording that runs for hours and opens its file for every write
+#[test]
+fn a_growing_file_does_not_hold_up_the_others() {
+    let mut opts = WatcherOptions::for_tests();
+    opts.stability.timeout = Duration::from_secs(2);
+    let fx = Fixture::with_options("recording", opts);
+    let recording = fx.path("recording.mkv");
+    let stop = Arc::new(Mutex::new(false));
+    let writer = {
+        let (stop, recording) = (Arc::clone(&stop), recording.clone());
+        thread::spawn(move || {
+            while !*stop.lock().expect("stop") {
+                let mut options = fs::OpenOptions::new();
+                let file = options.create(true).append(true).open(&recording);
+                file.expect("open").write_all(b"more").expect("append");
+                thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    // Enough events for many waits
+    thread::sleep(Duration::from_secs(3));
+    for name in ["finished-1.mp4", "finished-2.mp4"] {
+        fs::write(fx.path(name), name).expect("write");
+        let taken = wait_until(Duration::from_secs(5), || fx.has_file_named(name));
+        assert!(taken, "{name} waits for the recording");
+    }
+    assert!(!fx.has_file_named("recording.mkv"));
+    *stop.lock().expect("stop") = true;
+    writer.join().expect("writer");
+    assert!(wait_until(ingest_timeout, || fx.has_file_named("recording.mkv")));
+    let size = recording.metadata().expect("size").len();
     let files = get_all_files(&fx.db).expect("list");
-    assert_eq!(files.len(), 1, "must not duplicate Files rows");
-    assert_eq!(files[0].file.id, file_id);
-    assert_eq!(files[0].file.size, total as u64);
-    assert_eq!(files[0].file.phash.as_deref(), Some(final_hash));
+    assert!(files.iter().any(|f| f.file.size == size), "complete");
 }
 
 #[test]

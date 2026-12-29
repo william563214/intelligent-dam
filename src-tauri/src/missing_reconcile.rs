@@ -1229,4 +1229,117 @@ mod tests {
         assert!(result.deleted_row_count <= 1);
         assert!(db.get_file_by_id(live_id).is_ok());
     }
+
+    const HASH: &str = "abcdabcdabcdabcd";
+
+    /// A file that was just found, hashed like the scan and the watcher do it
+    fn found(db: &Database, path: &Path) -> (i64, crate::scanner::PhashApplyOutcome) {
+        let size = fs::metadata(path).unwrap().len();
+        let id = db.insert_file(path.to_str().unwrap(), size, None).unwrap();
+        let hashes = [(id, Some(HASH.to_string()))];
+        (id, crate::scanner::write_phashes(db, &hashes, None, 4).unwrap()[0].1.clone())
+    }
+
+    #[test]
+    fn a_file_that_returns_after_a_copy_took_its_row_is_shown_as_a_duplicate() {
+        use crate::scanner::PhashApplyOutcome;
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        let (drive, away) = (tmp.path().join("DriveA"), tmp.path().join("unplugged"));
+        let original = drive.join("lib").join("a.mp4");
+        write_file(&original, b"same");
+        let id = db.insert_file(original.to_str().unwrap(), 4, Some(HASH.into())).unwrap();
+        db.set_file_rating(id, Some(5)).unwrap();
+
+        fs::rename(&drive, &away).unwrap();
+        let backup = tmp.path().join("backup").join("a.mp4");
+        write_file(&backup, b"same");
+        found(&db, &backup);
+        let row = db.get_file_by_id(id).unwrap();
+        assert_eq!(row.path, normalize_db_path(backup.to_str().unwrap()));
+        assert_eq!((row.status.as_str(), row.rating), (file_status::ready, Some(5)));
+        assert_eq!(db.count_files().unwrap(), 1);
+
+        fs::rename(&away, &drive).unwrap();
+        let (returned, outcome) = found(&db, &original);
+        let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: id, distance: 0 };
+        assert_eq!(outcome, suspected);
+        let row = db.get_file_by_id(returned).unwrap();
+        assert_eq!(row.status, file_status::suspected_duplicate);
+
+        // Any other copy is still dropped
+        let copy = tmp.path().join("copy.mp4");
+        write_file(&copy, b"same");
+        assert!(matches!(found(&db, &copy).1, PhashApplyOutcome::SkippedDuplicate { .. }));
+    }
+
+    #[test]
+    fn a_library_on_a_drive_with_another_letter_is_linked_again() {
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        let drives = ["DriveD", "DriveE", "DriveD"].map(|name| tmp.path().join(name));
+        write_file(&drives[0].join("a.mp4"), b"same");
+        let path = drives[0].join("a.mp4");
+        let id = db.insert_file(path.to_str().unwrap(), 4, Some(HASH.into())).unwrap();
+        db.set_file_rating(id, Some(5)).unwrap();
+        for step in drives.windows(2) {
+            fs::rename(&step[0], &step[1]).unwrap();
+            let path = step[1].join("a.mp4");
+            let (_, outcome) = found(&db, &path);
+            assert_eq!(outcome, crate::scanner::PhashApplyOutcome::Written);
+            let row = db.get_file_by_id(id).unwrap();
+            assert_eq!(row.path, normalize_db_path(path.to_str().unwrap()));
+            assert_eq!((row.status.as_str(), row.rating), (file_status::ready, Some(5)));
+            assert_eq!(db.count_files().unwrap(), 1);
+        }
+    }
+
+    /// The drive came back, but Windows gave it another letter
+    #[test]
+    fn a_returning_file_is_recognized_under_another_drive_letter() {
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        db.conn
+            .execute(
+                "INSERT INTO RelinkedPaths (path, size, phash) VALUES ('D:/lib/a.mp4', 4, ?1)",
+                [HASH],
+            )
+            .unwrap();
+        for (path, size, known) in [
+            ("F:/lib/a.mp4", 4, true),
+            ("D:/lib/a.mp4", 4, true),
+            ("F:/other/a.mp4", 4, false),
+            ("D:/lib/a.mp4", 5, false),
+        ] {
+            let id = db.insert_file(path, size, Some(HASH.to_uppercase())).unwrap();
+            let row = crate::database::FileRecord { path: path.into(), ..db.get_file_by_id(id).unwrap() };
+            assert_eq!(db.was_relinked_from(&row).unwrap(), known, "{path} {size}");
+            db.delete_file_record(id).unwrap();
+        }
+    }
+
+    #[test]
+    fn upgrades_from_v22_and_keeps_files() {
+        let tmp = TempDir::new().unwrap();
+        let id = {
+            let db = open_db(tmp.path());
+            let id = db.insert_file("/v/keep.mp4", 1, Some(HASH.into())).unwrap();
+            db.remember_watched("/v/left.mp4", 3, "left").unwrap();
+            db.conn
+                .execute_batch("DROP TABLE RelinkedPaths; PRAGMA user_version = 22;")
+                .unwrap();
+            id
+        };
+        let db = open_db(tmp.path());
+        let version = crate::database::current_schema_user_version();
+        assert_eq!(db.read_user_version().unwrap(), version);
+        let row = db.get_file_by_id(id).unwrap();
+        assert_eq!((row.size, row.phash.as_deref()), (1, Some(HASH)));
+        assert!(!db.was_relinked_from(&row).unwrap());
+        let left: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM WatchSeen", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
+    }
 }
