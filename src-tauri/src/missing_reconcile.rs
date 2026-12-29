@@ -197,10 +197,6 @@ fn is_separator(c: char) -> bool {
 /// Length of the part of `path` that names the drive, share or mounted disk:
 /// `D:`, `//server/share`, `/Volumes/Name`, `/media/user/Name`
 fn volume_len(path: &str) -> Option<usize> {
-    let bytes = path.as_bytes();
-    if bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Some(2);
-    }
     let names_after = |start: usize, names: usize| {
         let rest = &path[start..];
         let mut ends = rest.match_indices(is_separator).map(|(i, _)| start + i);
@@ -210,6 +206,10 @@ fn volume_len(path: &str) -> Option<usize> {
     #[cfg(test)]
     if let Some(at) = path.find(tests::volumes_dir) {
         return names_after(at + tests::volumes_dir.len() + 1, 1);
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(2);
     }
     if path.starts_with("//") || path.starts_with("\\\\") {
         return names_after(2, 2);
