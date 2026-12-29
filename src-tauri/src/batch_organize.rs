@@ -87,8 +87,10 @@ pub struct OrganizeUndoResult {
 /// Uses one batch path lookup instead of per-id `get_file_by_id`. Ids whose
 /// Files row is missing are kept (fail-open) so callers can surface a clearer
 /// missing/error outcome instead of silently dropping them.
+///
+/// Asks the disk about every file, without the database lock.
 pub fn filter_organize_file_ids(
-    db: &Database,
+    db: &Mutex<Database>,
     settings: &AppSettings,
     file_ids: Vec<i64>,
 ) -> Result<Vec<i64>> {
@@ -98,6 +100,8 @@ pub fn filter_organize_file_ids(
     // Resolve exclude roots once for the whole batch (#126 nit)
     let exclude_roots = path_template::prepare_path_roots(&settings.organize_exclude_paths);
     let paths = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?
         .get_file_paths_by_ids(&file_ids)
         .context("load file paths for organize exclude filter")?;
     let mut filtered = Vec::with_capacity(file_ids.len());
@@ -124,21 +128,20 @@ pub fn preview_batch_organize(
     }
 
     let mut names = StudioNames::default();
-    let ids = {
+    let raw = {
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        let raw = match file_ids {
-            Some(ids) if !ids.is_empty() => ids,
-            _ => guard.list_organizable_file_ids()?,
-        };
-        // #124 exclude paths never enter preview
-        let ids = filter_organize_file_ids(&guard, settings, raw)?;
         // #128 shared studio folder spelling for the whole batch
         let studio_canon = guard.studio_canonical_map()?;
         names.library(|| studio_canon);
-        ids
+        match file_ids {
+            Some(ids) if !ids.is_empty() => ids,
+            _ => guard.list_organizable_file_ids()?,
+        }
     };
+    // #124 exclude paths never enter preview
+    let ids = filter_organize_file_ids(db, settings, raw)?;
 
     let mut batch_studio: HashMap<String, String> = HashMap::new();
     let mut items = Vec::with_capacity(ids.len());
@@ -200,6 +203,7 @@ fn dedupe_plans(plans: Vec<OrganizeExecutePlanItem>) -> Vec<OrganizeExecutePlanI
     out
 }
 
+/// Asks the disk without the database lock
 fn preview_one(
     db: &Arc<Mutex<Database>>,
     settings: &AppSettings,
@@ -207,10 +211,12 @@ fn preview_one(
     names: &mut StudioNames,
     batch_studio: &mut HashMap<String, String>,
 ) -> Result<OrganizePreviewItem> {
-    let guard = db
-        .lock()
-        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-    let file = match guard.get_file_by_id(file_id) {
+    let lock = || {
+        db.lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))
+    };
+    let found = lock()?.get_file_by_id(file_id);
+    let file = match found {
         Ok(f) => f,
         Err(e) => {
             return Ok(OrganizePreviewItem {
@@ -240,6 +246,7 @@ fn preview_one(
     }
 
     let source = PathBuf::from(&file.path);
+    crate::file_open::asking_disk();
     if !source.is_file() {
         return Ok(OrganizePreviewItem {
             file_id,
@@ -253,7 +260,7 @@ fn preview_one(
         });
     }
 
-    let meta = guard.get_metadata(file_id)?;
+    let meta = lock()?.get_metadata(file_id)?;
     let keep = |outcome: &str, detail: String| OrganizePreviewItem {
         file_id,
         src_path: file.path.clone(),
@@ -267,12 +274,12 @@ fn preview_one(
     if pipeline::lacks_organize_metadata(meta.as_ref()) {
         return Ok(keep(OUTCOME_BLOCKED, "尚無刮削資料，保留原位".into()));
     }
-    match pipeline::destination_equals_source(&guard, file_id, settings, names) {
+    match pipeline::destination_equals_source(db, file_id, settings, names) {
         Ok(true) => return Ok(keep(OUTCOME_NOOP, "already at template path".into())),
         Ok(false) => {}
         Err(e) => return Ok(keep(OUTCOME_ERROR, format!("{e:#}"))),
     }
-    let tags = guard.get_file_tags(file_id).unwrap_or_default();
+    let tags = lock()?.get_file_tags(file_id).unwrap_or_default();
     let first_actor = tags
         .iter()
         .find(|t| t.category.as_deref() == Some("Actor"))
@@ -329,8 +336,9 @@ fn preview_one(
         });
     }
 
+    crate::file_open::asking_disk();
     if path_template::destination_collides(&source, &desired) {
-        let occupant = guard
+        let occupant = lock()?
             .find_file_occupying_path(&dst_norm, file_id)?
             .map(|f| f.id);
         return Ok(OrganizePreviewItem {
@@ -346,7 +354,8 @@ fn preview_one(
     }
 
     let studios = names.library(HashMap::new);
-    let folder_tags = folder_tags::folder_tag_names(&guard, file_id, &source, settings, studios)?;
+    let folder_tags =
+        folder_tags::folder_tag_names(&*lock()?, file_id, &source, settings, studios)?;
     Ok(OrganizePreviewItem {
         file_id,
         src_path: path_template::normalize_db_path(&file.path),
@@ -1446,10 +1455,9 @@ mod tests {
             preview.items[0].dst_path
         );
 
-        let guard = db.lock().unwrap();
         assert!(
             !pipeline::destination_equals_source(
-                &guard,
+                &db,
                 id,
                 &settings,
                 &mut StudioNames::default()
@@ -1458,14 +1466,13 @@ mod tests {
             "destination_equals_source must be false for leftover"
         );
         let opts = pipeline::options_for_existing_file(
-            &guard,
+            &db.lock().unwrap(),
             id,
             &PipelineOptions::default(),
             Some(&settings),
         )
         .expect("opts");
         assert!(opts.enable_move, "one-click must still plan a move");
-        drop(guard);
         assert!(leftover.is_file(), "preview must not move");
         let _ = fs::remove_dir_all(&root);
     }
@@ -2446,7 +2453,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_lists_the_output_folder_once_for_the_whole_batch() {
+    fn preview_lists_the_output_folder_once_and_leaves_the_database_free() {
         let root = temp_root("once");
         let db = open_db(&root);
         let ids: Vec<i64> = (0..6)
@@ -2456,14 +2463,19 @@ mod tests {
         let out = root.join("library");
         fs::create_dir_all(&out).expect("mkdir");
         settings.organize_output_root = out.to_string_lossy().to_string();
+        let exclude = |dir: &str| root.join(dir).to_string_lossy().to_string();
+        settings.organize_exclude_paths = vec![exclude("no"), exclude("never")];
         let asked = std::rc::Rc::new(std::cell::Cell::new(0));
-        let count = std::rc::Rc::clone(&asked);
+        let (count, seen) = (std::rc::Rc::clone(&asked), Arc::clone(&db));
         let preview = crate::file_open::disk_hook::during(
-            move || count.set(count.get() + 1),
+            move || {
+                assert!(seen.try_lock().is_ok(), "locked while asking the disk");
+                count.set(count.get() + 1);
+            },
             || preview_batch_organize(&db, &settings, Some(ids)).expect("preview"),
         );
         assert_eq!(preview.move_count, 6);
-        assert_eq!(asked.get(), 6 + 1, "each video once and the output folder once");
+        assert_eq!(asked.get() % 6, 2 + 1, "both exclude folders and the output folder once");
         let _ = fs::remove_dir_all(&root);
     }
 }

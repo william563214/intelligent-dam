@@ -10,6 +10,7 @@ const queryLibraryPendingCounts = vi.fn();
 const listFilteredFileIds = vi.fn();
 const batchEditFilesMetadata = vi.fn();
 const previewBatchOrganize = vi.fn();
+const executeBatchOrganize = vi.fn();
 const enqueuePipelineJobs = vi.fn();
 const organizeEligibleFiles = vi.fn();
 const listTags = vi.fn(
@@ -44,7 +45,7 @@ vi.mock("../api", () => ({
   getSettings: () => getSettings(),
   getLastUndoableOrganizeBatch: () => getLastUndoableOrganizeBatch(),
   enqueuePipelineJobs: (...args: unknown[]) => enqueuePipelineJobs(...args),
-  executeBatchOrganize: vi.fn(),
+  executeBatchOrganize: () => executeBatchOrganize(),
   organizeEligibleFiles: () => organizeEligibleFiles(),
   previewBatchOrganize: () => previewBatchOrganize(),
   undoLastOrganizeBatch: vi.fn(),
@@ -657,6 +658,52 @@ describe("FileBrowser library query follow-up (#136)", () => {
     await settle_browser();
     expect(by_text("確認執行")!.disabled).toBe(true);
     expect(by_text("預覽整理")).toBeUndefined();
+    await unmount();
+  });
+
+  it.each([
+    [undefined, "失敗 1（batch #7）"],
+    [0, "失敗 1（batch #7）"],
+    [1, "失敗 1，1 項結果不明，下次啟動會再確認（batch #7）"],
+  ])("tells how many moves have an unknown result: %s", async (unfinished, text) => {
+    previewBatchOrganize.mockResolvedValue({
+      items: [{ fileId: 1, dstPath: "C:/lib/a.mp4", outcome: "move" }],
+      moveCount: 1,
+      skipCount: 0,
+    });
+    executeBatchOrganize.mockResolvedValue({
+      batchId: 7,
+      moved: 0,
+      skipped: 0,
+      failed: 1,
+      planChanged: 0,
+      unfinished,
+      items: [],
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    for (const label of ["整理", "預覽整理", "確認執行"]) {
+      const button = Array.from(el.querySelectorAll("button")).find((node) =>
+        node.textContent?.startsWith(label)
+      );
+      await act(async () => button!.click());
+      await settle_browser();
+    }
+    expect(el.textContent).toContain(text);
+    confirm.mockRestore();
+    await unmount();
+  });
+
+  it("keeps the tags and studios when the settings cannot be read", async () => {
+    getSettings.mockRejectedValue("設定檔內容有誤");
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const options = Array.from(el.querySelectorAll("option"), (o) => o.value);
+    expect(options).toContain("StudioA");
+    expect(el.textContent).toContain("設定檔內容有誤");
     await unmount();
   });
 

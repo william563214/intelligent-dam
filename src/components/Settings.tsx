@@ -1397,7 +1397,7 @@ export default function Settings() {
           <p className="font-medium">載入設定失敗</p>
           <p className="mt-1">{loadError}</p>
           <p className="mt-2 text-red-600">
-            已停用儲存 避免用空白預設覆寫磁碟上的設定。修好設定檔前，自動整理與監控匯入也會暫停。
+            已停用儲存 避免用空白預設覆寫磁碟上的設定。修好設定檔前，自動整理與監控匯入也會暫停，修好後自動繼續。
           </p>
           <button
             type="button"

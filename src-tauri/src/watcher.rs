@@ -83,6 +83,9 @@ const default_debounce_window: Duration = Duration::from_millis(750);
 #[allow(non_upper_case_globals)]
 const debounce_capacity: usize = 256;
 
+#[allow(non_upper_case_globals)]
+const default_settings_retry_delay: Duration = Duration::from_secs(5);
+
 /// Tunables for ingest (stability gate + path debounce). Production uses [`Default`].
 #[derive(Debug, Clone)]
 pub struct WatcherOptions {
@@ -90,6 +93,10 @@ pub struct WatcherOptions {
     pub debounce_window: Duration,
     /// When set skips `PipelineOptions::from_env` and AppHandle settings load
     pub pipeline_override: Option<PipelineOptions>,
+    /// Where the settings come from without an app (tests)
+    pub settings_dir: Option<PathBuf>,
+    /// Time between two looks whether broken settings can be read again
+    pub settings_retry_delay: Duration,
 }
 
 impl Default for WatcherOptions {
@@ -99,6 +106,8 @@ impl Default for WatcherOptions {
             stability: StabilityOptions::from_env(),
             debounce_window: default_debounce_window,
             pipeline_override: None,
+            settings_dir: None,
+            settings_retry_delay: default_settings_retry_delay,
         }
     }
 }
@@ -115,6 +124,8 @@ impl WatcherOptions {
                 enable_move: false,
                 enable_preview: false,
             }),
+            settings_dir: None,
+            settings_retry_delay: Duration::from_millis(200),
         }
     }
 }
@@ -241,6 +252,8 @@ struct SessionFlags {
     cancel_jobs: Arc<AtomicBool>,
     /// The user sent the waiting videos on
     import_waiting: Arc<AtomicBool>,
+    /// Why new videos are not taken in for now
+    settings_problem: Arc<Mutex<Option<String>>>,
 }
 
 struct ActiveWatch {
@@ -276,10 +289,11 @@ impl WatcherManager {
     pub fn status(&self) -> WatcherStatus {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.as_ref();
+        let paused = active.and_then(|a| lock_text(&a.flags.settings_problem).clone());
         WatcherStatus {
             running: active.is_some(),
             watched_paths: active.map(|a| a.watched_paths.clone()).unwrap_or_default(),
-            problem: self.problem.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            problem: paused.or_else(|| lock_text(&self.problem).clone()),
             waiting: 0,
         }
     }
@@ -395,6 +409,39 @@ impl WatcherManager {
         queue: Arc<TaskQueue>,
     ) -> Result<WatcherStatus> {
         self.spawn_watch(paths, missing, Some(app), db, queue, WatcherOptions::default())
+    }
+
+    /// Start with the program. Without readable settings nobody knows what to watch, so this
+    /// waits until they are repaired or reset. Blocks meanwhile.
+    pub fn start_when_settings_can_be_read(
+        &self,
+        load_settings: impl Fn() -> Result<AppSettings>,
+        app: Option<AppHandle>,
+        db: Arc<Mutex<Database>>,
+        queue: Arc<TaskQueue>,
+        options: WatcherOptions,
+        tell: impl Fn(),
+    ) {
+        let mut told: Option<String> = None;
+        let settings = loop {
+            match load_settings() {
+                Ok(settings) => break settings,
+                Err(e) => {
+                    let problem = format!("{e:#}");
+                    if told.as_ref() != Some(&problem) {
+                        self.set_problem(Some(problem.clone()));
+                        told = Some(problem);
+                        tell();
+                    }
+                    thread::sleep(options.settings_retry_delay);
+                }
+            }
+        };
+        if told.is_some() && *lock_text(&self.problem) == told {
+            self.set_problem(None);
+        }
+        self.start_on_launch(&settings, app, db, queue, options);
+        tell();
     }
 
     /// Start with the program, if the user asked for that. The program opens either way,
@@ -538,6 +585,10 @@ impl Drop for WatcherManager {
             Self::join_worker(handle, Duration::from_secs(2));
         }
     }
+}
+
+fn lock_text(text: &Mutex<Option<String>>) -> MutexGuard<'_, Option<String>> {
+    text.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock_db(db: &Mutex<Database>) -> Result<MutexGuard<'_, Database>> {
@@ -751,6 +802,7 @@ fn ingest_worker(
         stop: stop_flag,
         cancel_jobs,
         import_waiting,
+        settings_problem,
     } = flags;
     let mut recent: VecDeque<(String, Instant)> = VecDeque::new();
     // Videos of a folder that arrived as a whole. Files copied in one by one also
@@ -759,30 +811,66 @@ fn ingest_worker(
     // Still being written when the wait ended; their next change starts another wait
     let mut unfinished: HashSet<String> = HashSet::new();
 
-    // The folders are being watched by now, so nothing slips in between
-    let missed = app.as_ref().map(pipeline::load_settings).transpose().and_then(|settings| {
-        let walk_options = ScanWalkOptions {
-            exclude_patterns: settings.unwrap_or_default().scan_exclude_patterns,
-        };
-        missed_videos(&folders, &db, &walk_options, &stop_flag)
-    });
-    match missed {
-        Ok(missed) => {
-            for ScannedFile { path, size, .. } in missed {
-                if size == 0 {
-                    unfinished.insert(path.to_string_lossy().to_string());
-                } else {
-                    in_folder.push_back(DetectedPath { path, kind: "missed" });
+    // None without an app, unless a test has its own
+    let load_settings = || match (&app, &options.settings_dir) {
+        (Some(app), _) => pipeline::load_settings(app).map(Some),
+        (None, Some(dir)) => crate::settings::SettingsStore::new(dir).load().map(Some),
+        (None, None) => Ok(None),
+    };
+    // Shown in the status until the settings can be read again
+    let pause = |error: &anyhow::Error| {
+        let error = format!("{error:#}");
+        crate::commands::persist_settings_warning(&db, &error);
+        let problem = format!("{error}。新影片暫不匯入，修好後會自動補收");
+        if lock_text(&settings_problem).replace(problem.clone()).as_ref() != Some(&problem) {
+            if let Some(app) = &app {
+                let _ = app.emit(status_event_name, ());
+            }
+        }
+    };
+
+    // The folders are being watched by now, so nothing slips in between. Looked through
+    // again after a time without settings, when new videos were left where they are
+    let mut next_look = Some(Instant::now());
+    let mut waiting_again = false;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        if next_look.is_some_and(|at| at <= Instant::now()) {
+            next_look = None;
+            match load_settings() {
+                Ok(settings) => {
+                    let walk_options = ScanWalkOptions {
+                        exclude_patterns: settings.unwrap_or_default().scan_exclude_patterns,
+                    };
+                    match missed_videos(&folders, &db, &walk_options, &stop_flag) {
+                        Ok(missed) => {
+                            for ScannedFile { path, size, .. } in missed {
+                                if size == 0 {
+                                    unfinished.insert(path.to_string_lossy().to_string());
+                                } else {
+                                    in_folder.push_back(DetectedPath { path, kind: "missed" });
+                                }
+                            }
+                        }
+                        Err(e) => app_log::warn(&format!(
+                            "watcher: looking for missed videos failed: {e:#}"
+                        )),
+                    }
+                    lock_text(&settings_problem).take();
+                    if std::mem::take(&mut waiting_again) {
+                        import_waiting.store(true, Ordering::SeqCst);
+                    }
+                    if let Some(app) = app.as_ref().filter(|_| !stop_flag.load(Ordering::SeqCst)) {
+                        tell_waiting(app, &db, &folders);
+                    }
+                }
+                Err(e) => {
+                    pause(&e);
+                    next_look = Some(Instant::now() + options.settings_retry_delay);
                 }
             }
         }
-        Err(e) => app_log::warn(&format!("watcher: looking for missed videos failed: {e:#}")),
-    }
-    if let Some(app) = app.as_ref().filter(|_| !stop_flag.load(Ordering::SeqCst)) {
-        tell_waiting(app, &db, &folders);
-    }
 
-    while !stop_flag.load(Ordering::SeqCst) {
         // Asked again while they are still being taken: once is enough
         if import_waiting.swap(false, Ordering::SeqCst)
             && !in_folder.iter().any(|d| d.kind == waiting_kind)
@@ -939,19 +1027,23 @@ fn ingest_worker(
             None => continue,
         };
 
-        let settings = match app.as_ref().map(pipeline::load_settings).transpose() {
+        let settings = match load_settings() {
             Ok(settings) => settings,
             Err(e) => {
                 // Without the exclude rules and folders of the user the file stays as it is
-                let error = format!("{e:#}");
-                crate::commands::persist_settings_warning(&db, &error);
+                pause(&e);
+                next_look.get_or_insert(Instant::now() + options.settings_retry_delay);
+                if detected.kind == waiting_kind {
+                    // A look leaves these to the user, who has already answered
+                    waiting_again = true;
+                }
                 let _ = emit_event(
                     app.as_ref(),
                     WatcherFileEvent {
                         path: path_str,
                         kind: detected.kind.to_string(),
                         file_id: None,
-                        error: Some(error),
+                        error: Some(format!("{e:#}")),
                     },
                 );
                 continue;
@@ -1482,6 +1574,8 @@ mod tests {
         let options = WatcherOptions {
             stability,
             debounce_window: Duration::from_millis(20),
+            settings_dir: None,
+            settings_retry_delay: Duration::from_millis(20),
             pipeline_override: Some(PipelineOptions {
                 enable_scrape: false,
                 enable_move: false,
@@ -1755,5 +1849,107 @@ mod tests {
         assert!(!is_duplicate(&mut recent, "/a/b.mp4", window));
         assert!(is_duplicate(&mut recent, "/a/b.mp4", window));
         assert!(!is_duplicate(&mut recent, "/a/c.mp4", window));
+    }
+
+    /// Waits for the watcher; the limit is only for a test that fails
+    fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn videos_that_arrive_while_the_settings_are_broken_are_taken_in_afterwards() {
+        let dir = unique_temp_dir("broken_settings");
+        let videos = dir.join("videos");
+        fs::create_dir_all(&videos).unwrap();
+        let settings = dir.join("settings.json");
+        fs::write(&settings, "{}").unwrap();
+        let db = Database::new(dir.join("library.db").to_str().unwrap()).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let queue = Arc::new(TaskQueue::with_concurrency(1));
+        queue.bind_database(Arc::clone(&db)).unwrap();
+        let flags = SessionFlags::default();
+        let options = WatcherOptions {
+            stability: StabilityOptions::for_tests(),
+            debounce_window: Duration::from_millis(20),
+            settings_dir: Some(dir.clone()),
+            settings_retry_delay: Duration::from_millis(50),
+            pipeline_override: Some(PipelineOptions {
+                enable_scrape: false,
+                enable_move: false,
+                enable_preview: false,
+            }),
+        };
+        let (tx, rx) = mpsc::channel();
+        let arrive = |name: &str| {
+            let path = videos.join(name);
+            fs::write(&path, name).unwrap();
+            tx.send(DetectedPath { path, kind: "created" }).unwrap();
+        };
+        let worker = {
+            let (flags, db) = (flags.clone(), Arc::clone(&db));
+            let folders = vec![videos.to_string_lossy().to_string()];
+            thread::spawn(move || {
+                let suppressions = Arc::new(PathSuppression::default());
+                ingest_worker(rx, flags, folders, None, db, suppressions, queue, options)
+            })
+        };
+        let count = || db.lock().unwrap().count_files().unwrap();
+        let problem = || lock_text(&flags.settings_problem).clone();
+        arrive("before.mp4");
+        eventually("the first video", || count() == 1);
+        assert_eq!(problem(), None);
+
+        fs::write(&settings, "{broken").unwrap();
+        arrive("during.mp4");
+        eventually("the status tells", || problem().is_some());
+        assert!(problem().unwrap().contains("補收"));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(count(), 1, "its exclude rules are not known");
+
+        fs::write(&settings, "{}").unwrap();
+        eventually("the video is caught up on", || count() == 2);
+        assert_eq!(problem(), None);
+        flags.stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_watcher_starts_once_broken_settings_are_repaired() {
+        let dir = unique_temp_dir("repaired_settings");
+        let videos = dir.join("videos");
+        fs::create_dir_all(&videos).unwrap();
+        let store = crate::settings::SettingsStore::new(&dir);
+        let watch = AppSettings {
+            watch_on_startup: true,
+            scan_directories: vec![videos.to_string_lossy().to_string()],
+            ..AppSettings::default()
+        };
+        for (repaired, starts) in [(watch, true), (AppSettings::default(), false)] {
+            fs::write(dir.join("settings.json"), "{broken").unwrap();
+            let manager = WatcherManager::new();
+            let db = Arc::new(Mutex::new(Database::new(":memory:").unwrap()));
+            let queue = Arc::new(TaskQueue::with_concurrency(1));
+            let options = WatcherOptions {
+                settings_retry_delay: Duration::from_millis(20),
+                ..WatcherOptions::default()
+            };
+            thread::scope(|threads| {
+                threads.spawn(|| {
+                    let load = || store.load();
+                    manager.start_when_settings_can_be_read(load, None, db, queue, options, || {})
+                });
+                eventually("the reason", || manager.status().problem.is_some());
+                store.save(&repaired).unwrap();
+            });
+            assert_eq!(manager.is_running(), starts);
+            assert_eq!(manager.status().problem, None, "the file is fine now");
+            manager.stop().unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

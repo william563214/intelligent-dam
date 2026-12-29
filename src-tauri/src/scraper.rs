@@ -29,11 +29,16 @@ pub enum ScrapeRunResult {
     },
 }
 
+/// Told once for the whole library, since it is not about one video
+#[allow(non_upper_case_globals)]
+pub(crate) const no_source_set_up: &str =
+    "尚未設定刮削來源，請到「設定」填入 AVDC 路徑、StashDB 或 ThePornDB 的金鑰";
+
 /// No source had a match
 #[derive(Debug)]
 pub struct ScrapeFailed {
     message: String,
-    /// Every source was unreachable, too busy or not set up. Nothing is known about the
+    /// Every source was unreachable, too busy, not set up or could not be asked. Nothing is known about the
     /// video itself, so asking again later makes sense
     pub no_answer: bool,
 }
@@ -109,8 +114,8 @@ pub struct SourceFailure {
     pub source: String,
     pub message: String,
     pub retryable_degrade: bool,
-    /// The settings lack what this source needs, so nothing was asked
-    pub not_configured: bool,
+    /// The settings or the video lack what this source needs
+    pub not_asked: bool,
     pub http_status: Option<u16>,
 }
 
@@ -120,19 +125,21 @@ impl SourceFailure {
             source: source.to_string(),
             message: message.into(),
             retryable_degrade,
-            not_configured: false,
+            not_asked: false,
             http_status: None,
         }
     }
 
-    pub(crate) fn not_configured(mut self) -> Self {
-        self.not_configured = true;
+    pub(crate) fn not_asked(mut self) -> Self {
+        self.not_asked = true;
         self
     }
 
-    /// False when the source itself said it has nothing for this video
+    /// False when the source itself said it has nothing for this video. StashDB says so in
+    /// a normal answer, ThePornDB with a 404; any other status is about the address or key
     fn had_no_answer(&self) -> bool {
-        self.retryable_degrade || self.not_configured
+        let refused = |code| code != 404 || self.source != "theporndb";
+        self.retryable_degrade || self.not_asked || self.http_status.is_some_and(refused)
     }
 
     pub(crate) fn with_status(mut self, status: u16) -> Self {
@@ -588,7 +595,7 @@ async fn stashdb_post(
             "StashDB API key not configured",
             false,
         )
-        .not_configured());
+        .not_asked());
     }
     let headers = vec![("ApiKey".to_string(), key.to_string())];
     let (status, text) = probe(url, headers, body).await.map_err(|e| {
@@ -672,7 +679,8 @@ pub async fn scrape_with_stashdb_graphql(
             "stashdb",
             "StashDB skipped: phash not available",
             false,
-        ));
+        )
+        .not_asked());
     }
 
     let variables = serde_json::json!({
@@ -737,27 +745,25 @@ pub async fn scrape_metadata_with_probes(
     // Defer multi-match choice so later sources (AVDC / StashDB) can still win.
     let mut deferred_choice: Option<(String, Vec<ScrapeCandidate>)> = None;
     let order = settings.ordered_enabled_sources();
-    if order.is_empty() {
+    let is_set_up = |source: &str| match source {
+        "avdc" => !settings.avdc_path.trim().is_empty(),
+        "stashdb" => !settings.stashdb_api_key.trim().is_empty(),
+        "theporndb" => !settings.theporndb_api_token.trim().is_empty(),
+        _ => false,
+    };
+    if !order.iter().any(|source| is_set_up(source)) {
         return Err(ScrapeFailed {
-            message: "No scrape sources enabled".to_string(),
+            message: no_source_set_up.to_string(),
             no_answer: true,
         }
         .into());
     }
     let mut no_answer = true;
 
-    for (idx, source) in order.iter().enumerate() {
-        if idx > 0 {
-            // Use the previous source interval as spacing before the next attempt
-            let prev = order[idx - 1];
-            let wait_ms = match prev {
-                "avdc" => settings.avdc_source.request_interval_ms,
-                "stashdb" => settings.stashdb_source.request_interval_ms,
-                "theporndb" => settings.theporndb_source.request_interval_ms,
-                _ => 0,
-            };
-            maybe_wait_interval(wait_ms).await;
-        }
+    // The interval of the source asked last, as spacing before the next one
+    let mut wait_ms = 0;
+    for source in &order {
+        maybe_wait_interval(std::mem::take(&mut wait_ms)).await;
 
         match *source {
             "avdc" => {
@@ -769,6 +775,11 @@ pub async fn scrape_metadata_with_probes(
                         Some(t)
                     }
                 };
+                // Without its script nothing runs
+                let runs = avdc.is_some_and(|script| Path::new(script).exists());
+                if runs {
+                    wait_ms = settings.avdc_source.request_interval_ms;
+                }
                 match scrape_with_avdc(file_path, avdc, avdc_work_dir).await {
                     Ok(metadata) => {
                         return Ok(ScrapeRunResult::Matched {
@@ -785,7 +796,7 @@ pub async fn scrape_metadata_with_probes(
                         eprintln!("{}", msg);
                         errors.push(msg);
                         // Its output does not tell a network problem from no match
-                        no_answer &= !avdc.is_some_and(|script| Path::new(script).exists());
+                        no_answer &= !runs;
                     }
                 }
             }
@@ -796,11 +807,13 @@ pub async fn scrape_metadata_with_probes(
                     .map(|(_, id)| id.as_str());
                 let hash = phash.clone().unwrap_or_default();
                 if known.is_none() && hash.trim().is_empty() {
-                    no_answer &= settings.stashdb_api_key.trim().is_empty();
                     let msg = "StashDB skipped: phash not available".to_string();
                     eprintln!("{}", msg);
                     errors.push(msg);
                 } else {
+                    if is_set_up(source) {
+                        wait_ms = settings.stashdb_source.request_interval_ms;
+                    }
                     match scrape_with_stashdb_graphql(&hash, settings, post_probe, known).await {
                         Ok(metadata) => {
                             return Ok(ScrapeRunResult::Matched {
@@ -826,6 +839,9 @@ pub async fn scrape_metadata_with_probes(
                     .find(|(s, _)| s == "theporndb")
                     .map(|(_, id)| id.as_str());
                 let hash = phash.as_deref();
+                if is_set_up(source) {
+                    wait_ms = settings.theporndb_source.request_interval_ms;
+                }
                 match theporndb::scrape_with_theporndb(
                     file_path,
                     hash,
@@ -1509,7 +1525,12 @@ input("Press enter key exit")
         let post = |status: u16, body: &'static str| -> JsonPostProbe {
             Box::new(move |_, _, _| Box::pin(async move { Ok((status, body.to_string())) }))
         };
-        let get: JsonGetProbe = Box::new(|_, _| Box::pin(async { Err("offline".to_string()) }));
+        let get: JsonGetProbe = Box::new(|url, _| {
+            let unknown = url.starts_with("http://knows-nothing.test");
+            Box::pin(async move {
+                if unknown { Ok((404, String::new(), None)) } else { Err("offline".to_string()) }
+            })
+        });
         let mut with_key = AppSettings {
             stashdb_api_key: "key".to_string(),
             ..AppSettings::default()
@@ -1521,6 +1542,10 @@ input("Press enter key exit")
         let mut other_down = with_key.clone();
         other_down.theporndb_source.enabled = true;
         other_down.theporndb_api_token = "token".to_string();
+        other_down.theporndb_source.request_interval_ms = 0;
+        let mut only_theporndb = other_down.clone();
+        only_theporndb.stashdb_source.enabled = false;
+        only_theporndb.theporndb_url = "http://knows-nothing.test".to_string();
         let mut nothing_on = with_key.clone();
         nothing_on.avdc_source.enabled = false;
         nothing_on.stashdb_source.enabled = false;
@@ -1531,6 +1556,10 @@ input("Press enter key exit")
             ("busy", &with_key, 429, "", true),
             ("wrong key", &with_key, 401, "", true),
             ("server error", &with_key, 503, "", true),
+            ("wrong address", &with_key, 404, "", true),
+            ("wrong request", &with_key, 400, "", true),
+            ("another host", &with_key, 302, "", true),
+            ("no match at ThePornDB", &only_theporndb, 200, "", false),
             ("no match", &with_key, 200, nothing_found, false),
             ("no match, other source down", &other_down, 200, nothing_found, false),
         ] {
@@ -1548,5 +1577,44 @@ input("Press enter key exit")
             let failed = error.downcast_ref::<ScrapeFailed>().expect(label);
             assert_eq!(failed.no_answer, no_answer, "{label}: {failed}");
         }
+    }
+
+    /// Nobody was asked, so there is nothing to wait for and nothing to say about the video
+    #[tokio::test]
+    async fn sources_that_are_not_asked_cost_no_time() {
+        let post: JsonPostProbe = Box::new(|_, _, _| Box::pin(async { panic!("not set up") }));
+        let get: JsonGetProbe = Box::new(|_, _| Box::pin(async { Ok((404, String::new(), None)) }));
+        let mut settings = AppSettings::default();
+        settings.avdc_source.request_interval_ms = 60_000;
+        settings.stashdb_source.request_interval_ms = 60_000;
+        settings.theporndb_source.request_interval_ms = 0;
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_source.priority = 99;
+        let scrape = |settings: AppSettings, phash: Option<String>| {
+            let (post, get) = (&post, &get);
+            async move {
+                let video = Path::new("/videos/clip.mp4");
+                let run =
+                    scrape_metadata_with_probes(video, phash, &settings, &[], post, get, None);
+                let error = tokio::time::timeout(Duration::from_secs(5), run)
+                    .await
+                    .expect("no waiting")
+                    .expect_err("no match");
+                error.downcast::<ScrapeFailed>().unwrap()
+            }
+        };
+        let hash = Some("abcd".to_string());
+        let nothing_set_up = scrape(settings.clone(), hash.clone()).await;
+        assert_eq!(nothing_set_up.to_string(), no_source_set_up);
+        assert!(nothing_set_up.no_answer);
+
+        settings.theporndb_api_token = "token".to_string();
+        assert!(!scrape(settings.clone(), hash).await.no_answer, "ThePornDB had no match");
+
+        // StashDB needs the phash, which this video does not have yet
+        settings.stashdb_api_key = "key".to_string();
+        assert!(!scrape(settings.clone(), None).await.no_answer);
+        settings.theporndb_source.enabled = false;
+        assert!(scrape(settings, None).await.no_answer);
     }
 }

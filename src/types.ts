@@ -925,6 +925,8 @@ export interface OrganizeExecuteResult {
   skipped: number;
   failed: number;
   planChanged: number;
+  /** Part of `failed`: nobody could tell whether the move went through */
+  unfinished?: number;
   items: OrganizeBatchItem[];
 }
 

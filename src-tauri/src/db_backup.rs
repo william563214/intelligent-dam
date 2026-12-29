@@ -527,6 +527,25 @@ fn write_backup_to_tmp(
     Ok(())
 }
 
+/// Copies the program was closed in the middle of. Another computer may be writing to the
+/// same folder right now, so only old ones
+fn remove_unfinished_copies(backup_dir: &Path, now: SystemTime) {
+    for entry in fs::read_dir(backup_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let unfinished = name.to_str().is_some_and(|name| {
+            let name = name.strip_suffix("-journal").unwrap_or(name);
+            name.starts_with(backup_filename_prefix) && name.ends_with(".db.tmp")
+        });
+        let old = || {
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+            Some(now.duration_since(modified).ok()? > Duration::from_secs(24 * 60 * 60))
+        };
+        if unfinished && old() == Some(true) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn create_backup_unlocked(
     db: &Arc<Mutex<Database>>,
     backup_dir: &Path,
@@ -537,6 +556,7 @@ fn create_backup_unlocked(
 ) -> Result<BackupResult> {
     let (final_path, tmp_path) =
         allocate_backup_paths(backup_dir, SystemTime::now(), pre_restore)?;
+    remove_unfinished_copies(backup_dir, SystemTime::now());
 
     let finish_err = |err: anyhow::Error| -> anyhow::Error {
         let _ = fs::remove_file(&tmp_path);
@@ -994,7 +1014,10 @@ pub fn maybe_run_auto_backup(
         let store = settings_store
             .lock()
             .map_err(|e| anyhow!("Settings lock error: {e}"))?;
-        let settings = store.load()?;
+        // Told where it matters; it is no backup that failed, and maybe none is wanted
+        let Ok(settings) = store.load() else {
+            return Ok(None);
+        };
         (
             settings.backup_schedule,
             settings.last_auto_backup_at_ms,
@@ -1045,13 +1068,17 @@ pub fn spawn_backup_scheduler(db: Arc<Mutex<Database>>, app: tauri::AppHandle) {
                     Err(e) => {
                         let message = format!("{label} database backup failed");
                         eprintln!("warn: {message}: {e:#}");
-                        log_db_message(
-                            &db,
-                            error_log_category_backup,
-                            None,
-                            &message,
-                            Some(&format!("{e:#}")),
-                        );
+                        // This thread holds no lock, so it can wait for its turn to write
+                        if let Ok(guard) = db.lock() {
+                            let detail = format!("{e:#}");
+                            log_on_conn(
+                                &guard,
+                                error_log_category_backup,
+                                None,
+                                &message,
+                                Some(&detail),
+                            );
+                        }
                     }
                 }
                 due = (AutoBackupTrigger::Scheduler, "scheduled");
@@ -1311,14 +1338,15 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_settings_are_reported_not_replaced() {
+    fn unreadable_settings_are_no_failed_backup_and_not_replaced() {
         let dir = unique_dir("unreadable_settings");
         let db = seed_db(&dir.join("live.db"));
         let settings_path = dir.join("settings.json");
         fs::write(&settings_path, [0xff, 0xfe]).unwrap();
         let store = Mutex::new(SettingsStore::new(&dir));
-        maybe_run_auto_backup(&db, &store, AutoBackupTrigger::Startup)
-            .expect_err("defaults must not stand in for settings that cannot be read");
+        for trigger in [AutoBackupTrigger::Startup, AutoBackupTrigger::Scheduler] {
+            assert!(maybe_run_auto_backup(&db, &store, trigger).unwrap().is_none());
+        }
         assert_eq!(fs::read(&settings_path).unwrap(), [0xff, 0xfe]);
     }
 
@@ -1563,5 +1591,28 @@ mod tests {
         assert_eq!(loaded.backup_schedule, BackupSchedule::Daily);
         assert_eq!(loaded.last_auto_backup_at_ms, Some(42));
         assert!(!loaded.backup_dir.is_empty());
+    }
+
+    #[test]
+    fn a_backup_clears_old_copies_that_were_cut_off() {
+        let dir = unique_dir("cut_off");
+        let db = seed_db(&dir.join("live.db"));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let days_ago = |days: u64| SystemTime::now() - Duration::from_secs(days * 86_400);
+        let names = [
+            ("intelligent-dam-backup-20260101-000000-000.db.tmp", 2, false),
+            ("intelligent-dam-backup-20260101-000000-000.db.tmp-journal", 2, false),
+            ("intelligent-dam-backup-20260102-000000-000.db.tmp", 0, true),
+            ("something-else.db.tmp", 2, true),
+        ];
+        for (name, days, _) in names {
+            let file = fs::File::create(backups.join(name)).unwrap();
+            file.set_modified(days_ago(days)).unwrap();
+        }
+        create_backup(&db, &backups, 5, false).unwrap();
+        for (name, _, stays) in names {
+            assert_eq!(backups.join(name).exists(), stays, "{name}");
+        }
     }
 }

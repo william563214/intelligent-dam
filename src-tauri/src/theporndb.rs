@@ -133,7 +133,7 @@ fn bearer_headers(settings: &AppSettings) -> Result<Vec<(String, String)>, Sourc
             "ThePornDB Bearer token not configured",
             false,
         )
-        .not_configured());
+        .not_asked());
     }
     Ok(vec![(
         "Authorization".to_string(),

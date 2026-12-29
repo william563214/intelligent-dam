@@ -418,21 +418,20 @@ pub fn run() {
             std::thread::spawn(move || {
                 let db = handle.state::<ManagedDatabase>();
                 let watcher = handle.state::<WatcherManager>();
-                match pipeline::load_settings(&handle) {
-                    Ok(settings) => watcher.start_on_launch(
-                        &settings,
-                        Some(handle.clone()),
-                        Arc::clone(&db),
-                        Arc::clone(&handle.state::<ManagedTaskQueue>()),
-                        watcher::WatcherOptions::default(),
-                    ),
-                    Err(e) => watcher.set_problem(Some(format!("{e:#}"))),
-                }
-                if let Some(problem) = watcher.status().problem {
-                    commands::persist_settings_warning(&db, &problem);
-                    browser_links::notify(&handle, false, problem);
-                }
-                let _ = handle.emit(watcher::status_event_name, ());
+                watcher.start_when_settings_can_be_read(
+                    || pipeline::load_settings(&handle),
+                    Some(handle.clone()),
+                    Arc::clone(&db),
+                    Arc::clone(&handle.state::<ManagedTaskQueue>()),
+                    watcher::WatcherOptions::default(),
+                    || {
+                        if let Some(problem) = watcher.status().problem {
+                            commands::persist_settings_warning(&db, &problem);
+                            browser_links::notify(&handle, false, problem);
+                        }
+                        let _ = handle.emit(watcher::status_event_name, ());
+                    },
+                );
             });
             Ok(())
         })
@@ -611,7 +610,7 @@ mod tests {
             "app.manage(queue)",
             "app.manage(browser_links::LinkNotices::default())",
         ] {
-            assert!(at(ready) < at("watcher.start_on_launch("), "{ready}");
+            assert!(at(ready) < at("watcher.start_when_settings_can_be_read("), "{ready}");
         }
     }
 

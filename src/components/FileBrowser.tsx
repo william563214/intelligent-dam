@@ -151,6 +151,7 @@ export default function FileBrowser({
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchMessage, setBatchMessage] = useState<string | null>(null);
+  const [settingsProblem, setSettingsProblem] = useState<string | null>(null);
   const [batchEditOpen, setBatchEditOpen] = useState(false);
   const [resolveBusyId, setResolveBusyId] = useState<number | null>(null);
   const [organizePreview, setOrganizePreview] =
@@ -219,14 +220,19 @@ export default function FileBrowser({
 
   const loadFilterOptions = useCallback(async () => {
     try {
-      const [tags, studios, settings] = await Promise.all([
-        listTags(),
-        listStudios(),
-        getSettings(),
-      ]);
+      // Unreadable settings must not take the tags and studios of the library along
+      const settings_answer = getSettings().then(
+        (value) => ({ value, reason: null }),
+        (err) => ({ value: null, reason: String(err) })
+      );
+      const [tags, studios] = await Promise.all([listTags(), listStudios()]);
       if (!mounted_ref.current) return;
       setAvailableTags(tags);
       setAvailableStudios(studios);
+      const { value: settings, reason } = await settings_answer;
+      if (!mounted_ref.current) return;
+      setSettingsProblem(reason);
+      if (!settings) return;
       setScanRoots(settings.scanDirectories || []);
 
       // #98: apply settings defaults when the user has no personal override
@@ -785,7 +791,11 @@ export default function FileBrowser({
       const result = await executeBatchOrganize(plans);
       setOrganizePreview(null);
       setBatchMessage(
-        `批次整理完成：成功 ${result.moved}，略過 ${result.skipped}，計畫變更 ${result.planChanged}，失敗 ${result.failed}（batch #${result.batchId}）`
+        `批次整理完成：成功 ${result.moved}，略過 ${result.skipped}，計畫變更 ${result.planChanged}，失敗 ${result.failed}${
+          result.unfinished
+            ? `，${result.unfinished} 項結果不明，下次啟動會再確認`
+            : ""
+        }（batch #${result.batchId}）`
       );
       await loadFiles(filter_ref.current);
       notify_library_changed();
@@ -1215,6 +1225,12 @@ export default function FileBrowser({
 
       {batchMessage && (
         <p className="mb-4 text-sm text-gray-700">{batchMessage}</p>
+      )}
+
+      {settingsProblem && (
+        <p className="mb-4 text-sm text-red-700">
+          設定檔讀不到，預設檢視與掃描目錄暫時沒有套用，請到「設定」處理。{settingsProblem}
+        </p>
       )}
 
       {scanPhashProgress && scanPhashProgress.total > 0 && (

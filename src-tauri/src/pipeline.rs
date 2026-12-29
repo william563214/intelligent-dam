@@ -14,7 +14,8 @@ use crate::path_template::{
     self, destination_collides, move_file, render_output_path, rollback_move, TemplateContext,
 };
 use crate::scraper::{
-    avdc_work_dir, scrape_metadata, to_scrape_merge_input, ScrapeFailed, ScrapeRunResult,
+    avdc_work_dir, no_source_set_up, scrape_metadata, to_scrape_merge_input, ScrapeFailed,
+    ScrapeRunResult,
 };
 use crate::settings::{AppSettings, MediaGenOptions, SettingsStore};
 use crate::studio_fold::{path_ends_with_folded, studio_segment_compare_key, StudioNames};
@@ -115,6 +116,8 @@ pub struct PipelineResult {
     pub preview_path: Option<String>,
     pub final_status: String,
     pub errors: Vec<String>,
+    /// The one of `errors` that came from scraping
+    pub scrape_error: Option<String>,
     pub aborted: bool,
 }
 
@@ -220,42 +223,46 @@ pub fn template_destination(
     render_output_path(template, ctx, base_dir)
 }
 
-/// `T_2.mp4` stands for `T.mp4` when the user chose the numbered name over a collision
-fn is_chosen_numbered_name(
-    db: &Database,
-    file_id: i64,
-    source: &Path,
-    desired: &Path,
-) -> Result<bool> {
+/// `T_2.mp4` can stand for `T.mp4`, if the user chose the numbered name over a collision
+fn is_numbered_name(source: &Path, desired: &Path) -> bool {
     let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
     let (Some(folder), Some(name), Some(plain)) = (source.parent(), stem(source), stem(desired))
     else {
-        return Ok(false);
+        return false;
     };
     let numbered = name
         .strip_prefix(&plain)
         .and_then(|rest| rest.strip_prefix('_'))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    Ok(numbered
-        && desired.parent().is_some_and(|d| path_template::paths_equal(folder, d))
-        && db.has_resolved_path_collision(file_id, &desired.to_string_lossy(), "suffix")?)
+    numbered && desired.parent().is_some_and(|d| path_template::paths_equal(folder, d))
+}
+
+fn chose_numbered_name(db: &Mutex<Database>, file_id: i64, desired: &Path) -> Result<bool> {
+    Ok(db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?
+        .has_resolved_path_collision(file_id, &desired.to_string_lossy(), "suffix")?)
 }
 
 /// True when template render already equals the file's current path (move no-op)
 ///
 /// Absolute templates compare full paths Relative templates also treat a path
 /// that already ends with the rendered `studio/title.ext` layout as organized
-/// so soft re-enqueue does not nest another studio folder
+/// so soft re-enqueue does not nest another studio folder.
+/// Asks the disk without the database lock.
 pub fn destination_equals_source(
-    db: &Database,
+    db: &Mutex<Database>,
     file_id: i64,
     settings: &AppSettings,
     names: &mut StudioNames,
 ) -> Result<bool> {
-    let facts = MoveFacts::load(db, file_id, names)?;
-    is_at_destination(&facts, settings, names, |source, desired| {
-        is_chosen_numbered_name(db, file_id, source, desired)
-    })
+    let facts = {
+        let guard = db
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+        MoveFacts::load(&guard, file_id, names)?
+    };
+    is_at_destination(&facts, settings, names, |desired| chose_numbered_name(db, file_id, desired))
 }
 
 /// What the library knows that decides where a file goes. Read under the database lock,
@@ -281,12 +288,12 @@ impl MoveFacts {
     }
 }
 
-/// `is_chosen_name` tells whether the user picked this numbered name over a collision
+/// `chose_numbered` tells whether the user picked a numbered name when this one was taken
 fn is_at_destination(
     facts: &MoveFacts,
     settings: &AppSettings,
     names: &mut StudioNames,
-    is_chosen_name: impl FnOnce(&Path, &Path) -> Result<bool>,
+    chose_numbered: impl FnOnce(&Path) -> Result<bool>,
 ) -> Result<bool> {
     let template = settings.output_template.trim();
     if template.is_empty() {
@@ -317,7 +324,7 @@ fn is_at_destination(
     );
     let desired = template_destination(settings, &ctx, &source, &base_dir)?;
     if path_template::paths_equal(&source, &desired)
-        || is_chosen_name(&source, &desired)?
+        || (is_numbered_name(&source, &desired) && chose_numbered(&desired)?)
     {
         return Ok(true);
     }
@@ -393,10 +400,10 @@ pub fn options_for_existing_file(
     let mut names = StudioNames::default();
     let (mut opts, facts) = soften_options(db, file_id, base, settings, false, &mut names)?;
     if let (Some(facts), Some(settings)) = (facts, settings) {
-        let is_chosen = |source: &Path, desired: &Path| {
-            is_chosen_numbered_name(db, file_id, source, desired)
+        let chose_numbered = |desired: &Path| {
+            Ok(db.has_resolved_path_collision(file_id, &desired.to_string_lossy(), "suffix")?)
         };
-        opts.enable_move = !stays_put(&facts, settings, &mut names, is_chosen)?;
+        opts.enable_move = !stays_put(&facts, settings, &mut names, chose_numbered)?;
     }
     Ok(opts)
 }
@@ -420,10 +427,8 @@ pub fn options_without_lock(
     let (mut opts, facts) =
         soften_options(&*lock()?, file_id, base, Some(settings), retry_failed, names)?;
     if let Some(facts) = facts {
-        let is_chosen = |source: &Path, desired: &Path| {
-            is_chosen_numbered_name(&*lock()?, file_id, source, desired)
-        };
-        opts.enable_move = !stays_put(&facts, settings, names, is_chosen)?;
+        let chose_numbered = |desired: &Path| chose_numbered_name(db, file_id, desired);
+        opts.enable_move = !stays_put(&facts, settings, names, chose_numbered)?;
     }
     Ok(opts)
 }
@@ -433,11 +438,11 @@ fn stays_put(
     facts: &MoveFacts,
     settings: &AppSettings,
     names: &mut StudioNames,
-    is_chosen_name: impl FnOnce(&Path, &Path) -> Result<bool>,
+    chose_numbered: impl FnOnce(&Path) -> Result<bool>,
 ) -> Result<bool> {
     crate::file_open::asking_disk();
     Ok(settings.is_organize_path_excluded(&facts.path)
-        || is_at_destination(facts, settings, names, is_chosen_name)?)
+        || is_at_destination(facts, settings, names, chose_numbered)?)
 }
 
 /// The part the library alone decides. Facts come back when a move is still wanted
@@ -527,6 +532,7 @@ pub fn run_for_file(
     db: &Arc<Mutex<Database>>,
     file_id: i64,
     options: &PipelineOptions,
+    settings: &AppSettings,
     stop_flag: Option<&AtomicBool>,
     suppressions: Option<&PathSuppression>,
 ) -> PipelineResult {
@@ -537,6 +543,7 @@ pub fn run_for_file(
             preview_path: None,
             final_status: String::new(),
             errors: Vec::new(),
+            scrape_error: None,
             aborted: false,
         };
     }
@@ -547,14 +554,8 @@ pub fn run_for_file(
         preview_path: None,
         final_status: String::new(),
         errors: Vec::new(),
+        scrape_error: None,
         aborted: false,
-    };
-    let settings = match load_settings(app) {
-        Ok(settings) => settings,
-        Err(e) => {
-            result.errors.push(format!("settings: {e:#}"));
-            return result;
-        }
     };
 
     // Near-phash / path-collision must not auto-run scrape/move/preview
@@ -657,7 +658,7 @@ pub fn run_for_file(
                 new_path: None,
             },
         );
-        match step_scrape(db, file_id, &settings, app) {
+        match step_scrape(db, file_id, settings, app) {
             Ok(true) => {
                 result.scrape_ok = Some(true);
                 emit_progress(
@@ -676,6 +677,7 @@ pub fn run_for_file(
                 result.scrape_ok = Some(false);
                 let msg = "scrape returned no result".to_string();
                 result.errors.push(msg.clone());
+                result.scrape_error = Some(msg.clone());
                 persist_step_error(db, "scrape", file_id, &initial_path, &msg);
                 emit_progress(
                     app,
@@ -693,7 +695,12 @@ pub fn run_for_file(
                 result.scrape_ok = Some(false);
                 let msg = format!("scrape: {:#}", e);
                 result.errors.push(msg.clone());
-                persist_step_error(db, "scrape", file_id, &initial_path, &msg);
+                result.scrape_error = Some(msg.clone());
+                if e.to_string() == no_source_set_up {
+                    crate::commands::persist_settings_warning(db, no_source_set_up);
+                } else {
+                    persist_step_error(db, "scrape", file_id, &initial_path, &msg);
+                }
                 emit_progress(
                     app,
                     PipelineProgressEvent {
@@ -740,7 +747,7 @@ pub fn run_for_file(
                 new_path: None,
             },
         );
-        match step_move(db, file_id, &settings, suppressions) {
+        match step_move(db, file_id, settings, suppressions) {
             Ok(MoveStepOutcome::Moved(new_path)) => {
                 let new_str = new_path.to_string_lossy().to_string();
                 result.moved_to = Some(new_path);
@@ -838,7 +845,7 @@ pub fn run_for_file(
             },
         );
         let sprite_dir = crate::scanner::sprite_output_dir(&resolve_app_data_dir(app));
-        match generate_preview(db, file_id, &settings, &sprite_dir) {
+        match generate_preview(db, file_id, settings, &sprite_dir) {
             Ok(vtt) => {
                 result.preview_path = Some(vtt.clone());
                 emit_progress(
@@ -1663,13 +1670,11 @@ fn step_move(
             return Ok(MoveStepOutcome::Unchanged);
         }
         let source = PathBuf::from(&facts.path);
-        let is_chosen = |source: &Path, desired: &Path| {
-            is_chosen_numbered_name(&*lock()?, file_id, source, desired)
-        };
+        let chose_numbered = |desired: &Path| chose_numbered_name(db, file_id, desired);
         // Missing sources continue below to crash recovery
         if source.is_file()
             && (lacks_organize_metadata(facts.meta.as_ref())
-                || is_at_destination(&facts, settings, &mut names, is_chosen)?)
+                || is_at_destination(&facts, settings, &mut names, chose_numbered)?)
         {
             return Ok(MoveStepOutcome::Unchanged);
         }
@@ -2200,11 +2205,13 @@ mod tests {
             ..AppSettings::default()
         };
 
+        let db = Mutex::new(db);
         assert!(
             !destination_equals_source(&db, file_id, &settings, &mut StudioNames::default())
                 .expect("check"),
             "leftover under old inbox layout must still need a move"
         );
+        let db = db.into_inner().unwrap();
         let opts =
             options_for_existing_file(&db, file_id, &PipelineOptions::default(), Some(&settings))
                 .expect("opts");
@@ -2264,11 +2271,13 @@ mod tests {
             ..AppSettings::default()
         };
 
+        let db = Mutex::new(db);
         assert!(
             destination_equals_source(&db, file_id, &settings, &mut StudioNames::default())
                 .expect("check"),
             "minority-casing file already under matching studio folder must be organized"
         );
+        let db = db.into_inner().unwrap();
         let opts =
             options_for_existing_file(&db, file_id, &PipelineOptions::default(), Some(&settings))
                 .expect("opts");
@@ -3906,7 +3915,46 @@ mod tests {
             || step_move(&db, file_id, &settings, None).expect("move"),
         );
         assert_eq!(moved, MoveStepOutcome::Moved(out.join("StudioX").join("Title.mp4")));
-        assert_eq!(asked.get(), 3, "exclude rules, video, output folder once");
+        // The rest compares the two paths: organized already, the same, the destination taken
+        assert_eq!(asked.get(), 3 + 3, "exclude rules, video, output folder once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_database_is_free_while_a_numbered_name_is_checked() {
+        let dir = unique_temp_dir("numbered_lock");
+        let src = dir.join("Title_2.mp4");
+        fs::write(&src, b"data").unwrap();
+        let db = open_db();
+        let id = db.insert_file(src.to_str().unwrap(), 4, None).unwrap();
+        db.update_metadata(&Metadata {
+            file_id: id,
+            title: Some("Title".to_string()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .unwrap();
+        // The same folder in another spelling, so comparing it needs the disk
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let settings = AppSettings {
+            output_template: "{{title}}.{{ext}}".to_string(),
+            organize_output_root: dir.join("sub").join("..").to_string_lossy().into_owned(),
+            ..AppSettings::default()
+        };
+        let db = Arc::new(Mutex::new(db));
+        let seen = Arc::clone(&db);
+        let organized = crate::file_open::disk_hook::during(
+            move || assert!(seen.try_lock().is_ok(), "locked while asking the disk"),
+            || {
+                let mut names = StudioNames::default();
+                destination_equals_source(&db, id, &settings, &mut names).unwrap()
+            },
+        );
+        assert!(!organized, "nobody chose this name");
         let _ = fs::remove_dir_all(&dir);
     }
 

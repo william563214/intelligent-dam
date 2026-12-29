@@ -922,6 +922,7 @@ fn resolve_single_path_for_under(path: &str) -> String {
         return String::new();
     }
     let path_p = Path::new(path_raw);
+    crate::file_open::asking_disk();
     if path_p.exists() {
         if let Ok(canonical) = path_p.canonicalize() {
             return normalize_db_path(&canonical.to_string_lossy());
@@ -2061,6 +2062,7 @@ pub fn paths_equal(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
+    crate::file_open::asking_disk();
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => a.to_string_lossy() == b.to_string_lossy(),

@@ -3082,27 +3082,28 @@ pub fn organize_eligible_files_command(
     queue: State<'_, Arc<TaskQueue>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<EnqueueResult, String> {
-    let settings = get_settings(&settings_store)?;
+    organize_eligible_files(Some(&app), &db, &queue, &get_settings(&settings_store)?)
+}
+
+fn organize_eligible_files(
+    app: Option<&AppHandle>,
+    db: &Arc<Mutex<Database>>,
+    queue: &Arc<TaskQueue>,
+    settings: &AppSettings,
+) -> Result<EnqueueResult, String> {
     let file_ids = {
         let guard = db
             .lock()
             .map_err(|e| format!("Database lock error: {}", e))?;
-        let raw = guard
+        guard
             .list_organizable_file_ids()
-            .map_err(|e| format!("Failed to list files: {}", e))?;
-        // #124 skip excluded paths for one-click organize
-        crate::batch_organize::filter_organize_file_ids(&guard, &settings, raw)
-            .map_err(|e| format!("Failed to filter excluded paths: {e}"))?
+            .map_err(|e| format!("Failed to list files: {}", e))?
     };
+    // #124 skip excluded paths for one-click organize
+    let file_ids = crate::batch_organize::filter_organize_file_ids(db, settings, file_ids)
+        .map_err(|e| format!("Failed to filter excluded paths: {e}"))?;
 
-    enqueue_pipeline_jobs(
-        Some(&app),
-        &db,
-        &queue,
-        &settings,
-        file_ids,
-        PipelineOptions::default(),
-    )
+    enqueue_pipeline_jobs(app, db, queue, settings, file_ids, PipelineOptions::default())
 }
 
 /// Enqueue pipeline jobs for files the app picked itself. A failed scrape is not
@@ -3778,9 +3779,28 @@ mod enqueue_tests {
             },
         );
         assert_eq!((done.enqueued, done.skipped), (2, 1));
-        // Three looks for the videos, then exclude rules and destination of the two found
-        assert_eq!(asked.get(), 7);
+        // Three looks for the videos, then for the two found the exclude rules, the video
+        // and whether it is where it belongs
+        assert_eq!(asked.get(), 9);
         let status = lib.db.lock().unwrap().get_file_by_id(gone).unwrap().status;
         assert_eq!(status, file_status::missing);
+    }
+
+    #[test]
+    fn the_database_is_free_while_one_click_organize_applies_the_exclude_folders() {
+        let lib = Library::new();
+        std::fs::create_dir_all(lib.dir.join("no")).unwrap();
+        lib.add("one.mp4");
+        lib.add("no/two.mp4");
+        let settings = AppSettings {
+            organize_exclude_paths: vec![lib.dir.join("no").to_string_lossy().into_owned()],
+            ..AppSettings::default()
+        };
+        let seen = Arc::clone(&lib.db);
+        let done = disk_hook::during(
+            move || assert!(seen.try_lock().is_ok(), "locked while asking the disk"),
+            || organize_eligible_files(None, &lib.db, &lib.queue, &settings).unwrap(),
+        );
+        assert_eq!((done.enqueued, done.skipped), (1, 0));
     }
 }

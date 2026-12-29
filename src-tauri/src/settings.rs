@@ -947,8 +947,12 @@ impl AppSettings {
 }
 
 /// Some Windows editors put a byte order mark in front of a correct file
+pub(crate) fn strip_bom(raw: &[u8]) -> &[u8] {
+    raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)
+}
+
 pub(crate) fn parse_settings(raw: &[u8]) -> serde_json::Result<AppSettings> {
-    serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw))
+    serde_json::from_slice(strip_bom(raw))
 }
 
 pub struct SettingsStore {
