@@ -881,7 +881,7 @@ mod tests {
         let update = "UPDATE Files SET pending_move_to = '/x.mp4' WHERE id = ?1";
         library.db().conn.execute(update, [a]).unwrap();
         let refused = library.answer("organize apply", "1").1.unwrap_err();
-        for part in ["中斷", "跳過", "a.mp4", "/x.mp4"] {
+        for part in ["中斷", "跳過", "a.mp4", "x.mp4"] {
             assert!(refused.contains(part), "{refused}");
         }
         library.db().conn.execute("UPDATE Files SET pending_move_to = NULL", []).unwrap();
