@@ -1029,7 +1029,8 @@ pub enum ResolvePathCollisionOutcome {
 
 /// Resolve a pending path collision: `suffix` | `skip` | `overwrite`.
 ///
-/// Overwrite requires `confirmed == true` (frontend confirm dialog).
+/// Overwrite requires `confirmed == true` (frontend confirm dialog). So does a skip that gives up
+/// the old video of an interrupted overwrite.
 /// `to_trash` takes the replaced file; if it fails, that file stays as `.idam-bak`.
 pub fn resolve_path_collision(
     db: &Arc<Mutex<Database>>,
@@ -1068,7 +1069,13 @@ pub fn resolve_path_collision(
         if source_is_there || action != "overwrite" {
             pipeline::recover_pending_move_for(db, file_id)
                 .map_err(|e| format!("上次的搬移還沒收尾完成：{e:#}"))?;
-            pipeline::refuse_while_old_file_is_away(db, file_id).map_err(|e| e.to_string())?;
+            if let Err(refused) = pipeline::refuse_while_old_file_is_away(db, file_id) {
+                if action != "skip" || !confirmed {
+                    return Err(refused.to_string());
+                }
+                pipeline::give_up_old_file(db, file_id)
+                    .map_err(|e| format!("Failed to give up the old file: {e:#}"))?;
+            }
             let now = reload_file_with_metadata(db, file_id)?;
             if now.path_collision.is_none() {
                 return Err(format!("上次的搬移已經完成，檔案在 {}", now.file.path));
@@ -3776,7 +3783,15 @@ mod move_tests {
 
     impl Collision {
         fn resolve(&self, action: &str) -> Result<ResolvePathCollisionOutcome, String> {
-            resolve_path_collision(&self.db, &self.queue, self.id, action, true, |_| Ok(()))
+            self.resolve_with(action, action == "overwrite")
+        }
+
+        fn resolve_with(
+            &self,
+            action: &str,
+            confirmed: bool,
+        ) -> Result<ResolvePathCollisionOutcome, String> {
+            resolve_path_collision(&self.db, &self.queue, self.id, action, confirmed, |_| Ok(()))
         }
 
         fn status(&self) -> String {
@@ -3861,6 +3876,57 @@ mod move_tests {
                 let place: &[u8] = if action == "overwrite" { b"new" } else { b"old" };
                 assert_eq!(fs::read(&c.desired).unwrap(), place, "{when:?} {action}");
             }
+        }
+    }
+
+    /// Without a way out, the video would be blocked for good, and `idam organize` for all videos
+    #[cfg(unix)]
+    #[test]
+    fn a_confirmed_skip_gives_up_an_old_video_that_never_comes_back() {
+        for case in ["drive away", "folder deleted", "empty drive"] {
+            let c = collision();
+            let root = c.desired.parent().unwrap().with_file_name("volume");
+            fs::create_dir_all(&root).unwrap();
+            let folder = root.join("lib");
+            fs::rename(c.desired.parent().unwrap(), &folder).unwrap();
+            let desired = folder.join("old.mp4");
+            {
+                let guard = c.db.lock().unwrap();
+                guard.mark_path_collision_atomic(c.id, desired.to_str().unwrap(), None).unwrap();
+            }
+            let (from, to) = (root.clone(), root.with_file_name("away"));
+            // A drive that is away cannot get its folder back by itself
+            copy_fault::arm_copy(move || {
+                fs::rename(&from, &to).unwrap();
+                fs::write(&from, b"").unwrap();
+            });
+            c.resolve("overwrite").unwrap_err();
+            if case != "drive away" {
+                fs::remove_file(&root).unwrap();
+                fs::create_dir(&root).unwrap();
+            }
+            if case == "folder deleted" {
+                fs::write(root.join("other.mp4"), b"x").unwrap();
+            }
+
+            let bak = primary_idam_bak_path(&desired);
+            for confirmed in [("skip", false), ("suffix", true), ("overwrite", true)] {
+                let err = c.resolve_with(confirmed.0, confirmed.1).unwrap_err();
+                // The page looks for these words
+                assert!(err.starts_with("上次覆蓋中斷"), "{case}: {err}");
+                assert!(err.contains(bak.to_str().unwrap()), "{case}: {err}");
+                assert!(err.contains("資料夾被刪掉"), "{case}: {err}");
+            }
+            // A restart does not give up by itself
+            assert_eq!(pipeline::recover_pending_moves(&c.db).unwrap(), 0);
+
+            c.resolve_with("skip", true).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(c.status(), file_status::ready);
+            assert_eq!(fs::read(&c.source).unwrap(), b"new");
+            let guard = c.db.lock().unwrap();
+            assert!(guard.list_pending_moves().unwrap().is_empty(), "{case}");
+            let logs = guard.list_error_logs(5).unwrap();
+            assert!(logs.iter().any(|l| l.path.as_deref() == bak.to_str()), "{logs:?}");
         }
     }
 

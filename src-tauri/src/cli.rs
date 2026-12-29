@@ -560,8 +560,15 @@ impl Cli<'_> {
         let lock = lock_library(&self.data_dir)
             .map_err(|e| format!("無法確認應用程式是否已關閉: {e}"))?
             .ok_or("應用程式正在執行，請先關閉再搬移檔案，或直接在應用程式內整理")?;
-        if !db.list_pending_moves().map_err(db_error)?.is_empty() {
-            return Err("上次的搬移中斷了，請先開啟一次應用程式讓它完成".into());
+        let pending = db.list_pending_moves().map_err(db_error)?;
+        if !pending.is_empty() {
+            let mut text = "上次的搬移中斷了，請先開啟一次應用程式讓它完成。\n\
+                 還是一樣的話，請接回目的地的磁碟，或在應用程式內對影片按「跳過」並確認："
+                .to_string();
+            for row in &pending {
+                text += &format!("\n  {}\n     → {}", row.path, row.pending_move_to);
+            }
+            return Err(text);
         }
         Ok((lock, Arc::new(Mutex::new(db))))
     }
@@ -873,7 +880,10 @@ mod tests {
 
         let update = "UPDATE Files SET pending_move_to = '/x.mp4' WHERE id = ?1";
         library.db().conn.execute(update, [a]).unwrap();
-        assert!(library.answer("organize apply", "1").1.unwrap_err().contains("中斷"));
+        let refused = library.answer("organize apply", "1").1.unwrap_err();
+        for part in ["中斷", "跳過", "a.mp4", "/x.mp4"] {
+            assert!(refused.contains(part), "{refused}");
+        }
         library.db().conn.execute("UPDATE Files SET pending_move_to = NULL", []).unwrap();
 
         // Broken settings must not fall back to the default folder rules

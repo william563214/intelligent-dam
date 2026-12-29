@@ -1518,6 +1518,10 @@ pub mod copy_fault {
         HalfCopied,
         /// The copy is complete but does not have its final name yet
         Copied,
+        /// It has its final name, the source is still there
+        Renamed,
+        /// The source was found to be the same as the copy
+        Compared,
     }
 
     type Hook = (When, Box<dyn FnOnce()>);
@@ -1904,6 +1908,7 @@ pub fn copy_was_kept(err: &anyhow::Error) -> bool {
 }
 
 /// What the source was when its copy started
+#[derive(PartialEq)]
 struct SourceState {
     len: u64,
     modified: Option<std::time::SystemTime>,
@@ -1966,9 +1971,16 @@ fn remove_moved_source(
     copied: Option<&SourceState>,
 ) -> std::io::Result<()> {
     if let Some(copied) = copied {
-        match SourceState::read(source) {
-            Ok(now) if copied.is_still(&now, source, dest) => {}
-            Ok(_) => {
+        let checked = SourceState::read(source).and_then(|now| {
+            let same = copied.is_still(&now, source, dest);
+            #[cfg(test)]
+            copy_fault::run_copy_hook(copy_fault::When::Compared);
+            // Comparing takes minutes: somebody may have written to it meanwhile
+            Ok(same && SourceState::read(source)? == now)
+        });
+        match checked {
+            Ok(true) => {}
+            Ok(false) => {
                 let _ = remove_file_even_read_only(dest);
                 return Err(std::io::Error::other("the file changed while it was being moved"));
             }
@@ -2054,6 +2066,72 @@ fn keep_modified(copy: &fs::File, original: &fs::Metadata) {
     }
 }
 
+/// macOS copies the access rules too: a rule against deleting makes a temp file that stays forever
+#[cfg(target_os = "macos")]
+fn may_not_be_deleted(source: &Path) -> bool {
+    // _DELETE_OK in <sys/unistd.h>
+    #[allow(non_upper_case_globals)]
+    const delete_ok: libc::c_int = 1 << 12;
+    let Ok(path) = path_to_cstring(source) else {
+        return false;
+    };
+    // SAFETY: path is an owned NUL-terminated path valid for this call
+    let refused = unsafe { libc::access(path.as_ptr(), delete_ok) } != 0;
+    let code = std::io::Error::last_os_error().raw_os_error();
+    refused && matches!(code, Some(libc::EACCES | libc::EPERM))
+}
+
+/// Only now is the final name on the disk: unplugged earlier, the drive may still have the
+/// temp name, and the source would be gone
+fn sync_final_name(dest: &Path) -> std::io::Result<()> {
+    // Windows syncs only what is open for writing
+    let read_only = if cfg!(windows) { clear_read_only(dest)? } else { None };
+    let synced = retry_while_busy(|| {
+        fs::OpenOptions::new().read(true).write(cfg!(windows)).open(dest)?.sync_all()
+    });
+    if let Some(read_only) = read_only {
+        fs::set_permissions(dest, read_only)?;
+    }
+    synced?;
+    #[cfg(target_os = "linux")]
+    if let Some(folder) = dest.parent() {
+        use std::io::ErrorKind::{InvalidInput, PermissionDenied, Unsupported};
+        match fs::File::open(folder).and_then(|folder| folder.sync_all()) {
+            // Some network drives cannot sync a folder
+            Err(e) if !matches!(e.kind(), InvalidInput | PermissionDenied | Unsupported) => {
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The move failed and its copy could not be removed
+#[derive(Debug)]
+struct CopyLeft(PathBuf);
+
+impl std::fmt::Display for CopyLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "its copy could not be removed and may still be at {}", self.0.display())
+    }
+}
+
+/// Where the copy of a failed move stays, because its drive is away or refuses
+pub fn copy_left_behind(err: &anyhow::Error) -> Option<&Path> {
+    err.downcast_ref::<CopyLeft>().map(|left| left.0.as_path())
+}
+
+/// Remove our own copy after a failed move
+fn take_back(copy: &Path, err: anyhow::Error) -> anyhow::Error {
+    let _ = remove_file_even_read_only(copy);
+    // Without its folder nobody can tell: the drive is away
+    if copy.exists() || !copy.parent().is_some_and(Path::exists) {
+        return err.context(CopyLeft(copy.to_path_buf()));
+    }
+    err
+}
+
 /// Cross-device (or forced) copy that never overwrites
 ///
 /// Copies to a temp name first: `dest` only ever shows a complete file
@@ -2085,6 +2163,10 @@ fn copy_then_remove(
     {
         anyhow::bail!("{} is locked in Finder; unlock it first", source.display());
     }
+    #[cfg(target_os = "macos")]
+    if may_not_be_deleted(source) {
+        anyhow::bail!("{} may not be deleted, so it cannot be moved", source.display());
+    }
 
     #[cfg(test)]
     if copy_fault::armed_at(copy_fault::When::HalfCopied) {
@@ -2092,6 +2174,17 @@ fn copy_then_remove(
         copy_fault::run_copy_hook(copy_fault::When::HalfCopied);
         anyhow::bail!("injected crash mid-copy");
     }
+
+    let open_new = |create: bool| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(create)
+            .open(&tmp)
+            .with_context(|| format!("Failed to open {}", tmp.display()))
+    };
+    // Opened before it gets the permissions of the source, which may forbid writing
+    #[cfg(unix)]
+    let dest_file = open_new(true)?;
 
     let copy_result = (|| -> Result<()> {
         // Unlike a copy of the bytes alone, this keeps Finder tags and other attributes
@@ -2104,13 +2197,13 @@ fn copy_then_remove(
                 tmp.display()
             )
         })?;
-        clear_read_only(&tmp)
-            .with_context(|| format!("Failed to make {} writable", tmp.display()))?;
-        // Closed at the end: Windows cannot rename or unlink open files
-        let dest_file = fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .with_context(|| format!("Failed to open {}", tmp.display()))?;
+        // Windows neither copies to an open file, nor renames or unlinks one: closed at the end
+        #[cfg(not(unix))]
+        let dest_file = {
+            clear_read_only(&tmp)
+                .with_context(|| format!("Failed to make {} writable", tmp.display()))?;
+            open_new(false)?
+        };
         keep_modified(&dest_file, &src_meta);
         dest_file
             .set_permissions(src_meta.permissions())
@@ -2134,12 +2227,14 @@ fn copy_then_remove(
         }
         Ok(())
     })();
+    // Some network drives do not rename or remove an open file
+    #[cfg(unix)]
+    drop(dest_file);
 
     #[cfg(test)]
     copy_fault::run_copy_hook(copy_fault::When::Copied);
     if let Err(e) = copy_result {
-        let _ = remove_file_even_read_only(&tmp);
-        return Err(e);
+        return Err(take_back(&tmp, e));
     }
     if let Err(e) = rename_free(&tmp, dest) {
         let err = if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -2152,8 +2247,7 @@ fn copy_then_remove(
             ))
         };
         if matches!(source.try_exists(), Ok(true)) {
-            let _ = remove_file_even_read_only(&tmp);
-            return Err(err);
+            return Err(take_back(&tmp, err));
         }
         // The copy may be the only file left: give it a name that no cleanup takes
         let free = unique_destination_avoiding(dest, |path| path.exists());
@@ -2165,13 +2259,23 @@ fn copy_then_remove(
         )));
     }
 
-    remove_moved_source(source, dest, Some(&copied)).with_context(|| {
-        format!(
-            "Copied to {} but failed to remove source {}",
-            dest.display(),
-            source.display()
-        )
-    })
+    #[cfg(test)]
+    copy_fault::run_copy_hook(copy_fault::When::Renamed);
+    let moved = match sync_final_name(dest) {
+        Ok(()) => remove_moved_source(source, dest, Some(&copied)),
+        Err(e) if matches!(source.try_exists(), Ok(true)) => Err(e),
+        Err(e) => Err(std::io::Error::other(BothKept(e))),
+    };
+    let Err(e) = moved else {
+        return Ok(());
+    };
+    let kept = is_both_kept(&e);
+    let err = anyhow::Error::new(e).context(format!(
+        "Copied to {} but failed to remove source {}",
+        dest.display(),
+        source.display()
+    ));
+    Err(if kept { err } else { take_back(dest, err) })
 }
 
 /// Test-only fault injection for overwrite after backup is in place
@@ -2792,6 +2896,116 @@ mod tests {
             let left: &[&str] = if overwrite { &["c.mp4"] } else { &[] };
             assert_eq!(file_names(dest.parent().unwrap()), left);
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Unplugged before its name is on the disk, the drive would show no video at all
+    #[cfg(unix)]
+    #[test]
+    fn the_source_stays_when_the_final_name_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt;
+        for overwrite in [false, true] {
+            let dir = unique_temp_dir("no_sync");
+            let (src, dest) = (dir.join("a.mp4"), dir.join("b").join("c.mp4"));
+            fs::write(&src, b"whole-video").unwrap();
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            if overwrite {
+                fs::write(&dest, b"old-bytes").unwrap();
+            }
+            let broken = dest.clone();
+            copy_fault::arm_copy_at(copy_fault::When::Renamed, move || {
+                fs::set_permissions(broken, fs::Permissions::from_mode(0o000)).unwrap();
+            });
+            if overwrite {
+                move_file_overwrite(&src, &dest).unwrap_err();
+                assert_eq!(fs::read(&dest).unwrap(), b"old-bytes");
+            } else {
+                move_file(&src, &dest).unwrap_err();
+            }
+            assert_eq!(fs::read(&src).unwrap(), b"whole-video");
+            assert_eq!(file_names(dest.parent().unwrap()).len(), usize::from(overwrite));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn what_is_written_while_the_copy_is_compared_stays() {
+        let dir = unique_temp_dir("late_write");
+        let (src, dest) = (dir.join("a.mp4"), dir.join("b").join("c.mp4"));
+        fs::write(&src, b"whole-video").unwrap();
+        let open = |path: &Path| fs::OpenOptions::new().write(true).open(path).unwrap();
+        let source = src.clone();
+        copy_fault::arm_copy(move || {
+            // The new date makes the move compare the bytes
+            open(&source).set_modified(UNIX_EPOCH).unwrap();
+            copy_fault::arm_copy_at(copy_fault::When::Compared, move || {
+                std::io::Write::write_all(&mut open(&source), b"PIECE").unwrap();
+            });
+        });
+        let err = move_file(&src, &dest).unwrap_err();
+        assert!(format!("{err:#}").contains("changed while"), "{err:#}");
+        assert_eq!(fs::read(&src).unwrap(), b"PIECE-video");
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_its_owner_may_not_write_is_moved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("mode_0464");
+        let (src, dest) = (dir.join("a.mp4"), dir.join("b").join("c.mp4"));
+        fs::write(&src, b"whole-video").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o464)).unwrap();
+        move_file_via_copy(&src, &dest).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o464);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn access_rules_do_not_leave_copies_behind() {
+        let rule = |change: &str, rule: &str, path: &Path| {
+            let done = std::process::Command::new("/bin/chmod")
+                .args([change, &format!("everyone {rule}")])
+                .arg(path)
+                .status();
+            assert!(done.unwrap().success());
+        };
+        for overwrite in [false, true] {
+            for (on_folder, denied) in [(false, "delete"), (true, "delete_child"), (false, "write")] {
+                let dir = unique_temp_dir("acl");
+                let (src, dest) = (dir.join("in").join("a.mp4"), dir.join("b").join("c.mp4"));
+                fs::create_dir_all(src.parent().unwrap()).unwrap();
+                fs::write(&src, b"whole-video").unwrap();
+                fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                if overwrite {
+                    fs::write(&dest, b"old-bytes").unwrap();
+                }
+                let target = if on_folder { src.parent().unwrap() } else { &src };
+                let denied = format!("deny {denied}");
+                rule("+a", &denied, target);
+                let moved = if overwrite {
+                    move_file_overwrite_via_copy(&src, &dest).map(|_| ())
+                } else {
+                    move_file_via_copy(&src, &dest)
+                };
+                if denied == "deny write" {
+                    moved.unwrap();
+                    assert!(!src.exists());
+                    assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+                } else {
+                    moved.unwrap_err();
+                    assert_eq!(fs::read(&src).unwrap(), b"whole-video");
+                    let left: &[&str] = if overwrite { &["c.mp4"] } else { &[] };
+                    assert_eq!(file_names(dest.parent().unwrap()), left);
+                    rule("-a", &denied, target);
+                }
+                std::process::Command::new("/bin/chmod").args(["-RN"]).arg(&dir).status().unwrap();
+                let _ = fs::remove_dir_all(&dir);
+            }
         }
     }
 

@@ -1387,11 +1387,34 @@ pub fn refuse_while_old_file_is_away(db: &Arc<Mutex<Database>>, file_id: i64) ->
         return Ok(());
     };
     if Path::new(&row.path).is_file() && is_pending_overwrite(&guard, &row)? {
+        // The page knows by the first words that "skip" can be confirmed
         anyhow::bail!(
-            "上次覆蓋中斷，原本的影片還沒放回去（{}）。請先接回它的磁碟再試一次",
+            "上次覆蓋中斷，原本的影片還沒放回去（{}）。請先接回它的磁碟，資料夾被刪掉的話請先建回來，再試一次；確定拿不回來時，可以按「跳過」並確認",
             path_template::primary_idam_bak_path(Path::new(&row.pending_move_to)).display()
         );
     }
+    Ok(())
+}
+
+/// The user confirmed that the old video of an interrupted overwrite will not be put back.
+/// Without this, a drive that never returns blocks the file for good.
+pub fn give_up_old_file(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<()> {
+    let guard = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+    let Some(row) = guard.get_pending_move_row(file_id)? else {
+        return Ok(());
+    };
+    let bak = path_template::primary_idam_bak_path(Path::new(&row.pending_move_to));
+    guard.insert_error_log_with_level(
+        "path_collision",
+        Some(file_id),
+        bak.to_str(),
+        "使用者確認跳過：上次覆蓋中斷，原本的影片不會自動放回去，要自己把這個檔案改回原名",
+        Some(&format!("原名：{}；同一個資料夾可能還有沒寫完的 .idam-tmp 檔", row.pending_move_to)),
+        "warn",
+    )?;
+    guard.clear_pending_move_to_logged(file_id, Some(&row.path))?;
     Ok(())
 }
 
@@ -1776,6 +1799,22 @@ pub fn finalize_move_with_organized(
     finalize_move_inner(db, file_id, source, dest, suppressions, organized)
 }
 
+/// Nothing removes the copy later, so tell the user where it takes up space
+fn log_copy_left_behind(db: &Arc<Mutex<Database>>, file_id: i64, err: &anyhow::Error) {
+    let Some(copy) = path_template::copy_left_behind(err) else {
+        return;
+    };
+    if let Ok(guard) = db.lock() {
+        let _ = guard.insert_error_log(
+            "move",
+            Some(file_id),
+            copy.to_str(),
+            "搬移失敗，它的複本刪不掉，可能還留在這裡佔用空間；確認原本的影片還在後，可以自行刪除",
+            Some(&format!("{err:#}")),
+        );
+    }
+}
+
 fn finalize_move_inner(
     db: &Arc<Mutex<Database>>,
     file_id: i64,
@@ -1827,6 +1866,7 @@ fn finalize_move_inner(
         if path_template::copy_was_kept(&e) {
             return Err(e);
         }
+        log_copy_left_behind(db, file_id, &e);
         // Pre-FS failure: drop intent so startup does not try to complete a no-op
         if let Ok(guard) = db.lock() {
             let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
@@ -3345,6 +3385,82 @@ mod tests {
         let path = db.lock().unwrap().get_file_by_id(file_id).unwrap().path;
         assert!(path_template::paths_equal(Path::new(&path), &dest));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing removes the copy later: the error log has to name it
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_left_on_a_lost_drive_is_logged() {
+        let dir = unique_temp_dir("copy_left");
+        let (src, lib) = (dir.join("a.mp4"), dir.join("lib"));
+        let (drive, away) = (dir.join("volume"), dir.join("away"));
+        fs::write(&src, b"whole-video").unwrap();
+        fs::create_dir_all(&drive).unwrap();
+        std::os::unix::fs::symlink(&drive, &lib).unwrap();
+        let db = open_db();
+        let id = db.insert_file(src.to_str().unwrap(), 11, None).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let (from, to) = (drive.clone(), away.clone());
+        path_template::copy_fault::arm_copy(move || fs::rename(from, to).unwrap());
+        finalize_move(&db, id, &src, &lib.join("a.mp4"), None).unwrap_err();
+        assert!(src.is_file());
+        fs::rename(&away, &drive).unwrap();
+        let left = fs::read_dir(&lib).unwrap().next().expect("the copy").unwrap().path();
+        let logged = |path: &Path| {
+            let logs = db.lock().unwrap().list_error_logs(10).unwrap();
+            logs.iter().any(|l| l.path.as_deref() == path.to_str())
+        };
+        assert!(logged(&left));
+        assert_eq!(db.lock().unwrap().get_pending_move_to(id).unwrap(), None);
+
+        // A copy that was removed is not worth a line
+        fs::remove_file(&left).unwrap();
+        let other = dir.join("other");
+        let taken = other.join("a.mp4");
+        path_template::copy_fault::arm_copy(move || fs::write(taken, b"x").unwrap());
+        let before = db.lock().unwrap().list_error_logs(10).unwrap().len();
+        finalize_move(&db, id, &src, &other.join("a.mp4"), None).unwrap_err();
+        assert_eq!(db.lock().unwrap().list_error_logs(10).unwrap().len(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The entry at the new place is of a video that was deleted without a scan since
+    #[test]
+    fn a_recovered_video_does_not_go_to_the_entry_of_another_one() {
+        for (size, phash, same) in [
+            (5, None, false),
+            (11, Some("00000000000000ff"), false),
+            (11, None, true),
+            (11, Some("0000000000000001"), true),
+        ] {
+            let dir = unique_temp_dir("other_entry");
+            let (src, dest) = (dir.join("gone.mp4"), dir.join("a.mp4"));
+            fs::write(&dest, b"whole-video").unwrap();
+            let db = open_db();
+            let mine = Some("0000000000000001".to_string());
+            let id = db.insert_file(src.to_str().unwrap(), 11, mine).unwrap();
+            db.set_file_rating(id, Some(4)).unwrap();
+            let phash = phash.map(str::to_string);
+            let owner = db.insert_file(dest.to_str().unwrap(), size, phash).unwrap();
+            db.set_file_rating(owner, Some(2)).unwrap();
+            db.set_pending_move_to(id, dest.to_str().unwrap(), None).unwrap();
+            let db = Arc::new(Mutex::new(db));
+            heal_identity_override::arm_dest_phash("0000000000000001");
+            let recovered = recover_pending_moves(&db);
+            heal_identity_override::clear();
+            assert_eq!(recovered.unwrap(), 1);
+            let guard = db.lock().unwrap();
+            let row = |id| guard.get_file_by_id(id).unwrap();
+            let (at_dest, missing) = if same { (owner, id) } else { (id, owner) };
+            assert!(path_template::paths_equal(Path::new(&row(at_dest).path), &dest));
+            assert_eq!(row(at_dest).status, file_status::ready, "{size} {same}");
+            assert_eq!(row(missing).status, file_status::missing, "{size} {same}");
+            let rating = |id| guard.get_file_personal_snapshot(id).unwrap().unwrap().rating;
+            assert_eq!((rating(id), rating(owner)), (Some(4), Some(2)));
+            assert_eq!(guard.get_pending_move_to(id).unwrap(), None);
+            drop(guard);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// The drives got each other's number at the restart. /dev is another drive than the temp folder

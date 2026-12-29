@@ -12,6 +12,17 @@ export function confirm_overwrite_message(desiredPath: string): string {
   );
 }
 
+/** How the backend begins when the old video of an interrupted overwrite is out of reach */
+const old_file_away_prefix = "上次覆蓋中斷";
+
+/** `refusal` names the .idam-bak file */
+export function confirm_give_up_message(refusal: string): string {
+  return (
+    `${refusal}\n\n確定要跳過，不再等它嗎？\n` +
+    "舊影片不會自動放回去，之後要自己把 .idam-bak 檔改回原名。"
+  );
+}
+
 export function collision_success_message(
   action: path_collision_action,
   fileId: number,
@@ -48,13 +59,26 @@ export async function handle_resolve_path_collision(
     }
     confirmed = true;
   }
-  try {
-    const outcome = await resolvePathCollision(fileId, action, confirmed);
-    return { ok: true as const, outcome };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
+  const run = async () => {
+    try {
+      const outcome = await resolvePathCollision(fileId, action, confirmed);
+      return { ok: true as const, outcome };
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+  const result = await run();
+  if (
+    result.ok ||
+    action !== "skip" ||
+    !result.error.startsWith(old_file_away_prefix) ||
+    !(await confirmFn(confirm_give_up_message(result.error)))
+  ) {
+    return result;
   }
+  confirmed = true;
+  return await run();
 }

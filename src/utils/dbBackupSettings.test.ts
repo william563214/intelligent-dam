@@ -35,6 +35,8 @@ describe("dbBackupSettings", () => {
     expect(msg).toContain("demo.db");
     expect(msg).toContain("自動備份");
     expect(msg).toContain("等待中的背景工作會被取消，需要時請重新加入。");
+    expect(msg).toContain("最多會等它們 10 分鐘");
+    expect(msg).toContain("這段期間的變更會被備份取代");
   });
 
   it("handle_confirm_restore respects dialog result", async () => {

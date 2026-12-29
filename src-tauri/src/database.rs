@@ -1088,6 +1088,15 @@ const library_fts_table: &str = "library_fts";
 #[allow(non_upper_case_globals)]
 const library_fts_min_token_chars: usize = 3;
 
+/// As far as the saved size and fingerprint tell
+fn is_same_video(a: &FileRecord, b: &FileRecord) -> bool {
+    let same_phash = match (&a.phash, &b.phash) {
+        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+        _ => true,
+    };
+    a.size == b.size && same_phash
+}
+
 impl Database {
     pub fn new(db_path: &str) -> SqliteResult<Self> {
         let conn = Connection::open(db_path)?;
@@ -4863,7 +4872,11 @@ impl Database {
                 && !busy
                 && !self.is_import_of_moved_file(owner.id, file_id)?
             {
-                return self.leave_moved_file_to(owner.id, file_id, expected_old_path, new_path);
+                if is_same_video(&owner, &self.get_file_by_id(file_id)?) {
+                    return self.leave_moved_file_to(owner.id, file_id, expected_old_path, new_path);
+                }
+                // The entry of another video, whose file was deleted without a scan since
+                self.update_file_status(owner.id, file_status::missing)?;
             }
         }
         self.heal_moved_path_inner(
@@ -4898,11 +4911,7 @@ impl Database {
     /// `import_id` is the file of `mover_id`, imported again without any data of its own
     fn is_import_of_moved_file(&self, import_id: i64, mover_id: i64) -> SqliteResult<bool> {
         let (import, mover) = (self.get_file_by_id(import_id)?, self.get_file_by_id(mover_id)?);
-        let same_phash = match (&import.phash, &mover.phash) {
-            (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
-            _ => true,
-        };
-        Ok(import.size == mover.size && same_phash && self.is_absorbable(import_id, true)?)
+        Ok(is_same_video(&import, &mover) && self.is_absorbable(import_id, true)?)
     }
 
     /// Give up a row's path to another file, keeping the row and its data.
