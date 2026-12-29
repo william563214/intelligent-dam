@@ -303,12 +303,14 @@ impl Database {
         Ok(removed > 0)
     }
 
-    /// Save one successful check; returns how many releases are news
+    /// Save what a check read; returns how many releases are news. When it is not
+    /// `complete`, what it did not reach still counts as unread
     fn store_check(
         &self,
         follow: &Follow,
         scenes: &[RemoteScene],
         finder: &NumberFinder,
+        complete: bool,
     ) -> SqliteResult<usize> {
         let (follow_id, baseline) = (follow.id, !follow.baseline_done);
         let source = &follow.source;
@@ -388,9 +390,9 @@ impl Database {
             )?;
         }
         self.conn.execute(
-            "UPDATE Follows SET baseline_done = 2, last_checked_at = CURRENT_TIMESTAMP,
-                last_error = NULL WHERE id = ?1",
-            [follow_id],
+            "UPDATE Follows SET baseline_done = iif(?2, 2, baseline_done),
+                last_checked_at = CURRENT_TIMESTAMP, last_error = NULL WHERE id = ?1",
+            params![follow_id, complete],
         )?;
         tx.commit()?;
         Ok(added)
@@ -959,14 +961,15 @@ fn is_recent(page: &[RemoteScene], cutoff: &str) -> bool {
     last.is_none_or(|date| cutoff.get(..date.len()).is_none_or(|cutoff| date >= cutoff))
 }
 
-/// Check one follow without holding the DB lock during requests
+/// Check one follow without holding the DB lock during requests. News from the pages
+/// before a failed one counts
 async fn check_one(
     db: &Arc<Mutex<Database>>,
     follow: &Follow,
     settings: &AppSettings,
     probe: &JsonPostProbe,
     get: &JsonGetProbe,
-) -> Result<Result<usize, SourceFailure>, String> {
+) -> Result<(usize, Option<SourceFailure>), String> {
     let finder = NumberFinder::new(&settings.number_rules);
     let theporndb = follow.source == SOURCE_THEPORNDB;
     let (lists, full_page): (&[&str], usize) = if theporndb {
@@ -979,7 +982,8 @@ async fn check_one(
         .conn
         .query_row("SELECT date('now', '-60 days')", [], |row| row.get(0))
         .map_err(db_error)?;
-    for list in lists {
+    let mut failure = None;
+    'lists: for list in lists {
         // Earlier versions read on only while everything was new, and just one page first
         let mut read_before = true;
         for page in 1..=max_pages {
@@ -990,7 +994,10 @@ async fn check_one(
             };
             let mut batch = match batch {
                 Ok(batch) => batch,
-                Err(e) => return Ok(Err(e)),
+                Err(e) => {
+                    failure = Some(e);
+                    break 'lists;
+                }
             };
             let full = batch.len() == full_page;
             let mut all_unknown = true;
@@ -1018,10 +1025,13 @@ async fn check_one(
             }
         }
     }
-    lock(db)?
-        .store_check(follow, &scenes, &finder)
-        .map(Ok)
-        .map_err(db_error)
+    if failure.is_some() && (!follow.baseline_done || scenes.is_empty()) {
+        return Ok((0, failure));
+    }
+    let added = lock(db)?
+        .store_check(follow, &scenes, &finder, failure.is_none())
+        .map_err(db_error)?;
+    Ok((added, failure))
 }
 
 /// The number of a feed's release is in its title
@@ -1083,7 +1093,7 @@ pub async fn check_follows(
         match feeds::read(&follow.remote_id, get).await {
             Ok(feed) => {
                 let scenes = feed_scenes(feed, &finder);
-                let stored = lock(db)?.store_check(&follow, &scenes, &finder);
+                let stored = lock(db)?.store_check(&follow, &scenes, &finder, true);
                 result.checked += 1;
                 result.added += stored.map_err(db_error)?;
             }
@@ -1126,7 +1136,7 @@ pub async fn follow_feed(
         .map_err(db_error)?;
     let follow = known(&guard)?.ok_or("找不到剛加入的來源")?;
     guard
-        .store_check(&follow, &feed_scenes(feed, &finder), &finder)
+        .store_check(&follow, &feed_scenes(feed, &finder), &finder, true)
         .map_err(db_error)?;
     Ok(known(&guard)?.unwrap_or(follow))
 }
@@ -1172,19 +1182,18 @@ async fn check_list(
         } else if let Some(message) = stopped.get(&follow.source) {
             Err(message.clone())
         } else {
-            check_one(db, &follow, settings, probe, get).await?.map_err(|e| {
+            let (added, failure) = check_one(db, &follow, settings, probe, get).await?;
+            result.added += added;
+            failure.map_or(Ok(()), |e| {
                 let message = user_message(&follow.source, &e);
                 if matches!(e.http_status, Some(401 | 403 | 429)) {
                     stopped.insert(follow.source.clone(), message.clone());
                 }
-                message
+                Err(message)
             })
         };
         match outcome {
-            Ok(added) => {
-                result.checked += 1;
-                result.added += added;
-            }
+            Ok(()) => result.checked += 1,
             Err(message) => {
                 result.failed += 1;
                 record_failure(db, &follow, &message)?;
@@ -1459,6 +1468,37 @@ mod tests {
         let pages = (0..9).map(|i| page(&full_page(&format!("p{i}-"), "2099-03-01")));
         let answers = std::iter::once(page(&works)).chain(pages).collect();
         assert_eq!(check(&db, answers).1.len(), 1 + max_pages);
+    }
+
+    #[test]
+    fn news_already_read_is_kept_when_a_later_page_fails() {
+        let db = open();
+        follow(&db, "Ada");
+        let broken = || (502, String::new());
+        let known = full_page("n", "2099-03-01");
+        assert_eq!(check(&db, vec![page(&known), broken()]).0.failed, 1);
+        assert!(!db.lock().unwrap().list_follows().unwrap()[0].baseline_done);
+        check(&db, vec![page(&known), page(&[])]);
+
+        let mut newer = known.clone();
+        newer.pop();
+        newer.insert(0, scene("new", "", "2099-04-01"));
+        let mark = |version: i64| {
+            let sql = "UPDATE Follows SET baseline_done = ?1";
+            db.lock().unwrap().conn.execute(sql, [version]).unwrap();
+        };
+        mark(1);
+        let (result, _) = check(&db, vec![page(&newer), broken()]);
+        assert_eq!((result.added, result.failed), (1, 1));
+        let follow = db.lock().unwrap().list_follows().unwrap().remove(0);
+        assert!(follow.last_error.is_some());
+        assert!(follow.shallow_baseline, "the rest is still unread");
+
+        // The next check does not take the unread rest for news
+        let rest = [scene("x", "", "2099-02-01")];
+        let (result, _) = check(&db, vec![page(&newer), page(&rest)]);
+        assert_eq!((result.added, result.failed), (0, 0));
+        assert!(db.lock().unwrap().list_follows().unwrap()[0].last_error.is_none());
     }
 
     /// Those follows recorded only the first page, so the rest is not news

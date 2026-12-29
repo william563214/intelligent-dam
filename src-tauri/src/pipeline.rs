@@ -369,6 +369,10 @@ pub fn options_for_existing_file(
     if has_sprite(db, file_id)? {
         opts.enable_preview = false;
     }
+    // The sources would give the undone match again, and the move would follow it
+    if opts.enable_move && db.is_scrape_undone(file_id)? {
+        opts.enable_scrape = false;
+    }
     // Settings scan_generate_sprite also gates pipeline preview (#96)
     if let Some(settings) = settings {
         if !settings.scan_generate_sprite {
@@ -3646,6 +3650,47 @@ mod tests {
             db.get_file_by_id(file_id).unwrap().status,
             file_status::ready
         );
+    }
+
+    /// The sources would answer the same, and the move would follow the wrong match
+    #[test]
+    fn organizing_does_not_repeat_a_scrape_the_user_undid() {
+        let db = open_db();
+        let file_id = db.insert_file("/tmp/idam-undone-scrape.mp4", 1, None).unwrap();
+        let scrape = |title: &str| {
+            let scraped = crate::metadata_merge::ScrapeMergeInput {
+                title: Some(title.into()),
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "stashdb".into(),
+                source_type: "scraped_stashdb".into(),
+                existing_sprite: None,
+            };
+            db.plan_and_persist_scrape_merge(crate::database::ScrapeMergePersistRequest {
+                file_id,
+                scraped,
+                source_remote: Some(("stashdb", "id")),
+                scrape_round_id: title,
+                status: file_status::ready,
+            })
+            .unwrap()
+            .change_batch_id
+            .unwrap()
+        };
+        let scrapes = |base: PipelineOptions| {
+            options_for_existing_file(&db, file_id, &base, None).unwrap().enable_scrape
+        };
+        let organize = PipelineOptions::default;
+        let scrape_only = || PipelineOptions { enable_move: false, ..organize() };
+        assert!(scrapes(organize()));
+
+        db.undo_metadata_change_batch(scrape("Wrong")).unwrap();
+        assert!(!scrapes(organize()));
+        assert!(scrapes(scrape_only()), "the user can still ask for it");
     }
 
     #[test]

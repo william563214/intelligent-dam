@@ -139,7 +139,7 @@ fn bearer_headers(settings: &AppSettings) -> Result<Vec<(String, String)>, Sourc
     )])
 }
 
-fn base_url(settings: &AppSettings) -> String {
+pub(crate) fn base_url(settings: &AppSettings) -> String {
     let trimmed = settings.theporndb_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         "https://api.theporndb.net".to_string()
@@ -162,7 +162,7 @@ async fn get_json(
     warn_theporndb_insecure_url_if_needed(&settings.theporndb_url);
     let headers = bearer_headers(settings)?;
     let source = base_url(settings);
-    wait_for_turn(&source, settings.theporndb_source.request_interval_ms).await;
+    wait_for_turn(source_key, &source, settings.theporndb_source.request_interval_ms).await?;
     let (status, text, retry_after) = probe(url, headers).await.map_err(|e| {
         SourceFailure::new(
             source_key,
@@ -966,6 +966,8 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.theporndb_source.enabled = true;
         settings.theporndb_api_token = "tok".to_string();
+        // Other tests must not wait for this refusal
+        settings.theporndb_url = "https://refuses.test".to_string();
         let err = rt
             .block_on(scrape_with_theporndb(
                 Path::new("/tmp/x.mp4"),

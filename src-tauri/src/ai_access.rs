@@ -279,10 +279,26 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::CollectionEntry;
+    use crate::database::{
+        BatchEditFilesMetadataRequest, CollectionEditMode, CollectionEditOp, CollectionEntry,
+    };
 
-    /// The user's edit: writes the whole list of tags again
+    /// The user's edit: gives the whole list of tags
     fn edit(db: &Database, file_id: i64, tags: &[&str]) {
+        db.batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
+            file_ids: vec![file_id],
+            tags: Some(CollectionEditOp {
+                mode: CollectionEditMode::Replace,
+                names: tags.iter().map(|name| name.to_string()).collect(),
+            }),
+            actors: None,
+            studio: None,
+        })
+        .unwrap();
+    }
+
+    /// Any other change, such as adopting scraped tags or undoing that
+    fn replace(db: &Database, file_id: i64, tags: &[&str]) {
         let entries: Vec<CollectionEntry> = tags
             .iter()
             .map(|name| CollectionEntry { name: name.to_string(), confidence: 1.0 })
@@ -309,5 +325,23 @@ mod tests {
         assert_eq!(db.ai_tag_ids(id).unwrap().len(), 1);
         assert_eq!(db.undo_ai_tag_batch(batch).unwrap(), 1);
         assert_eq!(tags(&db, id), ["Beach", "Other"]);
+    }
+
+    #[test]
+    fn a_tag_that_comes_back_with_an_undo_is_still_the_ais() {
+        let db = Database::new(":memory:").unwrap();
+        let id = db.insert_file("/v/a.mp4", 1, None).unwrap();
+        let request = TagRequest { id, tags: vec!["Beach".into()] };
+        let batch = db.add_ai_tags(&[request]).unwrap().batch_id.unwrap();
+        replace(&db, id, &["Sun"]);
+        replace(&db, id, &["Beach"]);
+        assert_eq!(db.ai_tag_ids(id).unwrap().len(), 1);
+
+        // Adding it by hand after it was replaced makes it the user's
+        replace(&db, id, &["Sun"]);
+        edit(&db, id, &["Beach", "Sun"]);
+        assert!(db.ai_tag_ids(id).unwrap().is_empty());
+        db.undo_ai_tag_batch(batch).unwrap();
+        assert_eq!(tags(&db, id), ["Beach", "Sun"]);
     }
 }

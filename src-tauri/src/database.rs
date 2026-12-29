@@ -8361,7 +8361,10 @@ impl Database {
         let old_locked = prov.as_ref().map(|p| p.locked).unwrap_or(false);
         let old_value = Some(Self::serialize_collection_entries(&old_entries));
 
+        // Only here: adopting scraped tags can be undone, which brings the AI's tags back
+        self.drop_stale_ai_marks(file_id)?;
         self.write_collection_names(file_id, category, &new_names)?;
+        self.drop_stale_ai_marks(file_id)?;
         self.lock_metadata_field_manual(file_id, field)?;
         self.clear_pending_field(file_id, field)?;
 
@@ -9026,7 +9029,11 @@ impl Database {
             };
             self.add_file_tag(file_id, tag_id, confidence)?;
         }
-        // A tag taken off the file is no longer the AI's, also when the user adds it back
+        Ok(())
+    }
+
+    /// A tag that is not on the file is no longer the AI's, also when the user adds it back
+    fn drop_stale_ai_marks(&self, file_id: i64) -> SqliteResult<()> {
         self.conn.execute(
             "DELETE FROM AiTagItems WHERE file_id = ?1
              AND tag_id NOT IN (SELECT tag_id FROM FileTags WHERE file_id = ?1)",
@@ -9266,6 +9273,18 @@ impl Database {
         Ok(cur_origin.as_deref() == item.new_origin.as_deref() && cur_locked == item.new_locked)
     }
 
+    /// The user undid what a scrape filled in, and no other scrape applies
+    pub(crate) fn is_scrape_undone(&self, file_id: i64) -> SqliteResult<bool> {
+        self.conn.query_row(
+            "SELECT COUNT(*) > 0 AND SUM(b.status = 'applied') = 0
+             FROM MetadataChangeBatches b
+             WHERE b.kind = 'scrape_fill'
+               AND b.id IN (SELECT batch_id FROM MetadataChangeItems WHERE file_id = ?1)",
+            params![file_id],
+            |row| row.get(0),
+        )
+    }
+
     /// A1: undo an applied metadata change batch
     ///
     /// Rejects the whole batch (no partial undo) when any field was edited after
@@ -9352,7 +9371,14 @@ impl Database {
                 // A stored id is looked up first and would bring the same work back
                 self.conn.execute(
                     "DELETE FROM ScrapeSourceIds WHERE (file_id, source) IN
-                         (SELECT file_id, new_origin FROM MetadataChangeItems WHERE batch_id = ?1)",
+                         (SELECT file_id, new_origin FROM MetadataChangeItems WHERE batch_id = ?1)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM MetadataChangeItems i
+                           JOIN MetadataChangeBatches b ON b.id = i.batch_id
+                           WHERE i.file_id = ScrapeSourceIds.file_id
+                             AND i.new_origin = ScrapeSourceIds.source
+                             AND b.kind = 'scrape_fill' AND b.status = 'applied'
+                       )",
                     params![batch_id],
                 )?;
                 // Batch scraping skips files that have a source type
@@ -13999,6 +14025,34 @@ mod tests {
         db.undo_metadata_change_batch(first).unwrap();
         assert!(known().is_empty());
         assert_eq!(source_type(), None, "batch scraping must take it again");
+    }
+
+    #[test]
+    fn undoing_a_later_round_keeps_the_match_an_earlier_one_used() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/undo-round.mp4");
+        let scrape = |summary: Option<&str>, round: &str| {
+            let input = ScrapeMergeInput {
+                title: Some("Right".into()),
+                studio: None,
+                release_date: None,
+                summary: summary.map(Into::into),
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "stashdb".into(),
+                source_type: "scraped_stashdb".into(),
+                existing_sprite: None,
+            };
+            let request = merge_request(file_id, input, Some(("stashdb", "id")), round);
+            db.plan_and_persist_scrape_merge(request).unwrap().change_batch_id.unwrap()
+        };
+        let first = scrape(None, "r1");
+        let second = scrape(Some("Unwanted"), "r2");
+        db.undo_metadata_change_batch(second).unwrap();
+        assert_eq!(db.get_scrape_source_ids(file_id).unwrap().len(), 1);
+        db.undo_metadata_change_batch(first).unwrap();
+        assert!(db.get_scrape_source_ids(file_id).unwrap().is_empty());
     }
 
     /// Undoing one reviewed field says nothing about the match

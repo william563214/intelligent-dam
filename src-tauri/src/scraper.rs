@@ -118,7 +118,7 @@ impl SourceFailure {
 
 struct Turns {
     next: Instant,
-    /// The source refused us; turns handed out before that wait again
+    /// The source refused us
     closed_until: Instant,
 }
 
@@ -134,35 +134,51 @@ const max_hold_back: Duration = Duration::from_secs(60);
 #[allow(non_upper_case_globals)]
 const default_hold_back_secs: u64 = 2;
 
-fn with_turns<T>(source: &str, now: Instant, change: impl FnOnce(&mut Turns) -> T) -> T {
+fn with_turns<T>(address: &str, now: Instant, change: impl FnOnce(&mut Turns) -> T) -> T {
     let mut all = source_turns.lock().unwrap_or_else(PoisonError::into_inner);
-    change(all.entry(source.to_string()).or_insert(Turns { next: now, closed_until: now }))
+    change(all.entry(address.to_string()).or_insert(Turns { next: now, closed_until: now }))
 }
 
-/// Keep `interval_ms` between requests to one source, across all running jobs
-pub(crate) async fn wait_for_turn(source: &str, interval_ms: u64) {
-    loop {
-        let now = Instant::now();
-        let turn = with_turns(source, now, |turns| {
-            let turn = turns.next.max(now);
-            turns.next = turn + Duration::from_millis(interval_ms);
-            turn
-        });
-        if turn > now {
-            tokio::time::sleep(turn - now).await;
-        }
-        if with_turns(source, now, |turns| turns.closed_until <= turn) {
-            return;
-        }
+/// Keep `interval_ms` between requests to one source, across all running jobs. Fails like
+/// an HTTP 429 when the source refused somebody else meanwhile: queueing again behind
+/// them could last until every other job is done
+pub(crate) async fn wait_for_turn(
+    source: &str,
+    address: &str,
+    interval_ms: u64,
+) -> Result<(), SourceFailure> {
+    let now = Instant::now();
+    let turn = with_turns(address, now, |turns| {
+        let turn = turns.next.max(now);
+        turns.next = turn + Duration::from_millis(interval_ms);
+        turn
+    });
+    if turn > now {
+        tokio::time::sleep(turn - now).await;
     }
+    if with_turns(address, now, |turns| turns.closed_until <= turn) {
+        return Ok(());
+    }
+    Err(still_refusing(source))
+}
+
+fn still_refusing(source: &str) -> SourceFailure {
+    SourceFailure::new(source, "asked us to slow down (HTTP 429)", true).with_status(429)
+}
+
+/// Closed for so long that another source should be asked instead
+fn is_closed(address: &str) -> bool {
+    let now = Instant::now();
+    let soon = now + Duration::from_secs(default_hold_back_secs);
+    with_turns(address, now, |turns| turns.closed_until > soon)
 }
 
 /// After HTTP 429: nobody asks this source again before its `Retry-After`
-pub(crate) fn hold_back(source: &str, retry_after_secs: Option<u64>) {
+pub(crate) fn hold_back(address: &str, retry_after_secs: Option<u64>) {
     let wait = Duration::from_secs(retry_after_secs.unwrap_or(default_hold_back_secs));
     let now = Instant::now();
     let until = now + wait.min(max_hold_back);
-    with_turns(source, now, |turns| {
+    with_turns(address, now, |turns| {
         turns.next = turns.next.max(until);
         turns.closed_until = turns.closed_until.max(until);
     });
@@ -609,7 +625,7 @@ async fn stashdb_post(
         ));
     }
     let headers = vec![("ApiKey".to_string(), key.to_string())];
-    wait_for_turn(&url, settings.stashdb_source.request_interval_ms).await;
+    wait_for_turn("stashdb", &url, settings.stashdb_source.request_interval_ms).await?;
     let (status, text) = probe(url.clone(), headers, body).await.map_err(|e| {
         let secrets = settings_secrets(settings);
         SourceFailure::new(
@@ -772,7 +788,32 @@ pub async fn scrape_metadata_with_probes(
         anyhow::bail!("No scrape sources enabled");
     }
 
-    for source in &order {
+    // Whether a source has what it needs to be asked about this file
+    let can_ask = |source: &str| match source {
+        "avdc" => !settings.avdc_path.trim().is_empty(),
+        "stashdb" => {
+            !settings.stashdb_api_key.trim().is_empty()
+                && (phash.as_deref().is_some_and(|hash| !hash.trim().is_empty())
+                    || known_source_ids.iter().any(|(source, _)| source == "stashdb"))
+        }
+        "theporndb" => !settings.theporndb_api_token.trim().is_empty(),
+        _ => false,
+    };
+
+    for (idx, source) in order.iter().enumerate() {
+        let address = match *source {
+            "stashdb" => normalize_stashdb_graphql_url(&settings.stashdb_url),
+            "theporndb" => theporndb::base_url(settings),
+            other => other.to_string(),
+        };
+        // Do not wait for a source that refuses while another one can answer
+        if is_closed(&address) && order[idx + 1..].iter().any(|next| can_ask(next)) {
+            let msg = still_refusing(source).log_line();
+            eprintln!("{}", msg);
+            errors.push(msg);
+            continue;
+        }
+
         match *source {
             "avdc" => {
                 let avdc = {
@@ -784,7 +825,9 @@ pub async fn scrape_metadata_with_probes(
                     }
                 };
                 if avdc.is_some() {
-                    wait_for_turn("avdc", settings.avdc_source.request_interval_ms).await;
+                    // Never fails: nothing holds AVDC back
+                    let interval = settings.avdc_source.request_interval_ms;
+                    let _ = wait_for_turn("avdc", "avdc", interval).await;
                 }
                 match scrape_with_avdc(file_path, avdc, avdc_work_dir).await {
                     Ok(metadata) => {
@@ -1145,6 +1188,8 @@ mod tests {
         settings.stashdb_source.enabled = true;
         settings.stashdb_source.priority = 1;
         settings.stashdb_api_key = "k".to_string();
+        // Other tests must not wait for this refusal
+        settings.stashdb_url = "https://refuses.test".to_string();
         settings.stashdb_source.request_interval_ms = 0;
         settings.theporndb_source.request_interval_ms = 0;
 
@@ -1392,7 +1437,10 @@ mod tests {
     fn after_a_refusal_the_next_file_waits_as_long_as_the_source_asked() {
         let refusal = answer("429 Too Many Requests", "Retry-After: 3\r\n", b"");
         let (port, received) = serve(refusal);
-        let settings = stashdb_only(&format!("http://127.0.0.1:{port}"), 0);
+        let mut settings = stashdb_only(&format!("http://127.0.0.1:{port}"), 0);
+        // On by default, but without its path it cannot take over
+        settings.avdc_source.enabled = true;
+        settings.avdc_source.priority = 9;
         let post = reqwest_json_post_probe(Duration::from_secs(10)).unwrap();
         let started = std::time::Instant::now();
         scrape_by_phash(&settings, &post).unwrap_err();
@@ -1400,6 +1448,66 @@ mod tests {
         scrape_by_phash(&settings, &post).unwrap_err();
         assert!(started.elapsed() >= Duration::from_secs(3), "{:?}", started.elapsed());
         assert_eq!(received.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn a_scrape_waits_for_one_refusal_only() {
+        let source = "https://refuses-again.test";
+        hold_back(source, Some(1));
+        let started = Instant::now();
+        let waiting = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(wait_for_turn("stashdb", source, 0))
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        hold_back(source, Some(30));
+        let failed = waiting.join().unwrap().unwrap_err();
+        assert_eq!((failed.http_status, failed.retryable_degrade), (Some(429), true));
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_source_that_keeps_refusing_does_not_hold_up_the_next_one() {
+        let refusal = answer("429 Too Many Requests", "Retry-After: 20\r\n", b"");
+        let (port, _received) = serve(refusal);
+        let mut settings = stashdb_only(&format!("http://127.0.0.1:{port}"), 0);
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_source.priority = 9;
+        settings.theporndb_source.request_interval_ms = 0;
+        settings.theporndb_url = "https://takes-over.test".into();
+        settings.theporndb_api_token = "tok".into();
+        let started = Instant::now();
+        std::thread::scope(|jobs| {
+            for _ in 0..2 {
+                jobs.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let post = reqwest_json_post_probe(Duration::from_secs(10)).unwrap();
+                    let get: JsonGetProbe = Box::new(|_, _| {
+                        let body = r#"{"data":[{"id":"a","title":"One"}]}"#.to_string();
+                        Box::pin(async move { Ok((200, body, None)) })
+                    });
+                    for _ in 0..4 {
+                        let run = rt.block_on(scrape_metadata_with_probes(
+                            Path::new("/tmp/beach.mp4"),
+                            Some("0123456789abcdef".to_string()),
+                            &settings,
+                            &[],
+                            &post,
+                            &get,
+                            None,
+                        ));
+                        let ScrapeRunResult::Matched { source_type, .. } = run.unwrap() else {
+                            panic!("one hit");
+                        };
+                        assert_eq!(source_type, "scraped_theporndb");
+                    }
+                });
+            }
+        });
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
     }
 
     #[test]
