@@ -9,6 +9,7 @@ import type {
   LibrarySortDir,
   LibrarySortField,
 } from "../types";
+import { confirm_discard_changes, has_unsaved_changes } from "./unsavedChanges";
 
 export type AppTab =
   | "browser"
@@ -266,6 +267,14 @@ export function load_remembered_library_draft(): LibraryFilterDraft {
   }
 }
 
+/**
+ * What an address without filter keys means once the app is running: everything.
+ * Only the page size stays, because the address leaves it out too.
+ */
+export function bare_hash_library_draft(): LibraryFilterDraft {
+  return default_library_filter_draft(load_remembered_library_draft().pageSize);
+}
+
 function strip_hash_prefix(hash: string): string {
   const raw = hash.startsWith("#") ? hash.slice(1) : hash;
   return raw.startsWith("/") ? raw : `/${raw}`;
@@ -363,6 +372,10 @@ export function navigate_app_route(route: AppRoute, replace = false): void {
     const url = `${window.location.pathname}${window.location.search}${next}`;
     window.history.replaceState(null, "", url);
     window.dispatchEvent(new HashChangeEvent("hashchange"));
+  } else if (has_unsaved_changes()) {
+    void confirm_discard_changes().then((leave) => {
+      if (leave) window.location.hash = next.slice(1);
+    });
   } else {
     window.location.hash = next.slice(1);
   }

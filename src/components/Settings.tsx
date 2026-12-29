@@ -92,6 +92,7 @@ import {
   remove_tombstone_and_refresh,
 } from "../utils/tombstoneSettings";
 import { ask } from "../utils/ask";
+import { useUnsavedChanges } from "../utils/unsavedChanges";
 import AiAccessPanel from "./AiAccessPanel";
 import NumberRulesPanel from "./NumberRulesPanel";
 import {
@@ -271,8 +272,31 @@ function NumberField({
   );
 }
 
+/** The form as it would be saved */
+function normalized_form(
+  settings: AppSettings,
+  excludePatternsText: string
+): AppSettings {
+  return {
+    ...settings,
+    scanExcludePatterns: parse_exclude_patterns_text(excludePatternsText),
+    queueConcurrency: clamp_queue_concurrency(settings.queueConcurrency),
+    queueMaxAttempts: clamp_queue_max_attempts(settings.queueMaxAttempts),
+    thumbnailDensity: parse_thumbnail_density(
+      settings.thumbnailDensity
+    ) as ThumbnailDensitySetting,
+    minFreeDiskMb: clamp_min_free_disk_mb(settings.minFreeDiskMb),
+    backupRetentionCount: clamp_backup_retention_count(
+      settings.backupRetentionCount
+    ),
+  };
+}
+
 export default function Settings() {
   const [settings, setSettings] = useState<AppSettings>(default_settings);
+  /** What is on disk, as far as this page knows */
+  const [savedSettings, setSavedSettings] =
+    useState<AppSettings>(default_settings);
   const [nearPhashDraft, setNearPhashDraft] = useState(
     String(default_settings.nearPhashMaxDistance)
   );
@@ -293,6 +317,15 @@ export default function Settings() {
     default_settings.queueMaxAttempts
   );
   const [excludePatternsText, setExcludePatternsText] = useState("");
+  useUnsavedChanges(
+    JSON.stringify(normalized_form(settings, excludePatternsText)) !==
+      JSON.stringify(
+        normalized_form(
+          savedSettings,
+          format_exclude_patterns_text(savedSettings.scanExcludePatterns)
+        )
+      )
+  );
   const [regenPhash, setRegenPhash] = useState(true);
   const [regenCover, setRegenCover] = useState(true);
   const [regenSprite, setRegenSprite] = useState(true);
@@ -765,6 +798,7 @@ export default function Settings() {
         theporndbApiToken: "",
       };
       setSettings(next);
+      setSavedSettings(next);
       setNearPhashDraft(String(next.nearPhashMaxDistance));
       setExcludePatternsText(
         format_exclude_patterns_text(next.scanExcludePatterns)
@@ -790,26 +824,29 @@ export default function Settings() {
     return true;
   };
 
-  const settings_with_normalized_excludes = (): AppSettings => ({
-    ...settings,
-    scanExcludePatterns: parse_exclude_patterns_text(excludePatternsText),
-    queueConcurrency: clamp_queue_concurrency(settings.queueConcurrency),
-    queueMaxAttempts: clamp_queue_max_attempts(settings.queueMaxAttempts),
-    thumbnailDensity: parse_thumbnail_density(
-      settings.thumbnailDensity
-    ) as ThumbnailDensitySetting,
-    minFreeDiskMb: clamp_min_free_disk_mb(settings.minFreeDiskMb),
-  });
+  const settings_with_normalized_excludes = () =>
+    normalized_form(settings, excludePatternsText);
+
+  /** The page never keeps the secrets, so a saved one is an empty field again */
+  const mark_saved = (patch: Partial<AppSettings>) =>
+    setSavedSettings((prev) => ({
+      ...prev,
+      ...patch,
+      stashdbApiKey: "",
+      theporndbApiToken: "",
+    }));
 
   /** Save only what a button needs: other unsaved edits wait for 儲存設定 */
   const save_only = async (
     patch: Partial<AppSettings>,
     options?: SaveSettingsOptions
-  ) =>
-    saveSettings(
+  ) => {
+    await saveSettings(
       { ...settings_from_response(await getSettings()), ...patch },
       options
     );
+    mark_saved(patch);
+  };
 
   /** What the scan and the folder watcher read */
   const scan_settings = () => {
@@ -842,6 +879,7 @@ export default function Settings() {
         format_exclude_patterns_text(next.scanExcludePatterns)
       );
       await saveSettings(next);
+      mark_saved(next);
       localStorage.removeItem(legacy_settings_key);
       await refreshWatcherStatus();
       await refreshQueueStatus();

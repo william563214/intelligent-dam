@@ -37,6 +37,7 @@ import {
 } from "../utils/metadataMergeReview";
 import { safe_external_href } from "../utils/appRoute";
 import { ask } from "../utils/ask";
+import { useUnsavedChanges } from "../utils/unsavedChanges";
 import { scrape_result_needs_choice } from "../utils/scrapeCandidatePicker";
 import ScrapeCandidatePicker from "./ScrapeCandidatePicker";
 
@@ -61,6 +62,9 @@ function MetadataEditor({
   const [editing, setEditing] = useState(false);
   /** Only what the user changed; the rest follows the library */
   const [edits, setEdits] = useState<Partial<Metadata>>({});
+  const [saving, setSaving] = useState(false);
+  // A save on its way finishes even after the user moves on
+  useUnsavedChanges(!saving && Object.keys(edits).length > 0);
   const formData: Partial<Metadata> = { ...selectedFile.metadata, ...edits };
   const [pendingAll, setPendingAll] = useState<MetadataMergePending[]>([]);
   const [provenance, setProvenance] = useState<FieldProvenance[]>([]);
@@ -221,6 +225,7 @@ function MetadataEditor({
   const handleSave = async () => {
     try {
       setScraping(true);
+      setSaving(true);
       // Scrapes and previews may have filled other fields since this file was loaded
       const latest = await reloadFile(selectedFile.file.id);
       if (!latest) {
@@ -244,6 +249,7 @@ function MetadataEditor({
     } catch (err) {
       alert(`儲存錯誤: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      setSaving(false);
       setScraping(false);
     }
   };

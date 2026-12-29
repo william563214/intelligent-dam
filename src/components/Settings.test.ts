@@ -334,6 +334,42 @@ describe("Settings buttons that save on their own", () => {
     expect(queue.value, "corrected when done").toBe("16");
   });
 
+  it("knows which edits are still unsaved", async () => {
+    const { has_unsaved_changes } = await import("../utils/unsavedChanges");
+    expect(has_unsaved_changes(), "two boxes ticked").toBe(true);
+    const toggle = async (name: string) =>
+      act(async () =>
+        section(name)
+          .querySelector<HTMLInputElement>("input[type=checkbox]")!
+          .click()
+      );
+    await toggle("AI 接口");
+    await toggle("新作檢查");
+    expect(has_unsaved_changes(), "put back").toBe(false);
+
+    const excludes = Array.from(el.querySelectorAll("textarea")).find((node) =>
+      node.value.includes(".part")
+    )!;
+    await type_into(excludes, ".part\n.tmp");
+    expect(has_unsaved_changes(), "exclude rules").toBe(true);
+    await press("目錄監控", "開始監控");
+    expect(has_unsaved_changes(), "saved by that button").toBe(false);
+
+    await toggle("AI 接口");
+    await press("目錄監控", "開始監控");
+    expect(has_unsaved_changes(), "not saved by that button").toBe(true);
+    api.saveSettings.mockRejectedValueOnce("磁碟已滿");
+    const save = Array.from(el.querySelectorAll("button")).find(
+      (node) => node.textContent === "儲存設定"
+    )!;
+    await act(async () => save.click());
+    await settle();
+    expect(has_unsaved_changes(), "save failed").toBe(true);
+    await act(async () => save.click());
+    await settle();
+    expect(has_unsaved_changes(), "saved").toBe(false);
+  });
+
   it("the save button still saves everything", async () => {
     await act(async () => {
       section("線上字幕").querySelector("input")!.click();

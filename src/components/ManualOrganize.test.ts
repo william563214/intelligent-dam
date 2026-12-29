@@ -242,6 +242,46 @@ describe("ManualOrganize", () => {
     await unmount();
   });
 
+  it("asks before another file throws away unsaved edits", async () => {
+    let answer = false;
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation((async () => answer) as never);
+    const { default: ManualOrganize } = await import("./ManualOrganize");
+    const { el, unmount } = await mount(h(ManualOrganize));
+    await flush();
+    const click = async (text: string) => {
+      await act(async () =>
+        Array.from(el.querySelectorAll("button"))
+          .find((node) => node.textContent?.includes(text))!
+          .click()
+      );
+      await flush();
+    };
+    const summary = () => el.querySelector("textarea")!;
+    await click("1.mp4");
+    await click("編輯");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value"
+      )!.set!.call(summary(), "long summary");
+      summary().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("1.mp4");
+    expect(confirm, "the same file").not.toHaveBeenCalled();
+    await click("2.mp4");
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(summary().value).toBe("long summary");
+    answer = true;
+    await click("2.mp4");
+    expect(summary().value).toBe("");
+    await click("1.mp4");
+    expect(confirm, "nothing left to lose").toHaveBeenCalledTimes(2);
+    confirm.mockRestore();
+    await unmount();
+  });
+
   it("reads only the changed file again, not the whole library", async () => {
     updateFileMetadata.mockReset().mockResolvedValue(undefined);
     const { el, unmount } = await open_alpha();

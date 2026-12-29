@@ -4,6 +4,7 @@ import type { FileWithMetadata, MetadataMergePending } from "../types";
 import { file_detail_as_with_metadata } from "../utils/fileDetail";
 import { status_badge_class, status_label } from "../utils/fileStatus";
 import { pending_badge_label } from "../utils/metadataMergeReview";
+import { confirm_discard_changes } from "../utils/unsavedChanges";
 import MetadataEditorPanel from "./MetadataEditorPanel";
 
 export default function ManualOrganize() {
@@ -94,8 +95,13 @@ export default function ManualOrganize() {
                 <button
                   type="button"
                   key={file.file.id}
-                  onClick={() => {
-                    setSelectedFile(file);
+                  onClick={async () => {
+                    if (
+                      file.file.id === selectedFile?.file.id ||
+                      (await confirm_discard_changes())
+                    ) {
+                      setSelectedFile(file);
+                    }
                   }}
                   className={`block w-full p-3 text-left border-b hover:bg-gray-50 ${
                     selectedFile?.file.id === file.file.id

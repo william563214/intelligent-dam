@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { followName, searchFollowCandidates, unfollow } from "../api";
+import { ask } from "../utils/ask";
 import type { Follow, FollowCandidate, NameKind } from "../types";
 
 export const source_names = { stashdb: "StashDB", theporndb: "ThePornDB" };
@@ -65,6 +66,23 @@ export default function FollowButton({
       for (const candidate of certain) await pick(candidate);
     });
 
+  const stop = async () => {
+    const sources =
+      follows.length > 1 ? `\n${follows.length} 個來源的追蹤會一起取消。` : "";
+    if (
+      !(await ask(
+        `取消追蹤「${name}」？${sources}\n只屬於它的新作會移除，想要清單保留。`
+      ))
+    ) {
+      return;
+    }
+    await run(async () => {
+      setCandidates([]);
+      for (const follow of follows) await unfollow(follow.id);
+      onChanged();
+    });
+  };
+
   return (
     <div className="inline-flex max-w-xs flex-col items-end gap-1 text-right">
       <button
@@ -77,15 +95,7 @@ export default function FollowButton({
             ? undefined
             : `會把「${name}」傳到你設定的 StashDB 與 ThePornDB 查詢`
         }
-        onClick={() =>
-          followed
-            ? void run(async () => {
-                setCandidates([]);
-                for (const follow of follows) await unfollow(follow.id);
-                onChanged();
-              })
-            : void start()
-        }
+        onClick={() => void (followed ? stop() : start())}
       >
         {busy ? "處理中…" : followed ? "取消追蹤" : "追蹤"}
       </button>

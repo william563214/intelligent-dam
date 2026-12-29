@@ -65,4 +65,25 @@ describe("SmartListBar", () => {
     });
     await unmount();
   });
+
+  it("closes the rename form when another list opens", async () => {
+    const rated = { ...default_library_filter_draft(), minRating: 4 };
+    api.listSmartLists.mockResolvedValue([
+      list,
+      { ...list, id: 8, name: "Best", query: draft_to_library_query(rated) },
+    ]);
+    const { el, root, unmount } = await mount(h(SmartListBar, { filter: uhd }));
+    await flush();
+    act(() => button(el, "重新命名").click());
+    act(() =>
+      root.render(h(SmartListBar, { filter: { ...uhd, minRating: 5 } }))
+    );
+    expect(el.querySelector("form"), "only the filter was edited").toBeTruthy();
+    act(() => root.render(h(SmartListBar, { filter: rated })));
+    await flush();
+    expect(el.querySelector("form")).toBeNull();
+    act(() => button(el, "重新命名").click());
+    expect(el.querySelector("input")!.value).toBe("Best");
+    await unmount();
+  });
 });
