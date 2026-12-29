@@ -2,6 +2,7 @@ use crate::file_status;
 use crate::metadata_merge::{
     self, FieldProvenance as MergeFieldProvenance, MergeConflict, MergeFill, ScrapeMergeInput,
 };
+use crate::missing_reconcile::{may_be_same_place, DriveCheck};
 use crate::name_aliases::NameKind;
 use crate::path_template::{normalize_db_path, path_lookup_key, FsFileId};
 use crate::phash;
@@ -158,14 +159,6 @@ pub struct CodecDistribution {
 pub struct CodecCount {
     pub name: String,
     pub count: u64,
-}
-
-/// `D:/Videos/a.mp4` → `/Videos/a.mp4`; other paths stay as they are
-fn without_drive_letter(path: &str) -> &str {
-    match path.as_bytes() {
-        [letter, b':', ..] if letter.is_ascii_alphabetic() => &path[2..],
-        _ => path,
-    }
 }
 
 /// SQL expression that maps a codec column into N4 buckets without schema bump.
@@ -1068,7 +1061,8 @@ pub struct Database {
 /// 20 = AiTagBatches / AiTagItems (tags added through the AI interface)
 /// 21 = Follows / Releases / ReleaseFollows (new releases and wanted list)
 /// 22 = WatchSeen (folders the watcher looked through, videos that wait or stay)
-/// 23 = RelinkedPaths (where a library row pointed before another copy took it over)
+/// 23 = RelinkedPaths (where a library row pointed before another copy took it over) /
+///      UnfinishedFiles (listed by the watcher while still being written)
 const SCHEMA_USER_VERSION: i32 = 23;
 
 /// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
@@ -1816,7 +1810,7 @@ impl Database {
             20 => self.run_migration_in_tx(20, Self::install_ai_access_schema),
             21 => self.run_migration_in_tx(21, Self::install_follows_schema),
             22 => self.run_migration_in_tx(22, Self::install_watch_seen_schema),
-            23 => self.run_migration_in_tx(23, Self::install_relinked_paths_schema),
+            23 => self.run_migration_in_tx(23, Self::install_ingest_memory_schema),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -4227,6 +4221,7 @@ impl Database {
 
     /// Find another Files row whose phash is within `max_distance` of `phash_hex`.
     /// Considers any `id != exclude_file_id` (order-independent with multi-worker phash).
+    /// Missing rows count only while their drive is not connected.
     /// Skips candidates already suspected-of this file (prevents reverse re-flag).
     /// Caller may only auto-act on the just-phashed `exclude_file_id` (never on the match).
     pub fn find_near_phash_duplicate(
@@ -4240,10 +4235,12 @@ impl Database {
             None => return Ok(None),
         };
 
-        // #74 B2: missing rows are reattach candidates, not dedup keepers
+        // #74 B2: missing rows are reattach candidates, not dedup keepers. A scan also marks
+        // the files of an unplugged drive, which are still there.
+        let mut drives = DriveCheck::new(Vec::new());
         let mut stmt = self.conn.prepare(
-            "SELECT id, phash FROM Files
-             WHERE id != ?1 AND status != ?2 AND phash IS NOT NULL
+            "SELECT id, phash, path, status = ?2 FROM Files
+             WHERE id != ?1 AND phash IS NOT NULL
              ORDER BY id ASC",
         )?;
         let mut rows = stmt.query(params![exclude_file_id, file_status::missing])?;
@@ -4255,6 +4252,9 @@ impl Database {
             let dist = phash::hamming_distance(probe, other);
             // Ids ascend, so the oldest row keeps a tie
             if dist > max_distance || best.is_some_and(|(_, best_dist)| dist >= best_dist) {
+                continue;
+            }
+            if row.get(3)? && !drives.is_offline(row.get_ref(2)?.as_str()?) {
                 continue;
             }
             let id = row.get(0)?;
@@ -7904,19 +7904,24 @@ impl Database {
         Ok(true)
     }
 
-    fn install_relinked_paths_schema(&self) -> SqliteResult<()> {
+    fn install_ingest_memory_schema(&self) -> SqliteResult<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS RelinkedPaths (
                 path TEXT PRIMARY KEY,
                 size INTEGER NOT NULL,
                 phash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS UnfinishedFiles (
+                file_id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                FOREIGN KEY(file_id) REFERENCES Files(id) ON DELETE CASCADE
             );",
         )
     }
 
     /// True when a library row pointed at this very file before another copy took the row
-    /// over, for example because its drive was unplugged. The drive may have got another
-    /// letter since.
+    /// over, for example because its drive was unplugged. The drive may be mounted under
+    /// another name since.
     pub fn was_relinked_from(&self, file: &FileRecord) -> SqliteResult<bool> {
         let mut stmt = self.conn.prepare(
             "SELECT path FROM RelinkedPaths WHERE size = ?1 AND phash = lower(?2)",
@@ -7926,8 +7931,7 @@ impl Database {
                 row.get::<_, String>(0)
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
-        let path = without_drive_letter(&file.path);
-        Ok(paths.iter().any(|old| without_drive_letter(old) == path))
+        Ok(paths.iter().any(|old| may_be_same_place(old, &file.path)))
     }
 
     /// Forget what was read from a file whose content was not complete at that time

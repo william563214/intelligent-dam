@@ -68,7 +68,7 @@ Watcher 寫入完成偵測（`file_stability`）可透過下列變數覆寫；�
 | `IDAM_STABILITY_CHECKS` | 3 | 2 | 連續不變的 size+mtime 次數 |
 | `IDAM_STABILITY_TIMEOUT_SECS` | 120 | 5 | 總等待逾時（秒） |
 | `IDAM_STABILITY_MISSING_GRACE_MS` | 5000 | 1 | 路徑暫時消失的寬限（毫秒） |
-| `IDAM_STABILITY_HELD_DEGRADE_MS` | 30000 | — | size+mtime 已穩定但 writer probe 仍 Held 時，超過此時間則 warn 後降級為穩定；`0` 關閉降級。若 `held_degrade >= timeout`，降級永遠不會發生（逾時先到），會發出 warn；請設成小於 timeout，或設 `0` 關閉 |
+| `IDAM_STABILITY_HELD_DEGRADE_MS` | 30000 | — | size+mtime 已穩定、但檔案仍被其他程式開啟時，超過此時間會先登記到片庫；等寫入的程式關閉檔案後，才讀取內容、刮削與搬移。`0` 表示不提前登記，一律等檔案關閉。請設成小於 timeout，否則逾時會先到（會發出 warn），登記時間會更晚 |
 
 其他既有覆寫（節錄）：`IDAM_NEAR_PHASH_MAX_DISTANCE`、`IDAM_QUEUE_CONCURRENCY`、`IDAM_PIPELINE_*`、`IDAM_PHASH_BATCH_SIZE`（掃描匯入時每批寫入幾支 phash，預設 `1`、下限 `1`）。
 
@@ -316,6 +316,8 @@ intelligent-dam/
 - `NameAliases`／`NameMerges`: 演員與廠商別名、合併還原紀錄
 - `AiTagBatches`／`AiTagItems`: AI 加入的標籤批次
 - `WatchSeen`: 監控看過的資料夾，以及等你決定或不處理的影片
+- `RelinkedPaths`: 紀錄改由另一份相同檔案接手前的路徑，原檔案回來時列為疑似重複
+- `UnfinishedFiles`: 已登記、但還在寫入的檔案，寫完後才處理
 
 資料庫檔案位置：應用程式資料目錄下的 `intelligent_dam.db`
 
@@ -324,6 +326,10 @@ intelligent-dam/
 ## 已知限制
 
 - 開啟程式後才接上的磁碟不會自動開始監控，需按「開始監控」
+- 監控中的資料夾斷線後，重新接上會自動繼續監控。但斷線期間若儲存設定或重按「開始監控」，不在的資料夾會先排除，接回後要再按一次
+- 磁碟掛在固定資料夾（例如 Linux 的 fstab）時，拔除後資料夾仍在，會繼續顯示監控中，看不出磁碟已離線
+- Windows 一次搬入大量檔案、超過系統通知的上限時，可能漏掉部分影片，下次開始監控時才會補上
+- 以前從回收筒匯入的紀錄不會自動消失，需自行移除
 - 監控時自動搬移的影片不會覆蓋既有檔案，但沒有一鍵還原；想先確認再搬移，請不要開啟監控，改用掃描與「預覽整理」
 - 沒下載完的影片若已使用正式檔名（沒有 `.part` 之類的暫存副檔名），而下載工具當時沒有執行，會被當成已下載完成
 - 不做即時轉碼；系統不支援的影片格式請用預設播放器開啟

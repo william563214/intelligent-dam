@@ -3,7 +3,6 @@
 //! Lives under `tests/` so Windows harnesses pick up Common-Controls v6 via
 //! `cargo:rustc-link-arg-tests` (see build.rs). Requires `--features test-support`.
 
-#[cfg(windows)]
 use fs4::FileExt;
 use intelligent_dam_lib::test_support::{
     get_all_files, AppSettings, Database, JobRow, PipelineOptions, TaskQueue, WatcherManager,
@@ -314,6 +313,213 @@ fn watching_goes_on_when_a_lost_folder_is_back() {
     thread::sleep(quiet_time);
     assert!(!fx.watcher.is_running());
     assert_eq!(fx.watcher.status().problem, None);
+}
+
+/// Another folder, watched beside `watch_dir`
+fn second_folder(fx: &Fixture) -> PathBuf {
+    let folder = fx.temp.path().join("other");
+    fs::create_dir_all(&folder).expect("mkdir");
+    folder
+}
+
+fn lose_and_find_again(fx: &Fixture, folder: &Path) {
+    let away = fx.temp.path().join("unplugged");
+    fs::rename(folder, &away).expect("unplug");
+    assert!(wait_until(ingest_timeout, || fx.watcher.status().problem.is_some()));
+    fs::rename(&away, folder).expect("plug in");
+    assert!(wait_until(ingest_timeout, || fx.watcher.status().problem.is_none()));
+}
+
+/// Writes a file whose size does not change any more, and keeps it open until told
+fn open_writer(fx: &Fixture, dest: &Path) -> KillChildOnDrop {
+    fs::write(format!("{}.phash", dest.display()), "bbbbbbbbbbbbbbbb").expect("sidecar");
+    let writer = Command::new(env!("CARGO_BIN_EXE_idam_pause_writer"))
+        .args([dest.to_str().expect("utf8 dest"), "512", "same-size"])
+        .spawn()
+        .expect("spawn pause writer");
+    let writer = KillChildOnDrop(writer);
+    assert!(wait_until(ingest_timeout, || fx.file_count() == 1), "listed while open");
+    assert_eq!(fx.all_jobs().len(), 0);
+    writer
+}
+
+fn finish(writer: &mut KillChildOnDrop, dest: &Path) {
+    fs::write(dest.with_extension("go"), b"1").expect("let the writer go on");
+    assert!(writer.0.wait().expect("writer wait").success());
+}
+
+fn listing_open_files() -> WatcherOptions {
+    let mut options = WatcherOptions::for_tests();
+    options.stability.held_degrade_after = Duration::from_millis(250);
+    options.pipeline_override = Some(PipelineOptions {
+        enable_scrape: true,
+        enable_move: false,
+        enable_preview: false,
+    });
+    options
+}
+
+/// The other folder comes back while the file is open, or after it was closed but before
+/// the watcher looked at it again
+#[test]
+fn a_file_being_written_survives_the_reconnect_of_another_folder() {
+    for done_before in [false, true] {
+        let fx = Fixture::closed("reconnect");
+        let other = second_folder(&fx);
+        let mut options = listing_open_files();
+        options.retry_delay = Duration::from_secs(3);
+        fx.open_with(&[&fx.watch_dir, &other], options);
+        let dest = fx.path("download.mp4");
+        let mut writer = open_writer(&fx, &dest);
+        if done_before {
+            finish(&mut writer, &dest);
+            lose_and_find_again(&fx, &other);
+        } else {
+            lose_and_find_again(&fx, &other);
+            finish(&mut writer, &dest);
+        }
+        let taken = wait_until(ingest_timeout, || fx.all_jobs().len() == 2);
+        assert!(taken, "phash and pipeline, {done_before}: {:?}", fx.all_jobs());
+        thread::sleep(quiet_time);
+        assert_eq!(fx.all_jobs().len(), 2, "once");
+    }
+}
+
+#[test]
+fn a_file_being_written_when_the_program_closed_is_taken_at_the_next_start() {
+    let fx = Fixture::with_options("closed_while_open", listing_open_files());
+    let dest = fx.path("download.mp4");
+    let mut writer = open_writer(&fx, &dest);
+    fx.close();
+    finish(&mut writer, &dest);
+
+    fx.open_with(&[&fx.watch_dir], listing_open_files());
+    let taken = wait_until(ingest_timeout, || fx.all_jobs().len() == 2);
+    assert!(taken, "phash and pipeline: {:?}", fx.all_jobs());
+    fx.close();
+    let row = get_all_files(&fx.db).expect("list").remove(0).file;
+    assert_eq!(row.phash.as_deref(), Some("bbbbbbbbbbbbbbbb"));
+
+    fx.open_with(&[&fx.watch_dir], listing_open_files());
+    thread::sleep(quiet_time);
+    assert_eq!(fx.all_jobs().len(), 2, "once");
+}
+
+/// More than the watcher takes without asking, and old videos the user said yes to
+#[test]
+fn a_reconnect_does_not_interrupt_a_batch() {
+    let quick = || {
+        let mut options = WatcherOptions::for_tests();
+        options.stability.poll_interval = Duration::from_millis(30);
+        options.stability.stable_checks = 2;
+        options
+    };
+    let fx = Fixture::watched_before("batch");
+    let other = second_folder(&fx);
+    fx.open_with(&[&fx.watch_dir, &other], quick());
+    let staging = fx.temp.path().join("staging");
+    fs::create_dir_all(&staging).expect("staging");
+    for i in 0..60 {
+        fs::write(staging.join(format!("{i}.mp4")), format!("video {i}")).expect("write");
+    }
+    fs::rename(&staging, fx.path("Album")).expect("move in");
+    assert!(wait_until(ingest_timeout, || fx.file_count() > 2));
+    lose_and_find_again(&fx, &other);
+    assert!(fx.file_count() < 9, "must be early: {}", fx.file_count());
+    assert!(wait_until(ingest_timeout * 3, || fx.file_count() == 61 || fx.waiting() > 0));
+    assert_eq!((fx.file_count(), fx.waiting()), (61, 0));
+
+    let fx = Fixture::closed("answered");
+    let other = second_folder(&fx);
+    for i in 0..20 {
+        fs::write(fx.path(&format!("old-{i}.mp4")), format!("video {i}")).expect("write");
+    }
+    fx.open_with(&[&fx.watch_dir, &other], quick());
+    assert!(wait_until(ingest_timeout, || fx.waiting() == 20));
+    fx.watcher.answer_waiting(&fx.db, true).expect("yes");
+    assert!(wait_until(ingest_timeout, || fx.file_count() > 1));
+    lose_and_find_again(&fx, &other);
+    assert!(wait_until(ingest_timeout, || fx.file_count() == 20), "{} waiting", fx.waiting());
+}
+
+#[test]
+fn stopping_after_a_reconnect_still_cancels_earlier_work() {
+    let fx = Fixture::with_auto_pipeline("reconnect_stop");
+    fs::write(fx.path("waiting.mp4"), b"waiting-stub-payload").expect("write");
+    assert!(wait_until(ingest_timeout, || fx.queued_job_count() == 2));
+    lose_and_find_again(&fx, &fx.watch_dir);
+    fx.watcher.stop().expect("stop");
+    fx.queue.drain_for_test().expect("drain");
+    let states: Vec<_> = fx.all_jobs().into_iter().map(|job| job.status).collect();
+    assert_eq!(states, ["cancelled", "cancelled"]);
+}
+
+/// Like a live stream: open all the time, with a pause between two writes that is longer
+/// than between two looks, and shorter than the wait for open files
+#[test]
+fn a_file_written_now_and_then_does_not_hold_up_the_others() {
+    for listed_after in [Duration::from_millis(1500), Duration::ZERO] {
+        let mut options = WatcherOptions::for_tests();
+        options.stability.held_degrade_after = listed_after;
+        options.stability.timeout = Duration::from_secs(30);
+        // At the first look ever, everything there is left to the user
+        let fx = Fixture::watched_before("stream");
+        fx.open_with(&[&fx.watch_dir], options);
+        let stop = Arc::new(Mutex::new(false));
+        let writer = {
+            let (stop, path) = (Arc::clone(&stop), fx.path("stream.mkv"));
+            thread::spawn(move || {
+                let mut file = File::create(path).expect("create");
+                FileExt::try_lock(&file).expect("lock");
+                while !*stop.lock().expect("stop") {
+                    file.write_all(b"more").expect("write");
+                    thread::sleep(Duration::from_millis(900));
+                }
+            })
+        };
+        for i in 0..8 {
+            let name = format!("finished-{i}.mp4");
+            fs::write(fx.path(&name), &name).expect("write");
+            let taken = wait_until(Duration::from_secs(10), || fx.has_file_named(&name));
+            assert!(taken, "{name} waits for the stream, {listed_after:?}");
+            thread::sleep(Duration::from_millis(300));
+        }
+        assert!(!fx.has_file_named("stream.mkv"));
+        *stop.lock().expect("stop") = true;
+        writer.join().expect("writer");
+        assert!(wait_until(ingest_timeout, || fx.has_file_named("stream.mkv")));
+    }
+}
+
+/// A file that was looked at too early must not wait for the next one that is not complete
+#[test]
+fn a_file_that_is_looked_at_again_does_not_wait_for_a_growing_one() {
+    let mut options = WatcherOptions::for_tests();
+    options.stability.timeout = Duration::from_secs(30);
+    options.retry_delay = Duration::from_millis(1500);
+    let fx = Fixture::watched_before("early");
+    // Empty when the program opens, so it is set aside at once
+    fs::write(fx.path("early.mp4"), b"").expect("write");
+    fx.open_with(&[&fx.watch_dir], options);
+    thread::sleep(Duration::from_millis(500));
+    fs::write(fx.path("early.mp4"), b"now it has").expect("write");
+    // Its events are over when the worker begins to wait for the growing one
+    thread::sleep(Duration::from_millis(500));
+    let stop = Arc::new(Mutex::new(false));
+    let writer = {
+        let (stop, path) = (Arc::clone(&stop), fx.path("growing.mkv"));
+        thread::spawn(move || {
+            while !*stop.lock().expect("stop") {
+                let mut file = File::options().create(true).append(true).open(&path).expect("open");
+                file.write_all(b"more").expect("write");
+                thread::sleep(poll_interval);
+            }
+        })
+    };
+    let taken = wait_until(Duration::from_secs(15), || fx.has_file_named("early.mp4"));
+    *stop.lock().expect("stop") = true;
+    writer.join().expect("writer");
+    assert!(taken);
 }
 
 /// Like a recording that runs for hours and opens its file for every write

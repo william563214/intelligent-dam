@@ -4,6 +4,7 @@ use crate::database::{
 use crate::disk_space::{self, disk_space_error_category};
 use crate::ffmpeg::{self, MediaInfo};
 use crate::file_status;
+use crate::missing_reconcile::DriveCheck;
 use crate::path_suppression::PathSuppression;
 use crate::phash;
 use crate::settings::MediaGenOptions;
@@ -367,7 +368,8 @@ pub fn calculate_phash(file_path: &Path) -> Result<String> {
 /// lower id.
 /// Phash tombstone: only provisional rows without Metadata (still only `file_id`).
 /// Rows the user rated, played or locked are never deleted.
-/// A match whose file is gone is marked missing and does not count.
+/// A match whose file is gone is marked missing and does not count. When only its drive is
+/// not connected, the new file is flagged and the match stays as it is.
 /// A file the library pointed at before is flagged even when it matches exactly.
 /// Already-ignored (victim, keeper) pairs are treated as Distinct.
 fn apply_near_phash_policy(
@@ -418,11 +420,14 @@ fn apply_near_phash_policy(
         };
         // Rows are otherwise marked missing only when a scan ends. A file we are moving
         // ourselves is only gone for a moment
-        if db.get_pending_move_to(other.id)?.is_none()
-            && !Path::new(&other.path).exists()
-            && db.reconcile_file_missing_status(other.id)?
-        {
-            continue;
+        if db.get_pending_move_to(other.id)?.is_none() && !Path::new(&other.path).exists() {
+            // Nobody can compare the two now, so the user decides
+            if DriveCheck::new(db.looked_through_folders()?).is_offline(&other.path) {
+                return apply_near_suspect(db, file_id, other.id, distance);
+            }
+            if db.reconcile_file_missing_status(other.id)? {
+                continue;
+            }
         }
         return match phash::classify_phash_distance(distance, max_distance) {
             phash::PhashMatchKind::Exact if db.was_relinked_from(&db.get_file_by_id(file_id)?)? => {
@@ -978,19 +983,28 @@ pub fn backfill_media_info_with_progress<F>(
     db: &std::sync::Arc<std::sync::Mutex<Database>>,
     limit: usize,
     cancel: &AtomicBool,
-    on_progress: F,
+    mut on_progress: F,
 ) -> Result<MediaInfoBackfillResult>
 where
     F: FnMut(ScanMediaInfoProgressEvent),
 {
-    let candidates = {
+    // Looking for files that can be read may take a while
+    let progress = |phase: &str| ScanMediaInfoProgressEvent {
+        completed: 0,
+        total: 0,
+        current_path: None,
+        file_id: None,
+        phase: phase.into(),
+    };
+    on_progress(progress("started"));
+    let (candidates, mut drives) = {
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {e}"))?;
         let mut files = guard.list_files_needing_media_info(i64::MAX as usize)?;
         // Once more, but after the others: most of them are damaged
         files.extend(guard.list_files_without_any_media_info()?);
-        files
+        (files, DriveCheck::new(guard.looked_through_folders()?))
     };
     // Files of an unplugged drive must not use up the limit every time
     let mut jobs: Vec<MediaInfoJob> = Vec::new();
@@ -999,15 +1013,18 @@ where
         if jobs.len() >= limit || cancel.load(Ordering::SeqCst) {
             break;
         }
-        let path = PathBuf::from(path);
         // Changed since the failed probe: in both lists
         if jobs.iter().any(|job| job.file_id == file_id) {
             continue;
         }
-        if path.exists() {
-            jobs.push(MediaInfoJob { file_id, path });
+        // Each look at a dead network drive can take long
+        if drives.is_offline(&path) {
+            unreachable += 1;
+        } else if Path::new(&path).exists() {
+            jobs.push(MediaInfoJob { file_id, path: path.into() });
         } else {
             unreachable += 1;
+            drives.look_again(&path);
         }
     }
     if unreachable > 0 {
@@ -1017,10 +1034,12 @@ where
         log_unreachable_media(&guard, unreachable);
     }
     if jobs.is_empty() {
+        let cancelled = cancel.load(Ordering::SeqCst);
+        on_progress(progress(if cancelled { "cancelled" } else { "finished" }));
         return Ok(MediaInfoBackfillResult {
             filled: 0,
             processed: 0,
-            cancelled: false,
+            cancelled,
         });
     }
     let (results, cancelled) = compute_media_info_jobs_with_probe_gate(
@@ -5019,5 +5038,80 @@ mod tests {
         fs::write(&away, b"x").unwrap();
         fs::remove_file(&there).unwrap();
         assert_eq!(run(), 1);
+    }
+
+    /// Its drive is unplugged, or the user deleted the folder of this one video
+    #[test]
+    fn a_match_on_an_unplugged_drive_is_shown_as_a_duplicate() {
+        for (hash, distance) in [(HASH, 0), (NEAR_HASH, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (drive, away) = (dir.path().join("DriveA"), dir.path().join("unplugged"));
+            let db = open_memory_db();
+            db.remember_watched(drive.to_str().unwrap(), 0, "folder").unwrap();
+            let id = add(&db, &drive.join("lib/ABC/ABC.mkv"), b"library", Some(HASH));
+            fs::rename(&drive, &away).unwrap();
+            let new = add(&db, &dir.path().join("new.mp4"), b"another encode", None);
+            let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: id, distance };
+            assert_eq!(hashed(&db, new, hash), suspected);
+            assert_eq!(db.get_file_by_id(id).unwrap().status, file_status::ready);
+
+            fs::rename(&away, &drive).unwrap();
+            fs::remove_dir_all(drive.join("lib/ABC")).unwrap();
+            let newer = add(&db, &dir.path().join("newer.mp4"), b"yet another", None);
+            db.delete_file_record(new).unwrap();
+            assert_eq!(hashed(&db, newer, hash), PhashApplyOutcome::Written);
+            assert_eq!(db.get_file_by_id(id).unwrap().status, file_status::missing);
+        }
+    }
+
+    /// The last scan marked its files missing
+    #[test]
+    fn a_missing_file_counts_while_its_drive_is_unplugged() {
+        #[cfg(windows)]
+        let drive = {
+            let used = |letter: &char| Path::new(&format!("{letter}:\\")).exists();
+            format!("{}:", ('D'..='Z').find(|letter| !used(letter)).unwrap())
+        };
+        #[cfg(target_os = "macos")]
+        let drive = "/Volumes/no such drive";
+        #[cfg(target_os = "linux")]
+        let drive = "/mnt/no such drive";
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_memory_db();
+        let insert = |path: &str, size| db.insert_file(path, size, Some(HASH.into())).unwrap();
+        let deleted = insert(dir.path().join("deleted.mp4").to_str().unwrap(), 1);
+        let unplugged = insert(&format!("{drive}/lib/a.mp4"), 2);
+        for id in [deleted, unplugged] {
+            db.update_file_status(id, file_status::missing).unwrap();
+        }
+        let new = add(&db, &dir.path().join("new.mp4"), b"another encode", None);
+        let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: unplugged, distance: 0 };
+        assert_eq!(hashed(&db, new, HASH), suspected);
+    }
+
+    #[test]
+    fn looking_for_readable_files_can_be_cancelled_and_shows_progress() {
+        let db = Arc::new(Mutex::new(open_memory_db()));
+        let drive = tempfile::tempdir().unwrap().path().join("gone");
+        {
+            let guard = db.lock().unwrap();
+            guard.remember_watched(drive.to_str().unwrap(), 0, "folder").unwrap();
+            for i in 0..5 {
+                let path = drive.join(format!("{i}.mp4"));
+                guard.insert_file(path.to_str().unwrap(), 1, None).unwrap();
+            }
+        }
+        for cancelled in [false, true] {
+            let mut phases = Vec::new();
+            let result = backfill_media_info_with_progress(
+                &db,
+                1,
+                &AtomicBool::new(cancelled),
+                |progress| phases.push(progress.phase),
+            );
+            let result = result.unwrap();
+            assert_eq!((result.processed, result.cancelled), (0, cancelled));
+            assert_eq!(phases, ["started", if cancelled { "cancelled" } else { "finished" }]);
+        }
     }
 }
