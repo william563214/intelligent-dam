@@ -317,14 +317,18 @@ export default function Settings() {
     default_settings.queueMaxAttempts
   );
   const [excludePatternsText, setExcludePatternsText] = useState("");
+  /** The form 儲存設定 is writing right now */
+  const [savingForm, setSavingForm] = useState<string | null>(null);
+  const form = JSON.stringify(normalized_form(settings, excludePatternsText));
   useUnsavedChanges(
-    JSON.stringify(normalized_form(settings, excludePatternsText)) !==
+    form !==
       JSON.stringify(
         normalized_form(
           savedSettings,
           format_exclude_patterns_text(savedSettings.scanExcludePatterns)
         )
-      )
+      ),
+    form === savingForm
   );
   const [regenPhash, setRegenPhash] = useState(true);
   const [regenCover, setRegenCover] = useState(true);
@@ -874,6 +878,7 @@ export default function Settings() {
       setSaving(true);
       // Empty password fields mean keep existing secrets on the backend (#97)
       const next = settings_with_normalized_excludes();
+      setSavingForm(JSON.stringify(next));
       setSettings(next);
       setExcludePatternsText(
         format_exclude_patterns_text(next.scanExcludePatterns)
@@ -895,6 +900,7 @@ export default function Settings() {
     } catch (e) {
       alert(`儲存失敗: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
+      setSavingForm(null);
       setSaving(false);
     }
   };

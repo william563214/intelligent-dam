@@ -167,6 +167,8 @@ export default function FileBrowser({
   const filter_ref = useRef(filter);
   filter_ref.current = filter;
   const request_id_ref = useRef(0);
+  /** The list the user asked for has not arrived: the cards are not its cards */
+  const awaited_ref = useRef(false);
   const selection_scope_ref = useRef(library_selection_scope_key(filter));
   // Ignore library prop echoes that originated from this browser
   const last_external_library_ref = useRef(
@@ -185,6 +187,7 @@ export default function FileBrowser({
   const applyLibraryResult = useCallback(
     (result: LibraryQueryResult) => {
       if (!mounted_ref.current) return;
+      awaited_ref.current = false;
       setFiles(result.items);
       setTotal(result.total);
       const next: LibraryFilterDraft = {
@@ -291,8 +294,11 @@ export default function FileBrowser({
       const request_id = next_library_request_id(request_id_ref.current);
       request_id_ref.current = request_id;
       try {
-        if (!quiet) setLoading(true);
-        setError(null);
+        if (!quiet) {
+          awaited_ref.current = true;
+          setLoading(true);
+          setError(null);
+        }
         const [result] = await Promise.all([
           queryLibrary(draft_to_library_query(draft)),
           loadPendingCounts(draft, request_id),
@@ -302,11 +308,16 @@ export default function FileBrowser({
         ) {
           return;
         }
+        setError(null);
         applyLibraryResult(result);
       } catch (err) {
         if (
           !should_apply_library_response(request_id, request_id_ref.current)
         ) {
+          return;
+        }
+        if (quiet && !awaited_ref.current) {
+          console.error("Failed to refresh files:", err);
           return;
         }
         setError(err instanceof Error ? err.message : String(err));
@@ -613,10 +624,12 @@ export default function FileBrowser({
       await Promise.all([loadFiles(filter_ref.current), loadFilterOptions()]);
       notify_library_changed();
     } catch (err) {
-      setBatchMessage(
-        `批次編輯失敗: ${err instanceof Error ? err.message : String(err)}`
-      );
-      throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      const message = /file_id=\d+ not found/.test(reason)
+        ? "選取中有影片已不在片庫，這次沒有修改任何影片。請清除選取後重新選取。"
+        : reason;
+      setBatchMessage(`批次編輯失敗: ${message}`);
+      throw new Error(message);
     } finally {
       setBatchBusy(false);
     }

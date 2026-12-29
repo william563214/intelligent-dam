@@ -63,8 +63,13 @@ function MetadataEditor({
   /** Only what the user changed; the rest follows the library */
   const [edits, setEdits] = useState<Partial<Metadata>>({});
   const [saving, setSaving] = useState(false);
-  // A save on its way finishes even after the user moves on
-  useUnsavedChanges(!saving && Object.keys(edits).length > 0);
+  useUnsavedChanges(
+    Object.entries(edits).some(
+      ([key, value]) =>
+        (value || "") !== (selectedFile.metadata?.[key as keyof Metadata] || "")
+    ),
+    saving
+  );
   const formData: Partial<Metadata> = { ...selectedFile.metadata, ...edits };
   const [pendingAll, setPendingAll] = useState<MetadataMergePending[]>([]);
   const [provenance, setProvenance] = useState<FieldProvenance[]>([]);

@@ -18,6 +18,7 @@ import {
   format_app_route,
   load_remembered_library_draft,
   navigate_app_route,
+  page_key_of,
   parse_app_route,
   remember_library_draft,
   type AppRoute,
@@ -31,9 +32,6 @@ import {
 function read_route(bare = bare_hash_library_draft()): AppRoute {
   return parse_app_route(window.location.hash, bare);
 }
-
-const page_key_of = (route: AppRoute) =>
-  route.kind === "file" ? `file/${route.fileId}` : route.tab;
 
 function App() {
   const [route, setRoute] = useState<AppRoute>(() =>

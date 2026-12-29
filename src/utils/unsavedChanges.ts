@@ -1,19 +1,21 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { ask } from "./ask";
 
-const unsaved = new Set<symbol>();
+/** Pages with unsaved edits; true while a save that covers them all is running */
+const unsaved = new Map<symbol, boolean>();
 let asking: Promise<boolean> | null = null;
 
 /** Marks the page as holding edits that leaving it would throw away */
-export function useUnsavedChanges(active: boolean): void {
+export function useUnsavedChanges(active: boolean, saving = false): void {
+  const key = useRef(Symbol()).current;
+  // Every render: a page that stays after its edits were given up is marked again
   useEffect(() => {
     if (!active) return;
-    const key = Symbol();
-    unsaved.add(key);
+    unsaved.set(key, saving);
     return () => {
       unsaved.delete(key);
     };
-  }, [active]);
+  });
 }
 
 export function has_unsaved_changes(): boolean {
@@ -22,7 +24,11 @@ export function has_unsaved_changes(): boolean {
 
 async function ask_to_discard(): Promise<boolean> {
   try {
-    return await ask("有未儲存的修改，要放棄嗎？");
+    return await ask(
+      [...unsaved.values()].every(Boolean)
+        ? "儲存還沒完成，仍要離開嗎？若儲存失敗，修改會遺失。"
+        : "有未儲存的修改，要放棄嗎？"
+    );
   } finally {
     asking = null;
   }

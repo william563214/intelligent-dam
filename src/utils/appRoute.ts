@@ -363,6 +363,11 @@ export function format_app_route(route: AppRoute): string {
   return qs ? `#/${route.tab}?${qs}` : `#/${route.tab}`;
 }
 
+/** Which page a route shows, whatever its filter or tab */
+export function page_key_of(route: AppRoute): string {
+  return route.kind === "file" ? `file/${route.fileId}` : route.tab;
+}
+
 export function navigate_app_route(route: AppRoute, replace = false): void {
   const next = format_app_route(route);
   if (window.location.hash === next) {
@@ -372,7 +377,10 @@ export function navigate_app_route(route: AppRoute, replace = false): void {
     const url = `${window.location.pathname}${window.location.search}${next}`;
     window.history.replaceState(null, "", url);
     window.dispatchEvent(new HashChangeEvent("hashchange"));
-  } else if (has_unsaved_changes()) {
+  } else if (
+    has_unsaved_changes() &&
+    page_key_of(route) !== page_key_of(parse_app_route(window.location.hash))
+  ) {
     void confirm_discard_changes().then((leave) => {
       if (leave) window.location.hash = next.slice(1);
     });

@@ -323,11 +323,17 @@ describe("ManualOrganize", () => {
         finish_save = resolve;
       })
     );
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation((async () => true) as never);
     const { el, unmount } = await open_alpha();
     await press(el, "編輯");
     await type_title(el, "New title");
     await press(el, "儲存");
     await press(el, "Beta");
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringContaining("儲存還沒完成")
+    );
     await act(async () => {
       finish_save();
     });
@@ -337,6 +343,7 @@ describe("ManualOrganize", () => {
 
     expect(title_input(el).value).toBe("Beta");
     expect(el.textContent).not.toContain("儲存成功");
+    confirm.mockRestore();
     await unmount();
   });
 });

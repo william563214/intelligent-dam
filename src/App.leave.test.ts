@@ -4,10 +4,16 @@ import {
   default_library_filter_draft,
   draft_to_library_query,
 } from "./utils/libraryQuery";
+import { confirm_discard_changes } from "./utils/unsavedChanges";
 import { flush, h, mount } from "./test/domRender";
 
 const uhd = { ...default_library_filter_draft(), minLongSide: 3200 };
-const api = vi.hoisted(() => ({ queryLibrary: vi.fn(), getSettings: vi.fn() }));
+const api = vi.hoisted(() => ({
+  queryLibrary: vi.fn(),
+  getSettings: vi.fn(),
+  saveSettings: vi.fn(),
+  updateFileMetadata: vi.fn(),
+}));
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
@@ -175,15 +181,17 @@ describe("unsaved edits", () => {
     await button("編輯");
     await type_summary("long summary");
   };
-  const edit_settings = async () => {
-    await open_app("#/settings");
-    await act(async () =>
+  const tick = async (section: string) =>
+    act(async () =>
       el
         .querySelector<HTMLInputElement>(
-          '[data-section="AI 接口"] input[type=checkbox]'
+          `[data-section="${section}"] input[type=checkbox]`
         )!
         .click()
     );
+  const edit_settings = async () => {
+    await open_app("#/settings");
+    await tick("AI 接口");
   };
 
   it.each([
@@ -223,6 +231,74 @@ describe("unsaved edits", () => {
     expect(confirm).not.toHaveBeenCalled();
     await button("元資料");
     expect(el.querySelector("textarea")!.value).toBe("long summary");
+  });
+
+  it.each([
+    ["影片資料", edit_file, "儲存", api.updateFileMetadata],
+    ["設定", edit_settings, "儲存設定", api.saveSettings],
+  ])("%s: leaving while it saves says so", async (_, edit, save, call) => {
+    vi.spyOn(window, "alert").mockImplementation(() => {});
+    let fail: (reason: string) => void = () => {};
+    call.mockReturnValue(new Promise((_, reject) => (fail = reject)));
+    await edit();
+    const here = route();
+    await button(save);
+    await nav("錯誤日誌");
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringContaining("儲存還沒完成")
+    );
+    expect(route()).toBe(here);
+
+    await act(async () => fail("db locked"));
+    await settle();
+    await nav("錯誤日誌");
+    expect(confirm).toHaveBeenLastCalledWith(
+      expect.stringContaining("有未儲存的修改")
+    );
+    expect(route()).toBe(here);
+  });
+
+  it("設定: a change made after 儲存設定 is not part of that save", async () => {
+    api.saveSettings.mockReturnValue(new Promise(() => {}));
+    await edit_settings();
+    await button("儲存設定");
+    await tick("新作檢查");
+    await nav("錯誤日誌");
+    expect(confirm).toHaveBeenLastCalledWith(
+      expect.stringContaining("有未儲存的修改")
+    );
+  });
+
+  it("the page already open does not ask, and stays protected", async () => {
+    // The address leaves the page size out, so it differs from the route
+    sessionStorage.setItem("idam.libraryFilter", "pageSize=80");
+    await edit_settings();
+    expect(window.location.hash).toBe("#/settings");
+    await nav("設定");
+    expect(confirm).not.toHaveBeenCalled();
+    await nav("錯誤日誌");
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(route()).toContain("#/settings");
+  });
+
+  it("edits made after giving up but not leaving are protected", async () => {
+    await edit_settings();
+    answer = true;
+    await confirm_discard_changes();
+    answer = false;
+    await tick("新作檢查");
+    await nav("錯誤日誌");
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(route()).toBe("#/settings");
+  });
+
+  it("text put back to what it was is nothing to lose", async () => {
+    await edit_file();
+    await type_summary("");
+    await nav("錯誤日誌");
+    expect(confirm).not.toHaveBeenCalled();
+    expect(route()).toBe("#/errors");
   });
 
   it("nothing to lose, nothing asked", async () => {
