@@ -25,7 +25,9 @@ export default function ScrapeCandidatePicker({
             選擇刮削結果
           </h4>
           <p className="text-xs text-amber-800 mt-0.5">
-            找到多筆匹配，請選一筆後寫入（只補空欄）。
+            {candidates.length > 1
+              ? "找到多筆匹配，請選一筆後寫入（只補空欄）。"
+              : "只找到一筆，但番號與檔名不同，確認無誤再選用（只補空欄）。"}
           </p>
         </div>
         <button

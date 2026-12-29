@@ -911,7 +911,7 @@ fn step_scrape(
             // Auto pipeline cannot pick among multiple hits; park for library pending filter (#134)
             // Status stays ready (same as metadata_merge_pending) — not scrape_failed
             guard.park_scrape_choice_pending(file_id, &source, &candidates)?;
-            anyhow::bail!("scrape needs manual candidate choice (ThePornDB multi-match)")
+            anyhow::bail!("scrape needs manual candidate choice ({source})")
         }
         Err(e) => {
             let guard = db

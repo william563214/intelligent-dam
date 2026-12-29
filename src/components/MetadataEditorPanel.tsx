@@ -167,7 +167,11 @@ function MetadataEditor({
       ) {
         setCandidates(result.candidates);
         await applyReloaded(selectedFile.file.id);
-        setStatusMessage("刮削找到多筆結果，請選擇一筆套用");
+        setStatusMessage(
+          result.candidates.length > 1
+            ? "刮削找到多筆結果，請選擇一筆套用"
+            : "刮削結果的番號與檔名不同，請確認後再套用"
+        );
       } else {
         await applyReloaded(selectedFile.file.id);
         alert(`刮削失敗: ${result.error || "未知錯誤"}`);

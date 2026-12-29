@@ -332,7 +332,7 @@ export interface ScrapeCandidate {
   studio?: string | null;
   performers: string[];
   thumbnailUrl?: string | null;
-  /** scenes | jav */
+  /** scenes | jav | stashdb */
   kind: string;
   summary?: string | null;
   tags?: string[];

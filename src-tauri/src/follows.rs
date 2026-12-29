@@ -81,6 +81,9 @@ pub struct Follow {
     endpoint: String,
     #[serde(skip)]
     baseline_done: bool,
+    /// Saved by a version that recorded only the first page (1; now 2)
+    #[serde(skip)]
+    shallow_baseline: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +171,8 @@ struct RemoteScene {
     title: Option<String>,
     studio: Option<String>,
     release_date: Option<String>,
+    /// Listed before this follow read that far, so not news
+    backlog: bool,
 }
 
 fn db_error(err: rusqlite::Error) -> String {
@@ -175,7 +180,7 @@ fn db_error(err: rusqlite::Error) -> String {
 }
 
 /// `ssni-644` and `SSNI644` are the same number
-fn number_key(number: &str) -> String {
+pub(crate) fn number_key(number: &str) -> String {
     number
         .chars()
         .filter(|c| c.is_alphanumeric())
@@ -249,6 +254,7 @@ impl Database {
                     last_error: row.get(6)?,
                     endpoint,
                     baseline_done: row.get(8)?,
+                    shallow_baseline: row.get::<_, i64>(8)? == 1,
                 })
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
@@ -335,7 +341,7 @@ impl Database {
             let key = scene.code.as_deref().and_then(|code| finder.find(code));
             let key = key.map(|m| number_key(&m.number));
             let known = key.as_ref().and_then(|key| decided.get(key)).cloned();
-            let news = known.is_none() && !baseline && recent;
+            let news = known.is_none() && !baseline && recent && !scene.backlog;
             let status = match &known {
                 Some(status) => status.as_str(),
                 None if news => "new",
@@ -382,7 +388,7 @@ impl Database {
             )?;
         }
         self.conn.execute(
-            "UPDATE Follows SET baseline_done = 1, last_checked_at = CURRENT_TIMESTAMP,
+            "UPDATE Follows SET baseline_done = 2, last_checked_at = CURRENT_TIMESTAMP,
                 last_error = NULL WHERE id = ?1",
             [follow_id],
         )?;
@@ -876,6 +882,7 @@ async fn fetch_theporndb(
                     .or_else(|| (list == "jav").then(in_title).flatten()),
                 studio: text(scene, "/site/name"),
                 release_date: text(scene, "/date"),
+                backlog: false,
                 title,
             })
         })
@@ -935,6 +942,7 @@ async fn fetch_stashdb(
                 title: text(scene, "/title"),
                 studio: text(scene, "/studio/name"),
                 release_date: text(scene, "/date"),
+                backlog: false,
             })
         })
         .collect())
@@ -944,12 +952,11 @@ fn lock(db: &Arc<Mutex<Database>>) -> Result<std::sync::MutexGuard<'_, Database>
     db.lock().map_err(|e| format!("Database lock error: {e}"))
 }
 
-async fn pause(source: &str, settings: &AppSettings) {
-    let settings = match source {
-        SOURCE_THEPORNDB => &settings.theporndb_source,
-        _ => &settings.stashdb_source,
-    };
-    tokio::time::sleep(Duration::from_millis(settings.request_interval_ms)).await;
+/// Whether a page still reaches works that can be news. The lists are newest first;
+/// partial dates such as `2026` compare on their own length
+fn is_recent(page: &[RemoteScene], cutoff: &str) -> bool {
+    let last = page.iter().rev().find_map(|scene| scene.release_date.as_deref());
+    last.is_none_or(|date| cutoff.get(..date.len()).is_none_or(|cutoff| date >= cutoff))
 }
 
 /// Check one follow without holding the DB lock during requests
@@ -968,19 +975,20 @@ async fn check_one(
         (&["scenes"], page_size)
     };
     let mut scenes = Vec::new();
-    let mut requested = false;
+    let cutoff: String = lock(db)?
+        .conn
+        .query_row("SELECT date('now', '-60 days')", [], |row| row.get(0))
+        .map_err(db_error)?;
     for list in lists {
+        // Earlier versions read on only while everything was new, and just one page first
+        let mut read_before = true;
         for page in 1..=max_pages {
-            if requested {
-                pause(&follow.source, settings).await;
-            }
-            requested = true;
             let batch = if theporndb {
                 fetch_theporndb(follow, list, page, settings, get, &finder).await
             } else {
                 fetch_stashdb(follow, page, settings, probe).await
             };
-            let batch = match batch {
+            let mut batch = match batch {
                 Ok(batch) => batch,
                 Err(e) => return Ok(Err(e)),
             };
@@ -998,10 +1006,14 @@ async fn check_one(
                     }
                 }
             }
+            if follow.shallow_baseline && !read_before {
+                batch.iter_mut().for_each(|scene| scene.backlog = true);
+            }
+            read_before &= follow.baseline_done && all_unknown;
+            // A work added late can be below newer ones that are already known
+            let more = full && (read_before || is_recent(&batch, &cutoff));
             scenes.extend(batch);
-            // The first check only records what exists; later ones read on while
-            // a whole page is new
-            if !follow.baseline_done || !full || !all_unknown {
+            if !more {
                 break;
             }
         }
@@ -1025,6 +1037,7 @@ fn feed_scenes(feed: feeds::Feed, finder: &NumberFinder) -> Vec<RemoteScene> {
             title: item.title,
             studio: None,
             release_date: item.date,
+            backlog: false,
         })
         .collect()
 }
@@ -1151,7 +1164,6 @@ async fn check_list(
         .into_iter()
         .filter_map(|s| Some((s.to_string(), ensure_source_ready(s, settings).err()?)))
         .collect();
-    let mut requested: HashSet<String> = HashSet::new();
     for follow in follows {
         let moved = follow.source == SOURCE_STASHDB
             && normalize_stashdb_graphql_url(&follow.endpoint) != endpoint;
@@ -1160,9 +1172,6 @@ async fn check_list(
         } else if let Some(message) = stopped.get(&follow.source) {
             Err(message.clone())
         } else {
-            if !requested.insert(follow.source.clone()) {
-                pause(&follow.source, settings).await;
-            }
             check_one(db, &follow, settings, probe, get).await?.map_err(|e| {
                 let message = user_message(&follow.source, &e);
                 if matches!(e.http_status, Some(401 | 403 | 429)) {
@@ -1415,6 +1424,56 @@ mod tests {
         );
         assert_eq!((result.added, sent.len()), (page_size, 2));
         assert_eq!(sent[1]["variables"]["input"]["page"], 2);
+    }
+
+    fn full_page(prefix: &str, date: &str) -> Vec<Value> {
+        (0..page_size).map(|i| scene(&format!("{prefix}{i}"), "", date)).collect()
+    }
+
+    /// The source lists by release date, so a work added late can be on a later page
+    #[test]
+    fn a_work_added_late_is_found_below_newer_known_works() {
+        let db = open();
+        follow(&db, "Ada");
+        let newest = full_page("n", "2099-03-01");
+        let rest = [scene("a", "", "2099-01-01")];
+        let (first, sent) = check(&db, vec![page(&newest), page(&rest)]);
+        assert_eq!((first.added, sent.len()), (0, 2), "the first check reads as far as later ones");
+
+        let late = [scene("late", "LATE-001", "2099-02-01"), rest[0].clone()];
+        let (second, _) = check(&db, vec![page(&newest), page(&late)]);
+        assert_eq!(second.added, 1);
+        assert_eq!(numbers(&db, ReleaseStatus::New), ["LATE-001"]);
+    }
+
+    #[test]
+    fn reading_on_stops_at_works_too_old_to_be_news() {
+        let db = open();
+        follow(&db, "Ada");
+        let mut works = full_page("n", "2099-03-01");
+        *works.last_mut().unwrap() = scene("old", "", "2001-01-01");
+        assert_eq!(check(&db, vec![page(&works)]).1.len(), 1);
+        assert_eq!(check(&db, vec![page(&works)]).1.len(), 1);
+        // Never more than this, however many recent works there are
+        follow(&db, "Bea");
+        let pages = (0..9).map(|i| page(&full_page(&format!("p{i}-"), "2099-03-01")));
+        let answers = std::iter::once(page(&works)).chain(pages).collect();
+        assert_eq!(check(&db, answers).1.len(), 1 + max_pages);
+    }
+
+    /// Those follows recorded only the first page, so the rest is not news
+    #[test]
+    fn a_follow_from_before_does_not_report_what_it_never_read() {
+        let db = open();
+        follow(&db, "Ada");
+        let newest = full_page("n", "2099-03-01");
+        check(&db, vec![page(&newest), page(&[])]);
+        db.lock().unwrap().conn.execute("UPDATE Follows SET baseline_done = 1", []).unwrap();
+
+        let unread = [scene("x", "", "2099-02-01")];
+        assert_eq!(check(&db, vec![page(&newest), page(&unread)]).0.added, 0);
+        let late = [scene("late", "", "2099-02-02"), unread[0].clone()];
+        assert_eq!(check(&db, vec![page(&newest), page(&late)]).0.added, 1);
     }
 
     #[test]

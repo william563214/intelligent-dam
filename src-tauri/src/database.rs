@@ -7828,7 +7828,11 @@ impl Database {
                 "SELECT cover_image, sprite_sheet_path FROM Metadata
                  UNION ALL
                  SELECT proposed_value, NULL FROM metadata_merge_pending
-                 WHERE field = 'cover_image'",
+                 WHERE field = 'cover_image'
+                 UNION ALL
+                 SELECT i.old_value, NULL FROM MetadataChangeItems i
+                 JOIN MetadataChangeBatches b ON b.id = i.batch_id
+                 WHERE i.field = 'cover_image' AND b.status = 'applied'",
             )?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect()
@@ -9022,6 +9026,12 @@ impl Database {
             };
             self.add_file_tag(file_id, tag_id, confidence)?;
         }
+        // A tag taken off the file is no longer the AI's, also when the user adds it back
+        self.conn.execute(
+            "DELETE FROM AiTagItems WHERE file_id = ?1
+             AND tag_id NOT IN (SELECT tag_id FROM FileTags WHERE file_id = ?1)",
+            params![file_id],
+        )?;
         Ok(())
     }
 
@@ -9338,6 +9348,26 @@ impl Database {
                 "UPDATE MetadataChangeBatches SET status = 'undone' WHERE id = ?1",
                 params![batch_id],
             )?;
+            if batch.kind == "scrape_fill" {
+                // A stored id is looked up first and would bring the same work back
+                self.conn.execute(
+                    "DELETE FROM ScrapeSourceIds WHERE (file_id, source) IN
+                         (SELECT file_id, new_origin FROM MetadataChangeItems WHERE batch_id = ?1)",
+                    params![batch_id],
+                )?;
+                // Batch scraping skips files that have a source type
+                self.conn.execute(
+                    "UPDATE Metadata SET source_type = NULL
+                     WHERE file_id IN (SELECT file_id FROM MetadataChangeItems WHERE batch_id = ?1)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM MetadataChangeItems i
+                           JOIN MetadataChangeBatches b ON b.id = i.batch_id
+                           WHERE i.file_id = Metadata.file_id
+                             AND b.kind = 'scrape_fill' AND b.status = 'applied'
+                       )",
+                    params![batch_id],
+                )?;
+            }
             Ok(())
         })();
         match outcome {
@@ -13921,6 +13951,88 @@ mod tests {
         assert_eq!(after_scrape.studio.as_deref(), Some("Studio"));
         let pending = db.list_metadata_merge_pending(Some(file_id)).expect("p");
         assert!(pending.iter().any(|p| p.field == "title"));
+    }
+
+    /// A stored id is looked up first, so a wrong one would bring the same work back
+    #[test]
+    fn undoing_a_scrape_forgets_its_match_so_the_file_can_be_scraped_again() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/undo-match.mp4");
+        let scrape = |source: &str, title: Option<&str>, studio: Option<&str>, round: &str| {
+            let input = ScrapeMergeInput {
+                title: title.map(Into::into),
+                studio: studio.map(Into::into),
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: source.into(),
+                source_type: format!("scraped_{source}"),
+                existing_sprite: None,
+            };
+            let id = format!("{source}-id");
+            db.plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                input,
+                Some((source, &id)),
+                round,
+            ))
+            .unwrap()
+            .change_batch_id
+            .unwrap()
+        };
+        let known = || -> Vec<String> {
+            let ids = db.get_scrape_source_ids(file_id).unwrap();
+            ids.into_iter().map(|id| id.source).collect()
+        };
+        let source_type = || db.get_metadata(file_id).unwrap().unwrap().source_type;
+
+        let first = scrape("stashdb", Some("Right"), None, "r1");
+        let second = scrape("theporndb", None, Some("Wrong"), "r2");
+        assert_eq!(known(), ["stashdb", "theporndb"]);
+
+        db.undo_metadata_change_batch(second).unwrap();
+        assert_eq!(known(), ["stashdb"], "the other source's match stays");
+        assert!(source_type().is_some(), "the first scrape still applies");
+
+        db.undo_metadata_change_batch(first).unwrap();
+        assert!(known().is_empty());
+        assert_eq!(source_type(), None, "batch scraping must take it again");
+    }
+
+    /// Undoing one reviewed field says nothing about the match
+    #[test]
+    fn undoing_a_reviewed_field_keeps_the_match() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/undo-adopt.mp4");
+        let scrape = |title: &str, round: &str| {
+            let input = ScrapeMergeInput {
+                title: Some(title.into()),
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "stashdb".into(),
+                source_type: "scraped_stashdb".into(),
+                existing_sprite: None,
+            };
+            db.plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                input,
+                Some(("stashdb", "id")),
+                round,
+            ))
+            .unwrap();
+        };
+        scrape("One", "r1");
+        scrape("Two", "r2");
+        let adopted = db.resolve_metadata_merge_pending(file_id, "title", "adopt").unwrap();
+        db.undo_metadata_change_batch(adopted.unwrap()).unwrap();
+        assert_eq!(db.get_scrape_source_ids(file_id).unwrap().len(), 1);
+        assert!(db.get_metadata(file_id).unwrap().unwrap().source_type.is_some());
     }
 
     #[test]

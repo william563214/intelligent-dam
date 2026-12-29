@@ -40,4 +40,15 @@ describe("ScrapeCandidatePicker", () => {
     expect(html).toContain("JAV");
     expect(html).toContain("https://img.test/a.jpg");
   });
+
+  it("says why a single hit was not applied", () => {
+    const html = renderToStaticMarkup(
+      createElement(ScrapeCandidatePicker, {
+        candidates: [sample({})],
+        onSelect: vi.fn(),
+        onCancel: vi.fn(),
+      })
+    );
+    expect(html).toContain("番號與檔名不同");
+  });
 });

@@ -938,6 +938,34 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_cover_is_in_use_while_the_change_can_be_undone() {
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        let id = db.insert_file("/v/a.mp4", 5, None).unwrap();
+        let cover = cover_output_dir(tmp.path()).join("cover_1_1.jpg");
+        let cover = cover.to_str().unwrap();
+        db.set_cover_image(id, cover).unwrap();
+        rusqlite::Connection::open(tmp.path().join("test.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO metadata_merge_pending
+                    (file_id, field, current_value, proposed_value, proposed_source,
+                     scrape_round_id, created_at)
+                 VALUES (?1, 'cover_image', ?2, 'https://t/a.jpg', 'stashdb', 'r', '')",
+                rusqlite::params![id, cover],
+            )
+            .unwrap();
+        let batch = db.resolve_metadata_merge_pending(id, "cover_image", "adopt");
+        let batch = batch.unwrap().unwrap();
+        let in_use =
+            || collect_referenced_cache_keys(&db).unwrap().contains(&normalize_db_path(cover));
+        assert!(in_use(), "undo would bring it back");
+        db.undo_metadata_change_batch(batch).unwrap();
+        db.set_cover_image(id, "https://t/b.jpg").unwrap();
+        assert!(!in_use(), "an undone change needs it no longer");
+    }
+
+    #[test]
     fn cleanup_keeps_every_cover_when_the_library_cannot_say_which_are_used() {
         let tmp = TempDir::new().unwrap();
         orphan_age_override::set(Some(Duration::from_secs(0)));

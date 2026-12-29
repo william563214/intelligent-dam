@@ -6,11 +6,13 @@ use crate::theporndb::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
 use std::fs;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use regex::Regex;
 use walkdir::WalkDir;
 
@@ -21,9 +23,9 @@ pub enum ScrapeRunResult {
         metadata: ScrapedMetadata,
         source_type: String,
     },
-    /// Multiple ThePornDB hits — UI must pick one before merge write (#103).
+    /// Several hits, or a doubtful one — UI must pick before merge write (#103).
     NeedsChoice {
-        /// Scrape source key (currently theporndb)
+        /// Scrape source key: stashdb | theporndb
         source: String,
         candidates: Vec<ScrapeCandidate>,
     },
@@ -114,6 +116,58 @@ impl SourceFailure {
     }
 }
 
+struct Turns {
+    next: Instant,
+    /// The source refused us; turns handed out before that wait again
+    closed_until: Instant,
+}
+
+/// When each source may be asked next, by address. One for the whole process, because
+/// every queue job has its own Tokio runtime
+#[allow(non_upper_case_globals)]
+static source_turns: Mutex<BTreeMap<String, Turns>> = Mutex::new(BTreeMap::new());
+
+/// So a source that asks for hours does not leave the user looking at a busy scrape
+#[allow(non_upper_case_globals)]
+const max_hold_back: Duration = Duration::from_secs(60);
+
+#[allow(non_upper_case_globals)]
+const default_hold_back_secs: u64 = 2;
+
+fn with_turns<T>(source: &str, now: Instant, change: impl FnOnce(&mut Turns) -> T) -> T {
+    let mut all = source_turns.lock().unwrap_or_else(PoisonError::into_inner);
+    change(all.entry(source.to_string()).or_insert(Turns { next: now, closed_until: now }))
+}
+
+/// Keep `interval_ms` between requests to one source, across all running jobs
+pub(crate) async fn wait_for_turn(source: &str, interval_ms: u64) {
+    loop {
+        let now = Instant::now();
+        let turn = with_turns(source, now, |turns| {
+            let turn = turns.next.max(now);
+            turns.next = turn + Duration::from_millis(interval_ms);
+            turn
+        });
+        if turn > now {
+            tokio::time::sleep(turn - now).await;
+        }
+        if with_turns(source, now, |turns| turns.closed_until <= turn) {
+            return;
+        }
+    }
+}
+
+/// After HTTP 429: nobody asks this source again before its `Retry-After`
+pub(crate) fn hold_back(source: &str, retry_after_secs: Option<u64>) {
+    let wait = Duration::from_secs(retry_after_secs.unwrap_or(default_hold_back_secs));
+    let now = Instant::now();
+    let until = now + wait.min(max_hold_back);
+    with_turns(source, now, |turns| {
+        turns.next = turns.next.max(until);
+        turns.closed_until = turns.closed_until.max(until);
+    });
+}
+
 /// JSON POST probe for GraphQL / REST scrapers (mockable in tests).
 pub type JsonPostProbe = Box<
     dyn Fn(
@@ -155,6 +209,10 @@ pub fn reqwest_json_post_probe(timeout: Duration) -> Result<JsonPostProbe, Strin
             }
             let resp = req.body(body).send().await.map_err(|e| e.to_string())?;
             let status = resp.status().as_u16();
+            if status == 429 {
+                let wait = theporndb::parse_retry_after_header(resp.headers().get("retry-after"));
+                hold_back(&url, wait);
+            }
             Ok((status, theporndb::read_answer(resp).await?))
         })
     }))
@@ -494,7 +552,8 @@ fn scene_value_to_scraped(scene: &serde_json::Value) -> ScrapedMetadata {
     }
 }
 
-fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFailure> {
+/// Every scene the source knows for the phash, at least one
+fn parse_stashdb_graphql_scenes(body: &str) -> Result<Vec<ScrapedMetadata>, SourceFailure> {
     let json: serde_json::Value = serde_json::from_str(body).map_err(|e| {
         SourceFailure::new("stashdb", format!("Failed to parse StashDB GraphQL JSON: {}", e), true)
     })?;
@@ -511,14 +570,14 @@ fn parse_stashdb_graphql_scene(body: &str) -> Result<ScrapedMetadata, SourceFail
             )
         })?;
 
-    // Response is [[Scene!]!]! — take first scene of first fingerprint group
-    let scene = scenes
+    // Response is [[Scene!]!]! — one group per fingerprint, and we send one
+    let group = scenes
         .first()
         .and_then(|group| group.as_array())
-        .and_then(|arr| arr.first())
+        .filter(|group| !group.is_empty())
         .ok_or_else(|| SourceFailure::new("stashdb", "No scene found in StashDB GraphQL", false))?;
 
-    Ok(scene_value_to_scraped(scene))
+    Ok(group.iter().map(scene_value_to_scraped).collect())
 }
 
 fn parse_stashdb_graphql_scene_by_id(body: &str) -> Result<ScrapedMetadata, SourceFailure> {
@@ -550,7 +609,8 @@ async fn stashdb_post(
         ));
     }
     let headers = vec![("ApiKey".to_string(), key.to_string())];
-    let (status, text) = probe(url, headers, body).await.map_err(|e| {
+    wait_for_turn(&url, settings.stashdb_source.request_interval_ms).await;
+    let (status, text) = probe(url.clone(), headers, body).await.map_err(|e| {
         let secrets = settings_secrets(settings);
         SourceFailure::new(
             "stashdb",
@@ -562,6 +622,10 @@ async fn stashdb_post(
         )
     })?;
 
+    if status == 429 {
+        // Without a longer wait from the answer itself
+        hold_back(&url, None);
+    }
     if status == 429 || (500..600).contains(&status) {
         return Err(SourceFailure::new(
             "stashdb",
@@ -581,6 +645,20 @@ async fn stashdb_post(
     Ok((status, text))
 }
 
+fn stashdb_candidate(scene: ScrapedMetadata) -> Option<ScrapeCandidate> {
+    Some(ScrapeCandidate {
+        source_id: scene.remote_id?,
+        title: scene.title,
+        date: scene.release_date,
+        studio: scene.studio,
+        performers: scene.actors,
+        thumbnail_url: scene.cover_image,
+        kind: theporndb::stashdb_kind.to_string(),
+        summary: scene.summary,
+        tags: scene.tags,
+    })
+}
+
 /// Send one GraphQL query and return its `data` object
 pub(crate) async fn stashdb_graphql(
     settings: &AppSettings,
@@ -597,13 +675,14 @@ pub(crate) async fn stashdb_graphql(
     Ok(json["data"].take())
 }
 
-/// Prefer known StashDB scene id when present (#108); otherwise phash match.
+/// Prefer known StashDB scene id when present (#108); otherwise phash match, which may
+/// find several scenes.
 pub async fn scrape_with_stashdb_graphql(
     phash: &str,
     settings: &AppSettings,
     probe: &JsonPostProbe,
     known_remote_id: Option<&str>,
-) -> Result<ScrapedMetadata, SourceFailure> {
+) -> Result<Vec<ScrapedMetadata>, SourceFailure> {
     if let Some(id) = known_remote_id.map(str::trim).filter(|s| !s.is_empty()) {
         let body = serde_json::json!({
             "query": stashdb_scene_by_id_query,
@@ -612,7 +691,7 @@ pub async fn scrape_with_stashdb_graphql(
         .to_string();
         match stashdb_post(settings, probe, body).await {
             Ok((_status, text)) => match parse_stashdb_graphql_scene_by_id(&text) {
-                Ok(meta) => return Ok(meta),
+                Ok(meta) => return Ok(vec![meta]),
                 Err(e) => {
                     // Fall through to phash rematch when id lookup misses
                     eprintln!("StashDB id lookup failed, falling back to phash: {}", e.message);
@@ -647,14 +726,7 @@ pub async fn scrape_with_stashdb_graphql(
     .to_string();
 
     let (_status, text) = stashdb_post(settings, probe, body).await?;
-    parse_stashdb_graphql_scene(&text)
-}
-
-async fn maybe_wait_interval(ms: u64) {
-    if ms == 0 {
-        return;
-    }
-    tokio::time::sleep(Duration::from_millis(ms)).await;
+    parse_stashdb_graphql_scenes(&text)
 }
 
 /// 刮削策略：依 Settings 優先序嘗試已啟用來源；429／失敗降級下一來源不中斷。
@@ -700,19 +772,7 @@ pub async fn scrape_metadata_with_probes(
         anyhow::bail!("No scrape sources enabled");
     }
 
-    for (idx, source) in order.iter().enumerate() {
-        if idx > 0 {
-            // Use the previous source interval as spacing before the next attempt
-            let prev = order[idx - 1];
-            let wait_ms = match prev {
-                "avdc" => settings.avdc_source.request_interval_ms,
-                "stashdb" => settings.stashdb_source.request_interval_ms,
-                "theporndb" => settings.theporndb_source.request_interval_ms,
-                _ => 0,
-            };
-            maybe_wait_interval(wait_ms).await;
-        }
-
+    for source in &order {
         match *source {
             "avdc" => {
                 let avdc = {
@@ -723,6 +783,9 @@ pub async fn scrape_metadata_with_probes(
                         Some(t)
                     }
                 };
+                if avdc.is_some() {
+                    wait_for_turn("avdc", settings.avdc_source.request_interval_ms).await;
+                }
                 match scrape_with_avdc(file_path, avdc, avdc_work_dir).await {
                     Ok(metadata) => {
                         return Ok(ScrapeRunResult::Matched {
@@ -753,11 +816,22 @@ pub async fn scrape_metadata_with_probes(
                     errors.push(msg);
                 } else {
                     match scrape_with_stashdb_graphql(&hash, settings, post_probe, known).await {
-                        Ok(metadata) => {
+                        Ok(mut found) if found.len() == 1 => {
                             return Ok(ScrapeRunResult::Matched {
-                                metadata,
+                                metadata: found.remove(0),
                                 source_type: "scraped_stashdb".to_string(),
                             })
+                        }
+                        Ok(found) => {
+                            eprintln!(
+                                "StashDB returned {} scenes; continuing to next source",
+                                found.len()
+                            );
+                            if deferred_choice.is_none() {
+                                let candidates =
+                                    found.into_iter().filter_map(stashdb_candidate).collect();
+                                deferred_choice = Some(("stashdb".to_string(), candidates));
+                            }
                         }
                         Err(fail) => {
                             let secrets = settings_secrets(settings);
@@ -996,7 +1070,7 @@ mod tests {
             ]]
           }
         }"#;
-        let scraped = parse_stashdb_graphql_scene(body).unwrap();
+        let scraped = parse_stashdb_graphql_scenes(body).unwrap().remove(0);
         assert_eq!(scraped.remote_id.as_deref(), Some("scene-1"));
         assert_eq!(scraped.title.as_deref(), Some("Graph Title"));
         assert_eq!(scraped.release_date.as_deref(), Some("2022-03-04"));
@@ -1023,7 +1097,7 @@ mod tests {
             ]]
           }
         }"#;
-        let scraped = parse_stashdb_graphql_scene(both).unwrap();
+        let scraped = parse_stashdb_graphql_scenes(both).unwrap().remove(0);
         assert_eq!(scraped.release_date.as_deref(), Some("2024-05-06"));
 
         let only_date = r#"{
@@ -1043,7 +1117,7 @@ mod tests {
             ]]
           }
         }"#;
-        let scraped = parse_stashdb_graphql_scene(only_date).unwrap();
+        let scraped = parse_stashdb_graphql_scenes(only_date).unwrap().remove(0);
         assert_eq!(scraped.release_date.as_deref(), Some("2021-02-03"));
     }
 
@@ -1241,6 +1315,91 @@ mod tests {
         let req = &captured.lock().unwrap()[0];
         assert!(req.contains("FindSceneById") || req.contains("findScene"));
         assert!(!req.contains("findScenesBySceneFingerprints"));
+    }
+
+    fn stashdb_only(url: &str, interval_ms: u64) -> AppSettings {
+        let mut settings = AppSettings::default();
+        settings.avdc_source.enabled = false;
+        settings.theporndb_source.enabled = false;
+        settings.stashdb_api_key = "k".into();
+        settings.stashdb_url = url.into();
+        settings.stashdb_source.request_interval_ms = interval_ms;
+        settings
+    }
+
+    fn scrape_by_phash(settings: &AppSettings, post: &JsonPostProbe) -> Result<ScrapeRunResult> {
+        let get: JsonGetProbe = Box::new(|_, _| Box::pin(async { Err("unused".to_string()) }));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let hash = Some("0123456789abcdef".to_string());
+        rt.block_on(scrape_metadata_with_probes(
+            Path::new("/tmp/x.mp4"),
+            hash,
+            settings,
+            &[],
+            post,
+            &get,
+            None,
+        ))
+    }
+
+    #[test]
+    fn several_stashdb_scenes_for_one_phash_are_the_users_choice() {
+        let post: JsonPostProbe = Box::new(|_, _, _| {
+            let body = r#"{"data":{"findScenesBySceneFingerprints":[[
+                {"id":"a","title":"One","release_date":"2020-01-01","studio":{"name":"S"},
+                 "performers":[{"performer":{"name":"X"}}],"images":[{"url":"https://t/a.jpg"}]},
+                {"id":"b","title":"Two"}
+            ]]}}"#;
+            Box::pin(async move { Ok((200, body.to_string())) })
+        });
+        let settings = stashdb_only("https://several.test", 0);
+        let run = scrape_by_phash(&settings, &post).unwrap();
+        let ScrapeRunResult::NeedsChoice { source, candidates } = run else {
+            panic!("the first scene must not be applied");
+        };
+        assert_eq!(source, "stashdb");
+        let ids: Vec<_> = candidates.iter().map(|c| c.source_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(candidates[0].kind, "stashdb");
+        assert_eq!(candidates[0].performers, ["X"]);
+        assert_eq!(candidates[0].thumbnail_url.as_deref(), Some("https://t/a.jpg"));
+    }
+
+    #[test]
+    fn files_scraped_side_by_side_share_the_request_interval() {
+        let started = std::time::Instant::now();
+        let asked: Arc<Mutex<Vec<Duration>>> = Arc::default();
+        let jobs: Vec<_> = (0..3)
+            .map(|_| {
+                let asked = Arc::clone(&asked);
+                std::thread::spawn(move || {
+                    let post: JsonPostProbe = Box::new(move |_, _, _| {
+                        asked.lock().unwrap().push(started.elapsed());
+                        Box::pin(async { Ok((500, String::new())) })
+                    });
+                    let _ = scrape_by_phash(&stashdb_only("https://interval.test", 200), &post);
+                })
+            })
+            .collect();
+        jobs.into_iter().for_each(|job| job.join().unwrap());
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 3);
+        assert!(asked[1] >= Duration::from_millis(200), "{asked:?}");
+        assert!(asked[2] >= Duration::from_millis(400), "{asked:?}");
+    }
+
+    #[test]
+    fn after_a_refusal_the_next_file_waits_as_long_as_the_source_asked() {
+        let refusal = answer("429 Too Many Requests", "Retry-After: 3\r\n", b"");
+        let (port, received) = serve(refusal);
+        let settings = stashdb_only(&format!("http://127.0.0.1:{port}"), 0);
+        let post = reqwest_json_post_probe(Duration::from_secs(10)).unwrap();
+        let started = std::time::Instant::now();
+        scrape_by_phash(&settings, &post).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "the refused file does not wait");
+        scrape_by_phash(&settings, &post).unwrap_err();
+        assert!(started.elapsed() >= Duration::from_secs(3), "{:?}", started.elapsed());
+        assert_eq!(received.try_iter().count(), 2);
     }
 
     #[test]

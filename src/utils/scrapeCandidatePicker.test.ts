@@ -57,5 +57,6 @@ describe("scrapeCandidatePicker", () => {
   it("maps kind badge", () => {
     expect(candidate_source_badge(sample({ kind: "jav" }))).toBe("JAV");
     expect(candidate_source_badge(sample({ kind: "scenes" }))).toBe("Scene");
+    expect(candidate_source_badge(sample({ kind: "stashdb" }))).toBe("StashDB");
   });
 });

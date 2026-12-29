@@ -275,3 +275,39 @@ impl Database {
             .optional()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::CollectionEntry;
+
+    /// The user's edit: writes the whole list of tags again
+    fn edit(db: &Database, file_id: i64, tags: &[&str]) {
+        let entries: Vec<CollectionEntry> = tags
+            .iter()
+            .map(|name| CollectionEntry { name: name.to_string(), confidence: 1.0 })
+            .collect();
+        db.write_collection_entries(file_id, tag_category, &entries).unwrap();
+    }
+
+    fn tags(db: &Database, file_id: i64) -> Vec<String> {
+        db.get_file_tags(file_id).unwrap().into_iter().map(|t| t.name).collect()
+    }
+
+    #[test]
+    fn undoing_an_ai_batch_keeps_a_tag_the_user_added_back() {
+        let db = Database::new(":memory:").unwrap();
+        let id = db.insert_file("/v/a.mp4", 1, None).unwrap();
+        let request = TagRequest { id, tags: vec!["Beach".into(), "Sun".into()] };
+        let batch = db.add_ai_tags(&[request]).unwrap().batch_id.unwrap();
+
+        edit(&db, id, &["Beach", "Sun", "Other"]);
+        assert_eq!(db.ai_tag_ids(id).unwrap().len(), 2, "untouched tags are still the AI's");
+
+        edit(&db, id, &["Sun", "Other"]);
+        edit(&db, id, &["Beach", "Sun", "Other"]);
+        assert_eq!(db.ai_tag_ids(id).unwrap().len(), 1);
+        assert_eq!(db.undo_ai_tag_batch(batch).unwrap(), 1);
+        assert_eq!(tags(&db, id), ["Beach", "Other"]);
+    }
+}
