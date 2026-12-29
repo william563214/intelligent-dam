@@ -800,14 +800,16 @@ pub async fn scrape_metadata_with_probes(
         _ => false,
     };
 
+    let is_paused = |source: &str| match source {
+        "stashdb" => is_closed(&normalize_stashdb_graphql_url(&settings.stashdb_url)),
+        "theporndb" => is_closed(&theporndb::base_url(settings)),
+        _ => false,
+    };
+
     for (idx, source) in order.iter().enumerate() {
-        let address = match *source {
-            "stashdb" => normalize_stashdb_graphql_url(&settings.stashdb_url),
-            "theporndb" => theporndb::base_url(settings),
-            other => other.to_string(),
-        };
-        // Do not wait for a source that refuses while another one can answer
-        if is_closed(&address) && order[idx + 1..].iter().any(|next| can_ask(next)) {
+        // Do not wait for a source that refuses while another one can answer now
+        let mut later = order[idx + 1..].iter();
+        if is_paused(source) && later.any(|next| can_ask(next) && !is_paused(next)) {
             let msg = still_refusing(source).log_line();
             eprintln!("{}", msg);
             errors.push(msg);
@@ -1464,6 +1466,23 @@ mod tests {
         let failed = waiting.join().unwrap().unwrap_err();
         assert_eq!((failed.http_status, failed.retryable_degrade), (Some(429), true));
         assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn with_every_source_paused_the_first_one_is_still_asked() {
+        let mut settings = stashdb_only("https://back-soon.test", 0);
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_source.priority = 9;
+        settings.theporndb_url = "https://back-late.test".into();
+        settings.theporndb_api_token = "tok".into();
+        hold_back("https://back-soon.test/graphql", Some(3));
+        hold_back("https://back-late.test", Some(20));
+        let post: JsonPostProbe = Box::new(|_, _, _| {
+            let body = r#"{"data":{"findScenesBySceneFingerprints":[[{"id":"a","title":"One"}]]}}"#;
+            Box::pin(async move { Ok((200, body.to_string())) })
+        });
+        let run = scrape_by_phash(&settings, &post).unwrap();
+        assert!(matches!(run, ScrapeRunResult::Matched { .. }));
     }
 
     #[test]

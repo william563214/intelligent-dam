@@ -284,7 +284,7 @@ mod tests {
     };
 
     /// The user's edit: gives the whole list of tags
-    fn edit(db: &Database, file_id: i64, tags: &[&str]) {
+    fn edit(db: &Database, file_id: i64, tags: &[&str]) -> i64 {
         db.batch_edit_files_metadata(&BatchEditFilesMetadataRequest {
             file_ids: vec![file_id],
             tags: Some(CollectionEditOp {
@@ -294,7 +294,9 @@ mod tests {
             actors: None,
             studio: None,
         })
-        .unwrap();
+        .unwrap()
+        .change_batch_id
+        .unwrap()
     }
 
     /// Any other change, such as adopting scraped tags or undoing that
@@ -325,6 +327,33 @@ mod tests {
         assert_eq!(db.ai_tag_ids(id).unwrap().len(), 1);
         assert_eq!(db.undo_ai_tag_batch(batch).unwrap(), 1);
         assert_eq!(tags(&db, id), ["Beach", "Other"]);
+    }
+
+    #[test]
+    fn undoing_the_removal_of_ai_tags_keeps_them_the_ais() {
+        let db = Database::new(":memory:").unwrap();
+        let id = db.insert_file("/v/a.mp4", 1, None).unwrap();
+        replace(&db, id, &["Mine"]);
+        let request = TagRequest { id, tags: vec!["Beach".into(), "Moon".into()] };
+        let batch = db.add_ai_tags(&[request]).unwrap().batch_id.unwrap();
+
+        let removal = edit(&db, id, &["Mine"]);
+        db.undo_metadata_change_batch(removal).unwrap();
+        assert_eq!(db.ai_tag_ids(id).unwrap().len(), 2);
+        assert_eq!(db.undo_ai_tag_batch(batch).unwrap(), 2);
+        assert_eq!(tags(&db, id), ["Mine"]);
+    }
+
+    /// A tag the AI created is of no use once its batch is undone
+    #[test]
+    fn undoing_an_ai_batch_drops_a_new_tag_the_user_had_removed() {
+        let db = Database::new(":memory:").unwrap();
+        let id = db.insert_file("/v/a.mp4", 1, None).unwrap();
+        let request = TagRequest { id, tags: vec!["Moon".into()] };
+        let batch = db.add_ai_tags(&[request]).unwrap().batch_id.unwrap();
+        edit(&db, id, &[]);
+        assert_eq!(db.undo_ai_tag_batch(batch).unwrap(), 0);
+        assert!(db.list_tags(Some(tag_category)).unwrap().is_empty());
     }
 
     #[test]

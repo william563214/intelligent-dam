@@ -8361,10 +8361,16 @@ impl Database {
         let old_locked = prov.as_ref().map(|p| p.locked).unwrap_or(false);
         let old_value = Some(Self::serialize_collection_entries(&old_entries));
 
-        // Only here: adopting scraped tags can be undone, which brings the AI's tags back
-        self.drop_stale_ai_marks(file_id)?;
+        let had: HashSet<i64> = self.get_file_tags(file_id)?.iter().map(|t| t.id).collect();
         self.write_collection_names(file_id, category, &new_names)?;
-        self.drop_stale_ai_marks(file_id)?;
+        // What the user adds is theirs, also when an AI had added it before. A removed tag
+        // stays the AI's, because undoing the removal brings it back
+        for tag in self.get_file_tags(file_id)?.iter().filter(|t| !had.contains(&t.id)) {
+            self.conn.execute(
+                "DELETE FROM AiTagItems WHERE file_id = ?1 AND tag_id = ?2",
+                params![file_id, tag.id],
+            )?;
+        }
         self.lock_metadata_field_manual(file_id, field)?;
         self.clear_pending_field(file_id, field)?;
 
@@ -9029,16 +9035,6 @@ impl Database {
             };
             self.add_file_tag(file_id, tag_id, confidence)?;
         }
-        Ok(())
-    }
-
-    /// A tag that is not on the file is no longer the AI's, also when the user adds it back
-    fn drop_stale_ai_marks(&self, file_id: i64) -> SqliteResult<()> {
-        self.conn.execute(
-            "DELETE FROM AiTagItems WHERE file_id = ?1
-             AND tag_id NOT IN (SELECT tag_id FROM FileTags WHERE file_id = ?1)",
-            params![file_id],
-        )?;
         Ok(())
     }
 

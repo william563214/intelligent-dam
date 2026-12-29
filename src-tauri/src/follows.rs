@@ -986,6 +986,7 @@ async fn check_one(
     'lists: for list in lists {
         // Earlier versions read on only while everything was new, and just one page first
         let mut read_before = true;
+        let list_start = scenes.len();
         for page in 1..=max_pages {
             let batch = if theporndb {
                 fetch_theporndb(follow, list, page, settings, get, &finder).await
@@ -995,6 +996,11 @@ async fn check_one(
             let mut batch = match batch {
                 Ok(batch) => batch,
                 Err(e) => {
+                    // Once stored these count as known, and the next check would not
+                    // read on to the news below them
+                    if read_before {
+                        scenes.truncate(list_start);
+                    }
                     failure = Some(e);
                     break 'lists;
                 }
@@ -1503,6 +1509,26 @@ mod tests {
         let (result, _) = check(&db, vec![page(&newer), page(&rest)]);
         assert_eq!((result.added, result.failed), (0, 0));
         assert!(db.lock().unwrap().list_follows().unwrap()[0].last_error.is_none());
+    }
+
+    /// Storing the first page alone would make the next check stop there
+    #[test]
+    fn news_on_a_failed_page_is_reported_once_it_can_be_read() {
+        // Followed by an earlier version, and not checked for more than 60 days
+        for (version, date) in [(1, "2099-03-01"), (2, "2020-03-01")] {
+            let db = open();
+            follow(&db, "Ada");
+            check(&db, vec![page(&[scene("a", "", "2019-01-01")])]);
+            let sql = "UPDATE Follows SET baseline_done = ?1, created_at = '2010-01-01'";
+            db.lock().unwrap().conn.execute(sql, [version]).unwrap();
+
+            let newest = full_page("n", date);
+            let rest = [scene("x", "", date), scene("a", "", "2019-01-01")];
+            let (failed, _) = check(&db, vec![page(&newest), (502, String::new())]);
+            assert_eq!(failed.failed, 1);
+            let (read, _) = check(&db, vec![page(&newest), page(&rest)]);
+            assert_eq!(failed.added + read.added, page_size + 1, "version {version}");
+        }
     }
 
     /// Those follows recorded only the first page, so the rest is not news
