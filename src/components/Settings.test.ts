@@ -20,7 +20,8 @@ const api = vi.hoisted(() => ({
     problem: null as string | null,
     waiting: 0,
   })),
-  getTaskQueueStatus: vi.fn(async () => null),
+  getTaskQueueStatus: vi.fn(async (): Promise<object | null> => null),
+  retryTask: vi.fn(),
   listDuplicateTombstones: vi.fn(async () => []),
   getBackupDir: vi.fn(async () => "C:/backups"),
   listDatabaseBackups: vi.fn(async () => []),
@@ -321,6 +322,39 @@ describe("Settings buttons that save on their own", () => {
     });
     vi.useRealTimers();
     expect(api.getTaskQueueStatus.mock.calls.length - before).toBe(1);
+  });
+
+  it("retries the moves stopped by a reset before old failures", async () => {
+    const job = (jobId: number, more: object) => ({
+      jobId,
+      state: "failed",
+      retryable: true,
+      stoppedByReset: false,
+      ...more,
+    });
+    api.getTaskQueueStatus.mockResolvedValue({
+      concurrency: 2,
+      pending: 0,
+      running: 0,
+      failed: 4,
+      succeeded: 1,
+      jobs: [
+        job(1, {}),
+        job(2, { retryable: false }),
+        job(3, { state: "succeeded" }),
+        job(4, { stoppedByReset: true }),
+        job(5, { stoppedByReset: true }),
+      ],
+    });
+    vi.useFakeTimers();
+    await act(async () => {
+      heard.get("task-queue-progress")!({ payload: { jobId: 4, fileId: 4 } });
+      vi.advanceTimersByTime(1000);
+    });
+    vi.useRealTimers();
+    await press("目錄監控", "重試失敗任務");
+    expect(api.retryTask.mock.calls.map(([id]) => id)).toEqual([4, 5, 1]);
+    api.getTaskQueueStatus.mockResolvedValue(null);
   });
 
   const watching = {

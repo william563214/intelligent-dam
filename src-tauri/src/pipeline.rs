@@ -82,6 +82,13 @@ impl PipelineOptions {
         opts
     }
 
+    /// Every step `other` does is also done by this
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        self.enable_scrape >= other.enable_scrape
+            && self.enable_move >= other.enable_move
+            && self.enable_preview >= other.enable_preview
+    }
+
     pub fn is_noop(&self) -> bool {
         !self.enable_scrape && !self.enable_move && !self.enable_preview
     }

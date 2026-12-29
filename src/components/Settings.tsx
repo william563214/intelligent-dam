@@ -1083,9 +1083,14 @@ export default function Settings() {
     if (!queueStatus) {
       return;
     }
-    const failed = queueStatus.jobs.filter(
+    const retryable = queueStatus.jobs.filter(
       (j) => j.state === "failed" && j.retryable
     );
+    // Old failed scrapes can take long, so they do not go before the stopped moves
+    const failed = [
+      ...retryable.filter((j) => j.stoppedByReset),
+      ...retryable.filter((j) => !j.stoppedByReset),
+    ];
     for (const job of failed) {
       try {
         await retryTask(job.jobId);

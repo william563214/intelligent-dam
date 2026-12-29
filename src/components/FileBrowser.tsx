@@ -747,7 +747,8 @@ export default function FileBrowser({
       setBatchMessage(null);
       const result = await organizeEligibleFiles();
       setBatchMessage(
-        `一鍵整理：${enqueue_summary(result, "請再執行一次")}`
+        `一鍵整理：${enqueue_summary(result, "請再執行一次")}` +
+          (result.notice ? `。${result.notice}` : "")
       );
     } catch (err) {
       setBatchMessage(

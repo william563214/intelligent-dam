@@ -687,6 +687,7 @@ describe("FileBrowser view modes", () => {
       enqueued: 500,
       skipped: 3,
       notQueued: [7, 8],
+      notice: "沒有可用的刮削來源",
     });
     const { default: FileBrowser } = await import("./FileBrowser");
     const { el, unmount } = await mount(h(FileBrowser));
@@ -714,7 +715,7 @@ describe("FileBrowser view modes", () => {
     await click("整理");
     await click("一鍵整理");
     expect(el.textContent).toContain(
-      "已排入 500 個任務（略過 3）。還有 2 部未排入，請再執行一次"
+      "已排入 500 個任務（略過 3）。還有 2 部未排入，請再執行一次。沒有可用的刮削來源"
     );
     vi.restoreAllMocks();
     await unmount();

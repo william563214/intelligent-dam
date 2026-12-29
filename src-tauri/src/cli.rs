@@ -11,7 +11,7 @@ use crate::follows::{self, Follow, FollowCandidate, Release, ReleaseStatus};
 use crate::mcp_server::{self, db_error, parse};
 use crate::name_aliases::NameKind;
 use crate::scraper::JsonPostProbe;
-use crate::settings::{parse_settings, settings_filename, AppSettings};
+use crate::settings::{AppSettings, SettingsStore};
 use crate::theporndb::JsonGetProbe;
 use fs4::{FileExt, TryLockError};
 use serde_json::{json, Value};
@@ -234,11 +234,9 @@ impl Cli<'_> {
 
     /// Unreadable settings stop here: moving files by default rules would surprise
     fn settings(&self) -> Result<AppSettings, String> {
-        match std::fs::read(self.data_dir.join(settings_filename)) {
-            Ok(raw) => parse_settings(&raw).map_err(|e| format!("設定檔無法讀取: {e}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
-            Err(e) => Err(format!("設定檔無法讀取: {e}")),
-        }
+        SettingsStore::new(&self.data_dir)
+            .read_file()
+            .map_err(|e| format!("設定檔無法讀取: {e:#}"))
     }
 
     fn show_result(&mut self, value: &Value, text: impl FnOnce(&Value) -> String) -> Result<(), String> {
@@ -664,6 +662,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 mod tests {
     use super::*;
     use crate::database::Metadata;
+    use crate::settings::settings_filename;
 
     struct Library {
         dir: tempfile::TempDir,
@@ -880,5 +879,19 @@ mod tests {
         std::fs::write(library.dir.path().join(settings_filename), "{").unwrap();
         assert!(library.answer("organize apply", "1").1.unwrap_err().contains("設定檔"));
         assert!(path.is_file());
+        let files = || std::fs::read_dir(library.dir.path()).unwrap().count();
+        let before = files();
+        assert!(!library.dir.path().join("settings.json.unreadable").exists(), "only looks");
+
+        // The app has seen it broken, then the file was deleted: no new installation
+        SettingsStore::new(library.dir.path()).load().unwrap_err();
+        std::fs::remove_file(library.dir.path().join(settings_filename)).unwrap();
+        for command in ["organize", "organize apply"] {
+            assert!(library.answer(command, "1").1.unwrap_err().contains("不見了"));
+        }
+        assert!(path.is_file());
+        assert_eq!(files(), before, "the note is still there");
+        std::fs::remove_file(library.dir.path().join("settings.json.unreadable")).unwrap();
+        assert!(library.ok("organize").contains("會搬移 1 部"), "defaults");
     }
 }

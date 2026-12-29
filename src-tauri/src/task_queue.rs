@@ -256,6 +256,23 @@ pub struct TaskQueueJobView {
     pub max_attempts: u32,
     pub error: Option<String>,
     pub retryable: bool,
+    /// Its video was about to be moved when the settings were reset
+    pub stopped_by_reset: bool,
+}
+
+/// What [`TaskQueue::stop_moves_before_reset`] changed, to undo it when the reset fails
+pub struct StoppedMoves {
+    queued: Vec<u64>,
+    running: Vec<u64>,
+    /// The waiting jobs in their order before
+    pending: VecDeque<u64>,
+}
+
+impl StoppedMoves {
+    /// Waiting jobs that were stopped
+    pub fn count(&self) -> usize {
+        self.queued.len()
+    }
 }
 
 /// Pure scheduler: concurrency limit + same-file serial + failure bookkeeping
@@ -268,7 +285,8 @@ pub struct Scheduler {
     /// FIFO of job ids waiting to run
     pending: VecDeque<u64>,
     jobs: HashMap<u64, JobRecord>,
-    running: HashSet<u64>,
+    /// Job id to file id, so a place is freed even when the job itself is gone
+    running: HashMap<u64, i64>,
     /// file_ids that currently have a running job
     running_files: HashSet<i64>,
 }
@@ -281,7 +299,7 @@ impl Scheduler {
             next_id: 1,
             pending: VecDeque::new(),
             jobs: HashMap::new(),
-            running: HashSet::new(),
+            running: HashMap::new(),
             running_files: HashSet::new(),
         }
     }
@@ -328,7 +346,7 @@ impl Scheduler {
                 self.pending.push_back(id);
             }
         } else if record.state == JobState::Running {
-            self.running.insert(id);
+            self.running.insert(id, record.kind.file_id());
             self.running_files.insert(record.kind.file_id());
         }
         self.jobs.insert(id, record);
@@ -370,38 +388,90 @@ impl Scheduler {
         })
     }
 
-    /// Failed pipeline jobs of this file that wait for a retry by hand
-    fn failed_pipelines(&self, file_id: i64) -> Vec<u64> {
+    /// Failed pipeline jobs of the same file that wait for a retry by hand, but do nothing
+    /// that `new` does not do as well
+    fn replaced_by(&self, new: &JobKind) -> Vec<u64> {
+        let JobKind::Pipeline { file_id, options } = new else {
+            return Vec::new();
+        };
+        let covered = |kind: &JobKind| {
+            matches!(kind, JobKind::Pipeline { file_id: id, options: old }
+                if id == file_id && options.covers(old))
+        };
         self.jobs
             .values()
-            .filter(|j| j.waits_for_retry() && j.kind.file_id() == file_id)
-            .filter(|j| matches!(j.kind, JobKind::Pipeline { .. }))
+            .filter(|j| j.waits_for_retry() && covered(&j.kind))
             .map(|j| j.id)
             .collect()
     }
 
+    /// `replaced` was noted a moment ago: one of them can have been retried since
+    fn ingest_instead_of(&mut self, record: JobRecord, replaced: &[u64]) {
+        for id in replaced {
+            if self.jobs.get(id).is_some_and(JobRecord::waits_for_retry) {
+                self.jobs.remove(id);
+            }
+        }
+        self.ingest_record(record);
+    }
+
     /// The settings are about to be reset: no job that waits for them may move a video by
-    /// the default rules. Returns the jobs that were queued, now failed and open to a retry,
-    /// and the running ones, which look at their flag once they have the settings
-    fn stop_moves(&mut self) -> (Vec<JobRecord>, Vec<JobRecord>) {
+    /// the default rules. The queued ones fail and are open to a retry, the running ones look
+    /// at their flag once they have the settings
+    fn stop_moves(&mut self) -> StoppedMoves {
         let (mut queued, mut running) = (Vec::new(), Vec::new());
+        let pending = self.pending.clone();
         for job in self.jobs.values_mut().filter(|j| j.kind.moves()) {
             match job.state {
                 JobState::Queued => {
                     job.state = JobState::Failed;
                     job.error = Some(stopped_by_reset.to_string());
                     job.retryable = true;
-                    queued.push(job.clone());
+                    queued.push(job.id);
                 }
                 JobState::Running => {
                     job.stopped_by_reset.store(true, Ordering::SeqCst);
-                    running.push(job.clone());
+                    running.push(job.id);
                 }
                 _ => {}
             }
         }
-        self.pending.retain(|id| !queued.iter().any(|job| job.id == *id));
-        (queued, running)
+        let stopped: HashSet<&u64> = queued.iter().collect();
+        self.pending.retain(|id| !stopped.contains(id));
+        StoppedMoves { queued, running, pending }
+    }
+
+    fn records<'a>(&self, ids: impl Iterator<Item = &'a u64>) -> Vec<JobRecord> {
+        ids.filter_map(|id| self.jobs.get(id).cloned()).collect()
+    }
+
+    fn undo_stop(&mut self, stopped: &StoppedMoves) {
+        let is_stopped = |job: &JobRecord| {
+            job.waits_for_retry() && job.error.as_deref() == Some(stopped_by_reset)
+        };
+        let mut order = stopped.pending.clone();
+        for id in &stopped.running {
+            let Some(job) = self.jobs.get_mut(id) else { continue };
+            job.stopped_by_reset.store(false, Ordering::SeqCst);
+            if is_stopped(job) {
+                // It ended meanwhile, and only for this. As in `put_back`
+                job.attempts = job.attempts.saturating_sub(1);
+                job.state = JobState::Queued;
+                job.error = None;
+                order.push_front(*id);
+            }
+        }
+        for id in &stopped.queued {
+            if let Some(job) = self.jobs.get_mut(id).filter(|job| is_stopped(job)) {
+                job.state = JobState::Queued;
+                job.error = None;
+            }
+        }
+        // What came or came back since goes behind them
+        let known: HashSet<u64> = order.iter().copied().collect();
+        order.extend(self.pending.iter().filter(|id| !known.contains(id)));
+        order.retain(|id| self.jobs.get(id).is_some_and(|job| job.state == JobState::Queued));
+        self.pending = order;
     }
 
     /// `wanted` without what the queued and running jobs of this file already do.
@@ -462,7 +532,7 @@ impl Scheduler {
             let mut job = self.jobs.remove(&id).expect("job exists");
             job.state = JobState::Running;
             job.attempts = job.attempts.saturating_add(1);
-            self.running.insert(id);
+            self.running.insert(id, file_id);
             self.running_files.insert(file_id);
             chosen = Some(job.clone());
             self.jobs.insert(id, job);
@@ -498,32 +568,35 @@ impl Scheduler {
         self.finish(id, JobState::Cancelled, message, false)
     }
 
+    fn free_place(&mut self, id: u64) {
+        if let Some(file_id) = self.running.remove(&id) {
+            self.running_files.remove(&file_id);
+        }
+    }
+
     /// The job could not start, which is not its fault: it goes back to its place without
     /// using up an attempt, and no pipeline job starts for a moment
     fn put_back(&mut self, id: u64, reason: String) -> Option<JobRecord> {
         self.pipelines_wait_until = Some(Instant::now() + settings_retry_delay);
+        self.free_place(id);
         let job = self.jobs.get_mut(&id)?;
         job.state = JobState::Queued;
         job.error = Some(reason);
         job.attempts = job.attempts.saturating_sub(1);
-        self.running.remove(&id);
-        self.running_files.remove(&job.kind.file_id());
         self.pending.push_front(id);
         Some(job.clone())
     }
 
     /// After a retryable failure with attempts remaining, return to `queued`
     pub fn requeue_after_failure(&mut self, id: u64, error: String) -> Option<JobRecord> {
+        self.free_place(id);
         let job = self.jobs.get_mut(&id)?;
         if job.state != JobState::Running {
             return None;
         }
-        let file_id = job.kind.file_id();
         job.state = JobState::Queued;
         job.error = Some(error);
         job.retryable = true;
-        self.running.remove(&id);
-        self.running_files.remove(&file_id);
         self.pending.push_back(id);
         Some(job.clone())
     }
@@ -535,13 +608,11 @@ impl Scheduler {
         error: Option<String>,
         retryable: bool,
     ) -> Option<(JobRecord, Vec<u64>)> {
+        self.free_place(id);
         let job = self.jobs.get_mut(&id)?;
-        let file_id = job.kind.file_id();
         job.state = state;
         job.error = error;
         job.retryable = retryable;
-        self.running.remove(&id);
-        self.running_files.remove(&file_id);
         let out = job.clone();
         let pruned = self.prune_terminal_history();
         Some((out, pruned))
@@ -624,6 +695,8 @@ impl Scheduler {
                     max_attempts: j.max_attempts,
                     error: j.error.clone(),
                     retryable: j.retryable,
+                    stopped_by_reset: j.waits_for_retry()
+                        && j.error.as_deref() == Some(stopped_by_reset),
                 }
             })
             .collect();
@@ -1008,6 +1081,28 @@ impl TaskQueue {
             }
         }
 
+        // Nobody retries a video that has left the library
+        let failed = |job: &JobRecord| {
+            job.waits_for_retry() && matches!(job.kind, JobKind::Pipeline { .. })
+        };
+        let files: Vec<i64> =
+            loaded.iter().filter(|job| failed(job)).map(|job| job.kind.file_id()).collect();
+        {
+            let guard = db
+                .lock()
+                .map_err(|e| format!("Database lock error: {}", e))?;
+            let known = guard
+                .get_file_paths_by_ids(&files)
+                .map_err(|e| format!("look up files of failed jobs: {e}"))?;
+            let gone = |job: &JobRecord| failed(job) && !known.contains_key(&job.kind.file_id());
+            let ids: Vec<i64> =
+                loaded.iter().filter(|job| gone(job)).map(|job| job.id as i64).collect();
+            for ids in ids.chunks(500) {
+                guard.delete_jobs_by_ids(ids).map_err(|e| format!("delete failed jobs: {e}"))?;
+            }
+            loaded.retain(|job| !gone(job));
+        }
+
         {
             let mut inner = self
                 .inner
@@ -1130,15 +1225,12 @@ impl TaskQueue {
         let max_attempts = self.max_attempts();
         let payload = kind.to_payload_json()?;
         // The new job takes their place, or they would pile up
-        let replaced = match &kind {
-            JobKind::Pipeline { file_id, .. } => self
-                .inner
-                .lock()
-                .map_err(|e| format!("queue lock: {}", e))?
-                .scheduler
-                .failed_pipelines(*file_id),
-            JobKind::Phash { .. } => Vec::new(),
-        };
+        let replaced = self
+            .inner
+            .lock()
+            .map_err(|e| format!("queue lock: {}", e))?
+            .scheduler
+            .replaced_by(&kind);
         let replaced_rows: Vec<i64> = replaced.iter().map(|id| *id as i64).collect();
         let id = self.with_db(|db| {
             let insert = || {
@@ -1164,7 +1256,7 @@ impl TaskQueue {
                 .inner
                 .lock()
                 .map_err(|e| format!("queue lock: {}", e))?;
-            guard.scheduler.ingest_record(JobRecord {
+            let record = JobRecord {
                 id,
                 kind: kind.clone(),
                 state: JobState::Queued,
@@ -1175,10 +1267,8 @@ impl TaskQueue {
                 stop_flag,
                 failed_scrape: None,
                 stopped_by_reset: Arc::default(),
-            });
-            for old in &replaced {
-                guard.scheduler.jobs.remove(old);
-            }
+            };
+            guard.scheduler.ingest_instead_of(record, &replaced);
         }
         self.emit_queue_event(&kind, id, JobState::Queued, 0, None, true);
         self.wake_workers();
@@ -1320,34 +1410,67 @@ impl TaskQueue {
         Ok(job_id)
     }
 
-    /// Call before the settings are reset, while nobody can read them. Returns how many
-    /// waiting jobs were stopped; the user retries them once the settings are back
-    pub fn stop_moves_before_reset(&self) -> Result<usize, String> {
-        let (queued, running) = self
-            .inner
-            .lock()
-            .map_err(|e| format!("queue lock: {}", e))?
-            .scheduler
-            .stop_moves();
+    /// Call before the settings are reset, while nobody can read them. The user retries the
+    /// stopped jobs once the settings are back
+    pub fn stop_moves_before_reset(&self) -> Result<StoppedMoves, String> {
+        let (stopped, mut jobs) = {
+            let mut guard = self.inner.lock().map_err(|e| format!("queue lock: {}", e))?;
+            let stopped = guard.scheduler.stop_moves();
+            let jobs = guard.scheduler.records(stopped.running.iter().chain(&stopped.queued));
+            (stopped, jobs)
+        };
+        // A running job writes its own end; until then a restart must not queue it again
+        for job in &mut jobs {
+            job.state = JobState::Failed;
+            job.error = Some(stopped_by_reset.to_string());
+            job.retryable = true;
+        }
+        if let Err(e) = self.persist_together(&jobs) {
+            // The rows are as before
+            self.inner
+                .lock()
+                .map_err(|e| format!("queue lock: {}", e))?
+                .scheduler
+                .undo_stop(&stopped);
+            return Err(format!("stop waiting jobs: {e}"));
+        }
+        self.tell_changed(&jobs);
+        Ok(stopped)
+    }
+
+    /// The reset did not happen after all, so the jobs go on waiting for the settings
+    pub fn undo_stop(&self, stopped: &StoppedMoves) -> Result<(), String> {
+        let jobs = {
+            let mut guard = self.inner.lock().map_err(|e| format!("queue lock: {}", e))?;
+            guard.scheduler.undo_stop(stopped);
+            guard.scheduler.records(stopped.running.iter().chain(&stopped.queued))
+        };
+        self.persist_together(&jobs)?;
+        self.tell_changed(&jobs);
+        self.wake_workers();
+        Ok(())
+    }
+
+    fn persist_together(&self, jobs: &[JobRecord]) -> Result<(), String> {
         self.with_db(|db| {
             let persist = || {
                 let tx = db.immediate_tx()?;
-                // A running job writes its own end; until then a restart must not queue it again
-                for job in queued.iter().chain(&running) {
-                    let failed = JobState::Failed.as_str();
-                    let error = Some(stopped_by_reset);
-                    db.update_job_state(job.id as i64, failed, job.attempts, error, true)?;
+                for job in jobs {
+                    let (id, state, error) = (job.id as i64, job.state.as_str(), &job.error);
+                    db.update_job_state(id, state, job.attempts, error.as_deref(), job.retryable)?;
                 }
                 tx.commit()
             };
-            persist().map_err(|e: rusqlite::Error| format!("stop waiting jobs: {}", e))
-        })?;
-        // One is enough: the page asks for the whole status
-        if let Some(job) = queued.last() {
+            persist().map_err(|e: rusqlite::Error| e.to_string())
+        })
+    }
+
+    /// One event is enough: the page asks for the whole status
+    fn tell_changed(&self, jobs: &[JobRecord]) {
+        if let Some(job) = jobs.last() {
             let message = job.error.clone();
             self.emit_queue_event(&job.kind, job.id, job.state, job.attempts, message, true);
         }
-        Ok(queued.len())
     }
 
     pub fn status(&self) -> Result<TaskQueueStatus, String> {
@@ -2435,6 +2558,145 @@ mod tests {
             let job = run_next(&queue, &db, &store).unwrap();
             assert_ne!(job.error.as_deref(), Some(stopped_by_reset));
         }
+    }
+
+    #[test]
+    fn a_reset_that_fails_leaves_the_moves_waiting() {
+        let dir = crate::test_dir();
+        let file = dir.join("settings.json");
+        std::fs::write(&file, "{broken").unwrap();
+        let settings = Mutex::new(crate::settings::SettingsStore::new(&dir));
+        let (db, files) = library_with(5);
+        let queue = reloaded(&db);
+        let ids: Vec<u64> = files
+            .iter()
+            .enumerate()
+            .map(|(n, id)| if n == 2 { pipeline_kind(*id) } else { move_kind(*id) })
+            .map(|kind| queue.enqueue(kind, None).unwrap())
+            .collect();
+        // One is with a worker, who then hears that there are no settings
+        let asking = queue.inner.lock().unwrap().scheduler.dispatch_one().unwrap();
+        let sql = |sql: &str| db.lock().unwrap().conn.execute_batch(sql).unwrap();
+        let all_wait = |queue: &TaskQueue| {
+            let guard = queue.inner.lock().unwrap();
+            let waiting: Vec<u64> = guard.scheduler.pending.iter().copied().collect();
+            assert_eq!(waiting, ids[ids.len() - waiting.len()..], "in the old order");
+            assert!(waiting.len() >= 4);
+            for id in &ids {
+                let job = guard.scheduler.get(*id).unwrap();
+                assert!(job.error.is_none() && !job.was_stopped(), "{job:?}");
+                assert!(matches!(job.state, JobState::Queued | JobState::Running));
+            }
+        };
+        let reset = || crate::commands::reset_broken_settings(&settings, &queue);
+
+        sql("CREATE TRIGGER full BEFORE UPDATE ON Jobs BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
+        assert!(reset().unwrap_err().contains("disk full"));
+        sql("DROP TRIGGER full;");
+        all_wait(&queue);
+        all_wait(&reloaded(&db));
+
+        // The jobs are stopped, then the file cannot be renamed
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let allow = |mode| {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            allow(0o555);
+            let error = reset();
+            allow(0o755);
+            assert!(error.unwrap_err().contains("改名"));
+            assert!(file.exists());
+            all_wait(&queue);
+            all_wait(&reloaded(&db));
+        }
+
+        // The worker hears it while the jobs are stopped
+        let stopped = queue.stop_moves_before_reset().unwrap();
+        {
+            let mut guard = queue.inner.lock().unwrap();
+            let not_ready = ExecOutcome::NotReady { reason: "broken".into() };
+            apply_exec_outcome(&mut guard.scheduler, &asking, not_ready);
+        }
+        queue.undo_stop(&stopped).unwrap();
+        all_wait(&queue);
+        assert_eq!(queue.status().unwrap().pending, ids.len());
+
+        let done = reset().unwrap();
+        assert_eq!(done.stopped_jobs, 4);
+        let status = reloaded(&db).status().unwrap();
+        assert_eq!((status.pending, status.failed), (1, 4));
+        assert_eq!(status.jobs.iter().filter(|job| job.stopped_by_reset).count(), 4);
+    }
+
+    /// After a reset the user scans again, which only makes previews
+    #[test]
+    fn a_job_that_does_less_leaves_the_stopped_move_to_be_retried() {
+        let (db, files) = library_with(1);
+        let queue = reloaded(&db);
+        let options = |enable_scrape, enable_move, enable_preview| PipelineOptions {
+            enable_scrape,
+            enable_move,
+            enable_preview,
+        };
+        let add = |options| queue.enqueue_pipeline(files[0], options, None).unwrap();
+        let stopped = add(options(false, true, false));
+        assert_eq!(queue.stop_moves_before_reset().unwrap().count(), 1);
+        add(options(true, false, true));
+        for queue in [&queue, &reloaded(&db)] {
+            let jobs = queue.status().unwrap().jobs;
+            let job = jobs.iter().find(|job| job.job_id == stopped).expect("still there");
+            assert!(job.stopped_by_reset && job.retryable);
+        }
+        reloaded(&db).retry(stopped).unwrap();
+        queue.retry(stopped).unwrap();
+
+        // Everything the old one would do, and more
+        queue.stop_moves_before_reset().unwrap();
+        add(options(false, true, true));
+        for queue in [&queue, &reloaded(&db)] {
+            assert!(queue.inner.lock().unwrap().scheduler.get(stopped).is_none());
+        }
+    }
+
+    #[test]
+    fn a_job_retried_while_its_file_is_queued_again_keeps_its_place() {
+        let mut s = Scheduler::new(1);
+        let old = s.enqueue(pipeline_kind(7), None, 3);
+        s.dispatch_one().unwrap();
+        s.complete_failed(old, "busy".into(), true);
+        // enqueue() has noted the old job, and waits for the database
+        let replaced = s.replaced_by(&pipeline_kind(7));
+        assert_eq!(replaced, [old]);
+        s.retry(old).unwrap();
+        let running = s.dispatch_one().unwrap();
+        let new = JobRecord { id: old + 1, state: JobState::Queued, ..running };
+        s.ingest_instead_of(new, &replaced);
+        assert_eq!(s.get(old).unwrap().state, JobState::Running);
+        s.complete_success(old).unwrap();
+        assert_eq!(s.dispatch_one().unwrap().id, old + 1);
+
+        // And if a record is lost all the same
+        s.jobs.remove(&(old + 1));
+        assert!(s.complete_success(old + 1).is_none());
+        s.enqueue(pipeline_kind(7), None, 3);
+        assert!(s.dispatch_one().is_some(), "the place and the file are free");
+    }
+
+    #[test]
+    fn failed_jobs_of_videos_that_left_the_library_are_dropped_on_load() {
+        let (db, files) = library_with(2);
+        let queue = reloaded(&db);
+        for id in &files {
+            queue.enqueue(move_kind(*id), None).unwrap();
+        }
+        queue.stop_moves_before_reset().unwrap();
+        db.lock().unwrap().delete_file_record(files[0]).unwrap();
+        let left: Vec<i64> =
+            reloaded(&db).status().unwrap().jobs.iter().map(|job| job.file_id).collect();
+        assert_eq!(left, files[1..]);
+        assert_eq!(db.lock().unwrap().list_jobs_with_status(&["failed"]).unwrap().len(), 1);
     }
 
     #[test]

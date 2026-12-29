@@ -971,7 +971,7 @@ pub(crate) fn strip_bom(raw: &[u8]) -> &[u8] {
     raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)
 }
 
-pub(crate) fn parse_settings(raw: &[u8]) -> serde_json::Result<AppSettings> {
+fn parse_settings(raw: &[u8]) -> serde_json::Result<AppSettings> {
     serde_json::from_slice(strip_bom(raw))
 }
 
@@ -1066,7 +1066,9 @@ impl SettingsStore {
         loaded
     }
 
-    fn read_file(&self) -> Result<AppSettings> {
+    /// Like [`Self::load`] for the command line tool, which only looks: the note that the
+    /// file cannot be read is left to the app
+    pub(crate) fn read_file(&self) -> Result<AppSettings> {
         let content = match fs::read(&self.path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if self.unreadable_mark().exists() {

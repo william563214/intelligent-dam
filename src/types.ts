@@ -855,6 +855,8 @@ export interface TaskQueueJobView {
   maxAttempts: number;
   error: string | null;
   retryable: boolean;
+  /** Its video was about to be moved when the settings were reset */
+  stoppedByReset: boolean;
 }
 
 export interface TaskQueueStatus {
@@ -878,6 +880,8 @@ export interface EnqueueResult {
   skipped: number;
   /** Files past the limit of one request; ask again for these */
   notQueued: number[];
+  /** Why one-click organize could not do more */
+  notice?: string | null;
 }
 
 /** #73 batch organize preview row */

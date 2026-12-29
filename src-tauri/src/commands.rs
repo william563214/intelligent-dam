@@ -14,7 +14,9 @@ use crate::scanner::{
     self, MediaInfoBackfillResult, ScanCoverProgressEvent, ScanMediaInfoProgressEvent,
     ScanPhashProgressEvent, ScanSpriteProgressEvent, ScanWalkOptions,
 };
-use crate::scraper::{avdc_work_dir, scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
+use crate::scraper::{
+    avdc_work_dir, no_source_set_up, scrape_metadata, to_scrape_merge_input, ScrapeRunResult,
+};
 use crate::settings::{
     merge_secret_fields_on_save, parse_env_queue_concurrency, parse_env_queue_max_attempts,
     public_settings_snapshot, sanitize_error_message, settings_secrets, AppSettings,
@@ -85,6 +87,18 @@ pub struct EnqueueResult {
     pub skipped: usize,
     /// Files past the limit of one request; the user has to ask again for these
     pub not_queued: Vec<i64>,
+    /// Why one-click organize could not do more, for the user
+    pub notice: Option<String>,
+}
+
+/// Who chose the files to enqueue
+#[derive(Clone, Copy, PartialEq)]
+enum PickedBy {
+    /// A failed scrape is tried again
+    User,
+    App,
+    /// The whole library
+    OneClick,
 }
 
 /// Cap one-click / batch enqueue size to avoid unbounded queue growth
@@ -2191,14 +2205,20 @@ pub(crate) fn reset_broken_settings(
     let store = settings_store
         .lock()
         .map_err(|e| format!("Settings lock error: {}", e))?;
-    let stopped_jobs = match store.load() {
-        Ok(_) => 0,
-        Err(_) => queue.stop_moves_before_reset()?,
-    };
-    let kept = store.set_broken_file_aside().map_err(|e| format!("{e:#}"))?;
+    if store.load().is_ok() {
+        return Err("設定檔現在可以讀取，沒有重設".to_string());
+    }
+    // In this order, so nothing moves when the app is closed in between
+    let stopped = queue.stop_moves_before_reset()?;
+    let kept = store.set_broken_file_aside().map_err(|e| {
+        if let Err(undo) = queue.undo_stop(&stopped) {
+            crate::app_log::warn(&format!("settings reset: jobs stay stopped: {undo}"));
+        }
+        format!("{e:#}")
+    })?;
     Ok(SettingsReset {
         kept: kept.map(|path| path.to_string_lossy().into_owned()),
-        stopped_jobs,
+        stopped_jobs: stopped.count(),
     })
 }
 
@@ -3131,8 +3151,9 @@ fn organize_eligible_files(
         enable_scrape: settings.has_usable_source(),
         ..PipelineOptions::default()
     };
+    let ids = file_ids.clone();
     let result =
-        enqueue_files(app, db, queue, settings, file_ids.clone(), options, false, limit)?;
+        enqueue_files(app, db, queue, settings, ids, options, PickedBy::OneClick, limit)?;
     if let Some(left) = result.not_queued.first() {
         let done = file_ids.iter().take_while(|id| *id != left).last();
         queue.last_organized.store(*done.unwrap_or(&last), Ordering::SeqCst);
@@ -3152,7 +3173,7 @@ pub fn enqueue_pipeline_jobs(
     file_ids: Vec<i64>,
     base: PipelineOptions,
 ) -> Result<EnqueueResult, String> {
-    enqueue_files(app, db, queue, settings, file_ids, base, false, batch_enqueue_limit())
+    enqueue_files(app, db, queue, settings, file_ids, base, PickedBy::App, batch_enqueue_limit())
 }
 
 /// Enqueue pipeline jobs for files the user selected: a failed scrape is tried again
@@ -3164,7 +3185,7 @@ pub fn enqueue_selected_files(
     file_ids: Vec<i64>,
     base: PipelineOptions,
 ) -> Result<EnqueueResult, String> {
-    enqueue_files(app, db, queue, settings, file_ids, base, true, batch_enqueue_limit())
+    enqueue_files(app, db, queue, settings, file_ids, base, PickedBy::User, batch_enqueue_limit())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3175,7 +3196,7 @@ fn enqueue_files(
     settings: &AppSettings,
     file_ids: Vec<i64>,
     base: PipelineOptions,
-    retry_failed: bool,
+    picked_by: PickedBy,
     limit: usize,
 ) -> Result<EnqueueResult, String> {
     if file_ids.is_empty() {
@@ -3184,6 +3205,7 @@ fn enqueue_files(
             enqueued: 0,
             skipped: 0,
             not_queued: Vec::new(),
+            notice: None,
         });
     }
 
@@ -3197,6 +3219,7 @@ fn enqueue_files(
     let mut skipped = 0usize;
     let mut not_queued = Vec::new();
     let mut names = StudioNames::default();
+    let mut lacks_details = false;
 
     for file_id in file_ids {
         if job_ids.len() >= limit {
@@ -3217,15 +3240,27 @@ fn enqueue_files(
             skipped += 1;
             continue;
         }
-        let options = pipeline::options_without_lock(
+        let mut options = pipeline::options_without_lock(
             db,
             file_id,
             &base,
             settings,
-            retry_failed,
+            picked_by == PickedBy::User,
             &mut names,
         )
         .unwrap_or_else(|_| base.clone());
+        // Without a source nothing will name it, and it would be queued for ever
+        if picked_by == PickedBy::OneClick && !base.enable_scrape && options.enable_move {
+            let meta = db
+                .lock()
+                .map_err(|e| format!("Database lock error: {}", e))?
+                .get_metadata(file_id)
+                .map_err(|e| format!("Failed to get metadata: {}", e))?;
+            if pipeline::lacks_organize_metadata(meta.as_ref()) {
+                options.enable_move = false;
+                lacks_details = true;
+            }
+        }
 
         if options.is_noop() {
             skipped += 1;
@@ -3271,6 +3306,7 @@ fn enqueue_files(
         skipped,
         not_queued,
         job_ids,
+        notice: lacks_details.then(|| format!("有影片還沒有資料，無法整理。{no_source_set_up}")),
     })
 }
 
@@ -3821,6 +3857,27 @@ mod enqueue_tests {
         assert_eq!(status, file_status::missing);
     }
 
+    /// The main button on a new installation
+    #[test]
+    fn one_click_organize_says_that_no_source_is_set_up() {
+        let lib = Library::new();
+        for n in 0..4 {
+            lib.add(&format!("{n}.mp4"));
+        }
+        let mut settings = AppSettings { scan_generate_sprite: false, ..AppSettings::default() };
+        let click = |settings: &AppSettings| {
+            organize_eligible_files(None, &lib.db, &lib.queue, settings, 2).unwrap()
+        };
+        for _ in 0..2 {
+            let done = click(&settings);
+            assert_eq!((done.enqueued, done.skipped, done.not_queued.len()), (0, 4, 0));
+            assert!(done.notice.unwrap().contains(no_source_set_up));
+        }
+        settings.stashdb_api_key = "key".to_string();
+        let done = click(&settings);
+        assert_eq!((done.enqueued, done.notice), (2, None));
+    }
+
     #[test]
     fn one_click_organize_gets_to_the_files_after_the_limit() {
         let mut settings = AppSettings { scan_generate_sprite: false, ..AppSettings::default() };
@@ -3846,6 +3903,7 @@ mod enqueue_tests {
             let click = || {
                 let done =
                     organize_eligible_files(None, &lib.db, &lib.queue, &settings, 2).unwrap();
+                assert_eq!(done.notice, None);
                 let jobs = lib.queue.status().unwrap().jobs;
                 let chosen = |job: &u64| jobs.iter().find(|j| j.job_id == *job).unwrap().file_id;
                 let chosen: Vec<i64> = done.job_ids.iter().map(chosen).collect();
