@@ -6,16 +6,20 @@ const unsaved = new Map<symbol, boolean>();
 let asking: Promise<boolean> | null = null;
 
 /** Marks the page as holding edits that leaving it would throw away */
-export function useUnsavedChanges(active: boolean, saving = false): void {
+export function useUnsavedChanges(
+  active: boolean,
+  saving: boolean,
+  edits: unknown
+): void {
   const key = useRef(Symbol()).current;
-  // Every render: a page that stays after its edits were given up is marked again
+  // Edits given up stay given up until the next edit, however often the page redraws
   useEffect(() => {
     if (!active) return;
     unsaved.set(key, saving);
     return () => {
       unsaved.delete(key);
     };
-  });
+  }, [key, active, saving, edits]);
 }
 
 export function has_unsaved_changes(): boolean {

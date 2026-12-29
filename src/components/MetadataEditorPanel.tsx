@@ -68,7 +68,8 @@ function MetadataEditor({
       ([key, value]) =>
         (value || "") !== (selectedFile.metadata?.[key as keyof Metadata] || "")
     ),
-    saving
+    saving,
+    edits
   );
   const formData: Partial<Metadata> = { ...selectedFile.metadata, ...edits };
   const [pendingAll, setPendingAll] = useState<MetadataMergePending[]>([]);
@@ -503,7 +504,7 @@ function MetadataEditor({
               onChange={(e) =>
                 setEdits({ ...edits, title: e.target.value })
               }
-              disabled={!editing}
+              disabled={!editing || saving}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
             />
             {renderFieldLockControls("title")}
@@ -518,7 +519,7 @@ function MetadataEditor({
               onChange={(e) =>
                 setEdits({ ...edits, studio: e.target.value })
               }
-              disabled={!editing}
+              disabled={!editing || saving}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
             />
             {renderFieldLockControls("studio")}
@@ -536,7 +537,7 @@ function MetadataEditor({
                   release_date: e.target.value,
                 })
               }
-              disabled={!editing}
+              disabled={!editing || saving}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
             />
             {renderFieldLockControls("release_date")}
@@ -550,7 +551,7 @@ function MetadataEditor({
               onChange={(e) =>
                 setEdits({ ...edits, summary: e.target.value })
               }
-              disabled={!editing}
+              disabled={!editing || saving}
               rows={4}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
             />
@@ -569,7 +570,7 @@ function MetadataEditor({
                   cover_image: e.target.value,
                 })
               }
-              disabled={!editing}
+              disabled={!editing || saving}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
             />
             {renderFieldLockControls("cover_image")}

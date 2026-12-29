@@ -477,6 +477,85 @@ describe("FileBrowser view modes", () => {
     await unmount();
   });
 
+  it.each([
+    ["confirm-duplicate", "已確認重複"],
+    ["ignore-duplicate", "已忽略疑似重複"],
+    ["collision-skip", "已跳過搬運"],
+  ])("%s says when the list could not be refreshed", async (id, done) => {
+    localStorage.setItem(library_view_mode_storage_key, "list");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const item = sample_item(2, "Two");
+    if (id === "collision-skip") {
+      item.file.status = "path_collision";
+      item.pathCollision = { desiredPath: "C:/sorted/Two.mp4" } as never;
+    } else {
+      item.file.status = "suspected_duplicate";
+      item.suspectedDuplicate = {
+        keeperId: 1,
+        keeperPath: "C:/videos/Alpha.mp4",
+        distance: 3,
+      };
+    }
+    const page = { items: [item], total: 1, page: 1, pageSize: 40 };
+    queryLibrary.mockResolvedValue(page);
+    resolvePathCollision.mockResolvedValue({ kind: "skip" });
+    resolveSuspectedDuplicate.mockResolvedValue({ kind: "ignored" });
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const press = async () => {
+      await act(async () =>
+        el
+          .querySelector<HTMLElement>(`[data-testid=video-list-row-${id}]`)!
+          .click()
+      );
+      await settle_browser();
+    };
+    await press();
+    expect(el.textContent).toContain(done);
+    expect(el.textContent).not.toContain("清單更新失敗");
+    queryLibrary.mockRejectedValue("database is locked");
+    await press();
+    expect(el.textContent).toContain(done);
+    expect(el.textContent).toContain("但清單更新失敗，請按重新整理");
+    expect(el.querySelector("[data-testid=library-view-list]")).toBeTruthy();
+    log.mockRestore();
+    confirm.mockRestore();
+    await unmount();
+  });
+
+  it.each([true, false])(
+    "a refresh that fails during a scan, new sort waiting: %s",
+    async (waiting) => {
+      vi.useFakeTimers();
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { default: FileBrowser } = await import("./FileBrowser");
+      const { el, unmount } = await mount(h(FileBrowser));
+      await settle_browser();
+      if (waiting) {
+        queryLibrary.mockReturnValue(new Promise(() => {}));
+        await act(async () =>
+          el.querySelector<HTMLElement>('button[aria-label^="降序"]')!.click()
+        );
+      }
+      queryLibrary.mockRejectedValue("database is locked");
+      await act(async () => {
+        listen_handlers.get("scan-cover-progress")!({
+          payload: { phase: "finished" },
+        });
+        vi.advanceTimersByTime(300);
+      });
+      await settle_browser();
+      const grid = el.querySelector("[data-testid=library-view-grid]");
+      expect(grid === null, "old cards gone").toBe(waiting);
+      expect(el.textContent!.includes("錯誤: database is locked")).toBe(waiting);
+      expect(el.textContent).not.toContain("載入中");
+      log.mockRestore();
+      await unmount();
+    }
+  );
+
   it("explains a batch edit refused over a video that is gone", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     batchEditFilesMetadata.mockRejectedValue("file_id=2 not found");

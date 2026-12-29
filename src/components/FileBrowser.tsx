@@ -99,6 +99,7 @@ import VideoListRow from "./VideoListRow";
 import VideoWallTile from "./VideoWallTile";
 
 const page_size_chosen_key = "idam.pageSizeChosen";
+const refresh_failed_note = "，但清單更新失敗，請按重新整理";
 
 function normalize_library_draft(
   library?: LibraryFilterDraft
@@ -157,7 +158,7 @@ export default function FileBrowser({
   );
   const applied_settings_defaults_ref = useRef(false);
   const loadFiles_ref = useRef<
-    (draft: LibraryFilterDraft, quiet?: boolean) => Promise<void>
+    (draft: LibraryFilterDraft, quiet?: boolean) => Promise<unknown>
   >(async () => {});
   const refresh_timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clear_progress_timer = useRef<ReturnType<typeof setTimeout> | null>(
@@ -289,8 +290,11 @@ export default function FileBrowser({
   );
 
   const loadFiles = useCallback(
-    /** quiet keeps the current cards on screen, and with them the scroll position */
-    async (draft: LibraryFilterDraft, quiet = false) => {
+    /**
+     * quiet keeps the current cards on screen, and with them the scroll position.
+     * False when the list could not be loaded.
+     */
+    async (draft: LibraryFilterDraft, quiet = false): Promise<boolean> => {
       const request_id = next_library_request_id(request_id_ref.current);
       request_id_ref.current = request_id;
       try {
@@ -306,21 +310,23 @@ export default function FileBrowser({
         if (
           !should_apply_library_response(request_id, request_id_ref.current)
         ) {
-          return;
+          return true;
         }
         setError(null);
         applyLibraryResult(result);
+        return true;
       } catch (err) {
         if (
           !should_apply_library_response(request_id, request_id_ref.current)
         ) {
-          return;
+          return true;
         }
         if (quiet && !awaited_ref.current) {
           console.error("Failed to refresh files:", err);
-          return;
+          return false;
         }
         setError(err instanceof Error ? err.message : String(err));
+        return false;
       } finally {
         if (should_apply_library_response(request_id, request_id_ref.current)) {
           setLoading(false);
@@ -402,42 +408,17 @@ export default function FileBrowser({
     return () => window.removeEventListener("hashchange", apply_hash_filters);
   }, [loadFiles]);
 
-  const scheduleLibraryRefresh = useCallback(
-    (label: string) => {
-      if (refresh_timer.current) {
-        clearTimeout(refresh_timer.current);
-      }
-      refresh_timer.current = setTimeout(() => {
-        const request_id = next_library_request_id(request_id_ref.current);
-        request_id_ref.current = request_id;
-        const draft = filter_ref.current;
-        // Refresh tags/studios after scan scrape or library updates (#136 N8)
-        void loadFilterOptions();
-        notify_library_changed();
-        void Promise.all([
-          queryLibrary(draft_to_library_query(draft)),
-          loadPendingCounts(draft, request_id),
-        ])
-          .then(([result]) => {
-            if (
-              !should_apply_library_response(request_id, request_id_ref.current)
-            ) {
-              return;
-            }
-            applyLibraryResult(result);
-          })
-          .catch((err) => {
-            if (
-              should_apply_library_response(request_id, request_id_ref.current)
-            ) {
-              setLoading(false);
-            }
-            console.error(`Failed to refresh files during ${label}:`, err);
-          });
-      }, 250);
-    },
-    [applyLibraryResult, loadFilterOptions, loadPendingCounts]
-  );
+  const scheduleLibraryRefresh = useCallback(() => {
+    if (refresh_timer.current) {
+      clearTimeout(refresh_timer.current);
+    }
+    refresh_timer.current = setTimeout(() => {
+      // Refresh tags/studios after scan scrape or library updates (#136 N8)
+      void loadFilterOptions();
+      notify_library_changed();
+      void loadFiles(filter_ref.current, true);
+    }, 250);
+  }, [loadFiles, loadFilterOptions]);
 
   useEffect(() => {
     let cancelled = false;
@@ -448,7 +429,7 @@ export default function FileBrowser({
     listen<ScanPhashProgressEvent>("scan-phash-progress", (event) => {
       const payload = event.payload;
       setScanPhashProgress(payload);
-      scheduleLibraryRefresh("scan");
+      scheduleLibraryRefresh();
       if (payload.phase === "finished" || payload.phase === "failed") {
         if (clear_progress_timer.current) {
           clearTimeout(clear_progress_timer.current);
@@ -478,7 +459,7 @@ export default function FileBrowser({
       ) {
         return;
       }
-      scheduleLibraryRefresh("pipeline");
+      scheduleLibraryRefresh();
     })
       .then((fn) => {
         settle_listen_promise(cancelled, fn, (u) => {
@@ -493,7 +474,7 @@ export default function FileBrowser({
       if (!should_refresh_library_on_scan_cover_progress(event.payload.phase)) {
         return;
       }
-      scheduleLibraryRefresh("scan-cover");
+      scheduleLibraryRefresh();
     })
       .then((fn) => {
         settle_listen_promise(cancelled, fn, (u) => {
@@ -682,13 +663,16 @@ export default function FileBrowser({
       // Its record is gone; keeping the id would fail the whole next batch
       setSelected((prev) => new Set([...prev].filter((id) => id !== fileId)));
     }
-    await loadFiles(filter_ref.current, true);
+    const refreshed = await loadFiles(filter_ref.current, true);
     notify_library_changed();
     const enqueued =
       result.outcome.kind === "ignored"
         ? result.outcome.pipelineEnqueued
         : false;
-    setBatchMessage(resolve_success_message(action, fileId, enqueued));
+    setBatchMessage(
+      resolve_success_message(action, fileId, enqueued) +
+        (refreshed ? "" : refresh_failed_note)
+    );
     setResolveBusyId(null);
   };
 
@@ -711,7 +695,7 @@ export default function FileBrowser({
       setResolveBusyId(null);
       return;
     }
-    await loadFiles(filter_ref.current, true);
+    const refreshed = await loadFiles(filter_ref.current, true);
     notify_library_changed();
     const newPath =
       result.outcome.kind === "suffix" || result.outcome.kind === "overwrite"
@@ -720,7 +704,8 @@ export default function FileBrowser({
     const keptOldFile =
       result.outcome.kind === "overwrite" ? result.outcome.keptOldFile : null;
     setBatchMessage(
-      collision_success_message(action, fileId, newPath, keptOldFile)
+      collision_success_message(action, fileId, newPath, keptOldFile) +
+        (refreshed ? "" : refresh_failed_note)
     );
     setResolveBusyId(null);
   };

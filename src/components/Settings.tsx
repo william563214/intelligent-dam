@@ -328,7 +328,8 @@ export default function Settings() {
           format_exclude_patterns_text(savedSettings.scanExcludePatterns)
         )
       ),
-    form === savingForm
+    form === savingForm,
+    form
   );
   const [regenPhash, setRegenPhash] = useState(true);
   const [regenCover, setRegenCover] = useState(true);

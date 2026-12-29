@@ -334,6 +334,23 @@ describe("Settings buttons that save on their own", () => {
     expect(queue.value, "corrected when done").toBe("16");
   });
 
+  it("progress in the background does not bring back edits given up", async () => {
+    const { confirm_discard_changes, has_unsaved_changes } = await import(
+      "../utils/unsavedChanges"
+    );
+    api.scanMultipleDirectories.mockReturnValue(new Promise(() => {}));
+    await press("掃描與產生", "掃描 1 個目錄");
+    expect(has_unsaved_changes()).toBe(true);
+    expect(await confirm_discard_changes()).toBe(true);
+    await act(async () =>
+      heard.get("scan-phash-progress")!({
+        payload: { completed: 1, total: 9, phase: "computing" },
+      })
+    );
+    expect(section("掃描與產生").textContent, "drawn again").toContain("1/9");
+    expect(has_unsaved_changes()).toBe(false);
+  });
+
   it("knows which edits are still unsaved", async () => {
     const { has_unsaved_changes } = await import("../utils/unsavedChanges");
     expect(has_unsaved_changes(), "two boxes ticked").toBe(true);

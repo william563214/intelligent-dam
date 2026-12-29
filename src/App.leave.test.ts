@@ -259,6 +259,26 @@ describe("unsaved edits", () => {
     expect(route()).toBe(here);
   });
 
+  it("影片資料: nothing can be typed into a save already on its way", async () => {
+    vi.spyOn(window, "alert").mockImplementation(() => {});
+    let fail: (reason: string) => void = () => {};
+    api.updateFileMetadata.mockReturnValue(
+      new Promise((_, reject) => (fail = reject))
+    );
+    await edit_file();
+    const fields = () =>
+      Array.from(
+        el.querySelectorAll<HTMLInputElement>("textarea, input[type=text]")
+      ).map((field) => field.disabled);
+    expect(fields()).toEqual(Array(5).fill(false));
+    await button("儲存");
+    expect(fields()).toEqual(Array(5).fill(true));
+    await act(async () => fail("db locked"));
+    await settle();
+    expect(fields()).toEqual(Array(5).fill(false));
+    expect(el.querySelector("textarea")!.value).toBe("long summary");
+  });
+
   it("設定: a change made after 儲存設定 is not part of that save", async () => {
     api.saveSettings.mockReturnValue(new Promise(() => {}));
     await edit_settings();
