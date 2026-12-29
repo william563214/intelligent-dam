@@ -5,7 +5,7 @@ import { navigate_app_route } from "../utils/appRoute";
 import { library_query_to_draft } from "../utils/libraryQuery";
 
 const health_texts: Record<string, [label: string, hint: string]> = {
-  missingCover: ["缺封面", "開啟後全選，再執行刮削或流水線補上"],
+  missingCover: ["缺封面", "開啟後全選，再執行刮削；已有刮削資料的影片請逐部重新刮削"],
   missingDetails: ["缺影片資料", "沒有標題，可批次刮削"],
   missingPreview: ["缺預覽圖", "可批次執行流水線產生"],
   lowQuality: ["畫質偏低", "解析度低於 720p"],

@@ -20,6 +20,7 @@ use crate::settings::{
     public_settings_snapshot, sanitize_error_message, settings_secrets, AppSettings,
     MediaGenOptions, SettingsStore,
 };
+use crate::studio_fold::StudioNames;
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
 use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
 use crate::watcher::{self, WatcherManager, WatcherStatus};
@@ -80,7 +81,10 @@ impl PipelineOptionsInput {
 pub struct EnqueueResult {
     pub job_ids: Vec<u64>,
     pub enqueued: usize,
+    /// Already done, already queued, missing, or waiting for the user
     pub skipped: usize,
+    /// Files past the limit of one request; the user has to ask again for these
+    pub not_queued: Vec<i64>,
 }
 
 /// Cap one-click / batch enqueue size to avoid unbounded queue growth
@@ -788,11 +792,16 @@ pub fn get_folder_tree(
     settings_store: &Mutex<SettingsStore>,
 ) -> Result<Vec<FolderTreeNode>, String> {
     let settings = get_settings(settings_store).unwrap_or_default();
-    let db = db
+    let paths = db
         .lock()
-        .map_err(|e| format!("Database lock error: {}", e))?;
-    db.get_folder_tree(&settings.scan_directories)
-        .map_err(|e| format!("Failed to build folder tree: {}", e))
+        .map_err(|e| format!("Database lock error: {}", e))?
+        .list_indexed_file_paths()
+        .map_err(|e| format!("Failed to build folder tree: {}", e))?;
+    // Can ask a network drive about paths, so without the lock
+    Ok(crate::folder_tree::build_folder_tree(
+        &paths,
+        &settings.scan_directories,
+    ))
 }
 
 /// Default / max batch size for media-info backfill (#130)
@@ -1871,10 +1880,7 @@ pub async fn open_with_default_player_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let path = {
-        let guard = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
-        resolve_existing_library_path(&guard, file_id)?
-    };
+    let path = resolve_existing_library_path(&db, file_id)?;
     SystemPathOpener.open_with_default_player(&path)?;
     let guard = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
     guard
@@ -1891,10 +1897,7 @@ pub async fn reveal_in_explorer_command(
     file_id: i64,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<(), String> {
-    let path = {
-        let guard = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
-        resolve_existing_library_path(&guard, file_id)?
-    };
+    let path = resolve_existing_library_path(&db, file_id)?;
     SystemPathOpener.reveal_in_explorer(&path)
 }
 
@@ -1980,7 +1983,10 @@ pub async fn resolve_suspected_duplicate_command(
     settings_store: State<'_, Mutex<SettingsStore>>,
     app: AppHandle,
 ) -> Result<ResolveSuspectedOutcome, String> {
-    let settings = get_settings(&settings_store).unwrap_or_default();
+    // Without settings the file stays where it is, not where default rules put it
+    let settings = get_settings(&settings_store)
+        .map_err(|e| eprintln!("resolve_suspected: pipeline not enqueued for {file_id}: {e}"))
+        .ok();
     let base = PipelineOptions::from_env();
     resolve_suspected_duplicate_with_enqueue(
         &db,
@@ -1988,7 +1994,7 @@ pub async fn resolve_suspected_duplicate_command(
         file_id,
         &action,
         Some(&app),
-        Some(&settings),
+        settings.as_ref(),
         Some(base),
     )
 }
@@ -2157,6 +2163,20 @@ pub async fn save_settings_command(
     }
 
     Ok(())
+}
+
+/// The user gives up on a settings file that cannot be read. Returns where it is kept.
+#[tauri::command(async)]
+pub fn reset_broken_settings_command(
+    settings_store: State<'_, Mutex<SettingsStore>>,
+) -> Result<String, String> {
+    let store = settings_store
+        .lock()
+        .map_err(|e| format!("Settings lock error: {}", e))?;
+    store
+        .set_broken_file_aside()
+        .map(|kept| kept.to_string_lossy().into_owned())
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// Write a settings problem to app_log + ErrorLog once (#122)
@@ -2594,29 +2614,25 @@ pub async fn scrape_file_command(
     }
 
     // 獲取檔案資訊並標為 processing（在 await 之前完成）
-    let (file_path, phash, known_source_ids, previous_status) = {
+    let (file, on_disk) =
+        pipeline::check_on_disk(&db, file_id).map_err(|e| format!("File not found: {e:#}"))?;
+    if !on_disk {
+        return Ok(ScrapeResult {
+            success: false,
+            metadata: None,
+            tags: None,
+            error: Some(format!("File missing on disk: {}", file.path)),
+            filled_count: None,
+            pending_count: None,
+            change_batch_id: None,
+            candidates: None,
+            needs_choice: None,
+        });
+    }
+    let (file_path, phash, known_source_ids) = {
         let db = db
             .lock()
             .map_err(|e| format!("Database lock error: {}", e))?;
-        let file = db
-            .get_file_by_id(file_id)
-            .map_err(|e| format!("File not found: {}", e))?;
-        if !std::path::Path::new(&file.path).exists() {
-            db.update_file_status(file_id, file_status::missing)
-                .map_err(|e| format!("Failed to mark missing: {}", e))?;
-            return Ok(ScrapeResult {
-                success: false,
-                metadata: None,
-                tags: None,
-                error: Some(format!("File missing on disk: {}", file.path)),
-                filled_count: None,
-                pending_count: None,
-                change_batch_id: None,
-                candidates: None,
-                needs_choice: None,
-            });
-        }
-        let previous_status = file.status.clone();
         db.update_file_status(file_id, file_status::processing)
             .map_err(|e| format!("Failed to mark processing: {}", e))?;
         let known = db
@@ -2629,7 +2645,6 @@ pub async fn scrape_file_command(
             PathBuf::from(&file.path),
             file.phash.clone(),
             known,
-            previous_status,
         )
     };
 
@@ -2703,7 +2718,6 @@ pub async fn scrape_file_command(
                 let db = db
                     .lock()
                     .map_err(|e| format!("Database lock error: {}", e))?;
-                let _ = previous_status;
                 db.park_scrape_choice_pending(file_id, &source, &candidates)
                     .map_err(|e| format!("Failed to persist scrape choice pending: {}", e))?;
             }
@@ -2720,8 +2734,7 @@ pub async fn scrape_file_command(
             })
         }
         Err(e) => {
-            // AVDC 與 StashDB／ThePornDB 皆失敗時標記 scrape_failed 錯誤不可吞掉
-            // Also clear parked multi-match so counts stay consistent (#134 S1)
+            // AVDC 與 StashDB／ThePornDB 皆失敗時的狀態見 settle_failed_scrape 錯誤不可吞掉
             // Never leak API keys into ErrorLog or UI error strings (#97)
             let secrets = settings_secrets(&persisted);
             let scrape_error = sanitize_error_message(&e.to_string(), &secrets);
@@ -2732,13 +2745,14 @@ pub async fn scrape_file_command(
                         scrape_error, lock_err
                     )
                 })?;
-                db.mark_scrape_failed_clearing_choice(file_id)
-                    .map_err(|status_err| {
+                pipeline::settle_failed_scrape(&db, file_id, &file.status, &e).map_err(
+                    |status_err| {
                         format!(
-                            "Scrape failed ({}); also failed to mark scrape_failed: {}",
+                            "Scrape failed ({}); also failed to save the status: {}",
                             scrape_error, status_err
                         )
-                    })?;
+                    },
+                )?;
                 let _ = db.insert_error_log(
                     "scrape",
                     Some(file_id),
@@ -3057,7 +3071,7 @@ pub fn enqueue_pipeline_jobs_command(
         })
         .into_options();
     let settings = get_settings(&settings_store)?;
-    enqueue_pipeline_jobs(Some(&app), &db, &queue, &settings, file_ids, base)
+    enqueue_selected_files(Some(&app), &db, &queue, &settings, file_ids, base)
 }
 
 /// One-click organize: enqueue full pipeline for all non-missing library files
@@ -3091,7 +3105,8 @@ pub fn organize_eligible_files_command(
     )
 }
 
-/// Enqueue pipeline jobs for selected files through the task queue.
+/// Enqueue pipeline jobs for files the app picked itself. A failed scrape is not
+/// repeated, or every one-click organize would ask the sources about all of them again.
 ///
 /// Pass `app: None` to bind the DB without starting workers (integration tests).
 pub fn enqueue_pipeline_jobs(
@@ -3102,11 +3117,36 @@ pub fn enqueue_pipeline_jobs(
     file_ids: Vec<i64>,
     base: PipelineOptions,
 ) -> Result<EnqueueResult, String> {
+    enqueue_files(app, db, queue, settings, file_ids, base, false)
+}
+
+/// Enqueue pipeline jobs for files the user selected: a failed scrape is tried again
+pub fn enqueue_selected_files(
+    app: Option<&AppHandle>,
+    db: &Arc<Mutex<Database>>,
+    queue: &Arc<TaskQueue>,
+    settings: &AppSettings,
+    file_ids: Vec<i64>,
+    base: PipelineOptions,
+) -> Result<EnqueueResult, String> {
+    enqueue_files(app, db, queue, settings, file_ids, base, true)
+}
+
+fn enqueue_files(
+    app: Option<&AppHandle>,
+    db: &Arc<Mutex<Database>>,
+    queue: &Arc<TaskQueue>,
+    settings: &AppSettings,
+    file_ids: Vec<i64>,
+    base: PipelineOptions,
+    retry_failed: bool,
+) -> Result<EnqueueResult, String> {
     if file_ids.is_empty() {
         return Ok(EnqueueResult {
             job_ids: Vec::new(),
             enqueued: 0,
             skipped: 0,
+            not_queued: Vec::new(),
         });
     }
 
@@ -3119,42 +3159,37 @@ pub fn enqueue_pipeline_jobs(
     let limit = batch_enqueue_limit();
     let mut job_ids = Vec::new();
     let mut skipped = 0usize;
+    let mut not_queued = Vec::new();
+    let mut names = StudioNames::default();
 
     for file_id in file_ids {
         if job_ids.len() >= limit {
-            skipped += 1;
+            not_queued.push(file_id);
             continue;
         }
 
-        let options = {
+        let blocked = {
             let guard = db
                 .lock()
                 .map_err(|e| format!("Database lock error: {}", e))?;
-            match guard.get_file_by_id(file_id) {
-                Ok(file) => {
-                    if file_status::blocks_auto_pipeline(&file.status) {
-                        skipped += 1;
-                        continue;
-                    }
-                    if !std::path::Path::new(&file.path).exists() {
-                        let _ = guard.update_file_status(file_id, file_status::missing);
-                        skipped += 1;
-                        continue;
-                    }
-                    crate::pipeline::options_for_existing_file(
-                        &guard,
-                        file_id,
-                        &base,
-                        Some(settings),
-                    )
-                    .unwrap_or_else(|_| base.clone())
-                }
-                Err(_) => {
-                    skipped += 1;
-                    continue;
-                }
-            }
+            guard
+                .get_file_by_id(file_id)
+                .map_or(true, |file| file_status::blocks_auto_pipeline(&file.status))
         };
+        // Both ask the disk, which can take long, so neither holds the lock meanwhile
+        if blocked || !pipeline::check_on_disk(db, file_id).is_ok_and(|(_, on_disk)| on_disk) {
+            skipped += 1;
+            continue;
+        }
+        let options = pipeline::options_without_lock(
+            db,
+            file_id,
+            &base,
+            settings,
+            retry_failed,
+            &mut names,
+        )
+        .unwrap_or_else(|_| base.clone());
 
         if options.is_noop() {
             skipped += 1;
@@ -3198,6 +3233,7 @@ pub fn enqueue_pipeline_jobs(
     Ok(EnqueueResult {
         enqueued: job_ids.len(),
         skipped,
+        not_queued,
         job_ids,
     })
 }
@@ -3634,5 +3670,117 @@ mod path_tests {
         assert!(!has_tpdb);
         assert!(public.stashdb_api_key.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod enqueue_tests {
+    use super::*;
+    use crate::file_open::disk_hook;
+
+    struct Library {
+        dir: PathBuf,
+        db: Arc<Mutex<Database>>,
+        queue: Arc<TaskQueue>,
+    }
+
+    impl Library {
+        fn new() -> Self {
+            Self {
+                dir: crate::test_dir(),
+                db: Arc::new(Mutex::new(Database::new(":memory:").expect("db"))),
+                queue: Arc::new(TaskQueue::with_options(1, 3)),
+            }
+        }
+
+        fn add(&self, name: &str) -> i64 {
+            let path = self.dir.join(name);
+            std::fs::write(&path, b"x").expect("write");
+            let db = self.db.lock().unwrap();
+            db.insert_file(path.to_str().unwrap(), 1, None).expect("insert")
+        }
+    }
+
+    fn only(scrape: bool, enable_move: bool, preview: bool) -> PipelineOptions {
+        PipelineOptions {
+            enable_scrape: scrape,
+            enable_move,
+            enable_preview: preview,
+        }
+    }
+
+    #[test]
+    fn requests_past_the_limit_come_back_apart_from_the_skipped_ones() {
+        let lib = Library::new();
+        let mut ids: Vec<i64> = (0..max_batch_enqueue + 2)
+            .map(|n| lib.add(&format!("{n}.mp4")))
+            .collect();
+        ids.insert(0, 999_999);
+        let settings = AppSettings::default();
+        let options = only(false, false, true);
+        let done =
+            enqueue_pipeline_jobs(None, &lib.db, &lib.queue, &settings, ids.clone(), options)
+                .expect("enqueue");
+        assert_eq!((done.enqueued, done.skipped), (max_batch_enqueue, 1));
+        assert_eq!(done.not_queued, ids[ids.len() - 2..]);
+    }
+
+    /// The first enqueue is one-click organize, the second a selection of the user
+    #[test]
+    fn only_a_selection_scrapes_again_after_a_failed_scrape() {
+        let lib = Library::new();
+        let id = lib.add("failed.mp4");
+        lib.db.lock().unwrap().mark_scrape_failed_clearing_choice(id).unwrap();
+        let settings = AppSettings::default();
+        let scrape = only(true, false, false);
+        let automatic =
+            enqueue_pipeline_jobs(None, &lib.db, &lib.queue, &settings, vec![id], scrape.clone())
+                .unwrap();
+        assert_eq!((automatic.enqueued, automatic.skipped), (0, 1));
+        let selected =
+            enqueue_selected_files(None, &lib.db, &lib.queue, &settings, vec![id], scrape.clone())
+                .unwrap();
+        assert_eq!((selected.enqueued, selected.skipped), (1, 0));
+        let status = lib.db.lock().unwrap().get_file_by_id(id).unwrap().status;
+        assert_eq!(status, file_status::scrape_failed, "kept until a scrape succeeds");
+
+        // Something to choose from is not a failure
+        let parked = lib.add("parked.mp4");
+        lib.db.lock().unwrap().park_scrape_choice_pending(parked, "theporndb", &[]).unwrap();
+        let choice =
+            enqueue_selected_files(None, &lib.db, &lib.queue, &settings, vec![parked], scrape)
+                .unwrap();
+        assert_eq!(choice.enqueued, 0);
+    }
+
+    /// Every page waits for this lock, and a drive that is gone can take long to say so
+    #[test]
+    fn the_database_is_free_while_enqueue_asks_the_disk() {
+        let lib = Library::new();
+        let gone = lib.add("gone.mp4");
+        std::fs::remove_file(lib.dir.join("gone.mp4")).unwrap();
+        let ids = vec![lib.add("one.mp4"), gone, lib.add("two.mp4")];
+        let settings = AppSettings {
+            organize_output_root: lib.dir.join("out").to_string_lossy().into_owned(),
+            organize_exclude_paths: vec![lib.dir.join("no").to_string_lossy().into_owned()],
+            ..AppSettings::default()
+        };
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (count, seen) = (std::rc::Rc::clone(&asked), Arc::clone(&lib.db));
+        let done = disk_hook::during(
+            move || {
+                assert!(seen.try_lock().is_ok(), "locked while asking the disk");
+                count.set(count.get() + 1);
+            },
+            || {
+                let options = only(false, true, false);
+                enqueue_pipeline_jobs(None, &lib.db, &lib.queue, &settings, ids, options).unwrap()
+            },
+        );
+        assert_eq!((done.enqueued, done.skipped), (2, 1));
+        // Three looks for the videos, then exclude rules and destination of the two found
+        assert_eq!(asked.get(), 7);
+        let status = lib.db.lock().unwrap().get_file_by_id(gone).unwrap().status;
+        assert_eq!(status, file_status::missing);
     }
 }

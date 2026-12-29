@@ -503,6 +503,11 @@ export async function getSettings(): Promise<SettingsResponse> {
   return await invoke("get_settings_command");
 }
 
+/** Keep a settings file that cannot be read under another name; returns its path */
+export async function resetBrokenSettings(): Promise<string> {
+  return await invoke("reset_broken_settings_command");
+}
+
 export async function saveSettings(
   settings: AppSettings,
   options?: SaveSettingsOptions

@@ -11,7 +11,7 @@ use crate::follows::{self, Follow, FollowCandidate, Release, ReleaseStatus};
 use crate::mcp_server::{self, db_error, parse};
 use crate::name_aliases::NameKind;
 use crate::scraper::JsonPostProbe;
-use crate::settings::{settings_filename, AppSettings};
+use crate::settings::{parse_settings, settings_filename, AppSettings};
 use crate::theporndb::JsonGetProbe;
 use fs4::{FileExt, TryLockError};
 use serde_json::{json, Value};
@@ -235,7 +235,7 @@ impl Cli<'_> {
     /// Unreadable settings stop here: moving files by default rules would surprise
     fn settings(&self) -> Result<AppSettings, String> {
         match std::fs::read(self.data_dir.join(settings_filename)) {
-            Ok(raw) => serde_json::from_slice(&raw).map_err(|e| format!("設定檔無法讀取: {e}")),
+            Ok(raw) => parse_settings(&raw).map_err(|e| format!("設定檔無法讀取: {e}")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
             Err(e) => Err(format!("設定檔無法讀取: {e}")),
         }

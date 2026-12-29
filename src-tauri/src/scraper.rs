@@ -29,6 +29,33 @@ pub enum ScrapeRunResult {
     },
 }
 
+/// No source had a match
+#[derive(Debug)]
+pub struct ScrapeFailed {
+    message: String,
+    /// Every source was unreachable, too busy or not set up. Nothing is known about the
+    /// video itself, so asking again later makes sense
+    pub no_answer: bool,
+}
+
+#[cfg(test)]
+impl ScrapeFailed {
+    pub fn for_test(no_answer: bool) -> Self {
+        Self {
+            message: "test".to_string(),
+            no_answer,
+        }
+    }
+}
+
+impl std::fmt::Display for ScrapeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ScrapeFailed {}
+
 fn extract_xml_tag(content: &str, tag: &str) -> Option<String> {
     let pattern = format!(r"<{}>(.*?)</{}>", tag, tag);
     if let Ok(re) = Regex::new(&pattern) {
@@ -82,6 +109,8 @@ pub struct SourceFailure {
     pub source: String,
     pub message: String,
     pub retryable_degrade: bool,
+    /// The settings lack what this source needs, so nothing was asked
+    pub not_configured: bool,
     pub http_status: Option<u16>,
 }
 
@@ -91,8 +120,19 @@ impl SourceFailure {
             source: source.to_string(),
             message: message.into(),
             retryable_degrade,
+            not_configured: false,
             http_status: None,
         }
+    }
+
+    pub(crate) fn not_configured(mut self) -> Self {
+        self.not_configured = true;
+        self
+    }
+
+    /// False when the source itself said it has nothing for this video
+    fn had_no_answer(&self) -> bool {
+        self.retryable_degrade || self.not_configured
     }
 
     pub(crate) fn with_status(mut self, status: u16) -> Self {
@@ -547,7 +587,8 @@ async fn stashdb_post(
             "stashdb",
             "StashDB API key not configured",
             false,
-        ));
+        )
+        .not_configured());
     }
     let headers = vec![("ApiKey".to_string(), key.to_string())];
     let (status, text) = probe(url, headers, body).await.map_err(|e| {
@@ -697,8 +738,13 @@ pub async fn scrape_metadata_with_probes(
     let mut deferred_choice: Option<(String, Vec<ScrapeCandidate>)> = None;
     let order = settings.ordered_enabled_sources();
     if order.is_empty() {
-        anyhow::bail!("No scrape sources enabled");
+        return Err(ScrapeFailed {
+            message: "No scrape sources enabled".to_string(),
+            no_answer: true,
+        }
+        .into());
     }
+    let mut no_answer = true;
 
     for (idx, source) in order.iter().enumerate() {
         if idx > 0 {
@@ -738,6 +784,8 @@ pub async fn scrape_metadata_with_probes(
                         );
                         eprintln!("{}", msg);
                         errors.push(msg);
+                        // Its output does not tell a network problem from no match
+                        no_answer &= !avdc.is_some_and(|script| Path::new(script).exists());
                     }
                 }
             }
@@ -748,6 +796,7 @@ pub async fn scrape_metadata_with_probes(
                     .map(|(_, id)| id.as_str());
                 let hash = phash.clone().unwrap_or_default();
                 if known.is_none() && hash.trim().is_empty() {
+                    no_answer &= settings.stashdb_api_key.trim().is_empty();
                     let msg = "StashDB skipped: phash not available".to_string();
                     eprintln!("{}", msg);
                     errors.push(msg);
@@ -760,6 +809,7 @@ pub async fn scrape_metadata_with_probes(
                             })
                         }
                         Err(fail) => {
+                            no_answer &= fail.had_no_answer();
                             let secrets = settings_secrets(settings);
                             let msg = sanitize_error_message(&fail.log_line(), &secrets);
                             eprintln!("{}", msg);
@@ -806,6 +856,7 @@ pub async fn scrape_metadata_with_probes(
                         continue;
                     }
                     Err(fail) => {
+                        no_answer &= fail.had_no_answer();
                         let secrets = settings_secrets(settings);
                         let msg = sanitize_error_message(&fail.log_line(), &secrets);
                         eprintln!("{}", msg);
@@ -824,7 +875,11 @@ pub async fn scrape_metadata_with_probes(
         return Ok(ScrapeRunResult::NeedsChoice { source, candidates });
     }
 
-    anyhow::bail!("All scraping methods failed: {}", errors.join("; "))
+    Err(ScrapeFailed {
+        message: format!("All scraping methods failed: {}", errors.join("; ")),
+        no_answer,
+    }
+    .into())
 }
 
 #[cfg(test)]
@@ -1446,5 +1501,52 @@ input("Press enter key exit")
         let root = PathBuf::from("/tmp/idam-appdata");
         let dir = avdc_work_dir(&root);
         assert_eq!(dir, root.join("avdc"));
+    }
+
+    /// A missing key or an outage says nothing about the video
+    #[tokio::test]
+    async fn a_failed_scrape_tells_no_answer_from_no_match() {
+        let post = |status: u16, body: &'static str| -> JsonPostProbe {
+            Box::new(move |_, _, _| Box::pin(async move { Ok((status, body.to_string())) }))
+        };
+        let get: JsonGetProbe = Box::new(|_, _| Box::pin(async { Err("offline".to_string()) }));
+        let mut with_key = AppSettings {
+            stashdb_api_key: "key".to_string(),
+            ..AppSettings::default()
+        };
+        with_key.avdc_source.request_interval_ms = 0;
+        with_key.stashdb_source.request_interval_ms = 0;
+        let mut without_key = with_key.clone();
+        without_key.stashdb_api_key.clear();
+        let mut other_down = with_key.clone();
+        other_down.theporndb_source.enabled = true;
+        other_down.theporndb_api_token = "token".to_string();
+        let mut nothing_on = with_key.clone();
+        nothing_on.avdc_source.enabled = false;
+        nothing_on.stashdb_source.enabled = false;
+        let nothing_found = r#"{"data":{"findScenesBySceneFingerprints":[[]]}}"#;
+        for (label, settings, status, body, no_answer) in [
+            ("not set up", &without_key, 200, "", true),
+            ("no source on", &nothing_on, 200, "", true),
+            ("busy", &with_key, 429, "", true),
+            ("wrong key", &with_key, 401, "", true),
+            ("server error", &with_key, 503, "", true),
+            ("no match", &with_key, 200, nothing_found, false),
+            ("no match, other source down", &other_down, 200, nothing_found, false),
+        ] {
+            let error = scrape_metadata_with_probes(
+                Path::new("/videos/clip.mp4"),
+                Some("abcd".to_string()),
+                settings,
+                &[],
+                &post(status, body),
+                &get,
+                None,
+            )
+            .await
+            .expect_err(label);
+            let failed = error.downcast_ref::<ScrapeFailed>().expect(label);
+            assert_eq!(failed.no_answer, no_answer, "{label}: {failed}");
+        }
     }
 }

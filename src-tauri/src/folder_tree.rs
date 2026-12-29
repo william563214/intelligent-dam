@@ -1,8 +1,10 @@
 //! Folder tree built from indexed `Files.path` rows and scan roots (#100)
 //!
-//! Only DB-backed paths appear here — no filesystem walk
+//! Only DB-backed paths appear here — no filesystem walk. A path that matches no scan
+//! root as written is looked up on disk, so do not hold the database lock meanwhile
 
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 #[allow(non_upper_case_globals)]
@@ -314,6 +316,7 @@ fn normalize_input_path(raw: &str) -> String {
         return String::new();
     }
     let path = std::path::Path::new(trimmed);
+    crate::file_open::asking_disk();
     let source = if path.exists() {
         path.canonicalize()
             .map(|p| p.to_string_lossy().into_owned())
@@ -332,30 +335,10 @@ fn walk_up_parents(path: &str, levels: usize) -> Option<String> {
     Some(cur)
 }
 
-/// Match file to scan root returning root path in the file's spelling + folder segments
-/// so node.path aligns with query_library pathPrefix against Files.path
-fn match_file_to_scan_root(
-    file_path: &str,
-    scan_root: &str,
-) -> Option<(String, Vec<String>)> {
-    let parent = path_parent(file_path)?;
-    let root_norm = normalize_db_only(scan_root);
-    if !root_norm.is_empty() && path_is_under_prefix(file_path, &root_norm) {
-        let segs = relative_folder_segments(file_path, &root_norm)?;
-        return Some((root_norm, segs));
-    }
-    // Windows short/long or \\?\ scan-root vs Files.path spelling
-    if !crate::path_template::path_is_under(file_path, scan_root) {
-        return None;
-    }
-    let file_res = normalize_input_path(file_path);
-    let root_res = normalize_input_path(scan_root);
-    if file_res.is_empty() || root_res.is_empty() {
-        return None;
-    }
-    let segs = relative_folder_segments(&file_res, &root_res).unwrap_or_default();
-    let root_in_file = walk_up_parents(&parent, segs.len())?;
-    Some((root_in_file, segs))
+/// A scan root with the form the disk gives it, found once per tree
+struct ScanRoot {
+    text: String,
+    on_disk: OnceCell<String>,
 }
 
 fn dedupe_preserve_longest_first(roots: Vec<String>) -> Vec<String> {
@@ -380,16 +363,31 @@ fn dedupe_preserve_longest_first(roots: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Match file to the longest scan root, returning the root path in the file's spelling
+/// + folder segments so node.path aligns with query_library pathPrefix against Files.path
 fn find_best_root_match(
     file_path: &str,
-    roots: &[String],
+    roots: &[ScanRoot],
 ) -> Option<(String, Vec<String>)> {
-    for root in roots {
-        if let Some(m) = match_file_to_scan_root(file_path, root) {
-            return Some(m);
-        }
+    let parent = path_parent(file_path)?;
+    let by_text = roots
+        .iter()
+        .find(|root| path_is_under_prefix(file_path, &root.text));
+    if let Some(root) = by_text {
+        let segs = relative_folder_segments(file_path, &root.text)?;
+        return Some((root.text.clone(), segs));
     }
-    None
+    // Windows short/long or \\?\ scan-root vs Files.path spelling. Asks the disk, so
+    // only for a file no root matches as written
+    if roots.is_empty() {
+        return None;
+    }
+    let file_res = normalize_input_path(file_path);
+    let segs = roots.iter().find_map(|root| {
+        let root_res = root.on_disk.get_or_init(|| normalize_input_path(&root.text));
+        relative_folder_segments(&file_res, root_res)
+    })?;
+    Some((walk_up_parents(&parent, segs.len())?, segs))
 }
 
 /// Segments under synthetic other: full absolute folder chain excluding filename
@@ -477,14 +475,14 @@ fn bump_orphan(other: &mut MutNode, segments: &[String], style_sep: char) {
 
 /// Build folder forest from indexed file paths and configured scan roots (#100)
 pub fn build_folder_tree(file_paths: &[String], scan_roots: &[String]) -> Vec<FolderTreeNode> {
-    // Keep raw scan roots longest-first; matching may canonicalize when on-disk
-    let roots = dedupe_preserve_longest_first(
-        scan_roots
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-    );
+    let roots: Vec<ScanRoot> =
+        dedupe_preserve_longest_first(scan_roots.iter().map(|s| normalize_db_only(s)).collect())
+            .into_iter()
+            .map(|text| ScanRoot {
+                text,
+                on_disk: OnceCell::new(),
+            })
+            .collect();
 
     let mut root_nodes: BTreeMap<String, MutNode> = BTreeMap::new();
     let mut other: Option<MutNode> = None;
@@ -763,5 +761,54 @@ mod tests {
         assert_eq!(path_file_name(r"C:\a\b"), "b");
         assert_eq!(path_parent("/").as_deref(), None);
         assert_eq!(path_parent(r"C:\").as_deref(), None);
+    }
+
+    /// With several scan roots every video used to be looked up on disk, once per root
+    #[test]
+    fn only_a_path_no_root_matches_is_looked_up_on_disk() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let base = crate::test_dir().canonicalize().expect("canonical").join("tree");
+        let base = normalize_db_only(&base.to_string_lossy());
+        let roots: Vec<String> = ["a", "longer", "longest-of-all"]
+            .iter()
+            .map(|name| format!("{base}{sep}{name}"))
+            .collect();
+        let mut files: Vec<String> = (0..20)
+            .map(|n| format!("{base}{sep}a{sep}sub{sep}{n}.mp4"))
+            .collect();
+        let looked_up = |files: &[String]| {
+            let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = std::rc::Rc::clone(&asked);
+            let tree = crate::file_open::disk_hook::during(
+                move || count.set(count.get() + 1),
+                || build_folder_tree(files, &roots),
+            );
+            (asked.get(), tree)
+        };
+        let (asked, tree) = looked_up(&files);
+        assert_eq!(asked, 0);
+        assert_eq!((tree.len(), tree[0].total_count), (1, 20));
+
+        // Two strangers: one look each, and one per root for the whole tree
+        files.push(format!("{base}{sep}elsewhere{sep}x.mp4"));
+        files.push(format!("{base}{sep}elsewhere{sep}y.mp4"));
+        let (asked, tree) = looked_up(&files);
+        assert_eq!(asked, 5);
+        assert_eq!(tree.iter().find(|n| n.synthetic).expect("other").total_count, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_reached_through_a_link_still_matches() {
+        let dir = crate::test_dir().canonicalize().expect("canonical").join("linked");
+        std::fs::create_dir_all(dir.join("real/sub")).expect("mkdir");
+        std::fs::write(dir.join("real/sub/a.mp4"), b"x").expect("write");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("real"), &link).expect("link");
+        let file = dir.join("real/sub/a.mp4").to_string_lossy().into_owned();
+        let tree = build_folder_tree(&[file], &[link.to_string_lossy().into_owned()]);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].path, dir.join("real").to_string_lossy());
+        assert_eq!(tree[0].children[0].name, "sub");
     }
 }

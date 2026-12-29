@@ -9,7 +9,7 @@
 use crate::path_template::sanitize_segment;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
 /// Unicode-aware compare key without path sanitize (tags / actors / ADR 0002)
@@ -33,7 +33,17 @@ pub fn studio_segment_compare_key(name: &str) -> String {
 pub fn merge_studio_spellings(
     rows: impl IntoIterator<Item = (String, u64)>,
 ) -> Vec<(String, u64)> {
-    // key -> (display count_of_display total_count)
+    let mut out: Vec<_> = group_studio_spellings(rows).into_iter().collect();
+    out.sort_by(|(a, _), (b, _)| a.cmp(b));
+    out.into_iter()
+        .map(|(_, (display, _, total))| (display, total))
+        .collect()
+}
+
+/// key -> (display, count of display, total count)
+fn group_studio_spellings(
+    rows: impl IntoIterator<Item = (String, u64)>,
+) -> HashMap<String, (String, u64, u64)> {
     let mut groups: HashMap<String, (String, u64, u64)> = HashMap::new();
     for (raw, count) in rows {
         let trimmed = raw.trim();
@@ -56,61 +66,82 @@ pub fn merge_studio_spellings(
             }
         }
     }
-    let mut out: Vec<(String, u64)> = groups
-        .into_values()
-        .map(|(display, _, total)| (display, total))
-        .collect();
-    out.sort_by(|a, b| {
-        studio_segment_compare_key(&a.0)
-            .cmp(&studio_segment_compare_key(&b.0))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    out
+    groups
 }
 
 /// Build segment-compare-key → canonical display map from (spelling count) rows
 pub fn studio_canonical_map_from_rows(
     rows: impl IntoIterator<Item = (String, u64)>,
 ) -> HashMap<String, String> {
-    merge_studio_spellings(rows)
+    group_studio_spellings(rows)
         .into_iter()
-        .map(|(display, _)| (studio_segment_compare_key(&display), display))
+        .map(|(key, (display, _, _))| (key, display))
         .collect()
 }
 
-/// Find an existing directory under `base_dir` whose sanitized name matches key
+/// Existing directories under `base_dir` by the key of their name
 ///
 /// Only scans the **first level** of `base_dir` (typically
 /// `organize_base_dir_for(source)`). Does not walk static prefixes that may
 /// appear before `{{studio}}` in an absolute or nested template
-pub fn find_existing_studio_dir(base_dir: &Path, studio_key: &str) -> Option<String> {
-    if studio_key.is_empty() || !base_dir.is_dir() {
-        return None;
-    }
-    let entries = fs::read_dir(base_dir).ok()?;
-    let mut matches: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        let ok_dir = entry
-            .file_type()
-            .map(|ft| ft.is_dir())
-            .unwrap_or(false);
-        if !ok_dir {
+fn studio_dirs(base_dir: &Path) -> HashMap<String, String> {
+    crate::file_open::asking_disk();
+    let mut found: HashMap<String, String> = HashMap::new();
+    for entry in fs::read_dir(base_dir).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+        let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if studio_segment_compare_key(name) == studio_key {
-            matches.push(name.to_string());
+        // Stable pick when multiple dirs collide only on case-sensitive volumes
+        let key = studio_segment_compare_key(&name);
+        if key.is_empty() {
+            continue;
+        }
+        let kept = found.entry(key).or_insert_with(|| name.clone());
+        if name < *kept {
+            *kept = name;
         }
     }
-    if matches.is_empty() {
-        return None;
+    found
+}
+
+/// Studio spellings of the library and of the output folders, read once for a whole batch
+#[derive(Default)]
+pub struct StudioNames {
+    library: Option<HashMap<String, String>>,
+    folders: HashMap<PathBuf, HashMap<String, String>>,
+}
+
+impl StudioNames {
+    /// The library's spelling per compare key; `load` runs the first time only
+    pub fn library(
+        &mut self,
+        load: impl FnOnce() -> HashMap<String, String>,
+    ) -> &HashMap<String, String> {
+        self.library.get_or_insert_with(load)
     }
-    // Stable pick when multiple dirs collide only on case-sensitive volumes
-    matches.sort();
-    matches.into_iter().next()
+
+    /// Resolve the studio display string used for `{{studio}}` path segments
+    ///
+    /// Priority
+    /// 1 existing folder under organize base_dir (first level only see [`studio_dirs`])
+    /// 2 DB canonical spelling for the compare key
+    /// 3 current metadata spelling
+    ///
+    /// Empty / missing studio returns None so callers keep the Unknown placeholder
+    pub fn resolve(&mut self, raw_studio: Option<&str>, base_dir: &Path) -> Option<String> {
+        let display = raw_studio.map(str::trim).filter(|s| !s.is_empty())?;
+        let key = studio_segment_compare_key(display);
+        if !self.folders.contains_key(base_dir) {
+            self.folders.insert(base_dir.to_path_buf(), studio_dirs(base_dir));
+        }
+        let found = self.folders[base_dir]
+            .get(&key)
+            .or_else(|| self.library.as_ref()?.get(&key));
+        Some(found.map_or_else(|| display.to_string(), String::clone))
+    }
 }
 
 /// True when `path` ends with `suffix` using segment case-fold for Normal parts
@@ -136,41 +167,20 @@ pub fn path_ends_with_folded(path: &Path, suffix: &Path) -> bool {
         })
 }
 
-/// Resolve the studio display string used for `{{studio}}` path segments
-///
-/// Priority
-/// 1 already chosen in this batch map
-/// 2 existing folder under organize base_dir (first level only see
-///   [`find_existing_studio_dir`])
-/// 3 DB canonical spelling for the compare key
-/// 4 current metadata spelling (first occurrence)
-///
-/// Empty / missing studio returns None so callers keep the Unknown placeholder
+/// [`StudioNames::resolve`] where the first file of a batch decides the spelling
+/// for the rest of it
 pub fn resolve_studio_display_name(
     raw_studio: Option<&str>,
     base_dir: &Path,
-    db_canonical_by_key: &HashMap<String, String>,
+    names: &mut StudioNames,
     batch_canonical_by_key: &mut HashMap<String, String>,
 ) -> Option<String> {
-    let display = raw_studio.map(str::trim).filter(|s| !s.is_empty())?;
-    let key = studio_segment_compare_key(display);
-
+    let raw = raw_studio.map(str::trim).filter(|s| !s.is_empty())?;
+    let key = studio_segment_compare_key(raw);
     if let Some(existing) = batch_canonical_by_key.get(&key) {
         return Some(existing.clone());
     }
-
-    if let Some(dir_name) = find_existing_studio_dir(base_dir, &key) {
-        batch_canonical_by_key.insert(key, dir_name.clone());
-        return Some(dir_name);
-    }
-
-    if let Some(db_name) = db_canonical_by_key.get(&key) {
-        let chosen = db_name.clone();
-        batch_canonical_by_key.insert(key, chosen.clone());
-        return Some(chosen);
-    }
-
-    let chosen = display.to_string();
+    let chosen = names.resolve(Some(raw), base_dir)?;
     batch_canonical_by_key.insert(key, chosen.clone());
     Some(chosen)
 }
@@ -241,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn find_existing_studio_dir_picks_lexicographically_smallest() {
+    fn studio_dirs_picks_lexicographically_smallest() {
         let root = unique_temp("multi-dir");
         fs::create_dir_all(root.join("studio")).expect("mkdir studio");
         // On case-insensitive volumes this may not create a second entry
@@ -254,7 +264,7 @@ mod tests {
             .collect();
         names.sort();
         let key = studio_segment_compare_key("studio");
-        let found = find_existing_studio_dir(&root, &key).expect("found");
+        let found = studio_dirs(&root)[&key].clone();
         if names.len() >= 2 {
             assert_eq!(found, names[0], "lex-smallest among {names:?}");
         } else {
@@ -269,15 +279,15 @@ mod tests {
         fs::create_dir_all(root.join("Studio")).expect("mkdir Studio");
 
         let mut batch = HashMap::new();
-        let db_map = HashMap::from([(
-            studio_segment_compare_key("studio"),
-            "STUDIO".to_string(),
-        )]);
+        let mut names = StudioNames::default();
+        names.library(|| {
+            HashMap::from([(studio_segment_compare_key("studio"), "STUDIO".to_string())])
+        });
 
         let from_disk = resolve_studio_display_name(
             Some("studio"),
             &root,
-            &db_map,
+            &mut names,
             &mut batch,
         )
         .expect("resolved");
@@ -287,7 +297,7 @@ mod tests {
         let again = resolve_studio_display_name(
             Some("STUDIO"),
             &root,
-            &db_map,
+            &mut names,
             &mut batch,
         )
         .expect("batch");
@@ -298,7 +308,7 @@ mod tests {
         let from_db = resolve_studio_display_name(
             Some("studio"),
             &root2,
-            &db_map,
+            &mut names,
             &mut batch2,
         )
         .expect("db");
@@ -306,11 +316,11 @@ mod tests {
 
         let root3 = unique_temp("resolve-first");
         let mut batch3 = HashMap::new();
-        let empty_db = HashMap::new();
+        let mut empty_db = StudioNames::default();
         let first = resolve_studio_display_name(
             Some("sTuDiO"),
             &root3,
-            &empty_db,
+            &mut empty_db,
             &mut batch3,
         )
         .expect("first");
@@ -318,7 +328,7 @@ mod tests {
         let second = resolve_studio_display_name(
             Some("STUDIO"),
             &root3,
-            &empty_db,
+            &mut empty_db,
             &mut batch3,
         )
         .expect("second");
@@ -327,5 +337,33 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
         let _ = fs::remove_dir_all(&root3);
+    }
+
+    /// A library of thousands of videos used to list the output folder once per video
+    #[test]
+    fn a_batch_reads_each_output_folder_and_the_library_once() {
+        let root = unique_temp("once");
+        fs::create_dir_all(root.join("Alpha")).expect("mkdir");
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = std::rc::Rc::clone(&asked);
+        let mut names = StudioNames::default();
+        let mut loads = 0;
+        crate::file_open::disk_hook::during(
+            move || count.set(count.get() + 1),
+            || {
+                for studio in ["alpha", "beta", "gamma", "ALPHA"] {
+                    names.library(|| {
+                        loads += 1;
+                        HashMap::from([(studio_segment_compare_key("beta"), "BETA".into())])
+                    });
+                    names.resolve(Some(studio), &root);
+                }
+            },
+        );
+        assert_eq!((asked.get(), loads), (1, 1));
+        assert_eq!(names.resolve(Some("alpha"), &root).as_deref(), Some("Alpha"));
+        assert_eq!(names.resolve(Some("beta"), &root).as_deref(), Some("BETA"));
+        assert_eq!(names.resolve(Some("  "), &root), None);
+        let _ = fs::remove_dir_all(&root);
     }
 }

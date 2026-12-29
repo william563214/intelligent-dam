@@ -221,3 +221,36 @@ fn active_pipeline_dedupe_skips_second_enqueue_same_file() {
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].id, a as i64);
 }
+
+/// The retry used to switch scraping off, find nothing to do and report success
+#[test]
+fn a_job_whose_scrape_failed_does_not_end_as_succeeded() {
+    let (dir, db) = temp_queue_db("scrape-retry");
+    let video = dir.path().join("clip.mp4");
+    std::fs::write(&video, b"x").expect("write");
+    let file_id = {
+        let guard = db.lock().unwrap();
+        let (id, _) = guard.upsert_file(video.to_str().unwrap(), 1, None).expect("file");
+        guard.mark_scrape_failed_clearing_choice(id).expect("failed before");
+        id
+    };
+    let queue = TaskQueue::with_options(1, 3);
+    queue.bind_database(Arc::clone(&db)).expect("bind");
+    let scrape = PipelineOptions {
+        enable_scrape: true,
+        enable_move: false,
+        enable_preview: false,
+    };
+    let kind = JobKind::Pipeline {
+        file_id,
+        options: scrape,
+    };
+    let id = queue.enqueue(kind, None).expect("enqueue");
+    queue.drain_for_test().expect("drain");
+    let row = db.lock().unwrap().get_job(id as i64).expect("row");
+    // Reaching the app handle shows that the first attempt did want to scrape
+    let error = row.error.as_deref().unwrap_or("");
+    assert_eq!(row.status, "failed");
+    assert!(error.contains("app handle"), "{error}");
+    queue.retry(id).expect("the user can still ask again");
+}

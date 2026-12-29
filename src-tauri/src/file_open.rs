@@ -11,12 +11,57 @@
 
 use crate::database::Database;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 #[allow(non_upper_case_globals)]
 const err_empty_path: &str = "檔案路徑無效（空白）";
 
+/// Marks a disk check that a disconnected network drive can hold up for many seconds.
+/// Never make one while holding the database lock: every page and worker waits for it.
+#[inline]
+pub(crate) fn asking_disk() {
+    #[cfg(test)]
+    disk_hook::called();
+}
+
+/// Lets a test look at the locks while the disk is being asked
+#[cfg(test)]
+pub(crate) mod disk_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    pub fn during<T>(hook: impl Fn() + 'static, work: impl FnOnce() -> T) -> T {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let result = work();
+        HOOK.with(|h| *h.borrow_mut() = None);
+        result
+    }
+
+    pub fn called() {
+        HOOK.with(|h| {
+            if let Some(hook) = h.borrow().as_ref() {
+                hook();
+            }
+        });
+    }
+}
+
 /// Look up a library row and ensure its path exists on disk as a file.
-pub fn resolve_existing_library_path(db: &Database, file_id: i64) -> Result<PathBuf, String> {
+pub fn resolve_existing_library_path(
+    db: &Mutex<Database>,
+    file_id: i64,
+) -> Result<PathBuf, String> {
+    let path = {
+        let guard = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
+        library_path(&guard, file_id)?
+    };
+    ensure_is_file(path)
+}
+
+fn library_path(db: &Database, file_id: i64) -> Result<PathBuf, String> {
     let file = db
         .get_file_by_id(file_id)
         .map_err(|e| format!("找不到片庫檔案記錄（id={file_id}）：{e}"))?;
@@ -24,7 +69,11 @@ pub fn resolve_existing_library_path(db: &Database, file_id: i64) -> Result<Path
     if trimmed.is_empty() {
         return Err(format!("{err_empty_path}（id={file_id}）"));
     }
-    let path = PathBuf::from(trimmed);
+    Ok(PathBuf::from(trimmed))
+}
+
+fn ensure_is_file(path: PathBuf) -> Result<PathBuf, String> {
+    asking_disk();
     if !path.exists() {
         return Err(format!("檔案路徑不存在或已失效：{}", path.display()));
     }
@@ -59,13 +108,15 @@ impl PathOpener for SystemPathOpener {
 /// Production commands split the DB mutex around the opener instead.
 #[cfg(test)]
 fn open_library_file_with_default_player<O: PathOpener>(
-    db: &Database,
+    db: &Mutex<Database>,
     file_id: i64,
     opener: &O,
 ) -> Result<(), String> {
     let path = resolve_existing_library_path(db, file_id)?;
     opener.open_with_default_player(&path)?;
-    db.record_file_play(file_id)
+    db.lock()
+        .expect("lock")
+        .record_file_play(file_id)
         .map_err(|e| format!("更新播放紀錄失敗：{e}"))?;
     Ok(())
 }
@@ -73,7 +124,7 @@ fn open_library_file_with_default_player<O: PathOpener>(
 /// Test helper: resolve + reveal without touching play stats (#109).
 #[cfg(test)]
 fn reveal_library_file_in_explorer<O: PathOpener>(
-    db: &Database,
+    db: &Mutex<Database>,
     file_id: i64,
     opener: &O,
 ) -> Result<(), String> {
@@ -85,11 +136,10 @@ fn reveal_library_file_in_explorer<O: PathOpener>(
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn open_memory_db() -> Database {
-        Database::new(":memory:").expect("open memory db")
+    fn open_memory_db() -> Mutex<Database> {
+        Mutex::new(Database::new(":memory:").expect("open memory db"))
     }
 
     fn unique_temp_file(label: &str) -> PathBuf {
@@ -151,7 +201,7 @@ mod tests {
     #[test]
     fn resolve_rejects_empty_path() {
         let db = open_memory_db();
-        let id = db.insert_file("   ", 1, None).expect("insert empty path");
+        let id = db.lock().unwrap().insert_file("   ", 1, None).expect("insert empty path");
         let err = resolve_existing_library_path(&db, id).expect_err("empty");
         assert!(
             err.contains(err_empty_path) || err.contains("空白"),
@@ -165,6 +215,8 @@ mod tests {
         let ghost = unique_temp_file("missing");
         let _ = fs::remove_file(&ghost);
         let id = db
+            .lock()
+            .unwrap()
             .insert_file(ghost.to_str().unwrap(), 10, None)
             .expect("insert");
         let err = resolve_existing_library_path(&db, id).expect_err("missing file");
@@ -188,6 +240,8 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("mkdir");
         let id = db
+            .lock()
+            .unwrap()
             .insert_file(dir.to_str().unwrap(), 0, None)
             .expect("insert dir path");
         let err = resolve_existing_library_path(&db, id).expect_err("dir");
@@ -201,6 +255,8 @@ mod tests {
         let path = unique_temp_file("ok");
         fs::write(&path, b"video-bytes").expect("write");
         let id = db
+            .lock()
+            .unwrap()
             .insert_file(path.to_str().unwrap(), 11, None)
             .expect("insert");
         let resolved = resolve_existing_library_path(&db, id).expect("resolve");
@@ -214,6 +270,8 @@ mod tests {
         let path = unique_temp_file("open-ok");
         fs::write(&path, b"x").expect("write");
         let id = db
+            .lock()
+            .unwrap()
             .insert_file(path.to_str().unwrap(), 1, None)
             .expect("insert");
         let opener = RecordingOpener::new();
@@ -221,7 +279,7 @@ mod tests {
         let opened = opener.opened.lock().expect("lock");
         assert_eq!(opened.as_slice(), &[path.clone()]);
         assert!(opener.revealed.lock().expect("lock").is_empty());
-        let row = db.get_file_by_id(id).expect("row");
+        let row = db.lock().unwrap().get_file_by_id(id).expect("row");
         assert_eq!(row.play_count, 1);
         assert!(row.last_played_at.is_some());
         let _ = fs::remove_file(&path);
@@ -233,13 +291,15 @@ mod tests {
         let ghost = unique_temp_file("open-missing");
         let _ = fs::remove_file(&ghost);
         let id = db
+            .lock()
+            .unwrap()
             .insert_file(ghost.to_str().unwrap(), 1, None)
             .expect("insert");
         let opener = RecordingOpener::new();
         let err = open_library_file_with_default_player(&db, id, &opener).expect_err("missing");
         assert!(err.contains("不存在或已失效"), "{err}");
         assert!(opener.opened.lock().expect("lock").is_empty());
-        let row = db.get_file_by_id(id).expect("row");
+        let row = db.lock().unwrap().get_file_by_id(id).expect("row");
         assert_eq!(row.play_count, 0);
         assert!(row.last_played_at.is_none());
     }
@@ -250,13 +310,15 @@ mod tests {
         let path = unique_temp_file("open-fail");
         fs::write(&path, b"z").expect("write");
         let id = db
+            .lock()
+            .unwrap()
             .insert_file(path.to_str().unwrap(), 1, None)
             .expect("insert");
         let mut opener = RecordingOpener::new();
         opener.fail_open = true;
         let err = open_library_file_with_default_player(&db, id, &opener).expect_err("fail");
         assert!(err.contains("simulated open failure"), "{err}");
-        let row = db.get_file_by_id(id).expect("row");
+        let row = db.lock().unwrap().get_file_by_id(id).expect("row");
         assert_eq!(row.play_count, 0);
         assert!(row.last_played_at.is_none());
         let _ = fs::remove_file(&path);
@@ -268,11 +330,13 @@ mod tests {
         let path = unique_temp_file("reveal-no-play");
         fs::write(&path, b"y").expect("write");
         let id = db
+            .lock()
+            .unwrap()
             .insert_file(path.to_str().unwrap(), 1, None)
             .expect("insert");
         let opener = RecordingOpener::new();
         reveal_library_file_in_explorer(&db, id, &opener).expect("reveal");
-        let row = db.get_file_by_id(id).expect("row");
+        let row = db.lock().unwrap().get_file_by_id(id).expect("row");
         assert_eq!(row.play_count, 0);
         assert!(row.last_played_at.is_none());
         let _ = fs::remove_file(&path);
@@ -284,6 +348,8 @@ mod tests {
         let path = unique_temp_file("reveal-ok");
         fs::write(&path, b"y").expect("write");
         let id = db
+            .lock()
+            .unwrap()
             .insert_file(path.to_str().unwrap(), 1, None)
             .expect("insert");
         let opener = RecordingOpener::new();
@@ -300,6 +366,8 @@ mod tests {
         let path = unique_temp_file("reveal-fail");
         fs::write(&path, b"z").expect("write");
         let id = db
+            .lock()
+            .unwrap()
             .insert_file(path.to_str().unwrap(), 1, None)
             .expect("insert");
         let mut opener = RecordingOpener::new();
@@ -307,5 +375,25 @@ mod tests {
         let err = reveal_library_file_in_explorer(&db, id, &opener).expect_err("fail");
         assert!(err.contains("simulated reveal failure"), "{err}");
         let _ = fs::remove_file(&path);
+    }
+
+    /// Every page waits for this lock, and a drive that is gone can take long to say so
+    #[test]
+    fn the_database_is_free_while_the_disk_is_asked() {
+        let db = std::sync::Arc::new(open_memory_db());
+        let path = unique_temp_file("lock");
+        fs::write(&path, b"x").expect("write");
+        let id = db.lock().unwrap().insert_file(path.to_str().unwrap(), 1, None).unwrap();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (count, seen) = (std::rc::Rc::clone(&asked), std::sync::Arc::clone(&db));
+        let found = disk_hook::during(
+            move || {
+                assert!(seen.try_lock().is_ok(), "locked while asking the disk");
+                count.set(count.get() + 1);
+            },
+            || resolve_existing_library_path(&db, id),
+        );
+        assert_eq!(found, Ok(path));
+        assert_eq!(asked.get(), 1);
     }
 }

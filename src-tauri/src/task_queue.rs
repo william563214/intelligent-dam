@@ -22,8 +22,10 @@
 //! failed then move/preview still attempted). The queue maps that to job state
 //! **`Failed` + `retryable`** so the operator can retry without inventing success.
 //! On each Pipeline run (including retry) options are re-softened from DB via
-//! [`pipeline::options_for_existing_file`] so already-scraped / already-previewed
-//! work is skipped (avoids wiping scrape_failed or re-running a finished scrape).
+//! [`pipeline::options_without_lock`] so already-scraped / already-previewed work is
+//! skipped. A job that asks to scrape does so on its first attempt even when an earlier
+//! scrape found nothing; automatic retries leave a `scrape_failed` file alone, and the
+//! job then ends as `Failed`.
 //!
 //! # Durability (#34)
 //! Jobs are persisted in the SQLite `Jobs` table. Enqueue and every status
@@ -1459,6 +1461,7 @@ fn execute_job(
             // Soft-skip before requiring AppHandle: exact-dedup may have deleted the
             // row, or near-phash flagged suspected_duplicate, while this job was queued.
             // Must be Success (not Failed+retry) so the queue does not thrash.
+            let mut scrape_failed = false;
             if let Ok(guard) = db.lock() {
                 match guard.get_file_by_id(*file_id) {
                     Err(_) => {
@@ -1475,30 +1478,49 @@ fn execute_job(
                         );
                         return ExecOutcome::Success;
                     }
-                    Ok(_) => {}
+                    Ok(file) => {
+                        scrape_failed = file.status == crate::file_status::scrape_failed;
+                    }
                 }
             }
 
-            // Re-soften from DB on every run (including retry) so scrape_failed /
-            // already-moved / already-previewed rows do not re-run the full chain
-            let effective = {
-                let settings = match app {
-                    Some(app) => pipeline::load_settings(app),
-                    None => crate::settings::AppSettings::default(),
-                };
-                match db.lock() {
-                    Ok(guard) => pipeline::options_for_existing_file(
-                        &guard,
-                        *file_id,
-                        options,
-                        Some(&settings),
-                    )
-                    .unwrap_or_else(|_| options.clone()),
-                    Err(_) => options.clone(),
+            let settings = match app.map(pipeline::load_settings).transpose() {
+                Ok(settings) => settings.unwrap_or_default(),
+                Err(e) => {
+                    return ExecOutcome::Failed {
+                        error: format!("settings: {e:#}"),
+                        retryable: true,
+                    }
                 }
             };
+            // Re-soften from DB on every run (including retry) so already-moved /
+            // already-previewed rows do not re-run the full chain
+            let mut effective = pipeline::options_without_lock(
+                db,
+                *file_id,
+                options,
+                &settings,
+                true,
+                &mut crate::studio_fold::StudioNames::default(),
+            )
+            .unwrap_or_else(|_| options.clone());
+            // The first attempt found nothing: do not ask the sources again, but the job
+            // did not do what it was asked either
+            let gave_up_scrape = job.attempts > 1 && scrape_failed && effective.enable_scrape;
+            let done = if gave_up_scrape {
+                effective.enable_scrape = false;
+                ExecOutcome::Failed {
+                    error: job
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "scrape: no match".to_string()),
+                    retryable: true,
+                }
+            } else {
+                ExecOutcome::Success
+            };
             if effective.is_noop() {
-                return ExecOutcome::Success;
+                return done;
             }
 
             let Some(app) = app else {
@@ -1526,7 +1548,7 @@ fn execute_job(
                         }
                     } else if r.errors.is_empty() {
                         // Pipeline UI may still have emitted step skips; empty errors = ok
-                        ExecOutcome::Success
+                        done
                     } else {
                         // Maps pipeline `completed_with_errors` onto Failed+retryable
                         ExecOutcome::Failed {
@@ -1559,6 +1581,7 @@ fn execute_job(
             let results = scanner::compute_phash_jobs(vec![phash_job]);
             let max_distance = match app {
                 Some(handle) => crate::pipeline::load_settings(handle)
+                    .unwrap_or_default()
                     .effective_near_phash_max_distance(),
                 None => crate::phash::resolve_near_phash_max_distance(None),
             };

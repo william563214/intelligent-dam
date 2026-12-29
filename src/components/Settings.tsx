@@ -5,6 +5,7 @@ import {
   scanMultipleDirectories,
   checkFFmpegAvailable,
   getSettings,
+  resetBrokenSettings,
   saveSettings,
   startWatcher,
   stopWatcher,
@@ -778,6 +779,22 @@ export default function Settings() {
     }
   };
 
+  const handleResetBrokenSettings = async () => {
+    const sure = await ask(
+      "要備份壞掉的設定檔並重設嗎？掃描目錄、API 金鑰與整理規則都會回到預設值，需要重新設定。原檔會改名保留。"
+    );
+    if (!sure) {
+      return;
+    }
+    try {
+      const kept = await resetBrokenSettings();
+      await loadSettings();
+      alert(`設定已重設。原檔保留在：${kept}`);
+    } catch (e) {
+      alert(`重設失敗: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
   const assertOrganizePathsAbsolute = (): boolean => {
     const error = organize_paths_absolute_error(
       settings.organizeOutputRoot,
@@ -1380,7 +1397,7 @@ export default function Settings() {
           <p className="font-medium">載入設定失敗</p>
           <p className="mt-1">{loadError}</p>
           <p className="mt-2 text-red-600">
-            已停用儲存 避免用空白預設覆寫磁碟上的設定。
+            已停用儲存 避免用空白預設覆寫磁碟上的設定。修好設定檔前，自動整理與監控匯入也會暫停。
           </p>
           <button
             type="button"
@@ -1388,6 +1405,13 @@ export default function Settings() {
             className="mt-3 px-3 py-1 text-sm bg-red-100 rounded hover:bg-red-200"
           >
             重新載入
+          </button>
+          <button
+            type="button"
+            onClick={handleResetBrokenSettings}
+            className="ml-2 mt-3 px-3 py-1 text-sm bg-red-100 rounded hover:bg-red-200"
+          >
+            備份壞掉的設定並重設
           </button>
         </div>
       )}

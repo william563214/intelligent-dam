@@ -336,8 +336,8 @@ describe("FileBrowser view modes", () => {
     const confirm = vi
       .spyOn(window, "confirm")
       .mockImplementation((async () => answer) as never);
-    enqueuePipelineJobs.mockResolvedValue({ enqueued: 1, skipped: 0 });
-    organizeEligibleFiles.mockResolvedValue({ enqueued: 2, skipped: 0 });
+    enqueuePipelineJobs.mockResolvedValue({ enqueued: 1, skipped: 0, notQueued: [] });
+    organizeEligibleFiles.mockResolvedValue({ enqueued: 2, skipped: 0, notQueued: [] });
     const { default: FileBrowser } = await import("./FileBrowser");
     const { el, unmount } = await mount(h(FileBrowser));
     await settle_browser();
@@ -365,6 +365,50 @@ describe("FileBrowser view modes", () => {
     }
     expect(confirm).toHaveBeenCalledTimes(4);
     confirm.mockRestore();
+    await unmount();
+  });
+
+  it("keeps what did not fit in the queue selected and says so", async () => {
+    vi.spyOn(window, "confirm").mockResolvedValue(true as never);
+    enqueuePipelineJobs.mockReset().mockResolvedValue({
+      enqueued: 1,
+      skipped: 0,
+      notQueued: [2],
+    });
+    organizeEligibleFiles.mockResolvedValue({
+      enqueued: 500,
+      skipped: 3,
+      notQueued: [7, 8],
+    });
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const boxes = () =>
+      Array.from(
+        el.querySelectorAll<HTMLInputElement>(
+          "[data-testid=library-view-grid] input[type=checkbox]"
+        )
+      );
+    const click = async (text: string) => {
+      await act(async () =>
+        Array.from(el.querySelectorAll("button"))
+          .find((node) => node.textContent?.trim().startsWith(text))!
+          .click()
+      );
+      await settle_browser();
+    };
+    for (const box of boxes()) await act(async () => box.click());
+    await click("產生預覽");
+    expect(el.textContent).toContain(
+      "已排入 1 個任務（略過 0）。還有 1 部未排入"
+    );
+    expect(boxes().map((box) => box.checked)).toEqual([false, true]);
+    await click("整理");
+    await click("一鍵整理");
+    expect(el.textContent).toContain(
+      "已排入 500 個任務（略過 3）。還有 2 部未排入，請再執行一次"
+    );
+    vi.restoreAllMocks();
     await unmount();
   });
 

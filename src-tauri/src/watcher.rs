@@ -760,13 +760,13 @@ fn ingest_worker(
     let mut unfinished: HashSet<String> = HashSet::new();
 
     // The folders are being watched by now, so nothing slips in between
-    let walk_options = ScanWalkOptions {
-        exclude_patterns: app
-            .as_ref()
-            .map(|app| pipeline::load_settings(app).scan_exclude_patterns)
-            .unwrap_or_default(),
-    };
-    match missed_videos(&folders, &db, &walk_options, &stop_flag) {
+    let missed = app.as_ref().map(pipeline::load_settings).transpose().and_then(|settings| {
+        let walk_options = ScanWalkOptions {
+            exclude_patterns: settings.unwrap_or_default().scan_exclude_patterns,
+        };
+        missed_videos(&folders, &db, &walk_options, &stop_flag)
+    });
+    match missed {
         Ok(missed) => {
             for ScannedFile { path, size, .. } in missed {
                 if size == 0 {
@@ -939,7 +939,24 @@ fn ingest_worker(
             None => continue,
         };
 
-        let settings = app.as_ref().map(pipeline::load_settings);
+        let settings = match app.as_ref().map(pipeline::load_settings).transpose() {
+            Ok(settings) => settings,
+            Err(e) => {
+                // Without the exclude rules and folders of the user the file stays as it is
+                let error = format!("{e:#}");
+                crate::commands::persist_settings_warning(&db, &error);
+                let _ = emit_event(
+                    app.as_ref(),
+                    WatcherFileEvent {
+                        path: path_str,
+                        kind: detected.kind.to_string(),
+                        file_id: None,
+                        error: Some(error),
+                    },
+                );
+                continue;
+            }
+        };
 
         // Scan exclude patterns also apply to watcher ingest (#96)
         if let Some(ref settings) = settings {
@@ -1097,7 +1114,7 @@ fn ingest_worker(
 
         // Soften options when this path is an already-organized library row
         // (e.g. move landed under watch and suppress window missed)
-        let Some(app_handle) = app.as_ref() else {
+        let Some(settings) = settings else {
             // Headless tests: enqueue pipeline with override as-is (no settings soften)
             match queue.enqueue_pipeline(file_id, base_options, Some(Arc::clone(&cancel_jobs))) {
                 Ok(job_id) => {
@@ -1115,7 +1132,6 @@ fn ingest_worker(
             }
             continue;
         };
-        let settings = settings.unwrap_or_else(|| pipeline::load_settings(app_handle));
         let pipeline_opts = {
             let db_guard = match db.lock() {
                 Ok(g) => g,

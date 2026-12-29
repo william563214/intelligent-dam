@@ -5,6 +5,7 @@ import { flush, h, mount } from "../test/domRender";
 const api = vi.hoisted(() => ({
   getSettings: vi.fn(),
   saveSettings: vi.fn(),
+  resetBrokenSettings: vi.fn(),
   startWatcher: vi.fn(),
   answerWaitingVideos: vi.fn(),
   createDatabaseBackup: vi.fn(),
@@ -332,6 +333,36 @@ describe("Settings buttons that save on their own", () => {
       queue.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     });
     expect(queue.value, "corrected when done").toBe("16");
+  });
+
+  it("a settings file that cannot be read is reset only when asked to", async () => {
+    await unmount();
+    api.getSettings.mockRejectedValue("設定檔內容有誤");
+    const { default: Settings } = await import("./Settings");
+    ({ el, unmount } = await mount(h(Settings)));
+    await settle();
+    expect(el.textContent).toContain("設定檔內容有誤");
+    const reset = async () => {
+      await act(async () =>
+        Array.from(el.querySelectorAll("button"))
+          .find((node) => node.textContent?.includes("備份壞掉的設定並重設"))!
+          .click()
+      );
+      await settle();
+    };
+    api.resetBrokenSettings.mockResolvedValue("C:/data/settings.json.bak");
+    vi.mocked(window.confirm).mockReturnValue(false);
+    await reset();
+    expect(api.resetBrokenSettings).not.toHaveBeenCalled();
+
+    vi.mocked(window.confirm).mockReturnValue(true);
+    api.getSettings.mockResolvedValue(on_disk);
+    await reset();
+    expect(api.resetBrokenSettings).toHaveBeenCalledTimes(1);
+    expect(el.textContent).not.toContain("載入設定失敗");
+    expect(window.alert).toHaveBeenLastCalledWith(
+      expect.stringContaining("settings.json.bak")
+    );
   });
 
   it("the save button still saves everything", async () => {

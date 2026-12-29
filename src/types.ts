@@ -869,6 +869,8 @@ export interface EnqueueResult {
   jobIds: number[];
   enqueued: number;
   skipped: number;
+  /** Files past the limit of one request; ask again for these */
+  notQueued: number[];
 }
 
 /** #73 batch organize preview row */

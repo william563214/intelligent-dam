@@ -18,6 +18,7 @@ import {
 } from "../api";
 import type {
   BatchEditFilesMetadataRequest,
+  EnqueueResult,
   FileWithMetadata,
   LibraryPendingCounts,
   LibraryPendingKind,
@@ -115,6 +116,15 @@ interface FileBrowserProps {
   library?: LibraryFilterDraft;
   onLibraryChange?: (draft: LibraryFilterDraft) => void;
   onOpenFile?: (fileId: number) => void;
+}
+
+/** 略過 means nothing left to do, so files past the limit are named on their own */
+function enqueue_summary(result: EnqueueResult, how_to_continue: string): string {
+  const rest = result.notQueued.length;
+  return (
+    `已排入 ${result.enqueued} 個任務（略過 ${result.skipped}）` +
+    (rest > 0 ? `。還有 ${rest} 部未排入，${how_to_continue}` : "")
+  );
 }
 
 export default function FileBrowser({
@@ -637,9 +647,9 @@ export default function FileBrowser({
       setBatchMessage(null);
       const result = await enqueuePipelineJobs([...selected], options);
       setBatchMessage(
-        `${label}：已排入 ${result.enqueued} 個任務（略過 ${result.skipped}）`
+        `${label}：${enqueue_summary(result, "勾選已保留，請再執行一次")}`
       );
-      clearSelection();
+      setSelected(new Set(result.notQueued));
     } catch (err) {
       setBatchMessage(
         `${label}失敗: ${err instanceof Error ? err.message : String(err)}`
@@ -727,7 +737,7 @@ export default function FileBrowser({
       setBatchMessage(null);
       const result = await organizeEligibleFiles();
       setBatchMessage(
-        `一鍵整理：已排入 ${result.enqueued} 個任務（略過 ${result.skipped}）`
+        `一鍵整理：${enqueue_summary(result, "請再執行一次")}`
       );
     } catch (err) {
       setBatchMessage(

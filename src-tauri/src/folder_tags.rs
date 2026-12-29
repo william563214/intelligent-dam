@@ -9,23 +9,25 @@ use crate::path_template;
 use crate::settings::AppSettings;
 use crate::studio_fold::studio_segment_compare_key as key;
 use anyhow::Result;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Folder names between the scan root and the file that look like a classification
 ///
-/// Empty once the file has been organized: its folders come from the template then
+/// Empty once the file has been organized: its folders come from the template then.
+/// `studios` is the library's `studio_canonical_map`, read once for a whole batch
 pub fn folder_tag_names(
     db: &Database,
     file_id: i64,
     source: &Path,
     settings: &AppSettings,
+    studios: &HashMap<String, String>,
 ) -> Result<Vec<String>> {
     if db.get_file_organized_at(file_id)?.is_some() {
         return Ok(Vec::new());
     }
     let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let number = number_rules::extract_number(stem, &settings.number_rules);
-    let studios = db.studio_canonical_map()?;
     let studio = db.get_metadata(file_id)?.and_then(|m| m.studio);
     let actors: Vec<String> = db
         .get_file_tags(file_id)?
@@ -57,8 +59,9 @@ pub fn tag_source_folders(
     file_id: i64,
     source: &Path,
     settings: &AppSettings,
+    studios: &HashMap<String, String>,
 ) -> Result<()> {
-    let names = folder_tag_names(db, file_id, source, settings)?;
+    let names = folder_tag_names(db, file_id, source, settings, studios)?;
     if !names.is_empty() {
         db.add_folder_tags(file_id, &names)?;
     }
@@ -119,6 +122,11 @@ mod tests {
         (db, id, settings)
     }
 
+    fn names_for(db: &Database, id: i64, path: &str, settings: &AppSettings) -> Result<Vec<String>> {
+        let studios = db.studio_canonical_map()?;
+        folder_tag_names(db, id, Path::new(path), settings, &studios)
+    }
+
     #[test]
     fn only_classification_folders_become_tags() {
         for (path, expected) in [
@@ -132,7 +140,7 @@ mod tests {
         ] {
             let (db, id, settings) = seeded(path);
             assert_eq!(
-                folder_tag_names(&db, id, Path::new(path), &settings).expect(path),
+                names_for(&db, id, path, &settings).expect(path),
                 expected,
                 "{path}"
             );
@@ -147,7 +155,7 @@ mod tests {
             pattern: r"(?i)(xq)\s?(\d{2})".into(),
             format: "$1-$2".into(),
         }];
-        let names = folder_tag_names(&db, id, Path::new(path), &settings).expect("names");
+        let names = names_for(&db, id, path, &settings).expect("names");
         assert_eq!(names, ["收藏"]);
     }
 
@@ -156,7 +164,7 @@ mod tests {
         let path = "/videos/戶外/a.mp4";
         let (db, id, settings) = seeded(path);
         db.mark_file_organized(id).expect("mark");
-        assert!(folder_tag_names(&db, id, Path::new(path), &settings)
+        assert!(names_for(&db, id, path, &settings)
             .expect("names")
             .is_empty());
     }

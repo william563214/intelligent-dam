@@ -13,7 +13,7 @@ use crate::path_suppression::PathSuppression;
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, dest_matches_mover_identity};
 use crate::settings::AppSettings;
-use crate::studio_fold::resolve_studio_display_name;
+use crate::studio_fold::{resolve_studio_display_name, StudioNames};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -123,7 +123,8 @@ pub fn preview_batch_organize(
         anyhow::bail!("output_template is empty");
     }
 
-    let (ids, studio_canon) = {
+    let mut names = StudioNames::default();
+    let ids = {
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
@@ -135,7 +136,8 @@ pub fn preview_batch_organize(
         let ids = filter_organize_file_ids(&guard, settings, raw)?;
         // #128 shared studio folder spelling for the whole batch
         let studio_canon = guard.studio_canonical_map()?;
-        (ids, studio_canon)
+        names.library(|| studio_canon);
+        ids
     };
 
     let mut batch_studio: HashMap<String, String> = HashMap::new();
@@ -145,7 +147,7 @@ pub fn preview_batch_organize(
             db,
             settings,
             file_id,
-            &studio_canon,
+            &mut names,
             &mut batch_studio,
         )?);
     }
@@ -202,7 +204,7 @@ fn preview_one(
     db: &Arc<Mutex<Database>>,
     settings: &AppSettings,
     file_id: i64,
-    studio_canon: &HashMap<String, String>,
+    names: &mut StudioNames,
     batch_studio: &mut HashMap<String, String>,
 ) -> Result<OrganizePreviewItem> {
     let guard = db
@@ -265,7 +267,7 @@ fn preview_one(
     if pipeline::lacks_organize_metadata(meta.as_ref()) {
         return Ok(keep(OUTCOME_BLOCKED, "尚無刮削資料，保留原位".into()));
     }
-    match pipeline::destination_equals_source(&guard, file_id, settings) {
+    match pipeline::destination_equals_source(&guard, file_id, settings, names) {
         Ok(true) => return Ok(keep(OUTCOME_NOOP, "already at template path".into())),
         Ok(false) => {}
         Err(e) => return Ok(keep(OUTCOME_ERROR, format!("{e:#}"))),
@@ -281,7 +283,7 @@ fn preview_one(
     let studio_resolved = resolve_studio_display_name(
         meta.as_ref().and_then(|m| m.studio.as_deref()),
         &base_dir,
-        studio_canon,
+        names,
         batch_studio,
     );
     let ctx = TemplateContext::from_metadata(
@@ -343,7 +345,8 @@ fn preview_one(
         });
     }
 
-    let folder_tags = folder_tags::folder_tag_names(&guard, file_id, &source, settings)?;
+    let studios = names.library(HashMap::new);
+    let folder_tags = folder_tags::folder_tag_names(&guard, file_id, &source, settings, studios)?;
     Ok(OrganizePreviewItem {
         file_id,
         src_path: path_template::normalize_db_path(&file.path),
@@ -546,15 +549,16 @@ pub fn execute_batch_organize(
     let mut moved = 0usize;
     let mut failed = 0usize;
 
-    let planned_ids = {
+    let (planned_ids, studios) = {
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        guard
+        let planned = guard
             .list_organize_batch_items(batch_id)?
             .into_iter()
             .filter(|i| i.status == "planned")
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (planned, guard.studio_canonical_map()?)
     };
 
     for item in planned_ids {
@@ -602,7 +606,7 @@ pub fn execute_batch_organize(
                 continue;
             }
             guard.update_organize_batch_item_status(item.id, "moving", None)?;
-            folder_tags::tag_source_folders(&guard, file_id, &source, settings)?;
+            folder_tags::tag_source_folders(&guard, file_id, &source, settings, &studios)?;
         }
 
         match pipeline::finalize_move(db, file_id, &source, &dest, suppressions) {
@@ -1444,7 +1448,13 @@ mod tests {
 
         let guard = db.lock().unwrap();
         assert!(
-            !pipeline::destination_equals_source(&guard, id, &settings).expect("eq"),
+            !pipeline::destination_equals_source(
+                &guard,
+                id,
+                &settings,
+                &mut StudioNames::default()
+            )
+            .expect("eq"),
             "destination_equals_source must be false for leftover"
         );
         let opts = pipeline::options_for_existing_file(
@@ -2432,6 +2442,28 @@ mod tests {
             items[0].file_id.is_none(),
             "rebuild must use ON DELETE SET NULL"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_lists_the_output_folder_once_for_the_whole_batch() {
+        let root = temp_root("once");
+        let db = open_db(&root);
+        let ids: Vec<i64> = (0..6)
+            .map(|n| seed_file(&db, &root.join(format!("{n}.mp4")), &format!("Title {n}")))
+            .collect();
+        let mut settings = settings_with_template("{{studio}}/{{title}}.{{ext}}");
+        let out = root.join("library");
+        fs::create_dir_all(&out).expect("mkdir");
+        settings.organize_output_root = out.to_string_lossy().to_string();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = std::rc::Rc::clone(&asked);
+        let preview = crate::file_open::disk_hook::during(
+            move || count.set(count.get() + 1),
+            || preview_batch_organize(&db, &settings, Some(ids)).expect("preview"),
+        );
+        assert_eq!(preview.move_count, 6);
+        assert_eq!(asked.get(), 6 + 1, "each video once and the output folder once");
         let _ = fs::remove_dir_all(&root);
     }
 }

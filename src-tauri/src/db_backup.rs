@@ -1026,34 +1026,36 @@ pub fn maybe_run_auto_backup(
     Ok(Some(result))
 }
 
-/// Background poller for daily automatic backups
+/// Makes the backup due at launch, then polls for daily ones. Both can take long on a
+/// network drive, so not on the window's thread
 pub fn spawn_backup_scheduler(db: Arc<Mutex<Database>>, app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("idam-db-backup".into())
         .spawn(move || {
+            let mut due = (AutoBackupTrigger::Startup, "startup");
             loop {
-                std::thread::sleep(schedule_poll_interval);
+                let (trigger, label) = due;
                 // The app's own store: its lock keeps a save by the user from being undone
                 let settings_store = app.state::<Mutex<SettingsStore>>();
-                match maybe_run_auto_backup(&db, &settings_store, AutoBackupTrigger::Scheduler) {
+                match maybe_run_auto_backup(&db, &settings_store, trigger) {
                     Ok(Some(result)) => {
-                        eprintln!(
-                            "info: scheduled database backup created at {}",
-                            result.path
-                        );
+                        eprintln!("info: {label} database backup created at {}", result.path);
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        eprintln!("warn: scheduled database backup failed: {e:#}");
+                        let message = format!("{label} database backup failed");
+                        eprintln!("warn: {message}: {e:#}");
                         log_db_message(
                             &db,
                             error_log_category_backup,
                             None,
-                            "scheduled database backup failed",
+                            &message,
                             Some(&format!("{e:#}")),
                         );
                     }
                 }
+                due = (AutoBackupTrigger::Scheduler, "scheduled");
+                std::thread::sleep(schedule_poll_interval);
             }
         })
         .expect("spawn db backup scheduler");

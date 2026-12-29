@@ -6414,15 +6414,6 @@ impl Database {
         rows.collect()
     }
 
-    /// Folder tree grouped by scan roots from indexed paths only (#100)
-    pub fn get_folder_tree(
-        &self,
-        scan_roots: &[String],
-    ) -> SqliteResult<Vec<crate::folder_tree::FolderTreeNode>> {
-        let paths = self.list_indexed_file_paths()?;
-        Ok(crate::folder_tree::build_folder_tree(&paths, scan_roots))
-    }
-
     /// Tags with file counts for the tag category page (#101)
     /// Excludes Actor category; uses DISTINCT file_id like query_library tag filters
     pub fn list_tag_categories(
@@ -17386,9 +17377,8 @@ mod tests {
         );
 
         let videos_prefix = videos.to_str().expect("utf8").to_string();
-        let tree = db
-            .get_folder_tree(&[videos_prefix.clone()])
-            .expect("folder tree");
+        let paths = db.list_indexed_file_paths().expect("paths");
+        let tree = crate::folder_tree::build_folder_tree(&paths, &[videos_prefix.clone()]);
         let videos_node = tree
             .iter()
             .find(|n| n.path == videos_prefix || n.path.ends_with("videos"))
