@@ -237,7 +237,7 @@ pub struct Scheduler {
     /// file_ids that currently have a running job
     running_files: HashSet<i64>,
     /// Restores in progress; no job starts meanwhile
-    pauses: usize,
+    paused: bool,
 }
 
 impl Scheduler {
@@ -249,7 +249,7 @@ impl Scheduler {
             jobs: HashMap::new(),
             running: HashSet::new(),
             running_files: HashSet::new(),
-            pauses: 0,
+            paused: false,
         }
     }
 
@@ -365,7 +365,7 @@ impl Scheduler {
     /// Marks that job `Running` only when returned. Same-file-blocked jobs stay
     /// `Queued` at the front of the pending list (never orphaned as Running).
     pub fn dispatch_one(&mut self) -> Option<JobRecord> {
-        if self.pauses > 0 || self.running.len() >= self.concurrency {
+        if self.paused || self.running.len() >= self.concurrency {
             return None;
         }
 
@@ -747,39 +747,22 @@ impl TaskQueue {
             .map_err(|e| format!("queue suppressions lock: {}", e))
     }
 
-    /// No new job starts until the returned guard is dropped; also returns how many still run
-    pub fn pause(&self) -> Result<(QueuePause<'_>, usize), String> {
+    /// No new job starts until the returned guard is dropped; None when already paused
+    pub fn pause(&self) -> Result<Option<QueuePause<'_>>, String> {
         let mut guard = self.inner.lock().map_err(|e| format!("queue lock: {e}"))?;
-        guard.scheduler.pauses += 1;
-        let running = guard.scheduler.running.len();
+        let was_paused = std::mem::replace(&mut guard.scheduler.paused, true);
         drop(guard);
-        Ok((QueuePause(self), running))
+        Ok((!was_paused).then(|| QueuePause(self)))
     }
 
-    /// Cancel every job that has not started; returns how many
-    pub fn cancel_waiting(
-        &self,
-        db: &Arc<Mutex<Database>>,
-        reason: &str,
-    ) -> Result<usize, String> {
-        let cancelled = {
-            let mut guard = self.inner.lock().map_err(|e| format!("queue lock: {e}"))?;
-            guard.scheduler.cancel_waiting(reason)
-        };
-        {
-            let guard = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
-            guard
-                .cancel_queued_jobs(reason)
-                .map_err(|e| format!("cancel queued jobs: {e}"))?;
-            let _ = guard.prune_terminal_jobs(max_terminal_jobs);
-        }
-        self.emit_cancelled(&cancelled, reason);
-        Ok(cancelled.len())
+    pub fn running_job_count(&self) -> Result<usize, String> {
+        let guard = self.inner.lock().map_err(|e| format!("queue lock: {e}"))?;
+        Ok(guard.scheduler.running.len())
     }
 
     /// After a restore, while paused: every job in memory belongs to the replaced library,
-    /// whose file ids may mean other videos now. The jobs saved in the backup do not start
-    /// either. Returns how many jobs were waiting.
+    /// whose file ids may mean other videos now. The scrape and move jobs saved in the backup
+    /// do not start either. Returns how many jobs were waiting.
     pub fn follow_restored_database(
         &self,
         db: &Arc<Mutex<Database>>,
@@ -796,7 +779,7 @@ impl TaskQueue {
             let guard = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
             guard
                 .reset_running_jobs_to_queued()
-                .and_then(|_| guard.cancel_queued_jobs(reason))
+                .and_then(|_| guard.cancel_queued_pipeline_jobs(reason))
                 .map_err(|e| format!("cancel restored jobs: {e}"))?;
         }
         self.recover_from_database_inner(db)?;
@@ -1351,7 +1334,7 @@ pub struct QueuePause<'a>(&'a TaskQueue);
 impl Drop for QueuePause<'_> {
     fn drop(&mut self) {
         let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.scheduler.pauses -= 1;
+        guard.scheduler.paused = false;
         drop(guard);
         self.0.wake_workers();
     }

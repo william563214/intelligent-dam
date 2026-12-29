@@ -595,9 +595,11 @@ export async function executeBatchOrganize(
   return await invoke("execute_batch_organize_command", { plans });
 }
 
-/** #73: undo last organize batch */
-export async function undoLastOrganizeBatch(): Promise<OrganizeUndoResult> {
-  return await invoke("undo_last_organize_batch_command");
+/** #73: undo last organize batch; refused when it is no longer `batchId` */
+export async function undoLastOrganizeBatch(
+  batchId?: number
+): Promise<OrganizeUndoResult> {
+  return await invoke("undo_last_organize_batch_command", { batchId });
 }
 
 /** #73: latest undoable batch (or null) */

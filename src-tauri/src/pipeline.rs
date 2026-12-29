@@ -1224,6 +1224,23 @@ fn heal_move_after_crash(
     Ok(MoveStepOutcome::Moved(desired.to_path_buf()))
 }
 
+/// As they are connected now. The numbers saved with a move can belong to the other drive after
+/// a restart; Windows saves serial numbers, which stay.
+#[cfg(unix)]
+fn on_different_drives(source: &Path, dest: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let drive = |path: &Path| std::fs::metadata(path).ok().map(|meta| meta.dev());
+    match (source.parent().and_then(drive), drive(dest)) {
+        (Some(source), Some(dest)) => source != dest,
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn on_different_drives(_source: &Path, _dest: &Path) -> bool {
+    false
+}
+
 /// S3: when pending recorded a source fs id on the same volume, dest must match it.
 /// Unreadable / missing dest id → refuse (do not silently skip).
 pub(crate) fn pending_fs_id_allows_commit(
@@ -1233,6 +1250,9 @@ pub(crate) fn pending_fs_id_allows_commit(
     let Some(stored) = row.pending_source_fs_id() else {
         return Ok(());
     };
+    if on_different_drives(Path::new(&row.path), dest) {
+        return Ok(());
+    }
     let dest_id = match path_template::read_fs_file_id(dest) {
         Ok(Some(id)) => id,
         Ok(None) => {
@@ -1356,6 +1376,25 @@ pub fn recover_pending_move_for(db: &Arc<Mutex<Database>>, file_id: i64) -> Resu
     Ok(recovered)
 }
 
+/// An overwrite was interrupted and its old video waits as `.idam-bak` on a drive that is away.
+/// Whoever moves the file now would lose the note that this video has to be put back.
+/// The caller holds the [`moving`] claim of this file and ran [`recover_pending_move_for`].
+pub fn refuse_while_old_file_is_away(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<()> {
+    let guard = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+    let Some(row) = guard.get_pending_move_row(file_id)? else {
+        return Ok(());
+    };
+    if Path::new(&row.path).is_file() && is_pending_overwrite(&guard, &row)? {
+        anyhow::bail!(
+            "上次覆蓋中斷，原本的影片還沒放回去（{}）。請先接回它的磁碟再試一次",
+            path_template::primary_idam_bak_path(Path::new(&row.pending_move_to)).display()
+        );
+    }
+    Ok(())
+}
+
 fn recover_one_pending_move(
     db: &Arc<Mutex<Database>>,
     row: &crate::database::PendingMoveRow,
@@ -1477,8 +1516,8 @@ fn commit_recovered_move(
         return Ok(());
     }
 
-    guard.finish_recovered_move(row.file_id, &row.path, &row.pending_move_to)?;
-    Ok(())
+    guard.finish_recovered_move(row.file_id, &row.path, &row.pending_move_to)
+        .map_err(Into::into)
 }
 
 /// The interrupted move was the user's "overwrite", not a plain move.
@@ -1614,6 +1653,7 @@ fn step_move(
         };
         if pending.is_some() {
             let _ = recover_pending_move_for(db, file_id)?;
+            refuse_while_old_file_is_away(db, file_id)?;
             // Reload source after recovery may have updated Files.path
             let guard = db
                 .lock()
@@ -1752,6 +1792,11 @@ fn finalize_move_inner(
     // #66: durable intent + optional source fs id before any filesystem rename
     if !source.is_file() {
         anyhow::bail!("Source is not a file: {}", source.display());
+    }
+    // A batch comes here without looking at an interrupted overwrite first
+    if refuse_while_old_file_is_away(db, file_id).is_err() {
+        recover_pending_move_for(db, file_id)?;
+        refuse_while_old_file_is_away(db, file_id)?;
     }
     // Windows: missing index → None (size/phash only); other IO errors degrade too
     let source_fs_id = path_template::read_fs_file_id(source).unwrap_or_else(|e| {
@@ -3299,6 +3344,26 @@ mod tests {
         assert_eq!(recover_pending_moves(&db).unwrap(), 1);
         let path = db.lock().unwrap().get_file_by_id(file_id).unwrap().path;
         assert!(path_template::paths_equal(Path::new(&path), &dest));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The drives got each other's number at the restart. /dev is another drive than the temp folder
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_move_between_drives_is_recovered_when_their_numbers_changed() {
+        let dir = unique_temp_dir("swapped");
+        let dest = dir.join("a.mp4");
+        fs::write(&dest, b"whole-video").unwrap();
+        let other = dir.join("b.mp4");
+        fs::write(&other, b"x").unwrap();
+        let stored = path_template::read_fs_file_id(&other).unwrap();
+        for (src, moved) in [(dir.join("gone.mp4"), 0), (PathBuf::from("/dev/idam-gone.mp4"), 1)] {
+            let db = open_db();
+            let id = db.insert_file(src.to_str().unwrap(), 11, None).unwrap();
+            db.set_pending_move_to(id, dest.to_str().unwrap(), stored).unwrap();
+            let db = Arc::new(Mutex::new(db));
+            assert_eq!(recover_pending_moves(&db).unwrap(), moved, "{}", src.display());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

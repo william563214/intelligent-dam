@@ -796,7 +796,7 @@ export default function FileBrowser({
     try {
       setBatchBusy(true);
       setBatchMessage(null);
-      const result = await undoLastOrganizeBatch();
+      const result = await undoLastOrganizeBatch(undoableBatch?.id);
       const hint = result.hint ? ` — ${result.hint}` : "";
       setBatchMessage(
         `還原完成：成功 ${result.undone}，拒絕 ${result.refused}（batch #${result.batchId}，狀態 ${result.batch.status}）${hint}`
@@ -808,6 +808,7 @@ export default function FileBrowser({
       setBatchMessage(
         `還原失敗: ${err instanceof Error ? err.message : String(err)}`
       );
+      await refreshUndoable();
     } finally {
       setBatchBusy(false);
     }

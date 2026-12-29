@@ -4848,12 +4848,24 @@ impl Database {
 
     /// Like [`Self::heal_moved_path`], for a file at `new_path` that is known to be ours.
     /// A scan may have imported it as a new video before the move was finished.
+    /// If that entry has data by now, it keeps the file and this one ends as missing.
     pub fn finish_recovered_move(
         &self,
         file_id: i64,
         expected_old_path: &str,
         new_path: &str,
     ) -> SqliteResult<()> {
+        if let Some(owner) = self.find_file_occupying_path(new_path, file_id)? {
+            // These end on their own, so a later try may still join the two entries
+            let busy = self.get_pending_move_to(owner.id)?.is_some()
+                || self.has_running_pipeline_job(owner.id)?;
+            if owner.status != file_status::missing
+                && !busy
+                && !self.is_import_of_moved_file(owner.id, file_id)?
+            {
+                return self.leave_moved_file_to(owner.id, file_id, expected_old_path, new_path);
+            }
+        }
         self.heal_moved_path_inner(
             file_id,
             expected_old_path,
@@ -4861,6 +4873,26 @@ impl Database {
             OrganizedAtWrite::MarkNow,
             true,
         )
+    }
+
+    fn leave_moved_file_to(
+        &self,
+        owner_id: i64,
+        file_id: i64,
+        old_path: &str,
+        new_path: &str,
+    ) -> SqliteResult<()> {
+        self.update_file_status(file_id, file_status::missing)?;
+        self.clear_pending_move_to(file_id)?;
+        self.insert_error_log_with_level(
+            "move",
+            Some(file_id),
+            Some(new_path),
+            &format!("搬移已完成，但檔案已是媒體庫 #{owner_id}；原本的 #{file_id} 標為遺失，兩筆資料都保留"),
+            Some(&format!("source={old_path} dest={new_path}")),
+            "warn",
+        )?;
+        Ok(())
     }
 
     /// `import_id` is the file of `mover_id`, imported again without any data of its own
@@ -7099,12 +7131,13 @@ impl Database {
         Ok(n)
     }
 
-    pub fn cancel_queued_jobs(&self, reason: &str) -> SqliteResult<usize> {
+    /// Fingerprint jobs stay: they move nothing, and a new video is unfinished without one
+    pub fn cancel_queued_pipeline_jobs(&self, reason: &str) -> SqliteResult<usize> {
         self.conn.execute(
             "UPDATE Jobs
              SET status = 'cancelled', error = ?1, retryable = 0,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE status = 'queued'",
+             WHERE status = 'queued' AND type = 'pipeline'",
             params![reason],
         )
     }

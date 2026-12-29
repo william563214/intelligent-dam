@@ -78,6 +78,13 @@ pub fn try_claim(db: &Arc<Mutex<Database>>, work: Work) -> Result<Claim, Work> {
     }
 }
 
+/// What refuses a restore at once. Not single files: running jobs move those, and they end soon.
+pub fn restore_blocker(db: &Arc<Mutex<Database>>) -> Option<Work> {
+    let list = lock_active();
+    let mut works = list.iter().filter(|(id, _)| *id == library(db)).map(|(_, work)| *work);
+    works.find(|work| !matches!(work, Work::File(_)))
+}
+
 impl Drop for Claim {
     fn drop(&mut self) {
         let mut list = lock_active();

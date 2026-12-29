@@ -1505,42 +1505,54 @@ pub fn move_file_via_copy(source: &Path, dest: &Path) -> Result<()> {
     move_file_inner(source, dest, true)
 }
 
-/// Test-only: stop a copy half way and leave its files, like a power cut would
+/// Test-only: something happens in the middle of a move
 #[cfg(test)]
 pub mod copy_fault {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum When {
+        /// The replaced file is set aside, nothing is copied yet
+        BackedUp,
+        /// Half is copied; the move stops here and leaves its files, like in a power cut
+        HalfCopied,
+        /// The copy is complete but does not have its final name yet
+        Copied,
+    }
+
+    type Hook = (When, Box<dyn FnOnce()>);
 
     thread_local! {
         #[allow(non_upper_case_globals)]
-        static crash_mid_copy: Cell<bool> = const { Cell::new(false) };
-    }
-
-    pub fn arm_crash_mid_copy() {
-        crash_mid_copy.with(|f| f.set(true));
-    }
-
-    pub fn take_crash_mid_copy() -> bool {
-        crash_mid_copy.with(|f| f.replace(false))
-    }
-
-    thread_local! {
-        #[allow(non_upper_case_globals)]
-        static copy_hook: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static copy_hook: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
     /// The next move on this thread copies, like between two drives, and runs `hook`
-    /// when the copy is complete but does not have its final name yet
+    pub fn arm_copy_at(when: When, hook: impl FnOnce() + 'static) {
+        copy_hook.with(|h| *h.borrow_mut() = Some((when, Box::new(hook))));
+    }
+
     pub fn arm_copy(hook: impl FnOnce() + 'static) {
-        copy_hook.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        arm_copy_at(When::Copied, hook);
+    }
+
+    pub fn arm_crash_mid_copy() {
+        arm_copy_at(When::HalfCopied, || {});
     }
 
     pub fn copy_armed() -> bool {
         copy_hook.with(|h| h.borrow().is_some())
     }
 
-    pub fn run_copy_hook() {
-        if let Some(hook) = copy_hook.with(|h| h.borrow_mut().take()) {
-            hook();
+    pub fn armed_at(now: When) -> bool {
+        copy_hook.with(|h| h.borrow().as_ref().is_some_and(|(when, _)| *when == now))
+    }
+
+    pub fn run_copy_hook(now: When) {
+        if armed_at(now) {
+            if let Some((_, hook)) = copy_hook.with(|h| h.borrow_mut().take()) {
+                hook();
+            }
         }
     }
 }
@@ -1703,6 +1715,8 @@ fn move_file_overwrite_inner(
         })?;
         backup = Some(bak);
     }
+    #[cfg(test)]
+    copy_fault::run_copy_hook(copy_fault::When::BackedUp);
 
     #[cfg(any(test, feature = "test-support"))]
     let inject_move_fail = overwrite_fault::should_fail_after_backup();
@@ -1734,7 +1748,7 @@ fn move_file_overwrite_inner(
                 );
                 let detail = format!("{rb:#}");
                 eprintln!("path_template: {message}; restore: {detail}");
-                return Err(e).context(format!("{message}; restore: {detail}"));
+                return Err(e).context(NotPutBack(format!("{message}; restore: {detail}")));
             }
         }
     }
@@ -1759,18 +1773,35 @@ fn restore_overwrite_after_fs_error(
         );
     }
     if let Some(bak) = backup {
-        if bak.exists() {
-            rename_free(bak, dest).with_context(|| {
-                format!(
-                    "Failed to restore backup {} → {} (occupant backup at {})",
-                    bak.display(),
-                    dest.display(),
-                    bak.display()
-                )
-            })?;
+        // Its drive is away: nothing is put back, so this is no success
+        if !bak.exists() {
+            anyhow::bail!("{} cannot be reached; is its drive connected?", bak.display());
         }
+        rename_free(bak, dest).with_context(|| {
+            format!(
+                "Failed to restore backup {} → {} (occupant backup at {})",
+                bak.display(),
+                dest.display(),
+                bak.display()
+            )
+        })?;
     }
     Ok(())
+}
+
+/// The overwrite failed and the file it set aside still has its `.idam-bak` name
+#[derive(Debug)]
+struct NotPutBack(String);
+
+impl std::fmt::Display for NotPutBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Keep `pending_move_to` then, so recovery can put the file back.
+pub fn old_file_not_put_back(err: &anyhow::Error) -> bool {
+    err.is::<NotPutBack>()
 }
 
 fn move_file_inner(source: &Path, dest: &Path, force_copy: bool) -> Result<()> {
@@ -1889,11 +1920,12 @@ impl SourceState {
         })
     }
 
-    /// `copy` tells the truth when only the id differs: some network drives change ids
+    /// `copy` tells the truth when only the date or the id differs: a downloader may set the
+    /// date late, and some network drives change ids
     fn is_still(&self, now: &Self, source: &Path, copy: &Path) -> bool {
         self.len == now.len
-            && self.modified == now.modified
-            && (self.id == now.id || same_content(source, copy).unwrap_or(false))
+            && ((self.modified == now.modified && self.id == now.id)
+                || same_content(source, copy).unwrap_or(false))
     }
 }
 
@@ -1957,27 +1989,34 @@ fn remove_moved_source(
     }
 }
 
-/// Another program has the file open, often only for a moment (a thumbnail, a virus scan)
-fn is_busy(err: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    let busy = [libc::EBUSY];
-    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
-    #[cfg(windows)]
-    let busy = [5, 32, 33];
-    err.raw_os_error().is_some_and(|code| busy.contains(&code))
+/// Another program has the file open, often only for a moment (a thumbnail, a virus scan):
+/// how many milliseconds to wait before each new try, empty when waiting does not help
+fn busy_waits(err: &std::io::Error) -> &'static [u64] {
+    match err.raw_os_error() {
+        #[cfg(unix)]
+        Some(libc::EBUSY) => &[100, 200, 400, 800, 1500],
+        // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+        #[cfg(windows)]
+        Some(32 | 33) => &[100, 200, 400, 800, 1500],
+        // ERROR_ACCESS_DENIED: mostly a missing permission, which stays missing
+        #[cfg(windows)]
+        Some(5) => &[100, 200],
+        _ => &[],
+    }
 }
 
-/// Gives up after 3 seconds
 fn retry_while_busy(mut attempt: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
-    for wait in [100, 200, 400, 800, 1500] {
-        match attempt() {
-            Err(e) if is_busy(&e) => {
-                std::thread::sleep(std::time::Duration::from_millis(wait));
-            }
-            done => return done,
-        }
+    let mut tries = 0;
+    loop {
+        let Err(e) = attempt() else {
+            return Ok(());
+        };
+        let Some(wait) = busy_waits(&e).get(tries) else {
+            return Err(e);
+        };
+        std::thread::sleep(std::time::Duration::from_millis(*wait));
+        tries += 1;
     }
-    attempt()
 }
 
 /// Rename to a name nobody uses; never replaces a file
@@ -1997,7 +2036,7 @@ fn copy_is_pointless(rename_err: &std::io::Error) -> bool {
     let refusals = [libc::EACCES, libc::EPERM, libc::EROFS];
     #[cfg(windows)]
     let refusals: [i32; 0] = [];
-    is_busy(rename_err) || rename_err.raw_os_error().is_some_and(|code| refusals.contains(&code))
+    !busy_waits(rename_err).is_empty() || rename_err.raw_os_error().is_some_and(|code| refusals.contains(&code))
 }
 
 fn refused_rename(err: std::io::Error, source: &Path, dest: &Path) -> anyhow::Error {
@@ -2023,8 +2062,6 @@ fn copy_then_remove(
     dest: &Path,
     rename_err: Option<std::io::Error>,
 ) -> Result<()> {
-    use std::io::{Read, Write};
-
     let refuse_existing = || {
         anyhow::anyhow!(
             "Destination already exists (refusing to overwrite): {}",
@@ -2038,53 +2075,42 @@ fn copy_then_remove(
     let tmp = allocate_temp_path(dest);
     let copied = SourceState::read(source)
         .with_context(|| format!("Failed to stat source {}", source.display()))?;
-    let mut src_file = fs::File::open(source).with_context(|| {
-        if let Some(ref err) = rename_err {
-            format!(
-                "Rename failed ({err}) and open source {} also failed",
-                source.display()
-            )
-        } else {
-            format!("Failed to open source {}", source.display())
-        }
-    })?;
-    let src_meta = src_file.metadata().with_context(|| {
-        format!("Failed to stat source {}", source.display())
-    })?;
-    let mut dest_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| {
-            if let Some(ref err) = rename_err {
-                anyhow::anyhow!(
-                    "Rename failed ({err}) and create_new {} also failed: {e}",
-                    tmp.display()
-                )
-            } else {
-                anyhow::anyhow!("create_new {} failed: {e}", tmp.display())
-            }
-        })?;
+    let src_meta = fs::metadata(source)
+        .with_context(|| format!("Failed to stat source {}", source.display()))?;
+    // It cannot be deleted afterwards, and its copy would be locked too
+    #[cfg(target_os = "macos")]
+    if std::os::macos::fs::MetadataExt::st_flags(&src_meta)
+        & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND)
+        != 0
+    {
+        anyhow::bail!("{} is locked in Finder; unlock it first", source.display());
+    }
 
     #[cfg(test)]
-    if copy_fault::take_crash_mid_copy() {
-        dest_file.write_all(b"half")?;
+    if copy_fault::armed_at(copy_fault::When::HalfCopied) {
+        fs::write(&tmp, b"half")?;
+        copy_fault::run_copy_hook(copy_fault::When::HalfCopied);
         anyhow::bail!("injected crash mid-copy");
     }
 
-    let mut buf = [0u8; 64 * 1024];
     let copy_result = (|| -> Result<()> {
-        loop {
-            let n = src_file
-                .read(&mut buf)
-                .with_context(|| format!("Failed reading {}", source.display()))?;
-            if n == 0 {
-                break;
-            }
-            dest_file
-                .write_all(&buf[..n])
-                .with_context(|| format!("Failed writing {}", dest.display()))?;
-        }
+        // Unlike a copy of the bytes alone, this keeps Finder tags and other attributes
+        fs::copy(source, &tmp).with_context(|| {
+            let after = rename_err.as_ref().map(|e| format!("Rename failed ({e}), then "));
+            format!(
+                "{}failed copying {} → {}",
+                after.unwrap_or_default(),
+                source.display(),
+                tmp.display()
+            )
+        })?;
+        clear_read_only(&tmp)
+            .with_context(|| format!("Failed to make {} writable", tmp.display()))?;
+        // Closed at the end: Windows cannot rename or unlink open files
+        let dest_file = fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .with_context(|| format!("Failed to open {}", tmp.display()))?;
         keep_modified(&dest_file, &src_meta);
         dest_file
             .set_permissions(src_meta.permissions())
@@ -2109,11 +2135,8 @@ fn copy_then_remove(
         Ok(())
     })();
 
-    // Close handles first: Windows cannot rename or unlink open files
-    drop(dest_file);
-    drop(src_file);
     #[cfg(test)]
-    copy_fault::run_copy_hook();
+    copy_fault::run_copy_hook(copy_fault::When::Copied);
     if let Err(e) = copy_result {
         let _ = remove_file_even_read_only(&tmp);
         return Err(e);
@@ -2664,6 +2687,10 @@ mod tests {
 
     fn read_only_file(path: &Path) {
         fs::write(path, b"whole-video").unwrap();
+        read_only_file_mode(path);
+    }
+
+    fn read_only_file_mode(path: &Path) {
         let mut permissions = fs::metadata(path).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(path, permissions).unwrap();
@@ -2768,6 +2795,80 @@ mod tests {
         }
     }
 
+    /// A downloader or sync tool sets the date late
+    #[test]
+    fn a_new_date_alone_does_not_stop_a_move() {
+        for overwrite in [false, true] {
+            let dir = unique_temp_dir("new_date");
+            let (src, dest) = (dir.join("a.mp4"), dir.join("b").join("c.mp4"));
+            fs::write(&src, b"whole-video").unwrap();
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            if overwrite {
+                fs::write(&dest, b"old-bytes").unwrap();
+            }
+            let dated = src.clone();
+            copy_fault::arm_copy(move || {
+                let file = fs::OpenOptions::new().write(true).open(dated).unwrap();
+                file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+            });
+            if overwrite {
+                move_file_overwrite(&src, &dest).unwrap();
+            } else {
+                move_file(&src, &dest).unwrap();
+            }
+            assert!(!src.exists());
+            assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copy_keeps_finder_tags() {
+        let tag = "com.apple.metadata:_kMDItemUserTags";
+        for (overwrite, read_only) in [(false, false), (true, false), (true, true)] {
+            let dir = unique_temp_dir("tags");
+            let (src, dest) = (dir.join("a.mp4"), dir.join("b").join("c.mp4"));
+            fs::write(&src, b"whole-video").unwrap();
+            let xattr = |args: &[&str], path: &Path| {
+                std::process::Command::new("/usr/bin/xattr").args(args).arg(path).output().unwrap()
+            };
+            assert!(xattr(&["-w", tag, "red"], &src).status.success());
+            if read_only {
+                read_only_file_mode(&src);
+            }
+            if overwrite {
+                fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                fs::write(&dest, b"old-bytes").unwrap();
+                move_file_overwrite_via_copy(&src, &dest).unwrap();
+            } else {
+                move_file_via_copy(&src, &dest).unwrap();
+            }
+            assert!(!src.exists());
+            assert_eq!(xattr(&["-p", tag], &dest).stdout, b"red\n");
+            assert_eq!(fs::metadata(&dest).unwrap().permissions().readonly(), read_only);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_file_leaves_no_copy_behind() {
+        let dir = unique_temp_dir("locked");
+        let (src, dest) = (dir.join("a.mp4"), dir.join("b").join("c.mp4"));
+        fs::write(&src, b"whole-video").unwrap();
+        let lock = |flag: &str| {
+            std::process::Command::new("/usr/bin/chflags").arg(flag).arg(&src).status().unwrap()
+        };
+        lock("uchg");
+        let moved = move_file_via_copy(&src, &dest);
+        lock("nouchg");
+        moved.unwrap_err();
+        assert_eq!(fs::read(&src).unwrap(), b"whole-video");
+        assert!(file_names(dest.parent().unwrap()).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_complete_copy_stays_when_its_name_is_taken_and_the_source_is_gone() {
         for overwrite in [false, true] {
@@ -2819,6 +2920,9 @@ mod tests {
         assert_eq!(tries(busy, 2), (3, true));
         assert_eq!(tries(refused, 2), (1, false));
         assert_eq!(tries(busy, 99), (6, false));
+        // A missing permission: hundreds of such files must not wait seconds each
+        #[cfg(windows)]
+        assert_eq!((tries(5, 2), tries(5, 99)), ((3, true), (3, false)));
     }
 
     #[cfg(windows)]

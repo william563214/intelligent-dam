@@ -1068,6 +1068,7 @@ pub fn resolve_path_collision(
         if source_is_there || action != "overwrite" {
             pipeline::recover_pending_move_for(db, file_id)
                 .map_err(|e| format!("上次的搬移還沒收尾完成：{e:#}"))?;
+            pipeline::refuse_while_old_file_is_away(db, file_id).map_err(|e| e.to_string())?;
             let now = reload_file_with_metadata(db, file_id)?;
             if now.path_collision.is_none() {
                 return Err(format!("上次的搬移已經完成，檔案在 {}", now.file.path));
@@ -1246,8 +1247,10 @@ pub fn resolve_path_collision(
             let outcome = match path_template::move_file_overwrite(&source, &desired) {
                 Ok(o) => o,
                 Err(e) => {
-                    // The new file may be the only one left: the next try finishes the move
-                    let kept = path_template::copy_was_kept(&e);
+                    // The new file may be the only one left, or the old one waits on a drive
+                    // that is away: the next try finishes the move or puts the old one back
+                    let kept = path_template::copy_was_kept(&e)
+                        || path_template::old_file_not_put_back(&e);
                     if !kept {
                         if let Ok(guard) = db.lock() {
                             let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
@@ -2461,26 +2464,41 @@ pub async fn create_database_backup_command(
 }
 
 /// Jobs know their files by id, which can mean another video in the restored library.
-/// So waiting jobs are dropped with the library they belong to, and running ones must end first.
+/// So waiting jobs are dropped with the library they belong to, and running ones must end first:
+/// `patience` is how long to wait for them. A refused restore changes nothing.
 pub fn restore_database_backup(
     db: &Arc<Mutex<Database>>,
     queue: &TaskQueue,
     backup_path: &std::path::Path,
     dir: &std::path::Path,
     retention: u32,
+    patience: std::time::Duration,
 ) -> Result<crate::db_backup::BackupResult, String> {
-    let (_paused, running) = queue.pause()?;
-    if running > 0 {
-        crate::db_backup::validate_backup_file(backup_path).map_err(|e| format!("{e:#}"))?;
-        // Otherwise the next one starts, and the restore has to wait for hours
-        let cancelled = queue.cancel_waiting(db, "為了還原備份而取消")?;
-        let cancelled = match cancelled {
-            0 => String::new(),
-            n => format!("已取消 {n} 個等待中的工作。"),
-        };
-        return Err(format!(
-            "還有 {running} 個背景工作正在執行，尚未還原備份。{cancelled}請等執行中的工作完成後再還原一次"
-        ));
+    let refused = |busy| crate::db_backup::restore_refused(busy).to_string();
+    let _paused = queue.pause()?.ok_or_else(|| refused(Work::Restore))?;
+    let started = std::time::Instant::now();
+    let mut checked = false;
+    // Without the Restore claim: a running job may still need the claim of its file
+    loop {
+        if let Some(busy) = moving::restore_blocker(db) {
+            return Err(refused(busy));
+        }
+        let running = queue.running_job_count()?;
+        if running == 0 {
+            break;
+        }
+        if !checked {
+            // Nobody should wait for a backup that cannot be used
+            crate::db_backup::validate_backup_file(backup_path).map_err(|e| format!("{e:#}"))?;
+            checked = true;
+            continue;
+        }
+        if started.elapsed() >= patience {
+            return Err(format!(
+                "還有 {running} 個背景工作正在執行，尚未還原備份，等待中的工作都還在。請等執行中的工作完成後再還原一次"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     // The jobs stay as they are when the restore fails
     let result = crate::db_backup::restore_from_backup(db, backup_path, dir, retention)
@@ -2516,7 +2534,8 @@ pub async fn restore_database_backup_command(
     let retention = backup_retention_from_store(&settings_store)?;
     let (db, queue) = (db.inner().clone(), queue.inner().clone());
     tokio::task::spawn_blocking(move || {
-        restore_database_backup(&db, &queue, &backup_path, &dir, retention)
+        let patience = std::time::Duration::from_secs(10 * 60);
+        restore_database_backup(&db, &queue, &backup_path, &dir, retention, patience)
     })
     .await
     .map_err(|e| format!("restore_database_backup join error: {e}"))?
@@ -3333,19 +3352,21 @@ pub async fn execute_batch_organize_command(
 pub fn undo_last_organize_batch(
     db: &Arc<Mutex<Database>>,
     queue: &TaskQueue,
+    batch_id: Option<i64>,
 ) -> Result<crate::batch_organize::OrganizeUndoResult, String> {
     let suppressions = queue.path_suppressions()?;
-    crate::batch_organize::undo_last_organize_batch(db, Some(&suppressions))
+    crate::batch_organize::undo_organize_batch(db, batch_id, Some(&suppressions))
         .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 pub async fn undo_last_organize_batch_command(
+    batch_id: Option<i64>,
     db: State<'_, Arc<Mutex<Database>>>,
     queue: State<'_, Arc<TaskQueue>>,
 ) -> Result<crate::batch_organize::OrganizeUndoResult, String> {
     let (db, queue) = (db.inner().clone(), queue.inner().clone());
-    tokio::task::spawn_blocking(move || undo_last_organize_batch(&db, &queue))
+    tokio::task::spawn_blocking(move || undo_last_organize_batch(&db, &queue, batch_id))
         .await
         .map_err(|e| format!("undo_last_organize_batch join error: {e}"))?
 }
@@ -3671,7 +3692,7 @@ mod path_tests {
         assert_eq!(done.moved, 1);
         assert!(suppressed(&dst_path));
         assert!(!suppressed(src.to_str().unwrap()));
-        assert_eq!(undo_last_organize_batch(&db, &queue).unwrap().undone, 1);
+        assert_eq!(undo_last_organize_batch(&db, &queue, None).unwrap().undone, 1);
         assert!(suppressed(src.to_str().unwrap()));
     }
 
@@ -3794,30 +3815,150 @@ mod move_tests {
         assert_eq!(fs::read(&c.desired).unwrap(), b"new");
     }
 
+    /// The place of the old video is on a drive that goes away in the middle of an overwrite
+    #[cfg(unix)]
     #[test]
-    fn a_backup_cannot_be_restored_while_jobs_or_a_scan_run() {
-        let c = collision();
+    fn the_old_video_comes_back_when_its_drive_was_away_during_an_overwrite() {
+        use copy_fault::When;
+        for when in [When::BackedUp, When::HalfCopied, When::Copied] {
+            for action in ["skip", "suffix", "overwrite"] {
+                let c = collision();
+                let lib = c.desired.parent().unwrap().to_path_buf();
+                let (drive, away) = (lib.with_file_name("volume"), lib.with_file_name("away"));
+                fs::rename(&lib, &drive).unwrap();
+                std::os::unix::fs::symlink(&drive, &lib).unwrap();
+                let (from, to) = (drive.clone(), away.clone());
+                copy_fault::arm_copy_at(when, move || fs::rename(from, to).unwrap());
+
+                let err = c.resolve("overwrite").unwrap_err();
+                let bak = primary_idam_bak_path(&c.desired);
+                assert!(err.contains(bak.to_str().unwrap()), "{when:?}: {err}");
+                for button in ["skip", "suffix", "overwrite"] {
+                    let err = c.resolve(button).unwrap_err();
+                    assert!(err.contains("接回"), "{when:?} {button}: {err}");
+                }
+                // Nor may a batch or the queue forget it
+                let other = c.source.with_file_name("other.mp4");
+                pipeline::finalize_move(&c.db, c.id, &c.source, &other, None).unwrap_err();
+                assert_eq!(pipeline::recover_pending_moves(&c.db).unwrap(), 0);
+                assert_eq!(fs::read(&c.source).unwrap(), b"new");
+
+                fs::rename(&away, &drive).unwrap();
+                if action == "skip" {
+                    // As after a restart
+                    assert_eq!(pipeline::recover_pending_moves(&c.db).unwrap(), 1);
+                    assert_eq!(fs::read(&c.desired).unwrap(), b"old");
+                }
+                c.resolve(action).unwrap_or_else(|e| panic!("{when:?} {action}: {e}"));
+                let mut left: Vec<_> = fs::read_dir(&lib)
+                    .unwrap()
+                    .map(|e| fs::read(e.unwrap().path()).unwrap())
+                    .collect();
+                left.sort();
+                // After "overwrite" the old one is the file for the recycle bin
+                let expected: &[&[u8]] = if action == "skip" { &[b"old"] } else { &[b"new", b"old"] };
+                assert_eq!(left, expected, "{when:?} {action}");
+                let place: &[u8] = if action == "overwrite" { b"new" } else { b"old" };
+                assert_eq!(fs::read(&c.desired).unwrap(), place, "{when:?} {action}");
+            }
+        }
+    }
+
+    #[allow(non_upper_case_globals)]
+    const long: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// One job is running, another one waits
+    fn restore_with_jobs(c: &Collision) -> (u64, PathBuf, PathBuf) {
         let dir = c.desired.with_file_name("backups");
         let backup = crate::db_backup::create_backup(&c.db, &dir, 5, false).unwrap();
-        let restore =
-            || restore_database_backup(&c.db, &c.queue, Path::new(&backup.path), &dir, 5);
-
-        let scan = moving::claim(&c.db, Work::Scan);
-        assert!(restore().unwrap_err().contains("正在掃描"));
-        drop(scan);
-        restore().unwrap();
-
         c.queue.bind_database(Arc::clone(&c.db)).unwrap();
         let add = || c.queue.enqueue_pipeline(c.id, PipelineOptions::default(), None).unwrap();
         let running = add();
         add();
         assert_eq!(c.queue.start_one_for_test(), Some(running));
-        let refused = restore().unwrap_err();
-        assert!(refused.contains("1 個背景工作正在執行"), "{refused}");
-        assert!(refused.contains("已取消 1 個"), "{refused}");
-        assert_eq!(c.queue.status().unwrap().pending, 0);
+        (running, PathBuf::from(backup.path), dir)
+    }
+
+    #[test]
+    fn a_refused_restore_keeps_the_waiting_jobs() {
+        let c = collision();
+        let (running, backup, dir) = restore_with_jobs(&c);
+        let restore = |patience| {
+            let started = std::time::Instant::now();
+            let refused =
+                restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, patience).unwrap_err();
+            assert!(started.elapsed() < long / 2, "{refused}");
+            assert_eq!(c.queue.status().unwrap().pending, 1, "{refused}");
+            refused
+        };
+        let scan = moving::claim(&c.db, Work::Scan);
+        assert!(restore(long).contains("正在掃描"));
+        drop(scan);
+        let organizing = moving::claim(&c.db, Work::Organize);
+        assert!(restore(long).contains("還原上一批"));
+        drop(organizing);
+        assert!(restore(std::time::Duration::ZERO).contains("1 個背景工作正在執行"));
+
+        // A scan that starts while the restore waits
+        let db = Arc::clone(&c.db);
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            moving::claim(&db, Work::Scan)
+        });
+        assert!(restore(long).contains("正在掃描"));
+        drop(scan.join().unwrap());
+
+        // The queue goes on
+        assert_eq!(c.queue.start_one_for_test(), None, "same video");
         c.queue.finish_for_test(running);
-        restore().unwrap();
+        assert!(c.queue.start_one_for_test().is_some());
+    }
+
+    #[test]
+    fn a_restore_waits_for_the_running_job_only() {
+        let c = collision();
+        let (running, backup, dir) = restore_with_jobs(&c);
+        let (db, queue) = (Arc::clone(&c.db), Arc::clone(&c.queue));
+        let (backup2, dir2) = (backup.clone(), dir.clone());
+        let id = c.id;
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            // The job reaches its move only now
+            let moving = moving::try_claim(&db, Work::File(id)).map_err(|busy| format!("{busy:?}"));
+            let second = restore_database_backup(&db, &queue, &backup2, &dir2, 5, long);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let not_started = queue.start_one_for_test().is_none();
+            drop(moving.unwrap());
+            queue.finish_for_test(running);
+            (second.unwrap_err(), not_started)
+        });
+        restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, long).unwrap();
+        let (second, not_started) = worker.join().unwrap();
+        assert!(second.contains("已經在還原備份"), "{second}");
+        assert!(not_started);
+        assert_eq!(c.queue.status().unwrap().pending, 0);
+        restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, long).unwrap();
+    }
+
+    /// Without its fingerprint job a new video would stay "processing"
+    #[test]
+    fn a_restore_keeps_the_fingerprint_jobs_of_the_backup() {
+        let c = collision();
+        let dir = c.desired.with_file_name("backups");
+        c.queue.bind_database(Arc::clone(&c.db)).unwrap();
+        let job = crate::scanner::PhashJob { file_id: c.id, path: c.source.clone() };
+        let phash = c.queue.enqueue_phash(job, None).unwrap();
+        let organize = c.queue.enqueue_pipeline(c.id, PipelineOptions::default(), None).unwrap();
+        let backup = crate::db_backup::create_backup(&c.db, &dir, 5, false).unwrap();
+        restore_database_backup(&c.db, &c.queue, Path::new(&backup.path), &dir, 5, long).unwrap();
+        let status = |id: u64| c.db.lock().unwrap().get_job(id as i64).unwrap().status;
+        assert_eq!((status(phash), status(organize)), ("queued".into(), "cancelled".into()));
+        let restarted = TaskQueue::with_concurrency(1);
+        restarted.bind_database(Arc::clone(&c.db)).unwrap();
+        for queue in [&*c.queue, &restarted] {
+            assert_eq!(queue.status().unwrap().pending, 1);
+            assert_eq!(queue.start_one_for_test(), Some(phash));
+        }
     }
 
     #[test]
@@ -3837,11 +3978,11 @@ mod move_tests {
         let kept = add();
         let broken = dir.join("broken.db");
         fs::write(&broken, b"not a database").unwrap();
-        restore_database_backup(&c.db, &c.queue, &broken, &dir, 5).unwrap_err();
+        restore_database_backup(&c.db, &c.queue, &broken, &dir, 5, long).unwrap_err();
         assert_eq!(c.queue.status().unwrap().pending, 2);
         assert!(c.db.lock().unwrap().get_job(kept as i64).unwrap().status == "queued");
 
-        restore_database_backup(&c.db, &c.queue, Path::new(&backup.path), &dir, 5).unwrap();
+        restore_database_backup(&c.db, &c.queue, Path::new(&backup.path), &dir, 5, long).unwrap();
         assert_eq!(c.queue.status().unwrap().pending, 0);
         assert_eq!(c.queue.start_one_for_test(), None);
         // Nor after a restart
@@ -3887,7 +4028,6 @@ mod move_tests {
             let old = guard.insert_file(c.desired.to_str().unwrap(), 3, None).unwrap();
             guard.mark_path_collision_atomic(c.id, c.desired.to_str().unwrap(), Some(old)).unwrap();
         }
-        let long = std::time::Duration::from_secs(20);
         let (b, b_path, settings) = rival(&c);
         let db = Arc::clone(&c.db);
         let (arrived, wait_arrived) = std::sync::mpsc::channel();

@@ -695,6 +695,17 @@ fn rollback_pre_replace(live_path: &Path, backup_of_live: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn restore_refused(busy: Work) -> anyhow::Error {
+    match busy {
+        Work::Organize => anyhow!(
+            "正在整理或還原檔案，尚未還原備份。請等它完成；整理錯了可以用「還原上一批」復原"
+        ),
+        Work::File(_) => anyhow!("有檔案正在搬移，尚未還原備份。請等它完成後再試一次"),
+        Work::Scan => anyhow!("正在掃描或產生封面，尚未還原備份。請等它完成後再試一次"),
+        Work::Restore => anyhow!("已經在還原備份，請等它完成"),
+    }
+}
+
 /// Replace live DB file with `backup_path` after validation and a pre-restore backup
 ///
 /// On Windows the live SQLite connection MUST be closed before rename/copy.
@@ -706,14 +717,7 @@ pub fn restore_from_backup(
     retention: u32,
 ) -> Result<BackupResult> {
     // Work in progress would go on in the restored library, with nothing to undo it
-    let _restoring = moving::try_claim(db, Work::Restore).map_err(|busy| match busy {
-        Work::Organize => anyhow!(
-            "正在整理或還原檔案，尚未還原備份。請等它完成；整理錯了可以用「還原上一批」復原"
-        ),
-        Work::File(_) => anyhow!("有檔案正在搬移，尚未還原備份。請等它完成後再試一次"),
-        Work::Scan => anyhow!("正在掃描或產生封面，尚未還原備份。請等它完成後再試一次"),
-        Work::Restore => anyhow!("已經在還原備份，請等它完成"),
-    })?;
+    let _restoring = moving::try_claim(db, Work::Restore).map_err(restore_refused)?;
     let _ops = backup_ops_lock()
         .lock()
         .map_err(|e| anyhow!("backup ops lock error: {e}"))?;

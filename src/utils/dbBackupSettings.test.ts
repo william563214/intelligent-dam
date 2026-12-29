@@ -34,6 +34,7 @@ describe("dbBackupSettings", () => {
     const msg = confirm_restore_message("demo.db");
     expect(msg).toContain("demo.db");
     expect(msg).toContain("自動備份");
+    expect(msg).toContain("等待中的背景工作會被取消，需要時請重新加入。");
   });
 
   it("handle_confirm_restore respects dialog result", async () => {

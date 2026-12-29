@@ -17,7 +17,10 @@ const listTags = vi.fn(
 );
 const listStudios = vi.fn(async (): Promise<string[]> => []);
 const getSettings = vi.fn(async () => ({ scanDirectories: [] as string[] }));
-const getLastUndoableOrganizeBatch = vi.fn(async () => null);
+const getLastUndoableOrganizeBatch = vi.fn(
+  async (): Promise<{ id: number } | null> => null
+);
+const undoLastOrganizeBatch = vi.fn();
 
 type event_handler = (event: { payload: unknown }) => void;
 const listen_handlers = new Map<string, event_handler>();
@@ -47,7 +50,7 @@ vi.mock("../api", () => ({
   executeBatchOrganize: vi.fn(),
   organizeEligibleFiles: () => organizeEligibleFiles(),
   previewBatchOrganize: () => previewBatchOrganize(),
-  undoLastOrganizeBatch: vi.fn(),
+  undoLastOrganizeBatch: (...args: unknown[]) => undoLastOrganizeBatch(...args),
 }));
 
 vi.mock("../utils/spritePreview", async (importOriginal) => {
@@ -613,6 +616,32 @@ describe("FileBrowser library query follow-up (#136)", () => {
     await settle_browser();
     expect(by_text("確認執行")!.disabled).toBe(true);
     expect(by_text("預覽整理")).toBeUndefined();
+    await unmount();
+  });
+
+  it("undoes the batch it asked about and asks again after a refusal", async () => {
+    const ask = vi.spyOn(window, "confirm").mockReturnValue(true);
+    getLastUndoableOrganizeBatch.mockResolvedValueOnce({ id: 1 });
+    getLastUndoableOrganizeBatch.mockResolvedValue({ id: 2 });
+    undoLastOrganizeBatch.mockRejectedValue(new Error("請重新確認"));
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const click = async (text: string) => {
+      const button = Array.from(el.querySelectorAll("button")).find((node) =>
+        node.textContent?.startsWith(text)
+      );
+      await act(async () => button!.click());
+      await settle_browser();
+    };
+    for (const id of [1, 2]) {
+      await click("整理");
+      await click("還原上一批");
+      expect(ask.mock.lastCall![0]).toContain(`#${id}`);
+      expect(undoLastOrganizeBatch).toHaveBeenLastCalledWith(id);
+    }
+    expect(el.textContent).toContain("請重新確認");
+    ask.mockRestore();
     await unmount();
   });
 

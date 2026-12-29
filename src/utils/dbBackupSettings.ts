@@ -51,6 +51,7 @@ export function confirm_restore_message(fileLabel: string): string {
     ``,
     `還原前會先自動備份目前資料庫，再以備份檔替換。`,
     `還原期間應用程式會短暫無法存取資料庫。`,
+    `等待中的背景工作會被取消，需要時請重新加入。`,
   ].join("\n");
 }
 

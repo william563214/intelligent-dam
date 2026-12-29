@@ -678,9 +678,19 @@ pub fn execute_batch_organize(
     })
 }
 
-/// One-click undo of the latest batch that still has `moved` / `undo_refused` items
-pub fn undo_last_organize_batch(
+#[cfg(test)]
+fn undo_last_organize_batch(
     db: &Arc<Mutex<Database>>,
+    suppressions: Option<&PathSuppression>,
+) -> Result<OrganizeUndoResult> {
+    undo_organize_batch(db, None, suppressions)
+}
+
+/// One-click undo of the latest batch that still has `moved` / `undo_refused` items.
+/// `confirmed` is the batch the user was asked about; another one is not undone.
+pub fn undo_organize_batch(
+    db: &Arc<Mutex<Database>>,
+    confirmed: Option<i64>,
     suppressions: Option<&PathSuppression>,
 ) -> Result<OrganizeUndoResult> {
     // Waiting would undo the batch that is running now, not the one the user confirmed
@@ -696,6 +706,12 @@ pub fn undo_last_organize_batch(
             .latest_undoable_organize_batch()?
             .ok_or_else(|| anyhow::anyhow!("no undoable organize batch"))?
     };
+    if confirmed.is_some_and(|id| id != batch.id) {
+        anyhow::bail!(
+            "可以還原的批次已經變成 #{}，尚未還原。請重新確認後再按一次「還原上一批」",
+            batch.id
+        );
+    }
 
     {
         let guard = db
@@ -1189,7 +1205,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_move_with_unknown_result_is_finished_after_a_scan_imported_the_file() {
-        for rated in [false, true] {
+        for data in ["", "rating", "title", "play"] {
             let (root, db, id, done) = organize_with_unknown_result("unknown_scan");
             let dst = &done.items[0].dst_path;
             let import = {
@@ -1197,21 +1213,59 @@ mod tests {
                 guard.update_file_status(id, file_status::missing).unwrap();
                 let import = guard.insert_file(dst, done.items[0].size, None).unwrap();
                 guard.set_cover_image_if_empty(import, "/covers/2.jpg").unwrap();
-                if rated {
-                    guard.set_file_rating(import, Some(5)).unwrap();
+                match data {
+                    "rating" => guard.set_file_rating(import, Some(5)).unwrap(),
+                    "title" => {
+                        let mut meta = guard.get_metadata(import).unwrap().unwrap();
+                        meta.title = Some("Scraped".into());
+                        guard.update_metadata(&meta).unwrap();
+                    }
+                    "play" => guard.record_file_play(import).unwrap(),
+                    _ => {}
                 }
                 import
             };
-            assert_eq!(recover_pending_moves(&db).unwrap(), usize::from(!rated));
+            let entry = |id| {
+                let guard = db.lock().unwrap();
+                let snapshot = guard.get_file_personal_snapshot(id).unwrap();
+                format!("{snapshot:?} {:?}", guard.get_metadata(id).unwrap())
+            };
+            let before = entry(import);
+            // The move ends in any case
+            assert_eq!(recover_pending_moves(&db).unwrap(), 1, "{data}");
+            assert_eq!(recover_pending_moves(&db).unwrap(), 0, "{data}");
+            let after = entry(import);
             let guard = db.lock().unwrap();
-            // Data the user gave the new entry is not thrown away
-            assert_eq!(guard.get_file_by_id(import).is_ok(), rated);
+            guard.reconcile_organize_batch_items_of(None).unwrap();
+            let item = &guard.list_organize_batch_items(done.batch_id).unwrap()[0];
             let file = guard.get_file_by_id(id).unwrap();
-            assert_eq!(file.path == *dst, !rated);
-            assert_eq!(file.status == file_status::ready, !rated);
+            if data.is_empty() {
+                assert!(guard.get_file_by_id(import).is_err());
+                assert_eq!((&file.path, file.status.as_str()), (dst, file_status::ready));
+                assert_eq!(item.status, "moved");
+            } else {
+                // Data the user gave the new entry is not thrown away
+                assert_eq!(after, before);
+                assert_eq!(file.path, done.items[0].src_path);
+                assert_eq!(file.status, file_status::missing);
+                assert_eq!(item.status, "failed");
+                let logs = guard.list_error_logs(5).unwrap();
+                let both = [format!("#{import}"), format!("#{id}")];
+                assert!(logs.iter().any(|l| both.iter().all(|id| l.message.contains(id))), "{logs:?}");
+            }
             drop(guard);
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn undo_refuses_another_batch_than_the_confirmed_one() {
+        let (root, db, _, done) = organize_with("undo_other", |_, _, _| {});
+        let err = undo_organize_batch(&db, Some(done.batch_id + 1), None).unwrap_err();
+        assert!(err.to_string().contains(&format!("#{}", done.batch_id)), "{err}");
+        assert!(Path::new(&done.items[0].dst_path).is_file());
+        assert_eq!(undo_organize_batch(&db, Some(done.batch_id), None).unwrap().undone, 1);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

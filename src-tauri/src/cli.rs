@@ -595,13 +595,13 @@ impl Cli<'_> {
 
     fn organize_undo(&mut self, ask: Ask) -> Result<(), String> {
         let (_lock, db) = self.take_library()?;
-        let batch = {
+        let (batch_id, batch) = {
             let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
             let batch = db.latest_undoable_organize_batch().map_err(db_error)?;
             let batch = batch.ok_or("沒有可以還原的整理")?;
             let mut items = db.list_organize_batch_items(batch.id).map_err(db_error)?;
             items.retain(|i| i.status == "moved" || i.status == "undo_refused");
-            items
+            (batch.id, items)
         };
         self.show_result(&json!(batch), |_| {
             let mut text = format!("會還原 {} 部", batch.len());
@@ -611,8 +611,8 @@ impl Cli<'_> {
             text
         })?;
         self.confirm(batch.len(), "還原", ask)?;
-        let result =
-            batch_organize::undo_last_organize_batch(&db, None).map_err(|e| format!("{e:#}"))?;
+        let result = batch_organize::undo_organize_batch(&db, Some(batch_id), None)
+            .map_err(|e| format!("{e:#}"))?;
         self.show_result(&json!(result), |_| format!("已還原 {} 部", result.undone))?;
         let ids: Vec<i64> = batch.iter().map(|i| i.id).collect();
         let left = result.items.iter().filter(|i| ids.contains(&i.id) && i.status != "undone");
