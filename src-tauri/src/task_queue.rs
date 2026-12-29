@@ -319,6 +319,14 @@ impl Scheduler {
             .collect()
     }
 
+    /// True when any job for this file is already Queued or Running
+    pub fn has_active_job(&self, file_id: i64) -> bool {
+        self.jobs.values().any(|j| {
+            j.kind.file_id() == file_id
+                && (j.state == JobState::Queued || j.state == JobState::Running)
+        })
+    }
+
     /// True when a pipeline job for this file is already Queued or Running
     pub fn has_active_pipeline(&self, file_id: i64) -> bool {
         self.jobs.values().any(|j| {
@@ -329,14 +337,6 @@ impl Scheduler {
                     ..
                 } if *fid == file_id
             ) && (j.state == JobState::Queued || j.state == JobState::Running)
-        })
-    }
-
-    /// True when any job for this file is already Queued or Running
-    pub fn has_active_job(&self, file_id: i64) -> bool {
-        self.jobs.values().any(|j| {
-            j.kind.file_id() == file_id
-                && (j.state == JobState::Queued || j.state == JobState::Running)
         })
     }
 
