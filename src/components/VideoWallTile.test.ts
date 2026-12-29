@@ -336,4 +336,26 @@ describe("VideoWallTile", () => {
     expect(onOpen).not.toHaveBeenCalled();
     await unmount();
   });
+
+  it("keeps the decision buttons after an offline drive changed the status", async () => {
+    const { default: VideoWallTile } = await import("./VideoWallTile");
+    const buttons = async (status: string, pending: Partial<FileWithMetadata>) => {
+      const { el, unmount } = await mount(
+        h(VideoWallTile, {
+          fileWithMetadata: sample_item(pending, { status }),
+          onResolveSuspected: vi.fn(async () => undefined),
+          onResolvePathCollision: vi.fn(async () => undefined),
+        })
+      );
+      const names = Array.from(el.querySelectorAll("button")).map((b) => b.textContent);
+      await unmount();
+      return names;
+    };
+    const suspectedDuplicate = { keeperId: 3, keeperPath: "D:/a.mp4", distance: 0 };
+    const pathCollision = { desiredPath: "D:/b.mp4", occupantFileId: null };
+    expect(await buttons("ready", { suspectedDuplicate })).toEqual(["忽略"]);
+    expect(await buttons("ready", { pathCollision })).toEqual(["加後綴", "跳過", "覆蓋"]);
+    expect(await buttons("ready", { suspectedDuplicate, pathCollision })).toEqual(["忽略"]);
+    expect(await buttons("missing", { suspectedDuplicate, pathCollision })).toEqual([]);
+  });
 });

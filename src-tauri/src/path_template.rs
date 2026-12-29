@@ -1428,7 +1428,7 @@ fn is_cross_device_io_error(err: &std::io::Error) -> bool {
 fn rename_noreplace_hardlink_fallback(source: &Path, dest: &Path) -> std::io::Result<()> {
     match fs::hard_link(source, dest) {
         Ok(()) => {
-            remove_moved_source(source, dest)
+            remove_moved_source(source, dest, None)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || is_cross_device_io_error(&e) => {
             Err(e)
@@ -1579,6 +1579,14 @@ pub fn restore_overwrite_files(
     if let Some(bak) = backup {
         if bak.exists() {
             if dest.exists() && !is_same_file_identity(bak, dest) {
+                // Another move may have put its own video here
+                if !same_content(source, dest).unwrap_or(false) {
+                    anyhow::bail!(
+                        "{} is not removed; occupant backup at {}",
+                        dest.display(),
+                        bak.display()
+                    );
+                }
                 let _ = remove_file_even_read_only(dest);
             }
             fs::rename(bak, dest).with_context(|| {
@@ -1657,8 +1665,6 @@ fn move_file_overwrite_inner(
     dest: &Path,
     force_copy: bool,
 ) -> Result<OverwriteMoveResult> {
-    #[cfg(test)]
-    let force_copy = force_copy || copy_fault::copy_armed();
     if !source.is_file() {
         anyhow::bail!("Source is not a file: {}", source.display());
     }
@@ -1705,14 +1711,9 @@ fn move_file_overwrite_inner(
 
     let move_result = if inject_move_fail {
         Err(anyhow::anyhow!("injected overwrite failure after backup"))
-    } else if force_copy {
-        copy_sync_rename_then_remove(source, dest)
     } else {
-        match fs::rename(source, dest) {
-            Ok(()) => Ok(()),
-            Err(e) if copy_is_pointless(&e) => Err(refused_rename(e, source, dest)),
-            Err(_) => copy_sync_rename_then_remove(source, dest),
-        }
+        // Nothing is replaced: whatever is at `dest` now belongs to another move
+        move_file_inner(source, dest, force_copy)
     };
 
     if let Err(e) = move_result {
@@ -1722,7 +1723,7 @@ fn move_file_overwrite_inner(
                 bak_path_hint(backup.as_deref())
             ));
         }
-        match restore_overwrite_after_fs_error(source, dest, backup.as_deref()) {
+        match restore_overwrite_after_fs_error(dest, backup.as_deref()) {
             Ok(()) => return Err(e),
             Err(rb) => {
                 // Combined error like the injected-fail path: include bak so callers
@@ -1744,8 +1745,9 @@ fn move_file_overwrite_inner(
     })
 }
 
+/// Put the replaced file back. Our own copy is gone by now, so a file at `dest` belongs to
+/// somebody else and stays.
 fn restore_overwrite_after_fs_error(
-    source: &Path,
     dest: &Path,
     backup: Option<&Path>,
 ) -> Result<()> {
@@ -1756,20 +1758,9 @@ fn restore_overwrite_after_fs_error(
             bak_path_hint(backup)
         );
     }
-    // Clean partial dest / temp leftovers then put backup back
-    if dest.exists() {
-        if !matches!(source.try_exists(), Ok(true)) {
-            anyhow::bail!(
-                "{} may be the only copy left of {}",
-                dest.display(),
-                source.display()
-            );
-        }
-        let _ = remove_file_even_read_only(dest);
-    }
     if let Some(bak) = backup {
         if bak.exists() {
-            fs::rename(bak, dest).with_context(|| {
+            rename_free(bak, dest).with_context(|| {
                 format!(
                     "Failed to restore backup {} → {} (occupant backup at {})",
                     bak.display(),
@@ -1780,55 +1771,6 @@ fn restore_overwrite_after_fs_error(
         }
     }
     Ok(())
-}
-
-/// Cross-volume safe replace: copy → sync_all → rename into place → delete source
-fn copy_sync_rename_then_remove(source: &Path, dest: &Path) -> Result<()> {
-    let tmp = allocate_temp_path(dest);
-    let copy_outcome = (|| -> Result<()> {
-        let src_meta = fs::metadata(source)
-            .with_context(|| format!("Failed to stat source {}", source.display()))?;
-        fs::copy(source, &tmp)
-            .with_context(|| format!("Copy to temp {} failed", tmp.display()))?;
-        {
-            // The copy of a read-only file is read-only too, and could not be opened to sync it
-            let read_only = clear_read_only(&tmp)
-                .with_context(|| format!("Failed to make temp {} writable", tmp.display()))?;
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .open(&tmp)
-                .with_context(|| format!("Failed to open temp {} for sync", tmp.display()))?;
-            keep_modified(&file, &src_meta);
-            if let Some(read_only) = read_only {
-                file.set_permissions(read_only)
-                    .with_context(|| format!("Failed to set permissions on {}", tmp.display()))?;
-            }
-            file.sync_all()
-                .with_context(|| format!("Failed to sync_all temp {}", tmp.display()))?;
-        }
-        #[cfg(test)]
-        copy_fault::run_copy_hook();
-        fs::rename(&tmp, dest).with_context(|| {
-            format!(
-                "Failed to rename temp {} → {}",
-                tmp.display(),
-                dest.display()
-            )
-        })?;
-        remove_moved_source(source, dest).with_context(|| {
-            format!(
-                "Copied to {} but failed to remove source {}",
-                dest.display(),
-                source.display()
-            )
-        })?;
-        Ok(())
-    })();
-
-    if copy_outcome.is_err() {
-        let _ = remove_file_even_read_only(&tmp);
-    }
-    copy_outcome
 }
 
 fn move_file_inner(source: &Path, dest: &Path, force_copy: bool) -> Result<()> {
@@ -1857,7 +1799,7 @@ fn move_file_inner(source: &Path, dest: &Path, force_copy: bool) -> Result<()> {
     }
 
     if !force_copy {
-        match rename_noreplace(source, dest) {
+        match rename_free(source, dest) {
             Ok(()) => return Ok(()),
             Err(rename_err) if rename_err.kind() == std::io::ErrorKind::AlreadyExists => {
                 anyhow::bail!(
@@ -1894,7 +1836,7 @@ fn clear_read_only(path: &Path) -> std::io::Result<Option<fs::Permissions>> {
 }
 
 /// Windows refuses to delete read-only files, though renaming them is fine
-fn remove_file_even_read_only(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_file_even_read_only(path: &Path) -> std::io::Result<()> {
     let refused = match fs::remove_file(path) {
         Err(e) if cfg!(windows) => e,
         done => return done,
@@ -1930,11 +1872,78 @@ pub fn copy_was_kept(err: &anyhow::Error) -> bool {
         .any(|e| e.downcast_ref::<std::io::Error>().is_some_and(is_both_kept))
 }
 
-/// Last step of a copy: `dest` is complete, so `source` goes.
+/// What the source was when its copy started
+struct SourceState {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    id: Option<FsFileId>,
+}
+
+impl SourceState {
+    fn read(source: &Path) -> std::io::Result<Self> {
+        let meta = fs::metadata(source)?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            id: read_fs_file_id(source).ok().flatten(),
+        })
+    }
+
+    /// `copy` tells the truth when only the id differs: some network drives change ids
+    fn is_still(&self, now: &Self, source: &Path, copy: &Path) -> bool {
+        self.len == now.len
+            && self.modified == now.modified
+            && (self.id == now.id || same_content(source, copy).unwrap_or(false))
+    }
+}
+
+/// Two separate files with the same bytes; false for two names of one file,
+/// so the caller may delete one of them
+pub fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::{BufRead, BufReader};
+    if is_same_file_identity(a, b) {
+        return Ok(false);
+    }
+    let (a, b) = (fs::File::open(a)?, fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut a = BufReader::with_capacity(1 << 20, a);
+    let mut b = BufReader::with_capacity(1 << 20, b);
+    loop {
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let n = left.len().min(right.len());
+        if n == 0 {
+            return Ok(left.is_empty() && right.is_empty());
+        }
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        a.consume(n);
+        b.consume(n);
+    }
+}
+
+/// Last step of a copy: `dest` is complete, so `source` goes, if it is still what was copied.
 ///
 /// A delete can be done and still report an error (network drives), so `dest` is only
 /// taken back when the source is certainly there.
-fn remove_moved_source(source: &Path, dest: &Path) -> std::io::Result<()> {
+fn remove_moved_source(
+    source: &Path,
+    dest: &Path,
+    copied: Option<&SourceState>,
+) -> std::io::Result<()> {
+    if let Some(copied) = copied {
+        match SourceState::read(source) {
+            Ok(now) if copied.is_still(&now, source, dest) => {}
+            Ok(_) => {
+                let _ = remove_file_even_read_only(dest);
+                return Err(std::io::Error::other("the file changed while it was being moved"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(std::io::Error::other(BothKept(e))),
+        }
+    }
     let Err(refused) = remove_file_even_read_only(source) else {
         return Ok(());
     };
@@ -1948,14 +1957,47 @@ fn remove_moved_source(source: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Another program has the file open, often only for a moment (a thumbnail, a virus scan)
+fn is_busy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let busy = [libc::EBUSY];
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    #[cfg(windows)]
+    let busy = [5, 32, 33];
+    err.raw_os_error().is_some_and(|code| busy.contains(&code))
+}
+
+/// Gives up after 3 seconds
+fn retry_while_busy(mut attempt: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    for wait in [100, 200, 400, 800, 1500] {
+        match attempt() {
+            Err(e) if is_busy(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            done => return done,
+        }
+    }
+    attempt()
+}
+
+/// Rename to a name nobody uses; never replaces a file
+fn rename_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_while_busy(|| match rename_noreplace(from, to) {
+        // Windows: its raw call rejects paths over 260 characters, std's does not
+        Err(e) if cfg!(windows) && e.kind() != std::io::ErrorKind::AlreadyExists && !to.exists() => {
+            fs::rename(from, to)
+        }
+        done => done,
+    })
+}
+
 /// The rename was refused for a reason that also refuses deleting the source after a copy
 fn copy_is_pointless(rename_err: &std::io::Error) -> bool {
     #[cfg(unix)]
-    let refusals = [libc::EACCES, libc::EPERM, libc::EBUSY, libc::EROFS];
-    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    let refusals = [libc::EACCES, libc::EPERM, libc::EROFS];
     #[cfg(windows)]
-    let refusals = [5, 32, 33];
-    rename_err.raw_os_error().is_some_and(|code| refusals.contains(&code))
+    let refusals: [i32; 0] = [];
+    is_busy(rename_err) || rename_err.raw_os_error().is_some_and(|code| refusals.contains(&code))
 }
 
 fn refused_rename(err: std::io::Error, source: &Path, dest: &Path) -> anyhow::Error {
@@ -1994,6 +2036,8 @@ fn copy_then_remove(
         return Err(refuse_existing());
     }
     let tmp = allocate_temp_path(dest);
+    let copied = SourceState::read(source)
+        .with_context(|| format!("Failed to stat source {}", source.display()))?;
     let mut src_file = fs::File::open(source).with_context(|| {
         if let Some(ref err) = rename_err {
             format!(
@@ -2070,32 +2114,35 @@ fn copy_then_remove(
     drop(src_file);
     #[cfg(test)]
     copy_fault::run_copy_hook();
-    let place = || match rename_noreplace(&tmp, dest) {
-        // Windows: its raw call rejects paths over 260 characters, std's does not
-        Err(e) if cfg!(windows) && e.kind() != std::io::ErrorKind::AlreadyExists && !dest.exists() => {
-            fs::rename(&tmp, dest)
-        }
-        other => other,
-    };
-    let placed = copy_result.and_then(|()| {
-        place().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                refuse_existing()
-            } else {
-                anyhow::Error::new(e).context(format!(
-                    "Failed to rename temp {} → {}",
-                    tmp.display(),
-                    dest.display()
-                ))
-            }
-        })
-    });
-    if let Err(e) = placed {
+    if let Err(e) = copy_result {
         let _ = remove_file_even_read_only(&tmp);
         return Err(e);
     }
+    if let Err(e) = rename_free(&tmp, dest) {
+        let err = if e.kind() == std::io::ErrorKind::AlreadyExists {
+            refuse_existing()
+        } else {
+            anyhow::Error::new(e).context(format!(
+                "Failed to rename temp {} → {}",
+                tmp.display(),
+                dest.display()
+            ))
+        };
+        if matches!(source.try_exists(), Ok(true)) {
+            let _ = remove_file_even_read_only(&tmp);
+            return Err(err);
+        }
+        // The copy may be the only file left: give it a name that no cleanup takes
+        let free = unique_destination_avoiding(dest, |path| path.exists());
+        let kept = if rename_free(&tmp, &free).is_ok() { free } else { tmp };
+        return Err(err.context(format!(
+            "{} may be gone; its complete copy is at {}",
+            source.display(),
+            kept.display()
+        )));
+    }
 
-    remove_moved_source(source, dest).with_context(|| {
+    remove_moved_source(source, dest, Some(&copied)).with_context(|| {
         format!(
             "Copied to {} but failed to remove source {}",
             dest.display(),
@@ -2682,6 +2729,114 @@ mod tests {
             assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A downloader or remux tool finishes a better version while the old one is copied
+    #[test]
+    fn a_source_replaced_during_the_copy_stays() {
+        for (overwrite, same_size) in [(false, false), (false, true), (true, true)] {
+            let dir = unique_temp_dir("replaced");
+            let (src, dest) = (dir.join("a.mp4"), dir.join("b").join("c.mp4"));
+            fs::write(&src, b"version-1").unwrap();
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            if overwrite {
+                fs::write(&dest, b"old-bytes").unwrap();
+            }
+            let new: &[u8] = if same_size { b"version-2" } else { b"version-two" };
+            let (new_file, target) = (dir.join("new.tmp"), src.clone());
+            copy_fault::arm_copy(move || {
+                let date = fs::metadata(&target).unwrap().modified().unwrap();
+                fs::write(&new_file, new).unwrap();
+                let file = fs::OpenOptions::new().write(true).open(&new_file).unwrap();
+                file.set_modified(date).unwrap();
+                drop(file);
+                fs::rename(new_file, target).unwrap();
+            });
+            let err = if overwrite {
+                move_file_overwrite(&src, &dest).unwrap_err()
+            } else {
+                move_file(&src, &dest).unwrap_err()
+            };
+            assert!(format!("{err:#}").contains("changed while"), "{err:#}");
+            assert_eq!(fs::read(&src).unwrap(), new);
+            if overwrite {
+                assert_eq!(fs::read(&dest).unwrap(), b"old-bytes");
+            }
+            let left: &[&str] = if overwrite { &["c.mp4"] } else { &[] };
+            assert_eq!(file_names(dest.parent().unwrap()), left);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_complete_copy_stays_when_its_name_is_taken_and_the_source_is_gone() {
+        for overwrite in [false, true] {
+            let dir = unique_temp_dir("only_copy");
+            let (src, dest) = (dir.join("a.mp4"), dir.join("b").join("c.mp4"));
+            fs::write(&src, b"whole-video").unwrap();
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            if overwrite {
+                fs::write(&dest, b"old-bytes").unwrap();
+            }
+            let (gone, taken) = (src.clone(), dest.clone());
+            copy_fault::arm_copy(move || {
+                fs::remove_file(gone).unwrap();
+                fs::write(taken, b"x").unwrap();
+            });
+            let err = if overwrite {
+                move_file_overwrite(&src, &dest).unwrap_err()
+            } else {
+                move_file(&src, &dest).unwrap_err()
+            };
+            let kept = dest.with_file_name("c_2.mp4");
+            assert!(format!("{err:#}").contains(kept.to_str().unwrap()), "{err:#}");
+            assert_eq!(fs::read(&kept).unwrap(), b"whole-video");
+            assert_eq!(fs::read(&dest).unwrap(), b"x");
+            if overwrite {
+                assert_eq!(fs::read(primary_idam_bak_path(&dest)).unwrap(), b"old-bytes");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn only_a_busy_file_is_tried_again() {
+        let tries = |code: i32, busy_times: usize| {
+            let mut tries = 0;
+            let result = retry_while_busy(|| {
+                tries += 1;
+                if tries > busy_times {
+                    return Ok(());
+                }
+                Err(std::io::Error::from_raw_os_error(code))
+            });
+            (tries, result.is_ok())
+        };
+        #[cfg(unix)]
+        let (busy, refused) = (libc::EBUSY, libc::EACCES);
+        #[cfg(windows)]
+        let (busy, refused) = (32, 17);
+        assert_eq!(tries(busy, 2), (3, true));
+        assert_eq!(tries(refused, 2), (1, false));
+        assert_eq!(tries(busy, 99), (6, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_video_open_for_a_moment_is_moved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = unique_temp_dir("moment");
+        let (src, dest) = (dir.join("a.mp4"), dir.join("b.mp4"));
+        fs::write(&src, b"whole-video").unwrap();
+        let thumbnail = fs::OpenOptions::new().read(true).share_mode(1).open(&src).unwrap();
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(thumbnail);
+        });
+        move_file(&src, &dest).unwrap();
+        closing.join().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1346,7 +1346,14 @@ pub fn recover_pending_move_for(db: &Arc<Mutex<Database>>, file_id: i64) -> Resu
     let Some(row) = row else {
         return Ok(false);
     };
-    recover_one_pending_move(db, &row)
+    let recovered = recover_one_pending_move(db, &row)?;
+    if recovered {
+        // A batch left this item open; without this, undo finds it only after a restart
+        db.lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?
+            .reconcile_organize_batch_items_of(Some(file_id))?;
+    }
+    Ok(recovered)
 }
 
 fn recover_one_pending_move(
@@ -1364,16 +1371,28 @@ fn recover_one_pending_move(
     // Crash before the source was gone → abandon intent and tidy up after it
     if source.is_file() {
         path_template::discard_unfinished_copies(dest);
-        let guard = db
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        if is_pending_overwrite(&guard, row)? {
+        let lock = || {
+            db.lock()
+                .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))
+        };
+        let overwrite = is_pending_overwrite(&*lock()?, row)?;
+        if overwrite {
             if !source_parent_reachable(dest) {
                 // The original waits on an offline drive: look again next time
                 return Ok(false);
             }
-            restore_original_after_crash(&guard, row)?;
+            // Reads whole videos, so without the database lock
+            if let Some((message, detail)) = restore_original_after_crash(source, dest)? {
+                let _ = lock()?.insert_error_log(
+                    "path_collision",
+                    Some(row.file_id),
+                    Some(&row.pending_move_to),
+                    message,
+                    Some(&detail),
+                );
+            }
         }
+        let guard = lock()?;
         guard.clear_pending_move_to_logged(row.file_id, Some(&row.path))?;
         return Ok(true);
     }
@@ -1458,48 +1477,51 @@ fn commit_recovered_move(
         return Ok(());
     }
 
-    guard.heal_moved_path(row.file_id, &row.path, &row.pending_move_to)?;
+    guard.finish_recovered_move(row.file_id, &row.path, &row.pending_move_to)?;
     Ok(())
 }
 
-/// The interrupted move was the user's "overwrite", not a plain move
+/// The interrupted move was the user's "overwrite", not a plain move.
+/// The status does not tell: while the drive was away, it became missing.
 fn is_pending_overwrite(guard: &Database, row: &crate::database::PendingMoveRow) -> Result<bool> {
     let collision = guard.get_pending_path_collision(row.file_id)?;
-    Ok(row.status == file_status::path_collision
-        && collision.is_some_and(|c| {
-            path_template::normalize_db_path(&c.desired_path)
-                == path_template::normalize_db_path(&row.pending_move_to)
-        }))
+    Ok(collision.is_some_and(|c| {
+        path_template::normalize_db_path(&c.desired_path)
+            == path_template::normalize_db_path(&row.pending_move_to)
+    }))
 }
 
-/// The overwrite never happened, so the file it set aside goes back to its place
+/// The overwrite never happened, so the file it set aside goes back to its place.
+/// Returns what to write to the error log.
 fn restore_original_after_crash(
-    guard: &Database,
-    row: &crate::database::PendingMoveRow,
-) -> Result<()> {
-    let dest = Path::new(&row.pending_move_to);
-    if dest.exists() {
-        return Ok(());
-    }
-    let (message, detail) = match path_template::lookup_occupant_bak(dest) {
-        path_template::OccupantBakLookup::Missing => return Ok(()),
-        path_template::OccupantBakLookup::Primary(bak) => {
-            move_file(&bak, dest)?;
-            ("restored the original after an interrupted overwrite", bak.display().to_string())
+    source: &Path,
+    dest: &Path,
+) -> Result<Option<(&'static str, String)>> {
+    let bak = match path_template::lookup_occupant_bak(dest) {
+        path_template::OccupantBakLookup::Missing => return Ok(None),
+        path_template::OccupantBakLookup::Primary(bak) => bak,
+        path_template::OccupantBakLookup::Ambiguous { extras } => {
+            return Ok(Some((
+                "interrupted overwrite: the original is one of several .idam-bak files, rename it back",
+                format!("{extras:?}"),
+            )))
         }
-        path_template::OccupantBakLookup::Ambiguous { extras } => (
-            "interrupted overwrite: the original is one of several .idam-bak files, rename it back",
-            format!("{extras:?}"),
-        ),
     };
-    let _ = guard.insert_error_log(
-        "path_collision",
-        Some(row.file_id),
-        Some(&row.pending_move_to),
-        message,
-        Some(&detail),
-    );
-    Ok(())
+    if dest.exists() {
+        // Our copy, left there while nobody could tell whether the source was gone
+        if !path_template::same_content(source, dest).unwrap_or(false) {
+            return Ok(Some((
+                "interrupted overwrite: another file is in the original's place, the original stays as .idam-bak",
+                bak.display().to_string(),
+            )));
+        }
+        path_template::remove_file_even_read_only(dest)?;
+    }
+    move_file(&bak, dest)?;
+    Ok(Some((
+        "restored the original after an interrupted overwrite",
+        bak.display().to_string(),
+    )))
 }
 
 /// Render template move on disk then update Files.path
