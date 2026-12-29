@@ -190,10 +190,13 @@ pub fn cache_roots(app_data_dir: &Path) -> Vec<PathBuf> {
     ]
 }
 
+fn is_separator(c: char) -> bool {
+    c == '/' || c == '\\'
+}
+
 /// Length of the part of `path` that names the drive, share or mounted disk:
 /// `D:`, `//server/share`, `/Volumes/Name`, `/media/user/Name`
 fn volume_len(path: &str) -> Option<usize> {
-    let is_separator = |c: char| c == '/' || c == '\\';
     let bytes = path.as_bytes();
     if bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return Some(2);
@@ -203,6 +206,11 @@ fn volume_len(path: &str) -> Option<usize> {
         let mut ends = rest.match_indices(is_separator).map(|(i, _)| start + i);
         ends.nth(names - 1).filter(|end| *end > start)
     };
+    // A folder that stands for the disks of a computer
+    #[cfg(test)]
+    if let Some(at) = path.find(tests::volumes_dir) {
+        return names_after(at + tests::volumes_dir.len() + 1, 1);
+    }
     if path.starts_with("//") || path.starts_with("\\\\") {
         return names_after(2, 2);
     }
@@ -220,6 +228,48 @@ fn volume_len(path: &str) -> Option<usize> {
         }
     }
     None
+}
+
+fn volume_root(path: &str) -> Option<PathBuf> {
+    volume_len(path).map(|len| {
+        // `D:` alone is the current folder on that drive
+        let end = path[len..].chars().next().map_or(len, |c| len + c.len_utf8());
+        PathBuf::from(&path[..end])
+    })
+}
+
+/// The first folder of `path` on its drive: another disk may be there under the same name
+fn first_folder(path: &str) -> Option<PathBuf> {
+    let start = volume_len(path)? + 1;
+    let end = start + path.get(start..)?.find(is_separator)?;
+    Some(PathBuf::from(&path[..end]))
+}
+
+fn same_disk(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let disk = |path: &Path| std::os::unix::fs::MetadataExt::dev(&fs::metadata(path).ok()?).into();
+    #[cfg(not(unix))]
+    let disk = |path: &Path| Some(crate::path_template::disk_number(path)).filter(|n| *n != 0);
+    let (a, b): (Option<u64>, Option<u64>) = (disk(a), disk(b));
+    a.is_some() && a == b
+}
+
+/// Whether the file at `old`, which is not there, may still be on a disk that is away.
+/// Otherwise it was renamed or moved, and is the file at `new` now. When another disk has the
+/// name of the first one and a copy of its folders, the two cases look the same.
+pub(crate) fn may_return(old: &str, new: &str, watched: &[PathBuf]) -> bool {
+    if volume_root(old).is_some_and(|root| !root.is_dir()) {
+        return true;
+    }
+    let (old, new) = (Path::new(old), Path::new(new));
+    if !old.ancestors().skip(1).find(|p| p.exists()).is_some_and(|p| same_disk(p, new)) {
+        return true;
+    }
+    // A folder that was renamed still has everything at the same place inside
+    let first = old.to_str().and_then(first_folder);
+    first.iter().chain(watched).any(|root| {
+        old.strip_prefix(root).is_ok_and(|inside| !root.is_dir() && !new.ends_with(inside))
+    })
 }
 
 /// Names of the file and its folder, and the path within its drive
@@ -250,13 +300,9 @@ impl DriveCheck {
     }
 
     fn roots(&self, path: &str) -> Vec<PathBuf> {
-        let volume = volume_len(path).map(|len| {
-            // `D:` alone is the current folder on that drive
-            let end = path[len..].chars().next().map_or(len, |c| len + c.len_utf8());
-            PathBuf::from(&path[..end])
-        });
         let watched = self.watched.iter().filter(|root| Path::new(path).starts_with(root));
-        volume.into_iter().chain(watched.cloned()).collect()
+        let volume = volume_root(path).into_iter().chain(first_folder(path));
+        volume.chain(watched.cloned()).collect()
     }
 
     pub(crate) fn is_offline(&mut self, path: &str) -> bool {
@@ -682,7 +728,7 @@ pub mod test_hooks {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::database::Database;
     use crate::metadata_merge;
@@ -1315,6 +1361,10 @@ mod tests {
 
     const HASH: &str = "abcdabcdabcdabcd";
 
+    /// Every folder in one of this name is taken for a disk
+    #[allow(non_upper_case_globals)]
+    pub(crate) const volumes_dir: &str = "idam-volumes";
+
     /// A file that was just found, hashed like the scan and the watcher do it
     fn found(db: &Database, path: &Path) -> (i64, crate::scanner::PhashApplyOutcome) {
         let size = fs::metadata(path).unwrap().len();
@@ -1333,6 +1383,7 @@ mod tests {
         write_file(&original, b"same");
         let id = db.insert_file(original.to_str().unwrap(), 4, Some(HASH.into())).unwrap();
         db.set_file_rating(id, Some(5)).unwrap();
+        db.remember_watched(drive.to_str().unwrap(), 0, "folder").unwrap();
 
         fs::rename(&drive, &away).unwrap();
         let backup = tmp.path().join("backup").join("a.mp4");
@@ -1354,6 +1405,57 @@ mod tests {
         let copy = tmp.path().join("copy.mp4");
         write_file(&copy, b"same");
         assert!(matches!(found(&db, &copy).1, PhashApplyOutcome::SkippedDuplicate { .. }));
+    }
+
+    /// Nothing is away, so a backup is no original that returns
+    #[test]
+    fn a_backup_is_still_dropped_after_the_library_folder_was_renamed() {
+        use crate::scanner::PhashApplyOutcome;
+        // The disk has a name of its own or not, and the folder is watched or not
+        for (volumes, is_watched) in [("plain", true), (volumes_dir, true), (volumes_dir, false)] {
+            let tmp = TempDir::new().unwrap();
+            let db = open_db(tmp.path());
+            let disk = tmp.path().join(volumes).join("disk");
+            let (old, new) = (disk.join("Videos"), disk.join("Movies"));
+            write_file(&old.join("ABC/ABC.mp4"), b"same");
+            if is_watched {
+                db.remember_watched(old.to_str().unwrap(), 0, "folder").unwrap();
+            }
+            let (id, _) = found(&db, &old.join("ABC/ABC.mp4"));
+            fs::rename(&old, &new).unwrap();
+            assert_eq!(found(&db, &new.join("ABC/ABC.mp4")).1, PhashApplyOutcome::Written);
+            let row = db.get_file_by_id(id).unwrap();
+            assert!(Path::new(&row.path).exists(), "linked again: {}", row.path);
+
+            let backup = tmp.path().join(volumes).join("backup/Videos/ABC/ABC.mp4");
+            write_file(&backup, b"same");
+            let outcome = found(&db, &backup).1;
+            let dropped = matches!(outcome, PhashApplyOutcome::SkippedDuplicate { .. });
+            assert!(dropped, "{volumes} {is_watched}: {outcome:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_file_that_may_be_on_an_absent_disk_may_return() {
+        let tmp = TempDir::new().unwrap();
+        let volumes = tmp.path().join(volumes_dir);
+        let at = |path: &str| volumes.join(path).to_str().unwrap().to_string();
+        write_file(Path::new(&at("D/copies/a.mp4")), b"same");
+        write_file(Path::new(&at("D/Movies/ABC/a.mp4")), b"same");
+        for (old, new, expected) in [
+            ("C/Videos/ABC/a.mp4", "D/copies/a.mp4", true),
+            ("C/Videos/ABC/a.mp4", "D/Movies/ABC/a.mp4", true),
+            // Another disk has the name now, or the folder was renamed
+            ("D/Videos/ABC/a.mp4", "D/copies/a.mp4", true),
+            ("D/Videos/ABC/a.mp4", "D/Movies/ABC/a.mp4", false),
+            ("D/Movies/XYZ/a.mp4", "D/Movies/ABC/a.mp4", false),
+        ] {
+            assert_eq!(may_return(&at(old), &at(new), &[]), expected, "{old} {new}");
+        }
+        #[cfg(target_os = "linux")]
+        if !same_disk(Path::new("/dev/shm"), Path::new("/proc")) {
+            assert!(may_return("/dev/shm/no such file.mp4", "/proc/version", &[]));
+        }
     }
 
     #[test]
@@ -1437,7 +1539,7 @@ mod tests {
             let used = |letter: &char| Path::new(&format!("{letter}:\\")).exists();
             let free = ('D'..='Z').find(|letter| !used(letter)).unwrap();
             assert!(offline(&format!("{free}:\\lib\\a.mp4")));
-            assert!(!offline("C:\\no such folder\\a.mp4"));
+            assert!(!offline("C:\\a.mp4"));
         }
 
         // One look for all files of a drive, until told that something changed
@@ -1457,7 +1559,7 @@ mod tests {
             let id = db.insert_file("/v/keep.mp4", 1, Some(HASH.into())).unwrap();
             db.remember_watched("/v/left.mp4", 3, "left").unwrap();
             db.conn
-                .execute_batch("DROP TABLE RelinkedPaths; DROP TABLE UnfinishedFiles; PRAGMA user_version = 22;")
+                .execute_batch("DROP TRIGGER unfinished_files_au_path; DROP TABLE RelinkedPaths; DROP TABLE UnfinishedFiles; PRAGMA user_version = 22;")
                 .unwrap();
             id
         };

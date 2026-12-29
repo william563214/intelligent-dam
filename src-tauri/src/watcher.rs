@@ -1048,6 +1048,12 @@ impl Unfinished {
     }
 }
 
+/// The file is not deleted: the drive or the watched folder that holds it cannot be reached
+fn is_away(path: &str, folders: &[String]) -> bool {
+    let watched = folders.iter().map(|f| normalize_db_path(f).into()).collect();
+    !Path::new(path).exists() && DriveCheck::new(watched).is_offline(path)
+}
+
 struct Finished {
     file: Unfinished,
     size: u64,
@@ -1073,8 +1079,7 @@ fn next_finished(
     let now = match sample() {
         Ok(Some(now)) => now,
         Ok(None) => {
-            let watched = folders.iter().map(|f| normalize_db_path(f).into()).collect();
-            if DriveCheck::new(watched).is_offline(&key) {
+            if is_away(&key, folders) {
                 return None;
             }
             if unfinished.remove(&key).is_some_and(|file| file.listed) {
@@ -1235,7 +1240,7 @@ fn ingest_worker(
                     .unwrap_or_default(),
             };
             let known = |path: &Path| {
-                unfinished.contains_key(path.to_string_lossy().as_ref())
+                unfinished.contains_key(&normalize_db_path(&path.to_string_lossy()))
                     || in_folder.iter().any(|d| d.path == path)
                     || suppressions.is_suppressed(path)
             };
@@ -1355,9 +1360,14 @@ fn ingest_worker(
         let (scanned, held_degraded) = match prepared {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
-                if gave_way {
+                if gave_way || is_away(&path_key, &folders) {
                     unfinished.insert(path_key, set_aside(false));
                 }
+                continue;
+            }
+            // A lost network drive may answer with any error
+            Err(_) if is_away(&path_key, &folders) => {
+                unfinished.insert(path_key, set_aside(false));
                 continue;
             }
             Err(e) => {
@@ -1431,7 +1441,7 @@ fn ingest_worker(
         }
 
         // Short lock: register only
-        let (imported, jobs, incomplete) = {
+        let (imported, jobs, incomplete, unchanged) = {
             let db_guard = match db.lock() {
                 Ok(g) => g,
                 Err(e) => {
@@ -1443,9 +1453,20 @@ fn ingest_worker(
             // Content of a file that is still open says nothing about the finished one
             let incomplete = held_degraded
                 && (was_listed || before.as_ref().is_none_or(|row| row.size != scanned.size));
+            let unchanged = before.as_ref().is_some_and(|row| {
+                row.size == scanned.size && row.mtime.is_some() && row.mtime == scanned.mtime
+            });
             if was_listed {
                 // The user removed it from the library meanwhile
                 let Some(row) = before else { continue };
+                // Or scanned it after it was complete, and decides about the rest as well
+                let was_read = row.phash.is_some() || row.media_probed_mtime == row.mtime;
+                if !incomplete && unchanged && was_read {
+                    if let Err(e) = db_guard.forget_unfinished(row.id) {
+                        app_log::warn(&format!("watcher: {path_str} stays noted: {e}"));
+                    }
+                    continue;
+                }
                 if let Err(e) = db_guard.clear_content_info(row.id) {
                     app_log::warn(&format!("watcher: old content info of {path_str} stays: {e}"));
                 }
@@ -1469,7 +1490,7 @@ fn ingest_worker(
                             app_log::warn(&format!("watcher: {path_str} is not noted: {e}"));
                         }
                     }
-                    (entry, jobs, incomplete)
+                    (entry, jobs, incomplete, unchanged)
                 }
                 Err(e) => {
                     eprintln!("watcher: import failed for {}: {:#}", path_str, e);
@@ -1555,7 +1576,9 @@ fn ingest_worker(
 
         // Path already known and no phash work: do not re-enqueue pipeline
         // (documented: known path with no phash job -> don't enqueue)
-        if !is_new && jobs.is_empty() {
+        // A file that is reported twice has no phash yet, but its jobs are on their way
+        let queued = unchanged && queue.has_active_job(file_id).unwrap_or(false);
+        if !is_new && (jobs.is_empty() || queued) {
             eprintln!(
                 "watcher: path dedup skip queue for existing file_id {}",
                 file_id
@@ -2280,6 +2303,18 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(next_finished(&mut unfinished, &options, &folders, &db).is_none());
         assert!(unfinished.is_empty() && noted(&folders[0]).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_was_moved_is_not_unfinished_any_more() {
+        let db = Database::new(":memory:").unwrap();
+        let id = db.insert_file("/in/a.mp4", 4, None).unwrap();
+        db.remember_unfinished(id, "created").unwrap();
+        let noted = || db.unfinished_files(&["/in".into(), "/library".into()]).unwrap().len();
+        db.update_file_status(id, "processing").unwrap();
+        assert_eq!(noted(), 1);
+        db.heal_moved_path(id, "/in/a.mp4", "/library/My own name.mp4").unwrap();
+        assert_eq!(noted(), 0);
     }
 
     /// Windows: the folder is there again, but the old handle, and so the watch, is dead

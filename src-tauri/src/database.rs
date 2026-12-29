@@ -2,7 +2,7 @@ use crate::file_status;
 use crate::metadata_merge::{
     self, FieldProvenance as MergeFieldProvenance, MergeConflict, MergeFill, ScrapeMergeInput,
 };
-use crate::missing_reconcile::{may_be_same_place, DriveCheck};
+use crate::missing_reconcile::{may_be_same_place, may_return, DriveCheck};
 use crate::name_aliases::NameKind;
 use crate::path_template::{normalize_db_path, path_lookup_key, FsFileId};
 use crate::phash;
@@ -4237,7 +4237,7 @@ impl Database {
 
         // #74 B2: missing rows are reattach candidates, not dedup keepers. A scan also marks
         // the files of an unplugged drive, which are still there.
-        let mut drives = DriveCheck::new(Vec::new());
+        let mut drives = DriveCheck::new(self.looked_through_folders()?);
         let mut stmt = self.conn.prepare(
             "SELECT id, phash, path, status = ?2 FROM Files
              WHERE id != ?1 AND phash IS NOT NULL
@@ -7915,7 +7915,13 @@ impl Database {
                 file_id INTEGER PRIMARY KEY,
                 kind TEXT NOT NULL,
                 FOREIGN KEY(file_id) REFERENCES Files(id) ON DELETE CASCADE
-            );",
+            );
+            -- Whoever moved the file decides what happens to it
+            CREATE TRIGGER IF NOT EXISTS unfinished_files_au_path
+            AFTER UPDATE OF path ON Files WHEN NEW.path <> OLD.path
+            BEGIN
+                DELETE FROM UnfinishedFiles WHERE file_id = NEW.id;
+            END;",
         )
     }
 
@@ -7932,6 +7938,16 @@ impl Database {
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
         Ok(paths.iter().any(|old| may_be_same_place(old, &file.path)))
+    }
+
+    /// The user confirmed this very file as a duplicate, not only one that looks the same
+    pub(crate) fn was_confirmed_as_duplicate(&self, file: &FileRecord) -> SqliteResult<bool> {
+        let phash = file.phash.as_deref().map(str::trim);
+        Ok(self.list_duplicate_tombstones()?.iter().any(|ts| {
+            ts.phash.as_deref().zip(phash).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                && ts.size.is_none_or(|size| size == file.size as i64)
+                && may_be_same_place(&ts.path, &file.path)
+        }))
     }
 
     /// Forget what was read from a file whose content was not complete at that time
@@ -8013,6 +8029,8 @@ impl Database {
             return Ok(None);
         }
         let new_path = provisional.path.clone();
+        // These rows stay for good: every backup in the same folders would match them
+        let may_return = may_return(&old_path, &new_path, &self.looked_through_folders()?);
 
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<i64> {
@@ -8064,11 +8082,13 @@ impl Database {
                 ],
             )?;
             // The old file may only be out of reach. When it returns, the user decides
-            self.conn.execute(
-                "INSERT OR REPLACE INTO RelinkedPaths (path, size, phash)
-                 VALUES (?1, ?2, lower(?3))",
-                params![missing.path, missing.size as i64, phash],
-            )?;
+            if may_return {
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO RelinkedPaths (path, size, phash)
+                     VALUES (?1, ?2, lower(?3))",
+                    params![missing.path, missing.size as i64, phash],
+                )?;
+            }
             self.conn.execute(
                 "DELETE FROM RelinkedPaths WHERE path = ?1",
                 params![absorbed_path],

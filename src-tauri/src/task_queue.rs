@@ -332,6 +332,14 @@ impl Scheduler {
         })
     }
 
+    /// True when any job for this file is already Queued or Running
+    pub fn has_active_job(&self, file_id: i64) -> bool {
+        self.jobs.values().any(|j| {
+            j.kind.file_id() == file_id
+                && (j.state == JobState::Queued || j.state == JobState::Running)
+        })
+    }
+
     /// `wanted` without what the queued and running jobs of this file already do.
     /// Moving uses what scraping found, so one job must do both; the preview stands alone.
     pub fn steps_left(&self, file_id: i64, wanted: &PipelineOptions) -> PipelineOptions {
@@ -1080,6 +1088,14 @@ impl TaskQueue {
             .lock()
             .map_err(|e| format!("queue lock: {}", e))?;
         Ok(guard.scheduler.has_active_pipeline(file_id))
+    }
+
+    pub fn has_active_job(&self, file_id: i64) -> Result<bool, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|e| format!("queue lock: {}", e))?;
+        Ok(guard.scheduler.has_active_job(file_id))
     }
 
     /// See [`Scheduler::steps_left`]

@@ -5,7 +5,7 @@
 
 use fs4::FileExt;
 use intelligent_dam_lib::test_support::{
-    get_all_files, AppSettings, Database, JobRow, PipelineOptions, TaskQueue, WatcherManager,
+    get_all_files, write_phashes, AppSettings, Database, FileMediaInfoUpdate, JobRow, PipelineOptions, TaskQueue, WatcherManager,
     WatcherOptions,
 };
 use std::fs::{self, File};
@@ -403,6 +403,112 @@ fn a_file_being_written_when_the_program_closed_is_taken_at_the_next_start() {
     fx.open_with(&[&fx.watch_dir], listing_open_files());
     thread::sleep(quiet_time);
     assert_eq!(fx.all_jobs().len(), 2, "once");
+}
+
+/// By a scan while nothing was watched, with or without phash. Then the user may move it
+#[test]
+fn a_file_the_user_scanned_meanwhile_is_left_alone() {
+    for (with_phash, moved) in [(true, false), (false, false), (true, true), (false, true)] {
+        let fx = Fixture::with_options("scanned", listing_open_files());
+        let other = second_folder(&fx);
+        let mut dest = fx.path("download.mp4");
+        let mut writer = open_writer(&fx, &dest);
+        fx.close();
+        finish(&mut writer, &dest);
+        {
+            let db = fx.db.lock().expect("lock");
+            let meta = dest.metadata().expect("meta");
+            let mtime = meta.modified().expect("mtime");
+            let mtime = mtime.duration_since(std::time::UNIX_EPOCH).expect("epoch").as_secs();
+            let (path, mtime) = (dest.to_str().expect("utf8"), Some(mtime as i64));
+            let (id, _) = db.upsert_file_with_mtime(path, meta.len(), None, mtime).expect("scan");
+            if with_phash {
+                write_phashes(&db, &[(id, Some("bbbbbbbbbbbbbbbb".into()))], None, 4).expect("phash");
+            } else {
+                let media_probed_mtime = mtime;
+                let read = FileMediaInfoUpdate { mtime, media_probed_mtime, ..Default::default() };
+                db.update_file_media_info(id, &read).expect("media info");
+            }
+            if moved {
+                let own = other.join("My own name.mp4");
+                fs::rename(&dest, &own).expect("move");
+                db.heal_moved_path(id, path, own.to_str().expect("utf8")).expect("move");
+                dest = own;
+            }
+        }
+        for _ in 0..2 {
+            fx.open_with(&[&fx.watch_dir, &other], listing_open_files());
+            thread::sleep(quiet_time);
+            assert_eq!(fx.all_jobs().len(), 0, "{with_phash} {moved}");
+            fx.close();
+        }
+        let row = get_all_files(&fx.db).expect("list").remove(0).file;
+        assert_eq!(row.phash.is_some(), with_phash);
+        assert!(Path::new(&row.path).ends_with(dest.file_name().expect("name")));
+    }
+}
+
+/// The folder of the videos the user said yes to is away. A network drive may also answer
+/// with another error than "not found"
+#[test]
+fn the_answer_is_kept_while_the_folder_itself_is_away() {
+    for denied in [false, true] {
+        if denied && !cfg!(unix) {
+            continue;
+        }
+        let fx = Fixture::closed("own_folder");
+        let holder = fx.watch_dir.join("holder");
+        let folder = holder.join("nas");
+        fs::create_dir_all(&folder).expect("mkdir");
+        for i in 0..20 {
+            fs::write(folder.join(format!("old-{i}.mp4")), format!("video {i}")).expect("write");
+        }
+        let mut options = WatcherOptions::for_tests();
+        options.stability.missing_grace = Duration::from_millis(100);
+        fx.open_with(&[&folder], options);
+        assert!(wait_until(ingest_timeout, || fx.waiting() == 20));
+        fx.watcher.answer_waiting(&fx.db, true).expect("yes");
+        assert!(wait_until(ingest_timeout, || fx.file_count() > 0));
+
+        let away = fx.watch_dir.join("unplugged");
+        let allow = |allowed: bool| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if allowed { 0o755 } else { 0o000 };
+                fs::set_permissions(&holder, fs::Permissions::from_mode(mode)).expect("chmod");
+            }
+            let _ = allowed;
+        };
+        if denied { allow(false) } else { fs::rename(&holder, &away).expect("unplug") }
+        thread::sleep(Duration::from_secs(4));
+        let lost = fx.watcher.status().problem.is_some();
+        if denied { allow(true) } else { fs::rename(&away, &holder).expect("plug in") }
+        assert!(lost, "{denied}");
+        assert!(fx.file_count() < 20, "must be early");
+        wait_until(ingest_timeout * 2, || fx.file_count() == 20);
+        assert_eq!((fx.file_count(), fx.waiting()), (20, 0), "{denied}");
+    }
+}
+
+/// macOS repeats "created" with a later change. The queue is stopped here, so the first
+/// jobs are still there
+#[test]
+fn a_file_that_is_reported_twice_is_queued_once() {
+    let fx = Fixture::with_auto_pipeline("twice");
+    let (path, elsewhere) = (fx.path("video.mp4"), fx.temp.path().join("video.mp4"));
+    fs::write(&path, b"a finished video").expect("write");
+    assert!(wait_until(ingest_timeout, || fx.queued_job_count() == 2));
+    fs::rename(&path, &elsewhere).expect("away");
+    thread::sleep(quiet_time);
+    fs::rename(&elsewhere, &path).expect("back");
+    thread::sleep(quiet_time * 2);
+    assert_eq!(fx.all_jobs().len(), 2);
+
+    // Another content is read again
+    fs::write(&elsewhere, b"a finished video that is longer").expect("write");
+    fs::rename(&elsewhere, &path).expect("replace");
+    assert!(wait_until(ingest_timeout, || fx.all_jobs().len() > 2));
 }
 
 /// More than the watcher takes without asking, and old videos the user said yes to

@@ -366,7 +366,8 @@ pub fn calculate_phash(file_path: &Path) -> Result<String> {
 /// flagged automatically. If `file_id` is organized or running → no automatic action.
 /// The row that is kept is the one whose phash finished first, not necessarily the
 /// lower id.
-/// Phash tombstone: only provisional rows without Metadata (still only `file_id`).
+/// Phash tombstone: only provisional rows without Metadata (still only `file_id`), and not a
+/// file the library pointed at before, unless the user confirmed that very file.
 /// Rows the user rated, played or locked are never deleted.
 /// A match whose file is gone is marked missing and does not count. When only its drive is
 /// not connected, the new file is flagged and the match stays as it is.
@@ -389,7 +390,10 @@ fn apply_near_phash_policy(
                     "phash dedup: skip phash tombstone for keeper file_id {} (tombstone id={})",
                     file_id, ts.id
                 );
-            } else if !db.has_metadata_row(file_id)? && !db.has_personal_marks(file_id)? {
+            } else if !db.has_metadata_row(file_id)?
+                && !db.has_personal_marks(file_id)?
+                && !returned_unconfirmed(db, file_id)?
+            {
                 let orphan = db.get_file_by_id(file_id)?;
                 let orphan_path = orphan.path;
                 eprintln!(
@@ -418,14 +422,16 @@ fn apply_near_phash_policy(
         else {
             return Ok(None);
         };
-        // Rows are otherwise marked missing only when a scan ends. A file we are moving
-        // ourselves is only gone for a moment
-        if db.get_pending_move_to(other.id)?.is_none() && !Path::new(&other.path).exists() {
+        if !Path::new(&other.path).exists() {
             // Nobody can compare the two now, so the user decides
             if DriveCheck::new(db.looked_through_folders()?).is_offline(&other.path) {
                 return apply_near_suspect(db, file_id, other.id, distance);
             }
-            if db.reconcile_file_missing_status(other.id)? {
+            // Rows are otherwise marked missing only when a scan ends. A file we are moving
+            // ourselves is only gone for a moment
+            if db.get_pending_move_to(other.id)?.is_none()
+                && db.reconcile_file_missing_status(other.id)?
+            {
                 continue;
             }
         }
@@ -442,6 +448,12 @@ fn apply_near_phash_policy(
             phash::PhashMatchKind::Distinct => Ok(None),
         };
     }
+}
+
+/// The original that a copy stood in for is back, and the user has not decided about it yet
+fn returned_unconfirmed(db: &Database, file_id: i64) -> Result<bool> {
+    let file = db.get_file_by_id(file_id)?;
+    Ok(db.was_relinked_from(&file)? && !db.was_confirmed_as_duplicate(&file)?)
 }
 
 fn apply_exact_dedup(
@@ -5061,6 +5073,96 @@ mod tests {
             db.delete_file_record(new).unwrap();
             assert_eq!(hashed(&db, newer, hash), PhashApplyOutcome::Written);
             assert_eq!(db.get_file_by_id(id).unwrap().status, file_status::missing);
+        }
+    }
+
+    /// The library disk is away, and another one has its letter or name
+    #[test]
+    fn a_match_counts_when_a_second_disk_has_the_name_of_its_drive() {
+        use crate::missing_reconcile::tests::volumes_dir;
+        for (after_scan, watched) in [(false, false), (true, false), (false, true), (true, true)] {
+            for (hash, distance) in [(HASH, 0), (NEAR_HASH, 2)] {
+                let dir = tempfile::tempdir().unwrap();
+                let disk = dir.path().join(volumes_dir).join("Untitled");
+                let db = open_memory_db();
+                if watched {
+                    db.remember_watched(disk.join("Videos").to_str().unwrap(), 0, "folder").unwrap();
+                }
+                let id = add(&db, &disk.join("Videos/ABC/ABC.mkv"), b"library", Some(HASH));
+                fs::rename(&disk, dir.path().join("first disk")).unwrap();
+                fs::create_dir_all(&disk).unwrap();
+                if after_scan {
+                    db.update_file_status(id, file_status::missing).unwrap();
+                }
+                let new = add(&db, &disk.join("new.mp4"), b"another encode", None);
+                let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: id, distance };
+                assert_eq!(hashed(&db, new, hash), suspected, "{after_scan} {watched}");
+                let status = if after_scan { file_status::missing } else { file_status::ready };
+                assert_eq!(db.get_file_by_id(id).unwrap().status, status);
+
+                // Back again, but without the folder of this one video
+                fs::remove_dir_all(&disk).unwrap();
+                fs::rename(dir.path().join("first disk"), &disk).unwrap();
+                fs::remove_dir_all(disk.join("Videos/ABC")).unwrap();
+                db.delete_file_record(new).unwrap();
+                let newer = add(&db, &disk.join("newer.mp4"), b"yet another", None);
+                assert_eq!(hashed(&db, newer, hash), PhashApplyOutcome::Written);
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_move_on_an_unplugged_drive_drops_nothing() {
+        for after_scan in [false, true] {
+            for (hash, distance) in [(HASH, 0), (NEAR_HASH, 2)] {
+                let dir = tempfile::tempdir().unwrap();
+                let drive = dir.path().join("DriveA");
+                let db = open_memory_db();
+                db.remember_watched(drive.to_str().unwrap(), 0, "folder").unwrap();
+                let id = add(&db, &drive.join("lib/a.mkv"), b"library", Some(HASH));
+                let target = drive.join("lib/b.mkv");
+                db.set_pending_move_to(id, target.to_str().unwrap(), None).unwrap();
+                fs::rename(&drive, dir.path().join("unplugged")).unwrap();
+                if after_scan {
+                    db.update_file_status(id, file_status::missing).unwrap();
+                }
+                let new = add(&db, &dir.path().join("new.mp4"), b"another encode", None);
+                let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: id, distance };
+                assert_eq!(hashed(&db, new, hash), suspected, "{after_scan}");
+            }
+        }
+    }
+
+    /// The user confirmed another encode, or the original itself, as a duplicate before
+    #[test]
+    fn a_returning_original_is_listed_unless_the_user_confirmed_it() {
+        for confirmed_original in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (drive, back) = (dir.path().join("DriveA"), dir.path().join("DriveB"));
+            let db = open_memory_db();
+            db.remember_watched(drive.to_str().unwrap(), 0, "folder").unwrap();
+            let id = add(&db, &drive.join("lib/a.mkv"), b"original", Some(HASH));
+            fs::rename(&drive, &back).unwrap();
+            let copy = add(&db, &dir.path().join("copy.mkv"), b"original", None);
+            assert_eq!(hashed(&db, copy, HASH), PhashApplyOutcome::Written);
+            let copy = db.get_file_by_id(id).unwrap().path;
+            assert!(Path::new(&copy).exists(), "the copy took over");
+
+            db.insert_duplicate_tombstone("/other/encode.mp4", 99, Some(HASH), Some(id)).unwrap();
+            if confirmed_original {
+                let original = drive.join("lib/a.mkv");
+                db.insert_duplicate_tombstone(original.to_str().unwrap(), 8, Some(HASH), Some(id))
+                    .unwrap();
+            }
+            let returned = add(&db, &back.join("lib/a.mkv"), b"original", None);
+            let outcome = hashed(&db, returned, HASH);
+            if confirmed_original {
+                assert!(matches!(outcome, PhashApplyOutcome::SkippedDuplicate { .. }
+                    | PhashApplyOutcome::Tombstoned { .. }), "{outcome:?}");
+            } else {
+                let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: id, distance: 0 };
+                assert_eq!(outcome, suspected);
+            }
         }
     }
 
