@@ -14,27 +14,49 @@ import PlayWall from "./components/PlayWall";
 import TastePage from "./components/TastePage";
 import Sidebar from "./components/Sidebar";
 import {
+  bare_hash_library_draft,
   format_app_route,
   load_remembered_library_draft,
   navigate_app_route,
+  page_key_of,
   parse_app_route,
   remember_library_draft,
   type AppRoute,
 } from "./utils/appRoute";
 import type { LibraryFilterDraft } from "./utils/libraryQuery";
+import {
+  confirm_discard_changes,
+  has_unsaved_changes,
+} from "./utils/unsavedChanges";
 
-function read_route(): AppRoute {
-  return parse_app_route(window.location.hash, load_remembered_library_draft());
+function read_route(bare = bare_hash_library_draft()): AppRoute {
+  return parse_app_route(window.location.hash, bare);
 }
 
 function App() {
-  const [route, setRoute] = useState<AppRoute>(() => read_route());
+  const [route, setRoute] = useState<AppRoute>(() =>
+    read_route(load_remembered_library_draft())
+  );
   const route_ref = useRef(route);
   route_ref.current = route;
   const main_ref = useRef<HTMLElement>(null);
 
   useEffect(() => {
-    const onHash = () => setRoute(read_route());
+    const onHash = async () => {
+      // Back and Forward have already changed the address by now
+      if (
+        has_unsaved_changes() &&
+        page_key_of(read_route()) !== page_key_of(route_ref.current) &&
+        !(await confirm_discard_changes())
+      ) {
+        const here = format_app_route(route_ref.current);
+        if (window.location.hash !== here) {
+          window.history.pushState(null, "", here);
+        }
+        return;
+      }
+      setRoute(read_route());
+    };
     window.addEventListener("hashchange", onHash);
     if (!window.location.hash) {
       navigate_app_route(
@@ -92,8 +114,7 @@ function App() {
     });
   }, []);
 
-  const page_key =
-    route.kind === "file" ? `file/${route.fileId}` : route.tab;
+  const page_key = page_key_of(route);
   useEffect(() => {
     if (main_ref.current) main_ref.current.scrollTop = 0;
   }, [page_key]);

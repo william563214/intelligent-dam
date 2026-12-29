@@ -44,13 +44,14 @@ import { ask } from "../utils/ask";
 import {
   handle_confirm_batch_organize,
   handle_confirm_batch_undo,
+  organize_batch_label,
   plans_from_preview_items,
 } from "../utils/batchOrganizeConfirm";
 import { library_selection_scope_key } from "../utils/batchEditConfirm";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
+  bare_hash_library_draft,
   library_filter_storage_key,
-  load_remembered_library_draft,
   navigate_app_route,
   resolve_library_draft_from_hash,
   serialize_library_draft,
@@ -99,6 +100,7 @@ import VideoListRow from "./VideoListRow";
 import VideoWallTile from "./VideoWallTile";
 
 const page_size_chosen_key = "idam.pageSizeChosen";
+const refresh_failed_note = "，但清單更新失敗，請按重新整理";
 
 function normalize_library_draft(
   library?: LibraryFilterDraft
@@ -166,9 +168,9 @@ export default function FileBrowser({
     resolve_library_view_mode()
   );
   const applied_settings_defaults_ref = useRef(false);
-  const loadFiles_ref = useRef<(draft: LibraryFilterDraft) => Promise<void>>(
-    async () => {}
-  );
+  const loadFiles_ref = useRef<
+    (draft: LibraryFilterDraft, quiet?: boolean) => Promise<unknown>
+  >(async () => {});
   const refresh_timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clear_progress_timer = useRef<ReturnType<typeof setTimeout> | null>(
     null
@@ -177,6 +179,8 @@ export default function FileBrowser({
   const filter_ref = useRef(filter);
   filter_ref.current = filter;
   const request_id_ref = useRef(0);
+  /** The list the user asked for has not arrived: the cards are not its cards */
+  const awaited_ref = useRef(false);
   const selection_scope_ref = useRef(library_selection_scope_key(filter));
   // Ignore library prop echoes that originated from this browser
   const last_external_library_ref = useRef(
@@ -195,6 +199,7 @@ export default function FileBrowser({
   const applyLibraryResult = useCallback(
     (result: LibraryQueryResult) => {
       if (!mounted_ref.current) return;
+      awaited_ref.current = false;
       setFiles(result.items);
       setTotal(result.total);
       const next: LibraryFilterDraft = {
@@ -301,12 +306,19 @@ export default function FileBrowser({
   );
 
   const loadFiles = useCallback(
-    async (draft: LibraryFilterDraft) => {
+    /**
+     * quiet keeps the current cards on screen, and with them the scroll position.
+     * False when the list could not be loaded.
+     */
+    async (draft: LibraryFilterDraft, quiet = false): Promise<boolean> => {
       const request_id = next_library_request_id(request_id_ref.current);
       request_id_ref.current = request_id;
       try {
-        setLoading(true);
-        setError(null);
+        if (!quiet) {
+          awaited_ref.current = true;
+          setLoading(true);
+          setError(null);
+        }
         const [result] = await Promise.all([
           queryLibrary(draft_to_library_query(draft)),
           loadPendingCounts(draft, request_id),
@@ -314,16 +326,23 @@ export default function FileBrowser({
         if (
           !should_apply_library_response(request_id, request_id_ref.current)
         ) {
-          return;
+          return true;
         }
+        setError(null);
         applyLibraryResult(result);
+        return true;
       } catch (err) {
         if (
           !should_apply_library_response(request_id, request_id_ref.current)
         ) {
-          return;
+          return true;
+        }
+        if (quiet && !awaited_ref.current) {
+          console.error("Failed to refresh files:", err);
+          return false;
         }
         setError(err instanceof Error ? err.message : String(err));
+        return false;
       } finally {
         if (should_apply_library_response(request_id, request_id_ref.current)) {
           setLoading(false);
@@ -344,7 +363,7 @@ export default function FileBrowser({
           const changed = last !== null && version !== last;
           last = version;
           if (!changed) return;
-          void loadFiles_ref.current(filter_ref.current);
+          void loadFiles_ref.current(filter_ref.current, true);
           notify_library_changed();
         })
         .catch((err) => console.error("Failed to check for changes:", err));
@@ -384,7 +403,7 @@ export default function FileBrowser({
       const query = hash.includes("?") ? hash.slice(hash.indexOf("?") + 1) : "";
       const params = new URLSearchParams(query);
       const incoming = normalize_library_draft(
-        resolve_library_draft_from_hash(params, load_remembered_library_draft())
+        resolve_library_draft_from_hash(params, bare_hash_library_draft())
       );
       const serialized = serialize_library_draft(incoming);
       if (serialized === last_external_library_ref.current) {
@@ -405,42 +424,17 @@ export default function FileBrowser({
     return () => window.removeEventListener("hashchange", apply_hash_filters);
   }, [loadFiles]);
 
-  const scheduleLibraryRefresh = useCallback(
-    (label: string) => {
-      if (refresh_timer.current) {
-        clearTimeout(refresh_timer.current);
-      }
-      refresh_timer.current = setTimeout(() => {
-        const request_id = next_library_request_id(request_id_ref.current);
-        request_id_ref.current = request_id;
-        const draft = filter_ref.current;
-        // Refresh tags/studios after scan scrape or library updates (#136 N8)
-        void loadFilterOptions();
-        notify_library_changed();
-        void Promise.all([
-          queryLibrary(draft_to_library_query(draft)),
-          loadPendingCounts(draft, request_id),
-        ])
-          .then(([result]) => {
-            if (
-              !should_apply_library_response(request_id, request_id_ref.current)
-            ) {
-              return;
-            }
-            applyLibraryResult(result);
-          })
-          .catch((err) => {
-            if (
-              should_apply_library_response(request_id, request_id_ref.current)
-            ) {
-              setLoading(false);
-            }
-            console.error(`Failed to refresh files during ${label}:`, err);
-          });
-      }, 250);
-    },
-    [applyLibraryResult, loadFilterOptions, loadPendingCounts]
-  );
+  const scheduleLibraryRefresh = useCallback(() => {
+    if (refresh_timer.current) {
+      clearTimeout(refresh_timer.current);
+    }
+    refresh_timer.current = setTimeout(() => {
+      // Refresh tags/studios after scan scrape or library updates (#136 N8)
+      void loadFilterOptions();
+      notify_library_changed();
+      void loadFiles(filter_ref.current, true);
+    }, 250);
+  }, [loadFiles, loadFilterOptions]);
 
   useEffect(() => {
     let cancelled = false;
@@ -451,7 +445,7 @@ export default function FileBrowser({
     listen<ScanPhashProgressEvent>("scan-phash-progress", (event) => {
       const payload = event.payload;
       setScanPhashProgress(payload);
-      scheduleLibraryRefresh("scan");
+      scheduleLibraryRefresh();
       if (payload.phase === "finished" || payload.phase === "failed") {
         if (clear_progress_timer.current) {
           clearTimeout(clear_progress_timer.current);
@@ -481,7 +475,7 @@ export default function FileBrowser({
       ) {
         return;
       }
-      scheduleLibraryRefresh("pipeline");
+      scheduleLibraryRefresh();
     })
       .then((fn) => {
         settle_listen_promise(cancelled, fn, (u) => {
@@ -496,7 +490,7 @@ export default function FileBrowser({
       if (!should_refresh_library_on_scan_cover_progress(event.payload.phase)) {
         return;
       }
-      scheduleLibraryRefresh("scan-cover");
+      scheduleLibraryRefresh();
     })
       .then((fn) => {
         settle_listen_promise(cancelled, fn, (u) => {
@@ -627,10 +621,12 @@ export default function FileBrowser({
       await Promise.all([loadFiles(filter_ref.current), loadFilterOptions()]);
       notify_library_changed();
     } catch (err) {
-      setBatchMessage(
-        `批次編輯失敗: ${err instanceof Error ? err.message : String(err)}`
-      );
-      throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      const message = /file_id=\d+ not found/.test(reason)
+        ? "選取中有影片已不在片庫，這次沒有修改任何影片。請清除選取後重新選取。"
+        : reason;
+      setBatchMessage(`批次編輯失敗: ${message}`);
+      throw new Error(message);
     } finally {
       setBatchBusy(false);
     }
@@ -679,13 +675,20 @@ export default function FileBrowser({
       setResolveBusyId(null);
       return;
     }
-    await loadFiles(filter_ref.current);
+    if (action === "confirm") {
+      // Its record is gone; keeping the id would fail the whole next batch
+      setSelected((prev) => new Set([...prev].filter((id) => id !== fileId)));
+    }
+    const refreshed = await loadFiles(filter_ref.current, true);
     notify_library_changed();
     const enqueued =
       result.outcome.kind === "ignored"
         ? result.outcome.pipelineEnqueued
         : false;
-    setBatchMessage(resolve_success_message(action, fileId, enqueued));
+    setBatchMessage(
+      resolve_success_message(action, fileId, enqueued) +
+        (refreshed ? "" : refresh_failed_note)
+    );
     setResolveBusyId(null);
   };
 
@@ -708,7 +711,7 @@ export default function FileBrowser({
       setResolveBusyId(null);
       return;
     }
-    await loadFiles(filter_ref.current);
+    const refreshed = await loadFiles(filter_ref.current, true);
     notify_library_changed();
     const newPath =
       result.outcome.kind === "suffix" || result.outcome.kind === "overwrite"
@@ -717,7 +720,8 @@ export default function FileBrowser({
     const keptOldFile =
       result.outcome.kind === "overwrite" ? result.outcome.keptOldFile : null;
     setBatchMessage(
-      collision_success_message(action, fileId, newPath, keptOldFile)
+      collision_success_message(action, fileId, newPath, keptOldFile) +
+        (refreshed ? "" : refresh_failed_note)
     );
     setResolveBusyId(null);
   };
@@ -733,7 +737,7 @@ export default function FileBrowser({
   const handleOneClickOrganize = async () => {
     if (
       !(await ask(
-        "對媒體庫中所有可整理檔案執行刮削 → 模板搬運 → 預覽？已完成步驟會自動略過。"
+        "對媒體庫中所有可整理檔案執行刮削 → 模板搬運 → 預覽？已完成步驟會自動略過。\n這些搬移無法一鍵還原。"
       ))
     ) {
       return;
@@ -810,7 +814,7 @@ export default function FileBrowser({
   };
 
   const handleUndoLastBatch = async () => {
-    if (!(await handle_confirm_batch_undo(undoableBatch?.id))) {
+    if (!(await handle_confirm_batch_undo(undoableBatch))) {
       return;
     }
     try {
@@ -972,7 +976,7 @@ export default function FileBrowser({
               {
                 label: "還原上一批",
                 hint: undoableBatch
-                  ? `批次 #${undoableBatch.id}`
+                  ? organize_batch_label(undoableBatch)
                   : "尚無可還原批次",
                 disabled: batchBusy || !undoableBatch,
                 onSelect: () => void handleUndoLastBatch(),
@@ -1450,7 +1454,7 @@ export default function FileBrowser({
             onClick={async () => {
               if (
                 !(await ask(
-                  `對已選的 ${selected.size} 部影片刮削、搬移並產生預覽？`
+                  `對已選的 ${selected.size} 部影片刮削、搬移並產生預覽？\n這些搬移無法一鍵還原。`
                 ))
               ) {
                 return;

@@ -37,6 +37,7 @@ import {
 } from "../utils/metadataMergeReview";
 import { safe_external_href } from "../utils/appRoute";
 import { ask } from "../utils/ask";
+import { useUnsavedChanges } from "../utils/unsavedChanges";
 import { scrape_result_needs_choice } from "../utils/scrapeCandidatePicker";
 import ScrapeCandidatePicker from "./ScrapeCandidatePicker";
 
@@ -63,6 +64,15 @@ function MetadataEditor({
   const [editing, setEditing] = useState(false);
   /** Only what the user changed; the rest follows the library */
   const [edits, setEdits] = useState<Partial<Metadata>>({});
+  const [saving, setSaving] = useState(false);
+  useUnsavedChanges(
+    Object.entries(edits).some(
+      ([key, value]) =>
+        (value || "") !== (selectedFile.metadata?.[key as keyof Metadata] || "")
+    ),
+    saving,
+    edits
+  );
   const formData: Partial<Metadata> = { ...selectedFile.metadata, ...edits };
   const [pendingAll, setPendingAll] = useState<MetadataMergePending[]>([]);
   const [provenance, setProvenance] = useState<FieldProvenance[]>([]);
@@ -229,6 +239,7 @@ function MetadataEditor({
   const handleSave = async () => {
     try {
       setScraping(true);
+      setSaving(true);
       // Scrapes and previews may have filled other fields since this file was loaded
       const latest = await reloadFile(selectedFile.file.id);
       if (!latest) {
@@ -252,6 +263,7 @@ function MetadataEditor({
     } catch (err) {
       alert(`儲存錯誤: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      setSaving(false);
       setScraping(false);
     }
   };
@@ -500,7 +512,7 @@ function MetadataEditor({
               onChange={(e) =>
                 setEdits({ ...edits, title: e.target.value })
               }
-              disabled={!editing}
+              disabled={!editing || saving}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
             />
             {renderFieldLockControls("title")}
@@ -515,7 +527,7 @@ function MetadataEditor({
               onChange={(e) =>
                 setEdits({ ...edits, studio: e.target.value })
               }
-              disabled={!editing}
+              disabled={!editing || saving}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
             />
             {renderFieldLockControls("studio")}
@@ -533,7 +545,7 @@ function MetadataEditor({
                   release_date: e.target.value,
                 })
               }
-              disabled={!editing}
+              disabled={!editing || saving}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
             />
             {renderFieldLockControls("release_date")}
@@ -547,7 +559,7 @@ function MetadataEditor({
               onChange={(e) =>
                 setEdits({ ...edits, summary: e.target.value })
               }
-              disabled={!editing}
+              disabled={!editing || saving}
               rows={4}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
             />
@@ -566,7 +578,7 @@ function MetadataEditor({
                   cover_image: e.target.value,
                 })
               }
-              disabled={!editing}
+              disabled={!editing || saving}
               className="w-full px-3 py-2 border border-gray-300 rounded-md disabled:bg-gray-100"
             />
             {renderFieldLockControls("cover_image")}

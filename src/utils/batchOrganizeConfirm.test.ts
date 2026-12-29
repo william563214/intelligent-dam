@@ -8,15 +8,27 @@ import {
 } from "./batchOrganizeConfirm";
 import type { OrganizePreviewItem } from "../types";
 
+const batch = (id: number) => ({
+  id,
+  createdAt: "2024-01-02 03:04:05",
+  status: "completed",
+  note: null,
+});
+
 describe("batchOrganizeConfirm", () => {
   it("confirm_batch_organize_message includes count", () => {
     expect(confirm_batch_organize_message(3)).toContain("3");
     expect(confirm_batch_organize_message(3)).toContain("還原上一批");
   });
 
-  it("confirm_batch_undo_message includes batch id and retry hint", () => {
-    expect(confirm_batch_undo_message(12)).toContain("#12");
-    expect(confirm_batch_undo_message(12)).toContain("重試");
+  it("confirm_batch_undo_message says which batch, when, and what it leaves out", () => {
+    const message = confirm_batch_undo_message(batch(12));
+    expect(message).toContain("#12");
+    expect(message).toContain("重試");
+    expect(message).toContain(
+      new Date(Date.UTC(2024, 0, 2, 3, 4, 5)).toLocaleString()
+    );
+    expect(message).toContain("一鍵整理、整理搬移與監控的搬移不在此批");
     expect(confirm_batch_undo_message(null)).toContain("還原上一批");
   });
 
@@ -73,7 +85,7 @@ describe("batchOrganizeConfirm", () => {
 
   it("handle_confirm_batch_undo uses batch id in dialog", async () => {
     const confirmFn = vi.fn(() => true);
-    await expect(handle_confirm_batch_undo(9, confirmFn)).resolves.toBe(true);
+    await expect(handle_confirm_batch_undo(batch(9), confirmFn)).resolves.toBe(true);
     expect(confirmFn).toHaveBeenCalledWith(expect.stringContaining("#9"));
   });
 });

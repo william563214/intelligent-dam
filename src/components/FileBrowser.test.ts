@@ -1,6 +1,6 @@
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { FileWithMetadata } from "../types";
+import type { FileWithMetadata, OrganizeBatch } from "../types";
 import { default_library_filter_draft } from "../utils/libraryQuery";
 import { library_view_mode_storage_key } from "../utils/libraryViewMode";
 import { flush, h, mount } from "../test/domRender";
@@ -18,7 +18,13 @@ const listTags = vi.fn(
 );
 const listStudios = vi.fn(async (): Promise<string[]> => []);
 const getSettings = vi.fn(async () => ({ scanDirectories: [] as string[] }));
-const getLastUndoableOrganizeBatch = vi.fn(async () => null);
+const getLastUndoableOrganizeBatch = vi.fn(
+  async (): Promise<OrganizeBatch | null> => null
+);
+const undoLastOrganizeBatch = vi.fn();
+const getLibraryDataVersion = vi.fn(async () => 1);
+const resolveSuspectedDuplicate = vi.fn();
+const resolvePathCollision = vi.fn();
 
 type event_handler = (event: { payload: unknown }) => void;
 const listen_handlers = new Map<string, event_handler>();
@@ -41,14 +47,17 @@ vi.mock("../api", () => ({
   listTags: () => listTags(),
   listStudios: () => listStudios(),
   listSmartLists: async () => [],
-  getLibraryDataVersion: async () => 1,
+  getLibraryDataVersion: () => getLibraryDataVersion(),
+  resolveSuspectedDuplicate: (...args: unknown[]) =>
+    resolveSuspectedDuplicate(...args),
+  resolvePathCollision: (...args: unknown[]) => resolvePathCollision(...args),
   getSettings: () => getSettings(),
   getLastUndoableOrganizeBatch: () => getLastUndoableOrganizeBatch(),
   enqueuePipelineJobs: (...args: unknown[]) => enqueuePipelineJobs(...args),
   executeBatchOrganize: () => executeBatchOrganize(),
   organizeEligibleFiles: () => organizeEligibleFiles(),
   previewBatchOrganize: () => previewBatchOrganize(),
-  undoLastOrganizeBatch: vi.fn(),
+  undoLastOrganizeBatch: () => undoLastOrganizeBatch(),
 }));
 
 vi.mock("../utils/spritePreview", async (importOriginal) => {
@@ -108,6 +117,10 @@ function reset_browser_mocks() {
   listStudios.mockReset();
   getSettings.mockReset();
   getLastUndoableOrganizeBatch.mockReset();
+  undoLastOrganizeBatch.mockReset();
+  resolveSuspectedDuplicate.mockReset();
+  resolvePathCollision.mockReset();
+  getLibraryDataVersion.mockReset().mockResolvedValue(1);
   queryLibrary.mockResolvedValue({
     items: [sample_item(1, "Alpha"), sample_item(2, "Beta")],
     total: 2,
@@ -313,6 +326,297 @@ describe("FileBrowser view modes", () => {
     await wall_mount.unmount();
   });
 
+  it("says which batch 還原上一批 would undo", async () => {
+    getLastUndoableOrganizeBatch.mockResolvedValue({
+      id: 5,
+      createdAt: "2024-01-02 03:04:05",
+      status: "completed",
+      note: null,
+    });
+    const when = new Date(Date.UTC(2024, 0, 2, 3, 4, 5)).toLocaleString();
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation((async () => false) as never);
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const find = (text: string) =>
+      Array.from(el.querySelectorAll("button")).find((node) =>
+        node.textContent?.trim().startsWith(text)
+      )!;
+    await act(async () => find("整理").click());
+    expect(find("還原上一批").textContent).toContain(`批次 #5・${when}`);
+    await act(async () => find("還原上一批").click());
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(when));
+    expect(undoLastOrganizeBatch).not.toHaveBeenCalled();
+    confirm.mockRestore();
+    await unmount();
+  });
+
+  it.each([
+    ["confirm", "已選 1／篩選 1"],
+    ["ignore", "已選 2／篩選 1"],
+  ])("%s on a duplicate card leaves the right selection", async (action, text) => {
+    localStorage.setItem(library_view_mode_storage_key, "list");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const dup = sample_item(2, "Dup");
+    dup.file.status = "suspected_duplicate";
+    dup.suspectedDuplicate = {
+      keeperId: 1,
+      keeperPath: "C:/videos/Alpha.mp4",
+      distance: 3,
+    };
+    const page = (items: FileWithMetadata[]) => ({
+      items,
+      total: items.length,
+      page: 1,
+      pageSize: 40,
+    });
+    queryLibrary.mockResolvedValue(page([sample_item(1, "Alpha"), dup]));
+    resolveSuspectedDuplicate.mockResolvedValue({
+      kind: action === "confirm" ? "confirmed" : "ignored",
+    });
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    await act(async () =>
+      el
+        .querySelector<HTMLElement>("[data-testid=library-select-page]")!
+        .click()
+    );
+    const cards = el.querySelector("[data-testid=library-view-list]")!;
+    let reload: (value: unknown) => void = () => {};
+    queryLibrary.mockReturnValue(new Promise((resolve) => (reload = resolve)));
+    const label = action === "confirm" ? "確認重複" : "忽略";
+    await act(async () =>
+      Array.from(el.querySelectorAll("button"))
+        .find((node) => node.textContent?.trim() === label)!
+        .click()
+    );
+    await settle_browser();
+    expect(resolveSuspectedDuplicate).toHaveBeenCalledWith(2, action);
+    const same_cards = () =>
+      expect(el.querySelector("[data-testid=library-view-list]")).toBe(cards);
+    same_cards();
+    expect(el.textContent).not.toContain("載入中");
+    await act(async () => reload(page([sample_item(1, "Alpha")])));
+    await settle_browser();
+    same_cards();
+    expect(el.textContent).toContain(text);
+    confirm.mockRestore();
+    await unmount();
+  });
+
+  it("a path collision choice keeps the cards on screen", async () => {
+    localStorage.setItem(library_view_mode_storage_key, "list");
+    const stuck = sample_item(2, "Stuck");
+    stuck.file.status = "path_collision";
+    stuck.pathCollision = { desiredPath: "C:/sorted/Stuck.mp4" } as never;
+    queryLibrary.mockResolvedValue({
+      items: [stuck],
+      total: 1,
+      page: 1,
+      pageSize: 40,
+    });
+    resolvePathCollision.mockResolvedValue({ kind: "skip" });
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const list = () => el.querySelector("[data-testid=library-view-list]");
+    const before = list()!;
+    const loads = queryLibrary.mock.calls.length;
+    queryLibrary.mockReturnValue(new Promise(() => {}));
+    await act(async () =>
+      el
+        .querySelector<HTMLElement>(
+          "[data-testid=video-list-row-collision-skip]"
+        )!
+        .click()
+    );
+    await settle_browser();
+    expect(queryLibrary).toHaveBeenCalledTimes(loads + 1);
+    expect(list()).toBe(before);
+    expect(el.textContent).not.toContain("載入中");
+    await unmount();
+  });
+
+  it.each([
+    ["keeps the cards when they are current", false],
+    ["says so when the asked-for list never came", true],
+  ])("a failed background refresh %s", async (_, filter_waiting) => {
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const grid = () => el.querySelector("[data-testid=library-view-grid]");
+    const before = grid();
+    const tick = async () => {
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+      });
+      await settle_browser();
+    };
+    await tick();
+    if (filter_waiting) {
+      queryLibrary.mockReturnValue(new Promise(() => {}));
+      await act(async () =>
+        el.querySelector<HTMLElement>('button[aria-label^="降序"]')!.click()
+      );
+    }
+    queryLibrary.mockRejectedValue("database is locked");
+    getLibraryDataVersion.mockResolvedValue(2);
+    await tick();
+    if (filter_waiting) {
+      expect(el.textContent).toContain("錯誤: database is locked");
+    } else {
+      expect(grid()).toBe(before);
+      expect(el.textContent).not.toContain("database is locked");
+      expect(log).toHaveBeenCalled();
+    }
+    log.mockRestore();
+    await unmount();
+  });
+
+  it.each([
+    ["confirm-duplicate", "已確認重複"],
+    ["ignore-duplicate", "已忽略疑似重複"],
+    ["collision-skip", "已跳過搬運"],
+  ])("%s says when the list could not be refreshed", async (id, done) => {
+    localStorage.setItem(library_view_mode_storage_key, "list");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const item = sample_item(2, "Two");
+    if (id === "collision-skip") {
+      item.file.status = "path_collision";
+      item.pathCollision = { desiredPath: "C:/sorted/Two.mp4" } as never;
+    } else {
+      item.file.status = "suspected_duplicate";
+      item.suspectedDuplicate = {
+        keeperId: 1,
+        keeperPath: "C:/videos/Alpha.mp4",
+        distance: 3,
+      };
+    }
+    const page = { items: [item], total: 1, page: 1, pageSize: 40 };
+    queryLibrary.mockResolvedValue(page);
+    resolvePathCollision.mockResolvedValue({ kind: "skip" });
+    resolveSuspectedDuplicate.mockResolvedValue({ kind: "ignored" });
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const press = async () => {
+      await act(async () =>
+        el
+          .querySelector<HTMLElement>(`[data-testid=video-list-row-${id}]`)!
+          .click()
+      );
+      await settle_browser();
+    };
+    await press();
+    expect(el.textContent).toContain(done);
+    expect(el.textContent).not.toContain("清單更新失敗");
+    queryLibrary.mockRejectedValue("database is locked");
+    await press();
+    expect(el.textContent).toContain(done);
+    expect(el.textContent).toContain("但清單更新失敗，請按重新整理");
+    expect(el.querySelector("[data-testid=library-view-list]")).toBeTruthy();
+    log.mockRestore();
+    confirm.mockRestore();
+    await unmount();
+  });
+
+  it.each([true, false])(
+    "a refresh that fails during a scan, new sort waiting: %s",
+    async (waiting) => {
+      vi.useFakeTimers();
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { default: FileBrowser } = await import("./FileBrowser");
+      const { el, unmount } = await mount(h(FileBrowser));
+      await settle_browser();
+      if (waiting) {
+        queryLibrary.mockReturnValue(new Promise(() => {}));
+        await act(async () =>
+          el.querySelector<HTMLElement>('button[aria-label^="降序"]')!.click()
+        );
+      }
+      queryLibrary.mockRejectedValue("database is locked");
+      await act(async () => {
+        listen_handlers.get("scan-cover-progress")!({
+          payload: { phase: "finished" },
+        });
+        vi.advanceTimersByTime(300);
+      });
+      await settle_browser();
+      const grid = el.querySelector("[data-testid=library-view-grid]");
+      expect(grid === null, "old cards gone").toBe(waiting);
+      expect(el.textContent!.includes("錯誤: database is locked")).toBe(waiting);
+      expect(el.textContent).not.toContain("載入中");
+      log.mockRestore();
+      await unmount();
+    }
+  );
+
+  it("explains a batch edit refused over a video that is gone", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    batchEditFilesMetadata.mockRejectedValue("file_id=2 not found");
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const click = async (id: string) => {
+      await act(async () =>
+        el.querySelector<HTMLElement>(`[data-testid=${id}]`)!.click()
+      );
+      await settle_browser();
+    };
+    await click("library-select-page");
+    await click("library-batch-edit");
+    await click("batch-edit-studio-mode-clear");
+    await click("batch-edit-next");
+    await click("batch-edit-submit");
+    const dialog = el.querySelector(
+      "[data-testid=batch-metadata-edit-dialog]"
+    )!;
+    expect(dialog.textContent).toContain("選取中有影片已不在片庫");
+    expect(el.textContent).not.toContain("file_id=");
+    expect(el.textContent).toContain("已選 2／篩選 2");
+    confirm.mockRestore();
+    await unmount();
+  });
+
+  it("a change made elsewhere refreshes the cards without removing them", async () => {
+    vi.useFakeTimers();
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const grid = () => el.querySelector("[data-testid=library-view-grid]");
+    const before = grid()!;
+    const tick = async () => {
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+      });
+      await settle_browser();
+    };
+    await tick();
+    let answer: (value: unknown) => void = () => {};
+    queryLibrary.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    getLibraryDataVersion.mockResolvedValue(2);
+    await tick();
+    expect(grid(), "while loading").toBe(before);
+    expect(el.textContent).not.toContain("載入中");
+    await act(async () =>
+      answer({
+        items: [sample_item(1, "Renamed")],
+        total: 1,
+        page: 1,
+        pageSize: 40,
+      })
+    );
+    expect(grid()).toBe(before);
+    expect(el.textContent).toContain("Renamed");
+    await unmount();
+  });
+
   it("keeps filter query when switching view modes", async () => {
     const { default: FileBrowser } = await import("./FileBrowser");
     const { el, unmount } = await mount(h(FileBrowser));
@@ -365,6 +669,9 @@ describe("FileBrowser view modes", () => {
       expect(organizeEligibleFiles).toHaveBeenCalledTimes(answer ? 1 : 0);
     }
     expect(confirm).toHaveBeenCalledTimes(4);
+    for (const [message] of confirm.mock.calls) {
+      expect(message).toContain("無法一鍵還原");
+    }
     confirm.mockRestore();
     await unmount();
   });

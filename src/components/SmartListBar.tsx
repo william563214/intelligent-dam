@@ -51,6 +51,11 @@ export default function SmartListBar({ filter }: SmartListBarProps) {
     if (matching_id !== undefined) setOpenedId(matching_id);
   }, [matching_id]);
   const opened = matching ?? lists.find((list) => list.id === openedId);
+  const opened_id = opened?.id;
+  // The name being typed belongs to the list that was open
+  useEffect(() => {
+    setEditing((current) => (current === "rename" ? null : current));
+  }, [opened_id]);
   const can_save = library_filters_active(filter);
 
   const run = async (work: () => Promise<number | null>) => {
