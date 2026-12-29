@@ -22,7 +22,7 @@ use crate::settings::{
 };
 use crate::studio_fold::StudioNames;
 use crate::task_queue::{TaskQueue, TaskQueueStatus};
-use crate::theporndb::{candidate_to_scraped, validate_remote_id, ScrapeCandidate};
+use crate::theporndb::{picked_to_scraped, ScrapeCandidate};
 use crate::watcher::{self, WatcherManager, WatcherStatus};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -2784,14 +2784,9 @@ pub async fn apply_scrape_candidate_command(
     candidate: ScrapeCandidate,
     db: State<'_, Arc<Mutex<Database>>>,
 ) -> Result<ScrapeResult, String> {
-    let (kind, id) = validate_remote_id(&candidate.source_id).map_err(|e| e.message)?;
-    let mut candidate = candidate;
-    candidate.source_id = format!("{}/{}", kind, id);
-    if candidate.kind != kind {
-        candidate.kind = kind;
-    }
-    let scraped_meta = candidate_to_scraped(&candidate);
-    let source_type = "scraped_theporndb".to_string();
+    let scraped_meta = picked_to_scraped(candidate).map_err(|e| e.message)?;
+    let source = scraped_meta.source_key.as_deref().unwrap_or_default();
+    let source_type = format!("scraped_{source}");
     let source_remote = scraped_meta
         .source_key
         .as_deref()

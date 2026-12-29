@@ -47,6 +47,8 @@ interface MetadataEditorPanelProps {
 }
 
 /** One editor per file: edits and late answers never reach the next file */
+const single_candidate_message = "刮削結果的番號與檔名不同，請確認後再套用";
+
 export default function MetadataEditorPanel(props: MetadataEditorPanelProps) {
   return <MetadataEditor key={props.file.file.id} {...props} />;
 }
@@ -121,7 +123,9 @@ function MetadataEditor({
         if (pending && pending.candidates.length > 0) {
           setCandidates(pending.candidates);
           setStatusMessage(
-            `此檔有未完成的多筆候選（來源 ${pending.source}）請挑選一筆`
+            pending.candidates.length > 1
+              ? `此檔有未完成的多筆候選（來源 ${pending.source}）請挑選一筆`
+              : single_candidate_message
           );
         }
       })
@@ -167,7 +171,11 @@ function MetadataEditor({
       ) {
         setCandidates(result.candidates);
         await applyReloaded(selectedFile.file.id);
-        setStatusMessage("刮削找到多筆結果，請選擇一筆套用");
+        setStatusMessage(
+          result.candidates.length > 1
+            ? "刮削找到多筆結果，請選擇一筆套用"
+            : single_candidate_message
+        );
       } else {
         await applyReloaded(selectedFile.file.id);
         alert(`刮削失敗: ${result.error || "未知錯誤"}`);

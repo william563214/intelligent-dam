@@ -116,6 +116,25 @@ describe("MetadataEditorPanel B1", () => {
     await unmount();
   });
 
+  it("says why a parked single candidate needs a look", async () => {
+    getScrapeChoicePending.mockResolvedValueOnce({
+      fileId: 5,
+      source: "theporndb",
+      candidates: [candidate],
+      createdAt: "",
+    });
+    const { default: MetadataEditorPanel } = await import(
+      "./MetadataEditorPanel"
+    );
+    const { el, unmount } = await mount(
+      h(MetadataEditorPanel, { file: sample_file(5, "A"), reloadFile: vi.fn() })
+    );
+    await flush();
+    expect(el.textContent).toContain("刮削結果的番號與檔名不同");
+    expect(el.textContent).not.toContain("多筆");
+    await unmount();
+  });
+
   it("keeps scrape candidates after same-id reload (B1)", async () => {
     const initial = sample_file(5, "Before");
     const reloaded = sample_file(5, "After");
