@@ -254,6 +254,59 @@ describe("Settings buttons that save on their own", () => {
     });
   });
 
+  it("progress in the background does not bring back edits given up", async () => {
+    const { confirm_discard_changes, has_unsaved_changes } = await import(
+      "../utils/unsavedChanges"
+    );
+    api.scanMultipleDirectories.mockReturnValue(new Promise(() => {}));
+    await press("掃描與產生", "掃描 1 個目錄");
+    expect(has_unsaved_changes()).toBe(true);
+    expect(await confirm_discard_changes()).toBe(true);
+    await act(async () =>
+      heard.get("scan-phash-progress")!({
+        payload: { completed: 1, total: 9, phase: "computing" },
+      })
+    );
+    expect(section("掃描與產生").textContent, "drawn again").toContain("1/9");
+    expect(has_unsaved_changes()).toBe(false);
+  });
+
+  it("knows which edits are still unsaved", async () => {
+    const { has_unsaved_changes } = await import("../utils/unsavedChanges");
+    expect(has_unsaved_changes(), "two boxes ticked").toBe(true);
+    const toggle = async (name: string) =>
+      act(async () =>
+        section(name)
+          .querySelector<HTMLInputElement>("input[type=checkbox]")!
+          .click()
+      );
+    await toggle("AI 接口");
+    await toggle("新作檢查");
+    expect(has_unsaved_changes(), "put back").toBe(false);
+
+    const excludes = Array.from(el.querySelectorAll("textarea")).find((node) =>
+      node.value.includes(".part")
+    )!;
+    await type_into(excludes, ".part\n.tmp");
+    expect(has_unsaved_changes(), "exclude rules").toBe(true);
+    await press("目錄監控", "開始監控");
+    expect(has_unsaved_changes(), "saved by that button").toBe(false);
+
+    await toggle("AI 接口");
+    await press("目錄監控", "開始監控");
+    expect(has_unsaved_changes(), "not saved by that button").toBe(true);
+    api.saveSettings.mockRejectedValueOnce("磁碟已滿");
+    const save = Array.from(el.querySelectorAll("button")).find(
+      (node) => node.textContent === "儲存設定"
+    )!;
+    await act(async () => save.click());
+    await settle();
+    expect(has_unsaved_changes(), "save failed").toBe(true);
+    await act(async () => save.click());
+    await settle();
+    expect(has_unsaved_changes(), "saved").toBe(false);
+  });
+
   it("reads the queue once for a burst of progress", async () => {
     const before = api.getTaskQueueStatus.mock.calls.length;
     vi.useFakeTimers();
@@ -332,59 +385,6 @@ describe("Settings buttons that save on their own", () => {
       queue.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     });
     expect(queue.value, "corrected when done").toBe("16");
-  });
-
-  it("progress in the background does not bring back edits given up", async () => {
-    const { confirm_discard_changes, has_unsaved_changes } = await import(
-      "../utils/unsavedChanges"
-    );
-    api.scanMultipleDirectories.mockReturnValue(new Promise(() => {}));
-    await press("掃描與產生", "掃描 1 個目錄");
-    expect(has_unsaved_changes()).toBe(true);
-    expect(await confirm_discard_changes()).toBe(true);
-    await act(async () =>
-      heard.get("scan-phash-progress")!({
-        payload: { completed: 1, total: 9, phase: "computing" },
-      })
-    );
-    expect(section("掃描與產生").textContent, "drawn again").toContain("1/9");
-    expect(has_unsaved_changes()).toBe(false);
-  });
-
-  it("knows which edits are still unsaved", async () => {
-    const { has_unsaved_changes } = await import("../utils/unsavedChanges");
-    expect(has_unsaved_changes(), "two boxes ticked").toBe(true);
-    const toggle = async (name: string) =>
-      act(async () =>
-        section(name)
-          .querySelector<HTMLInputElement>("input[type=checkbox]")!
-          .click()
-      );
-    await toggle("AI 接口");
-    await toggle("新作檢查");
-    expect(has_unsaved_changes(), "put back").toBe(false);
-
-    const excludes = Array.from(el.querySelectorAll("textarea")).find((node) =>
-      node.value.includes(".part")
-    )!;
-    await type_into(excludes, ".part\n.tmp");
-    expect(has_unsaved_changes(), "exclude rules").toBe(true);
-    await press("目錄監控", "開始監控");
-    expect(has_unsaved_changes(), "saved by that button").toBe(false);
-
-    await toggle("AI 接口");
-    await press("目錄監控", "開始監控");
-    expect(has_unsaved_changes(), "not saved by that button").toBe(true);
-    api.saveSettings.mockRejectedValueOnce("磁碟已滿");
-    const save = Array.from(el.querySelectorAll("button")).find(
-      (node) => node.textContent === "儲存設定"
-    )!;
-    await act(async () => save.click());
-    await settle();
-    expect(has_unsaved_changes(), "save failed").toBe(true);
-    await act(async () => save.click());
-    await settle();
-    expect(has_unsaved_changes(), "saved").toBe(false);
   });
 
   it("the save button still saves everything", async () => {
