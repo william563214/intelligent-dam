@@ -1059,8 +1059,12 @@ struct CheckGuard;
 
 impl CheckGuard {
     fn acquire() -> Result<Self, String> {
-        if check_running.swap(true, Ordering::AcqRel) {
-            return Err("正在檢查新作，請稍候".into());
+        while check_running.swap(true, Ordering::AcqRel) {
+            // Tests run side by side in one process, so there they take turns
+            if !cfg!(test) {
+                return Err("正在檢查新作，請稍候".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
         Ok(Self)
     }
