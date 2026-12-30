@@ -378,6 +378,14 @@ impl Scheduler {
             .collect()
     }
 
+    /// True when any job for this file is already Queued or Running
+    pub fn has_active_job(&self, file_id: i64) -> bool {
+        self.jobs.values().any(|j| {
+            j.kind.file_id() == file_id
+                && (j.state == JobState::Queued || j.state == JobState::Running)
+        })
+    }
+
     /// True when a pipeline job for this file is already Queued or Running
     pub fn has_active_pipeline(&self, file_id: i64) -> bool {
         self.jobs.values().any(|j| {
@@ -1369,6 +1377,14 @@ impl TaskQueue {
             .lock()
             .map_err(|e| format!("queue lock: {}", e))?;
         Ok(guard.scheduler.has_active_pipeline(file_id))
+    }
+
+    pub fn has_active_job(&self, file_id: i64) -> Result<bool, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|e| format!("queue lock: {}", e))?;
+        Ok(guard.scheduler.has_active_job(file_id))
     }
 
     /// See [`Scheduler::steps_left`]

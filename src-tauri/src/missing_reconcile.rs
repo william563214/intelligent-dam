@@ -12,7 +12,7 @@ use crate::pipeline::source_parent_reachable;
 use crate::scanner::{cover_output_dir, sprite_output_dir};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -188,6 +188,140 @@ pub fn cache_roots(app_data_dir: &Path) -> Vec<PathBuf> {
         cover_output_dir(app_data_dir),
         sprite_output_dir(app_data_dir),
     ]
+}
+
+fn is_separator(c: char) -> bool {
+    c == '/' || c == '\\'
+}
+
+/// Length of the part of `path` that names the drive, share or mounted disk:
+/// `D:`, `//server/share`, `/Volumes/Name`, `/media/user/Name`
+fn volume_len(path: &str) -> Option<usize> {
+    let names_after = |start: usize, names: usize| {
+        let rest = &path[start..];
+        let mut ends = rest.match_indices(is_separator).map(|(i, _)| start + i);
+        ends.nth(names - 1).filter(|end| *end > start)
+    };
+    // A folder that stands for the disks of a computer
+    #[cfg(test)]
+    if let Some(at) = path.find(tests::volumes_dir) {
+        return names_after(at + tests::volumes_dir.len() + 1, 1);
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(2);
+    }
+    if path.starts_with("//") || path.starts_with("\\\\") {
+        return names_after(2, 2);
+    }
+    // Desktops mount below a folder of the user
+    let user = std::env::var("USER").unwrap_or_default();
+    for (parent, names) in [
+        ("/Volumes/".to_string(), 1),
+        ("/mnt/".to_string(), 1),
+        ("/run/media/".to_string(), 2),
+        (format!("/media/{user}/"), 1),
+        ("/media/".to_string(), 1),
+    ] {
+        if path.starts_with(&parent) && !parent.contains("//") {
+            return names_after(parent.len(), names);
+        }
+    }
+    None
+}
+
+fn volume_root(path: &str) -> Option<PathBuf> {
+    volume_len(path).map(|len| {
+        // `D:` alone is the current folder on that drive
+        let end = path[len..].chars().next().map_or(len, |c| len + c.len_utf8());
+        PathBuf::from(&path[..end])
+    })
+}
+
+/// The first folder of `path` on its drive: another disk may be there under the same name
+fn first_folder(path: &str) -> Option<PathBuf> {
+    let start = volume_len(path)? + 1;
+    let end = start + path.get(start..)?.find(is_separator)?;
+    Some(PathBuf::from(&path[..end]))
+}
+
+fn same_disk(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let disk = |path: &Path| std::os::unix::fs::MetadataExt::dev(&fs::metadata(path).ok()?).into();
+    #[cfg(not(unix))]
+    let disk = |path: &Path| Some(crate::path_template::disk_number(path)).filter(|n| *n != 0);
+    let (a, b): (Option<u64>, Option<u64>) = (disk(a), disk(b));
+    a.is_some() && a == b
+}
+
+/// Whether the file at `old`, which is not there, may still be on a disk that is away.
+/// Otherwise it was renamed or moved, and is the file at `new` now. When another disk has the
+/// name of the first one and a copy of its folders, the two cases look the same. So do they
+/// for a folder on the computer's own disk that is watched and got another place and name: it
+/// could be a disk that is mounted there, so the answer is yes.
+pub(crate) fn may_return(old: &str, new: &str, watched: &[PathBuf]) -> bool {
+    if volume_root(old).is_some_and(|root| !root.is_dir()) {
+        return true;
+    }
+    // A drive with a name is connected by now, so its folders were moved around
+    let same_place = volume_root(old).is_some() && may_be_same_place(old, new);
+    let (old, new) = (Path::new(old), Path::new(new));
+    if !old.ancestors().skip(1).find(|p| p.exists()).is_some_and(|p| same_disk(p, new)) {
+        return true;
+    }
+    // A folder that was renamed still has everything at the same place inside
+    let first = old.to_str().and_then(first_folder);
+    first.iter().chain(watched).any(|root| {
+        old.strip_prefix(root)
+            .is_ok_and(|inside| !root.is_dir() && !same_place && !new.ends_with(inside))
+    })
+}
+
+/// Names of the file and its folder, and the path within its drive
+fn place_in_volume(path: &str) -> (&str, Option<(&str, &str)>) {
+    let within = &path[volume_len(path).unwrap_or(0)..];
+    let mut names = within.rsplit(['/', '\\']);
+    let file = names.next().unwrap_or_default();
+    (within, names.next().filter(|folder| !folder.is_empty()).map(|folder| (folder, file)))
+}
+
+/// Whether a file with the same content may be the one at `old`, although its drive is
+/// mounted under another name now. Mounting may also start at another folder of the drive.
+pub(crate) fn may_be_same_place(old: &str, new: &str) -> bool {
+    let (old, new) = (place_in_volume(old), place_in_volume(new));
+    old.0 == new.0 || (old.1.is_some() && old.1 == new.1)
+}
+
+/// Tells files on a drive that is not connected from deleted ones. Looks at each drive once.
+pub(crate) struct DriveCheck {
+    watched: Vec<PathBuf>,
+    offline: HashMap<PathBuf, bool>,
+}
+
+impl DriveCheck {
+    /// `watched`: folders the user watches, which can be mounted anywhere
+    pub(crate) fn new(watched: Vec<PathBuf>) -> Self {
+        Self { watched, offline: HashMap::new() }
+    }
+
+    fn roots(&self, path: &str) -> Vec<PathBuf> {
+        let watched = self.watched.iter().filter(|root| Path::new(path).starts_with(root));
+        let volume = volume_root(path).into_iter().chain(first_folder(path));
+        volume.chain(watched.cloned()).collect()
+    }
+
+    pub(crate) fn is_offline(&mut self, path: &str) -> bool {
+        self.roots(path).into_iter().any(|root| {
+            *self.offline.entry(root).or_insert_with_key(|root| !root.is_dir())
+        })
+    }
+
+    /// The drive may have gone away since the last look
+    pub(crate) fn look_again(&mut self, path: &str) {
+        for root in self.roots(path) {
+            self.offline.remove(&root);
+        }
+    }
 }
 
 fn path_exists_on_disk(path: &str) -> bool {
@@ -599,7 +733,7 @@ pub mod test_hooks {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::database::Database;
     use crate::metadata_merge;
@@ -1256,5 +1390,249 @@ mod tests {
         // Either deleted successfully after clearing FK, or skipped — must not panic/abort
         assert!(result.deleted_row_count <= 1);
         assert!(db.get_file_by_id(live_id).is_ok());
+    }
+
+    const HASH: &str = "abcdabcdabcdabcd";
+
+    /// Every folder in one of this name is taken for a disk
+    #[allow(non_upper_case_globals)]
+    pub(crate) const volumes_dir: &str = "idam-volumes";
+
+    /// A file that was just found, hashed like the scan and the watcher do it
+    fn found(db: &Database, path: &Path) -> (i64, crate::scanner::PhashApplyOutcome) {
+        let size = fs::metadata(path).unwrap().len();
+        let id = db.insert_file(path.to_str().unwrap(), size, None).unwrap();
+        let hashes = [(id, Some(HASH.to_string()))];
+        (id, crate::scanner::write_phashes(db, &hashes, None, 4).unwrap()[0].1.clone())
+    }
+
+    #[test]
+    fn a_file_that_returns_after_a_copy_took_its_row_is_shown_as_a_duplicate() {
+        use crate::scanner::PhashApplyOutcome;
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        let (drive, away) = (tmp.path().join("DriveA"), tmp.path().join("unplugged"));
+        let original = drive.join("lib").join("a.mp4");
+        write_file(&original, b"same");
+        let id = db.insert_file(original.to_str().unwrap(), 4, Some(HASH.into())).unwrap();
+        db.set_file_rating(id, Some(5)).unwrap();
+        db.remember_watched(drive.to_str().unwrap(), 0, "folder").unwrap();
+
+        fs::rename(&drive, &away).unwrap();
+        let backup = tmp.path().join("backup").join("a.mp4");
+        write_file(&backup, b"same");
+        found(&db, &backup);
+        let row = db.get_file_by_id(id).unwrap();
+        assert_eq!(row.path, normalize_db_path(backup.to_str().unwrap()));
+        assert_eq!((row.status.as_str(), row.rating), (file_status::ready, Some(5)));
+        assert_eq!(db.count_files().unwrap(), 1);
+
+        fs::rename(&away, &drive).unwrap();
+        let (returned, outcome) = found(&db, &original);
+        let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: id, distance: 0 };
+        assert_eq!(outcome, suspected);
+        let row = db.get_file_by_id(returned).unwrap();
+        assert_eq!(row.status, file_status::suspected_duplicate);
+
+        // Any other copy is still dropped
+        let copy = tmp.path().join("copy.mp4");
+        write_file(&copy, b"same");
+        assert!(matches!(found(&db, &copy).1, PhashApplyOutcome::SkippedDuplicate { .. }));
+    }
+
+    /// Nothing is away, so a backup is no original that returns
+    #[test]
+    fn a_backup_is_still_dropped_after_the_library_folder_was_renamed() {
+        use crate::scanner::PhashApplyOutcome;
+        // The disk has a name of its own or not, and the folder is watched or not
+        for (volumes, is_watched) in [("plain", true), (volumes_dir, true), (volumes_dir, false)] {
+            let tmp = TempDir::new().unwrap();
+            let db = open_db(tmp.path());
+            let disk = tmp.path().join(volumes).join("disk");
+            let (old, new) = (disk.join("Videos"), disk.join("Movies"));
+            write_file(&old.join("ABC/ABC.mp4"), b"same");
+            if is_watched {
+                db.remember_watched(old.to_str().unwrap(), 0, "folder").unwrap();
+            }
+            let (id, _) = found(&db, &old.join("ABC/ABC.mp4"));
+            fs::rename(&old, &new).unwrap();
+            assert_eq!(found(&db, &new.join("ABC/ABC.mp4")).1, PhashApplyOutcome::Written);
+            let row = db.get_file_by_id(id).unwrap();
+            assert!(Path::new(&row.path).exists(), "linked again: {}", row.path);
+
+            let backup = tmp.path().join(volumes).join("backup/Videos/ABC/ABC.mp4");
+            write_file(&backup, b"same");
+            let outcome = found(&db, &backup).1;
+            let dropped = matches!(outcome, PhashApplyOutcome::SkippedDuplicate { .. });
+            assert!(dropped, "{volumes} {is_watched}: {outcome:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_file_that_may_be_on_an_absent_disk_may_return() {
+        let tmp = TempDir::new().unwrap();
+        let volumes = tmp.path().join(volumes_dir);
+        let at = |path: &str| volumes.join(path).to_str().unwrap().to_string();
+        write_file(Path::new(&at("D/copies/a.mp4")), b"same");
+        write_file(Path::new(&at("D/Movies/ABC/a.mp4")), b"same");
+        for (old, new, expected) in [
+            ("C/Videos/ABC/a.mp4", "D/copies/a.mp4", true),
+            ("C/Videos/ABC/a.mp4", "D/Movies/ABC/a.mp4", true),
+            // Another disk has the name now, or the folder was renamed
+            ("D/Videos/ABC/a.mp4", "D/copies/a.mp4", true),
+            ("D/Videos/ABC/a.mp4", "D/Movies/ABC/a.mp4", false),
+            ("D/Movies/XYZ/a.mp4", "D/Movies/ABC/a.mp4", false),
+            // The folder got another name and another place at once
+            ("D/Media/Videos/ABC/a.mp4", "D/Movies/ABC/a.mp4", false),
+            ("D/Videos/Actor/ABC/a.mp4", "D/Movies/ABC/a.mp4", false),
+        ] {
+            assert_eq!(may_return(&at(old), &at(new), &[]), expected, "{old} {new}");
+            let library = Path::new(&at(old)).ancestors().nth(2).unwrap().to_path_buf();
+            assert_eq!(may_return(&at(old), &at(new), &[library]), expected, "{old} {new}");
+        }
+        // A disk mounted at a place of the user's own is gone together with the watched folder
+        let nas = tmp.path().join("nas").join("Videos");
+        let old = nas.join("Actor/ABC/a.mp4");
+        let new = tmp.path().join("Movies/ABC/a.mp4");
+        write_file(&new, b"same");
+        // Windows has a letter in every path, so there it looks like a folder of that drive
+        let expected = cfg!(not(windows));
+        assert_eq!(may_return(old.to_str().unwrap(), new.to_str().unwrap(), &[nas]), expected);
+        #[cfg(target_os = "linux")]
+        if !same_disk(Path::new("/dev/shm"), Path::new("/proc")) {
+            assert!(may_return("/dev/shm/no such file.mp4", "/proc/version", &[]));
+        }
+    }
+
+    #[test]
+    fn a_library_on_a_drive_with_another_letter_is_linked_again() {
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        let drives = ["DriveD", "DriveE", "DriveD"].map(|name| tmp.path().join(name));
+        write_file(&drives[0].join("a.mp4"), b"same");
+        let path = drives[0].join("a.mp4");
+        let id = db.insert_file(path.to_str().unwrap(), 4, Some(HASH.into())).unwrap();
+        db.set_file_rating(id, Some(5)).unwrap();
+        for step in drives.windows(2) {
+            fs::rename(&step[0], &step[1]).unwrap();
+            let path = step[1].join("a.mp4");
+            let (_, outcome) = found(&db, &path);
+            assert_eq!(outcome, crate::scanner::PhashApplyOutcome::Written);
+            let row = db.get_file_by_id(id).unwrap();
+            assert_eq!(row.path, normalize_db_path(path.to_str().unwrap()));
+            assert_eq!((row.status.as_str(), row.rating), (file_status::ready, Some(5)));
+            assert_eq!(db.count_files().unwrap(), 1);
+        }
+    }
+
+    /// The drive came back, but it is mounted under another name
+    #[test]
+    fn a_returning_file_is_recognized_when_its_drive_has_another_name() {
+        for (old, new, same) in [
+            ("D:/lib/a.mp4", "F:/lib/a.mp4", true),
+            ("D:\\a.mp4", "F:\\a.mp4", true),
+            ("Z:\\lib\\a.mp4", "\\\\nas\\video\\lib\\a.mp4", true),
+            ("Z:/a.mp4", "//nas/video/a.mp4", true),
+            ("Z:/lib/a.mp4", "//nas/all/video/lib/a.mp4", true),
+            ("/Volumes/NAS/lib/a.mp4", "/Volumes/NAS-1/lib/a.mp4", true),
+            ("/Volumes/NAS/a.mp4", "/Volumes/NAS-1/a.mp4", true),
+            ("/run/media/me/Disk/a.mp4", "/mnt/disk/a.mp4", true),
+            ("D:/lib/a.mp4", "D:/lib/b.mp4", false),
+            ("D:/lib/a.mp4", "D:/copies/a.mp4", false),
+            ("D:/lib/a.mp4", "F:/a.mp4", false),
+            ("/home/me/a.mp4", "/a.mp4", false),
+        ] {
+            assert_eq!(may_be_same_place(old, new), same, "{old} {new}");
+            assert_eq!(may_be_same_place(new, old), same, "{new} {old}");
+        }
+    }
+
+    #[test]
+    fn only_the_same_content_is_a_returning_file() {
+        let tmp = TempDir::new().unwrap();
+        let db = open_db(tmp.path());
+        let add = "INSERT INTO RelinkedPaths (path, size, phash) VALUES ('/lib/a.mp4', 4, ?1)";
+        db.conn.execute(add, [HASH]).unwrap();
+        for (size, hash, known) in [
+            (4, HASH.to_uppercase(), true),
+            (5, HASH.to_string(), false),
+            (4, "1".repeat(16), false),
+        ] {
+            let id = db.insert_file("/disk/lib/a.mp4", size, Some(hash)).unwrap();
+            let row = db.get_file_by_id(id).unwrap();
+            assert_eq!(db.was_relinked_from(&row).unwrap(), known, "{row:?}");
+            db.delete_file_record(id).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_deleted_folder_is_not_an_unplugged_drive() {
+        let tmp = TempDir::new().unwrap();
+        let drive = tmp.path().join("DriveA");
+        let file = drive.join("lib").join("ABC").join("ABC.mp4");
+        fs::create_dir_all(&drive).unwrap();
+        let offline = |path: &str| DriveCheck::new(vec![drive.clone()]).is_offline(path);
+        assert!(!offline(file.to_str().unwrap()), "only its folders are gone");
+        fs::remove_dir(&drive).unwrap();
+        assert!(offline(file.to_str().unwrap()));
+        assert!(!offline(tmp.path().join("other.mp4").to_str().unwrap()));
+        #[cfg(target_os = "macos")]
+        assert!(offline("/Volumes/no such drive/a.mp4"));
+        #[cfg(target_os = "linux")]
+        assert!(offline("/mnt/no such drive/a.mp4"));
+        #[cfg(windows)]
+        {
+            let used = |letter: &char| Path::new(&format!("{letter}:\\")).exists();
+            let free = ('D'..='Z').find(|letter| !used(letter)).unwrap();
+            assert!(offline(&format!("{free}:\\lib\\a.mp4")));
+            assert!(!offline("C:\\a.mp4"));
+        }
+
+        // One look for all files of a drive, until told that something changed
+        let mut drives = DriveCheck::new(vec![drive.clone()]);
+        assert!(drives.is_offline(file.to_str().unwrap()));
+        fs::create_dir_all(&drive).unwrap();
+        assert!(drives.is_offline(drive.join("b.mp4").to_str().unwrap()));
+        drives.look_again(file.to_str().unwrap());
+        assert!(!drives.is_offline(file.to_str().unwrap()));
+    }
+
+    /// Written by a version of the program from before the release
+    #[test]
+    fn an_unfinished_v23_is_completed() {
+        let tmp = TempDir::new().unwrap();
+        let steps = "DROP TRIGGER unfinished_files_au_path; DROP TABLE UnfinishedFiles;";
+        open_db(tmp.path()).conn.execute_batch(steps).unwrap();
+        let db = open_db(tmp.path());
+        let id = db.insert_file("/v/a.mp4", 1, None).unwrap();
+        db.conn.execute("INSERT INTO UnfinishedFiles VALUES (?1, 'created')", [id]).unwrap();
+        db.heal_moved_path(id, "/v/a.mp4", "/v/b.mp4").unwrap();
+        assert!(db.unfinished_files(&["/v".to_string()]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn upgrades_from_v22_and_keeps_files() {
+        let tmp = TempDir::new().unwrap();
+        let id = {
+            let db = open_db(tmp.path());
+            let id = db.insert_file("/v/keep.mp4", 1, Some(HASH.into())).unwrap();
+            db.remember_watched("/v/left.mp4", 3, "left").unwrap();
+            db.conn
+                .execute_batch("DROP TRIGGER unfinished_files_au_path; DROP TABLE RelinkedPaths; DROP TABLE UnfinishedFiles; PRAGMA user_version = 22;")
+                .unwrap();
+            id
+        };
+        let db = open_db(tmp.path());
+        let version = crate::database::current_schema_user_version();
+        assert_eq!(db.read_user_version().unwrap(), version);
+        let row = db.get_file_by_id(id).unwrap();
+        assert_eq!((row.size, row.phash.as_deref()), (1, Some(HASH)));
+        assert!(!db.was_relinked_from(&row).unwrap());
+        assert!(db.unfinished_files(&["/v".to_string()]).unwrap().is_empty());
+        let left: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM WatchSeen", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
     }
 }

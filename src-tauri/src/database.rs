@@ -2,6 +2,7 @@ use crate::file_status;
 use crate::metadata_merge::{
     self, FieldProvenance as MergeFieldProvenance, MergeConflict, MergeFill, ScrapeMergeInput,
 };
+use crate::missing_reconcile::{may_be_same_place, may_return, DriveCheck};
 use crate::name_aliases::NameKind;
 use crate::path_template::{normalize_db_path, path_lookup_key, FsFileId};
 use crate::phash;
@@ -1035,6 +1036,13 @@ pub struct Database {
     pub(crate) conn: Connection,
     /// On-disk path (`:memory:` for in-memory DBs)
     path: PathBuf,
+    instance: u64,
+}
+
+fn next_instance() -> u64 {
+    #[allow(non_upper_case_globals)]
+    static last: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    last.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 目前程式支援的 schema user_version
@@ -1060,7 +1068,9 @@ pub struct Database {
 /// 20 = AiTagBatches / AiTagItems (tags added through the AI interface)
 /// 21 = Follows / Releases / ReleaseFollows (new releases and wanted list)
 /// 22 = WatchSeen (folders the watcher looked through, videos that wait or stay)
-const SCHEMA_USER_VERSION: i32 = 22;
+/// 23 = RelinkedPaths (where a library row pointed before another copy took it over) /
+///      UnfinishedFiles (listed by the watcher while still being written)
+const SCHEMA_USER_VERSION: i32 = 23;
 
 /// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
 pub fn current_schema_user_version() -> i32 {
@@ -1109,6 +1119,7 @@ impl Database {
         let db = Database {
             conn,
             path: PathBuf::from(db_path),
+            instance: next_instance(),
         };
         db.init_schema()?;
         Ok(db)
@@ -1123,6 +1134,7 @@ impl Database {
         let db = Database {
             conn,
             path: path.to_path_buf(),
+            instance: next_instance(),
         };
         db.conn
             .execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")
@@ -1142,6 +1154,11 @@ impl Database {
     /// Absolute or logical path passed to `Database::new`
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Another one once a backup was restored: what was read before may be wrong now
+    pub(crate) fn instance(&self) -> u64 {
+        self.instance
     }
 
     /// True when this handle is not a filesystem database
@@ -1275,6 +1292,10 @@ impl Database {
         // Mid-flight v17 may stamp without path_lookup_key — repair + backfill.
         if version_after >= 17 {
             self.ensure_v17_path_lookup_key()?;
+        }
+        // Mid-flight v23 may stamp without UnfinishedFiles or its trigger — repair.
+        if version_after >= 23 {
+            self.install_ingest_memory_schema()?;
         }
         // #61 / #63: idempotent repair of legacy path strings (no schema bump).
         // Trailing seps + Windows prefixes/separators; NFC rewrite only on macOS.
@@ -1816,6 +1837,7 @@ impl Database {
             20 => self.run_migration_in_tx(20, Self::install_ai_access_schema),
             21 => self.run_migration_in_tx(21, Self::install_follows_schema),
             22 => self.run_migration_in_tx(22, Self::install_watch_seen_schema),
+            23 => self.run_migration_in_tx(23, Self::install_ingest_memory_schema),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -4108,17 +4130,38 @@ impl Database {
         SELECT id, path FROM (
           SELECT id, path FROM Files
           WHERE status != ?1 AND media_probed_mtime IS NULL
+            AND id NOT IN (SELECT file_id FROM UnfinishedFiles)
           UNION ALL
           SELECT id, path FROM Files
           WHERE status != ?1
             AND mtime IS NOT NULL
             AND media_probed_mtime IS NOT NULL
             AND media_probed_mtime != mtime
+            AND id NOT IN (SELECT file_id FROM UnfinishedFiles)
         )
         ORDER BY id ASC
         LIMIT ?2
     ";
 
+    /// Probed files that gave no media field at all. Mostly damaged files, but also files
+    /// whose drive went away during the probe. In any order, so that the same damaged files
+    /// do not take every turn.
+    pub fn list_files_without_any_media_info(&self) -> SqliteResult<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, path FROM Files
+             WHERE status != ?1 AND ({}) = '{codec_bucket_probe_failed}'
+               AND id NOT IN (SELECT file_id FROM UnfinishedFiles)
+             ORDER BY random()",
+            codec_bucket_sql("video_codec")
+        ))?;
+        let rows = stmt.query_map(params![file_status::missing], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect()
+    }
+
+    /// Not those the watcher listed while they were being written: it reads them when they
+    /// are complete, and takes a file that was read before then for one the user looks after.
     /// Paths still needing a probe attempt for background / command backfill (#130 SF3).
     pub fn list_files_needing_media_info(&self, limit: usize) -> SqliteResult<Vec<(i64, String)>> {
         let limit = limit.max(1) as i64;
@@ -4210,6 +4253,7 @@ impl Database {
 
     /// Find another Files row whose phash is within `max_distance` of `phash_hex`.
     /// Considers any `id != exclude_file_id` (order-independent with multi-worker phash).
+    /// Missing rows count only while their drive is not connected.
     /// Skips candidates already suspected-of this file (prevents reverse re-flag).
     /// Caller may only auto-act on the just-phashed `exclude_file_id` (never on the match).
     pub fn find_near_phash_duplicate(
@@ -4223,10 +4267,12 @@ impl Database {
             None => return Ok(None),
         };
 
-        // #74 B2: missing rows are reattach candidates, not dedup keepers
+        // #74 B2: missing rows are reattach candidates, not dedup keepers. A scan also marks
+        // the files of an unplugged drive, which are still there.
+        let mut drives = DriveCheck::new(self.looked_through_folders()?);
         let mut stmt = self.conn.prepare(
-            "SELECT id, phash FROM Files
-             WHERE id != ?1 AND status != ?2 AND phash IS NOT NULL
+            "SELECT id, phash, path, status = ?2 FROM Files
+             WHERE id != ?1 AND phash IS NOT NULL
              ORDER BY id ASC",
         )?;
         let mut rows = stmt.query(params![exclude_file_id, file_status::missing])?;
@@ -4240,6 +4286,9 @@ impl Database {
             if dist > max_distance || best.is_some_and(|(_, best_dist)| dist >= best_dist) {
                 continue;
             }
+            if row.get(3)? && !drives.is_offline(row.get_ref(2)?.as_str()?) {
+                continue;
+            }
             let id = row.get(0)?;
             // Skip rows already suspected-of this file (reverse link)
             if !self.is_suspected_of(id, exclude_file_id)? {
@@ -4248,6 +4297,17 @@ impl Database {
         }
         best.map(|(id, dist)| Ok((self.get_file_by_id(id)?, dist)))
             .transpose()
+    }
+
+    /// Rating, plays or locked fields: things only the user can have put there, and that
+    /// would be gone with the row
+    pub fn has_personal_marks(&self, file_id: i64) -> SqliteResult<bool> {
+        Ok(self.get_file_personal_snapshot(file_id)?.is_some_and(|snap| {
+            snap.rating.is_some()
+                || snap.play_count > 0
+                || snap.last_played_at.is_some()
+                || snap.has_locked_fields
+        }))
     }
 
     /// Files.organized_at set (moved into place), or Metadata / FileTags present:
@@ -7992,6 +8052,72 @@ impl Database {
         Ok(true)
     }
 
+    fn install_ingest_memory_schema(&self) -> SqliteResult<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS RelinkedPaths (
+                path TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                phash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS UnfinishedFiles (
+                file_id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                FOREIGN KEY(file_id) REFERENCES Files(id) ON DELETE CASCADE
+            );
+            -- Whoever moved the file decides what happens to it
+            CREATE TRIGGER IF NOT EXISTS unfinished_files_au_path
+            AFTER UPDATE OF path ON Files WHEN NEW.path <> OLD.path
+            BEGIN
+                DELETE FROM UnfinishedFiles WHERE file_id = NEW.id;
+            END;",
+        )
+    }
+
+    /// True when a library row pointed at this very file before another copy took the row
+    /// over, for example because its drive was unplugged. The drive may be mounted under
+    /// another name since.
+    pub fn was_relinked_from(&self, file: &FileRecord) -> SqliteResult<bool> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM RelinkedPaths WHERE size = ?1 AND phash = lower(?2)",
+        )?;
+        let paths = stmt
+            .query_map(params![file.size as i64, file.phash.as_deref().map(str::trim)], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(paths.iter().any(|old| may_be_same_place(old, &file.path)))
+    }
+
+    /// The path is the very one the library pointed at before. If the user had confirmed the
+    /// file there, the import would have stopped at its path already
+    pub(crate) fn was_at_relinked_path(&self, file: &FileRecord) -> SqliteResult<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM RelinkedPaths
+             WHERE path = ?1 AND size = ?2 AND phash = lower(?3))",
+            params![file.path, file.size as i64, file.phash.as_deref().map(str::trim)],
+            |row| row.get(0),
+        )
+    }
+
+    /// The user confirmed this very file as a duplicate, not only one that looks the same
+    pub(crate) fn was_confirmed_as_duplicate(&self, file: &FileRecord) -> SqliteResult<bool> {
+        let phash = file.phash.as_deref().map(str::trim);
+        Ok(self.list_duplicate_tombstones()?.iter().any(|ts| {
+            ts.phash.as_deref().zip(phash).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                && ts.size.is_none_or(|size| size == file.size as i64)
+                && may_be_same_place(&ts.path, &file.path)
+        }))
+    }
+
+    /// Forget what was read from a file whose content was not complete at that time
+    pub(crate) fn clear_content_info(&self, file_id: i64) -> SqliteResult<()> {
+        self.conn.execute(
+            "UPDATE Files SET phash = NULL, media_probed_mtime = NULL WHERE id = ?1",
+            params![file_id],
+        )?;
+        Ok(())
+    }
+
     /// After a provisional import gains a phash, absorb it into a missing twin (#74)
     ///
     /// Deletes the provisional row only when it has no personal data / metadata /
@@ -8062,6 +8188,8 @@ impl Database {
             return Ok(None);
         }
         let new_path = provisional.path.clone();
+        // These rows stay for good: every backup in the same folders would match them
+        let may_return = may_return(&old_path, &new_path, &self.looked_through_folders()?);
 
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<i64> {
@@ -8111,6 +8239,18 @@ impl Database {
                     file_status::ready,
                     missing_id
                 ],
+            )?;
+            // The old file may only be out of reach. When it returns, the user decides
+            if may_return {
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO RelinkedPaths (path, size, phash)
+                     VALUES (?1, ?2, lower(?3))",
+                    params![missing.path, missing.size as i64, phash],
+                )?;
+            }
+            self.conn.execute(
+                "DELETE FROM RelinkedPaths WHERE path = ?1",
+                params![absorbed_path],
             )?;
             self.conn.execute("COMMIT", [])?;
             Ok(missing_id)
@@ -12624,7 +12764,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -13008,7 +13148,7 @@ mod tests {
     fn fresh_db_lands_at_schema_v17() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
         assert!(
             db.table_exists("scrape_choice_pending").expect("scp"),
             "fresh DB must have scrape_choice_pending"
@@ -13609,7 +13749,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -13749,7 +13889,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
 
         for table in [
             "field_provenance",
