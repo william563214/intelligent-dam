@@ -1467,7 +1467,9 @@ pub(crate) mod tests {
         let old = nas.join("Actor/ABC/a.mp4");
         let new = tmp.path().join("Movies/ABC/a.mp4");
         write_file(&new, b"same");
-        assert!(may_return(old.to_str().unwrap(), new.to_str().unwrap(), &[nas]));
+        // Windows has a letter in every path, so there it looks like a folder of that drive
+        let expected = cfg!(not(windows));
+        assert_eq!(may_return(old.to_str().unwrap(), new.to_str().unwrap(), &[nas]), expected);
         #[cfg(target_os = "linux")]
         if !same_disk(Path::new("/dev/shm"), Path::new("/proc")) {
             assert!(may_return("/dev/shm/no such file.mp4", "/proc/version", &[]));
