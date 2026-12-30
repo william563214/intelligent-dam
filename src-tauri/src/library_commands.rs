@@ -358,6 +358,7 @@ pub async fn library_data_version_command(
 ) -> Result<i64, String> {
     with_db(db, |db| {
         db.data_version()
+            .map(crate::db_backup::data_version_across_restores)
             .map_err(|e| format!("讀取資料版本失敗: {e}"))
     })
     .await

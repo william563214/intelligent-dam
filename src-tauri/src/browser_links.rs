@@ -19,6 +19,8 @@ const notice_event: &str = "browser-link";
 pub struct LinkNotice {
     ok: bool,
     message: String,
+    /// The settings page that asked for the restore shows the result itself
+    restore: bool,
 }
 
 /// Results the page has not shown yet; the first link can arrive before the page
@@ -61,8 +63,16 @@ fn add_from_link(db: &Database, url: &Url, rules: &[NumberRule]) -> Result<Strin
 
 /// Shows `message` for a moment on whatever page is open, or on the first one to open
 pub(crate) fn notify(app: &AppHandle, ok: bool, message: String) {
+    show(app, LinkNotice { ok, message, restore: false });
+}
+
+pub(crate) fn notify_restore(app: &AppHandle, ok: bool, message: String) {
+    show(app, LinkNotice { ok, message, restore: true });
+}
+
+fn show(app: &AppHandle, notice: LinkNotice) {
     if let Ok(mut waiting) = app.state::<LinkNotices>().0.lock() {
-        waiting.push(LinkNotice { ok, message });
+        waiting.push(notice);
     }
     let _ = app.emit(notice_event, ());
 }

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
@@ -715,12 +716,24 @@ fn rollback_pre_replace(live_path: &Path, backup_of_live: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Restores since the program started; raised while the library is locked
+#[allow(non_upper_case_globals)]
+static restores: AtomicI64 = AtomicI64::new(0);
+
+/// SQLite counts anew for a restored library, so its number alone may stay the same.
+/// JavaScript reads the result exactly for the first two million restores.
+pub fn data_version_across_restores(data_version: i64) -> i64 {
+    data_version + (restores.load(Ordering::SeqCst) << 32)
+}
+
 pub fn restore_refused(busy: Work) -> anyhow::Error {
     match busy {
         Work::Organize => anyhow!(
             "正在整理或還原檔案，尚未還原備份。請等它完成；整理錯了可以用「還原上一批」復原"
         ),
-        Work::File(_) => anyhow!("有檔案正在搬移，尚未還原備份。請等它完成後再試一次"),
+        Work::File(_) | Work::TakeIn => {
+            anyhow!("有檔案正在搬移或匯入，尚未還原備份。請等它完成後再試一次")
+        }
         Work::Scan => anyhow!("正在掃描、產生封面或排入工作，尚未還原備份。請等它完成後再試一次"),
         Work::Restore => anyhow!("已經在還原備份，請等它完成"),
     }
@@ -942,6 +955,7 @@ pub(crate) fn restore_while_claimed(
     match reopen_result {
         Ok(reopened) => {
             *guard = reopened;
+            restores.fetch_add(1, Ordering::SeqCst);
             let _ = fs::remove_file(&backup_of_live);
             let _ = fs::remove_file(&staged);
             // Retention after successful restore may run but must keep source + pre-restore
@@ -1402,6 +1416,16 @@ mod tests {
             guard.get_file_by_path("/videos/b.mp4").unwrap().is_none(),
             "post-snapshot row must disappear after restore"
         );
+        drop(guard);
+
+        // The library page looks at this number only
+        let version = || data_version_across_restores(db.lock().unwrap().data_version().unwrap());
+        for _ in 0..3 {
+            let before = version();
+            restore_from_backup(&db, Path::new(&snapshot.path), &backup_dir, 10).unwrap();
+            assert!(version() >> 32 > before >> 32, "SQLite's own number cannot make up for it");
+            assert!(version() < 1 << 53, "JavaScript reads it exactly");
+        }
     }
 
     #[test]

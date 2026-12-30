@@ -1345,9 +1345,10 @@ fn ingest_worker(
                 }
             };
             next_look = None;
+            let coming: HashSet<&Path> = in_folder.iter().map(|d| d.path.as_path()).collect();
             let known = |path: &Path| {
                 unfinished.contains_key(&normalize_db_path(&path.to_string_lossy()))
-                    || in_folder.iter().any(|d| d.path == path)
+                    || coming.contains(path)
                     || suppressions.is_suppressed(path)
             };
             match missed_videos(&folders, &db, &walk_options, &stop_flag, known) {
@@ -1576,7 +1577,7 @@ fn ingest_worker(
 
         // From here to the queue the file goes by its id, which names another video once a
         // backup is restored
-        let claim = moving::try_claim(&db, Work::Scan);
+        let claim = moving::try_claim(&db, Work::TakeIn);
         let same_library = lock_db(&db).is_ok_and(|guard| library == Some(guard.instance()));
         let Some(_taking_in) = claim.ok().filter(|_| same_library) else {
             let file = resumed.map_or_else(|| set_aside(false), |done| done.file);
@@ -2824,6 +2825,109 @@ mod tests {
             assert_eq!(db.lock().unwrap().count_files().unwrap(), 0);
             drop(restoring);
             eventually("it is imported", || db.lock().unwrap().count_files().unwrap() == 1);
+        });
+    }
+
+    /// Taking in, making assets again, restoring and overwriting all at once
+    #[test]
+    fn work_that_shares_the_library_neither_stops_nor_keeps_it() {
+        use crate::commands::{
+            regenerate_assets, resolve_path_collision, restore_database_backup,
+            RegenerateAssetsRequest,
+        };
+        with_ingest_worker("all_at_once", |dir, _, db, tx| {
+            let (source, desired) = (dir.join("new.mp4"), dir.join("old.mp4"));
+            let place = desired.to_str().unwrap();
+            let card = {
+                let guard = db.lock().unwrap();
+                let card = guard.insert_file(source.to_str().unwrap(), 3, None).unwrap();
+                let old = guard.insert_file(place, 3, None).unwrap();
+                guard.mark_path_collision_atomic(card, place, Some(old)).unwrap();
+                card
+            };
+            let backups = dir.join("backups");
+            let backup = crate::db_backup::create_backup(db, &backups, 3, false).unwrap();
+            let backup = PathBuf::from(backup.path);
+            let queue = Arc::new(TaskQueue::with_concurrency(1));
+            queue.bind_database(Arc::clone(db)).unwrap();
+            let restore = || {
+                let patience = Duration::from_secs(20);
+                restore_database_backup(db, &queue, &backup, &backups, 3, patience)
+            };
+            let started = Instant::now();
+            let on = || started.elapsed() < Duration::from_secs(3);
+            let (tell, told) = mpsc::channel();
+            thread::scope(|threads| {
+                let done = tell.clone();
+                threads.spawn(move || {
+                    for n in (0..).take_while(|_| on()) {
+                        let path = add_videos(dir, n..n + 1).remove(0);
+                        tx.send(DetectedPath { path, kind: "created" }).unwrap();
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    done.send(("arrive", 1)).unwrap();
+                });
+                let (done, queue2) = (tell.clone(), &queue);
+                threads.spawn(move || {
+                    let runtime = tokio::runtime::Runtime::new().unwrap();
+                    let settings = AppSettings::default();
+                    let mut good = 0;
+                    while on() {
+                        let request = RegenerateAssetsRequest {
+                            file_ids: vec![],
+                            compute_phash: true,
+                            generate_cover: true,
+                            generate_sprite: false,
+                            force: true,
+                        };
+                        let rerun = regenerate_assets(db, queue2, &settings, request, None);
+                        match runtime.block_on(rerun) {
+                            Ok(_) => good += 1,
+                            Err(e) => assert!(e.contains("正在還原備份"), "{e}"),
+                        }
+                        thread::sleep(Duration::from_millis(60));
+                    }
+                    done.send(("rerun", good)).unwrap();
+                });
+                let done = tell.clone();
+                threads.spawn(move || {
+                    let mut good = 0;
+                    while on() {
+                        match restore() {
+                            Ok(_) => good += 1,
+                            Err(e) => assert!(e.contains("正在掃描"), "{e}"),
+                        }
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                    done.send(("restore", good)).unwrap();
+                });
+                let (done, queue2) = (tell.clone(), &queue);
+                let (source, desired) = (&source, &desired);
+                threads.spawn(move || {
+                    let mut good = 0;
+                    while on() {
+                        fs::write(source, "new").unwrap();
+                        fs::write(desired, "old").unwrap();
+                        let trash = |_: &Path| Ok(());
+                        good += resolve_path_collision(db, queue2, card, "overwrite", true, trash)
+                            .is_ok() as i32;
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    done.send(("overwrite", good)).unwrap();
+                });
+                for _ in 0..4 {
+                    let (what, good) = told.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| {
+                        // The threads would be waited for without end
+                        eprintln!("stuck: {:?}", moving::restore_blocker(db));
+                        std::process::abort()
+                    });
+                    eprintln!("{what}: {good} went through");
+                    assert!(good > 0, "{what}");
+                }
+            });
+            restore().unwrap();
+            eventually("videos are taken in", || db.lock().unwrap().count_files().unwrap() > 2);
+            eventually("nothing is kept", || moving::try_claim(db, Work::Restore).is_ok());
         });
     }
 

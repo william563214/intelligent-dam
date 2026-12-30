@@ -49,6 +49,29 @@ describe("LinkNotices", () => {
     stop();
   });
 
+  it("leaves the result of a restore to the page that asked for it", async () => {
+    const changed = vi.fn();
+    const stop = on_library_changed(changed);
+    const done = { ok: true, message: "還原完成", restore: true };
+    const page = document.createElement("section");
+    page.setAttribute("data-restore-shown", "true");
+    document.body.append(page);
+    api.takeLinkNotices.mockResolvedValueOnce([done]);
+    const { el, unmount } = await mount(h(LinkNotices));
+    await flush();
+    expect(el.textContent).toBe("");
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    // The user has left it
+    page.remove();
+    api.takeLinkNotices.mockResolvedValueOnce([done]);
+    await act(async () => events.handler?.());
+    await flush();
+    expect(el.textContent).toContain("還原完成");
+    await unmount();
+    stop();
+  });
+
   it("goes away by itself", async () => {
     vi.useFakeTimers();
     try {

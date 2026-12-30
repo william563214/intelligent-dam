@@ -386,6 +386,8 @@ export default function Settings() {
   const [backupBusy, setBackupBusy] = useState(false);
   const [restoreBusyPath, setRestoreBusyPath] = useState<string | null>(null);
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
+  /** This page shows how its restore ended; after leaving it, a notice does */
+  const [restoreShown, setRestoreShown] = useState(false);
   const [manualRestorePath, setManualRestorePath] = useState("");
   const [missingReport, setMissingReport] =
     useState<MissingReconcileReport | null>(null);
@@ -477,12 +479,13 @@ export default function Settings() {
     }
     try {
       setRestoreBusyPath(path);
+      setRestoreShown(true);
       setBackupMessage(null);
       const pre = await restoreDatabaseBackup(path);
       setBackupMessage(
         `還原完成。還原前安全備份：${pre.fileName}。請確認資料庫狀態。`
       );
-      await refreshBackups();
+      await Promise.all([refreshBackups(), refreshQueueStatus()]);
     } catch (e) {
       setBackupMessage(
         `還原失敗: ${e instanceof Error ? e.message : String(e)}`
@@ -3043,7 +3046,10 @@ export default function Settings() {
           </div>
         </section>
 
-        <section data-section="備份與還原">
+        <section
+          data-section="備份與還原"
+          data-restore-shown={restoreShown || undefined}
+        >
           <label className="block text-base font-semibold text-gray-900 mb-2">
             資料庫備份與還原
           </label>

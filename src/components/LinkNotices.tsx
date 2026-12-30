@@ -6,7 +6,7 @@ import { notify_library_changed } from "../utils/libraryChanged";
 
 const shown_ms = 8000;
 
-/** Tells on any page what came of links opened in the browser, and what watching needs */
+/** Tells on any page what came of browser links and restores, and what watching needs */
 export default function LinkNotices() {
   const [notices, setNotices] = useState<LinkNotice[]>([]);
 
@@ -17,7 +17,9 @@ export default function LinkNotices() {
       try {
         const next = await takeLinkNotices();
         if (stopped || next.length === 0) return;
-        setNotices((shown) => [...shown, ...next].slice(-3));
+        const shown_there = document.querySelector("[data-restore-shown]");
+        const fresh = next.filter((notice) => !(notice.restore && shown_there));
+        setNotices((shown) => [...shown, ...fresh].slice(-3));
         if (next.some((notice) => notice.ok)) notify_library_changed();
       } catch (err) {
         console.error("Failed to read browser link results:", err);

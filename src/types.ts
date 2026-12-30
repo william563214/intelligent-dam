@@ -485,10 +485,11 @@ export interface WallVersion {
   height: number | null;
 }
 
-/** What came of an `idam://` link opened in the browser, or what watching needs */
+/** What came of an `idam://` link opened in the browser or of a restore, or what watching needs */
 export interface LinkNotice {
   ok: boolean;
   message: string;
+  restore?: boolean;
 }
 
 /** One search result on SubtitleCat */

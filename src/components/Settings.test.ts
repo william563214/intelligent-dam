@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   startWatcher: vi.fn(),
   answerWaitingVideos: vi.fn(),
   createDatabaseBackup: vi.fn(),
+  restoreDatabaseBackup: vi.fn(),
   testConnectivity: vi.fn(),
   scanMultipleDirectories: vi.fn(),
   checkMissingFiles: vi.fn(),
@@ -24,7 +25,7 @@ const api = vi.hoisted(() => ({
   retryTask: vi.fn(),
   listDuplicateTombstones: vi.fn(async () => []),
   getBackupDir: vi.fn(async () => "C:/backups"),
-  listDatabaseBackups: vi.fn(async () => []),
+  listDatabaseBackups: vi.fn(async (): Promise<object[]> => []),
   queryCodecDistribution: vi.fn(async () => ({
     videoCodecs: [],
     audioCodecs: [],
@@ -453,6 +454,31 @@ describe("Settings buttons that save on their own", () => {
     expect(window.alert).toHaveBeenLastCalledWith(
       expect.stringMatching(/settings\.json\.bak[^]*停下 6 個[^]*先重新設定[^]*重試失敗任務/)
     );
+  });
+
+  it("a restore shows its result once and what the restored library has waiting", async () => {
+    await unmount();
+    const jobs = (failed: number) => ({ pending: 0, running: 0, failed, jobs: [] });
+    api.getTaskQueueStatus.mockResolvedValue(jobs(7));
+    api.listDatabaseBackups.mockResolvedValue([
+      { fileName: "old.db", path: "C:/backups/old.db", sizeBytes: 1, modifiedAtMs: 1 },
+    ]);
+    const { default: Settings } = await import("./Settings");
+    ({ el, unmount } = await mount(h(Settings)));
+    await settle();
+    expect(section("目錄監控").textContent).toContain("failed=7");
+    expect(el.querySelector("[data-restore-shown]")).toBeNull();
+
+    api.restoreDatabaseBackup.mockImplementation(async () => {
+      api.getTaskQueueStatus.mockResolvedValue(jobs(0));
+      return { fileName: "pre.db", sizeBytes: 1 };
+    });
+    await press("備份與還原", "還原");
+    expect(section("備份與還原").textContent).toContain("還原完成。還原前安全備份：pre.db");
+    expect(el.querySelector("[data-restore-shown]")).not.toBeNull();
+    expect(section("目錄監控").textContent).toContain("failed=0");
+    api.getTaskQueueStatus.mockResolvedValue(null);
+    api.listDatabaseBackups.mockResolvedValue([]);
   });
 
   it("the save button still saves everything", async () => {

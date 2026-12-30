@@ -15,13 +15,17 @@ pub enum Work {
     Organize,
     /// A scan, or anything else that goes by ids it read before. Any number of these may run together
     Scan,
+    /// Watching takes one file in, which ends soon. Any number of these may run together
+    TakeIn,
     /// Swapping the library file: nothing else may run
     Restore,
 }
 
 impl Work {
     fn excludes(self, other: Work) -> bool {
-        self == Work::Restore || other == Work::Restore || (self == other && self != Work::Scan)
+        self == Work::Restore
+            || other == Work::Restore
+            || (self == other && !matches!(self, Work::Scan | Work::TakeIn))
     }
 }
 
@@ -78,11 +82,12 @@ pub fn try_claim(db: &Arc<Mutex<Database>>, work: Work) -> Result<Claim, Work> {
     }
 }
 
-/// What refuses a restore at once. Not single files: running jobs move those, and they end soon.
+/// What refuses a restore at once. Not single files, moved by running jobs or taken in by
+/// watching: they end soon.
 pub fn restore_blocker(db: &Arc<Mutex<Database>>) -> Option<Work> {
     let list = lock_active();
     let mut works = list.iter().filter(|(id, _)| *id == library(db)).map(|(_, work)| *work);
-    works.find(|work| !matches!(work, Work::File(_)))
+    works.find(|work| !matches!(work, Work::File(_) | Work::TakeIn))
 }
 
 impl Drop for Claim {

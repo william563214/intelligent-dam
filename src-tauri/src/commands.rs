@@ -873,6 +873,7 @@ pub fn backfill_media_info(
     app: Option<&AppHandle>,
 ) -> Result<MediaInfoBackfillResult, String> {
     let _guard = MediaInfoBackfillRunGuard::try_acquire()?;
+    let _claim = claim_enqueue(db)?;
     let limit = clamp_media_info_backfill_limit(limit);
     scanner::backfill_media_info_with_progress(db, limit, &media_info_backfill_cancel, |progress| {
         if let Some(app) = app {
@@ -1239,6 +1240,8 @@ pub fn resolve_path_collision(
             if !source.is_file() {
                 return Err(format!("Source is not a file: {source_path_str}"));
             }
+            // Another move may be bringing a video to this place, not saved yet
+            let mut others = Vec::new();
             // Overwriting takes away the file there: it must be the one the user saw
             {
                 let guard = db
@@ -1247,7 +1250,7 @@ pub fn resolve_path_collision(
                 let occupant = guard
                     .find_file_occupying_path(&desired_str, file_id)
                     .map_err(|e| format!("Failed to read destination: {e}"))?;
-                if let Some(now) = occupant.filter(|f| Some(f.id) != shown_occupant) {
+                if let Some(now) = occupant.as_ref().filter(|f| Some(f.id) != shown_occupant) {
                     guard
                         .mark_path_collision_atomic(file_id, &desired_str, Some(now.id))
                         .map_err(|e| format!("Failed to update path collision: {e}"))?;
@@ -1255,6 +1258,33 @@ pub fn resolve_path_collision(
                         "目的地的檔案已換成媒體庫 #{}（{}），尚未覆蓋。確認要取代它再按一次「覆蓋」",
                         now.id, now.path
                     ));
+                }
+                let place = |path: &str| {
+                    let key = path_template::path_lookup_key(path);
+                    if cfg!(any(windows, target_os = "macos")) {
+                        key.to_ascii_lowercase()
+                    } else {
+                        key
+                    }
+                };
+                let here = place(&desired_str);
+                let coming = guard
+                    .list_pending_moves()
+                    .map_err(|e| format!("Failed to read pending moves: {e}"))?;
+                let mut ids: Vec<i64> = coming
+                    .iter()
+                    .filter(|row| place(&row.pending_move_to) == here)
+                    .map(|row| row.file_id)
+                    .chain(occupant.map(|f| f.id))
+                    .filter(|id| *id != file_id)
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                for id in ids {
+                    // Held until the overwrite is done. What an old move left behind is not busy
+                    others.push(moving::try_claim(db, Work::File(id)).map_err(|_| {
+                        "目的地的影片正在搬移，請等它完成後再試一次".to_string()
+                    })?);
                 }
             }
             // Windows: missing index → None (size/phash only)
@@ -2342,6 +2372,8 @@ pub async fn regenerate_assets(
     if !request.compute_phash && !request.generate_cover && !request.generate_sprite {
         return Err("至少選擇一項要重跑的產生項目".to_string());
     }
+    // Results are saved by the ids read here, however long that takes
+    let _claim = claim_enqueue(db)?;
 
     let file_ids = if request.file_ids.is_empty() {
         let guard = db
@@ -2546,6 +2578,11 @@ pub fn restore_database_backup(
     patience: std::time::Duration,
 ) -> Result<crate::db_backup::BackupResult, String> {
     let refused = |busy| crate::db_backup::restore_refused(busy).to_string();
+    // Minutes later nobody may be looking at the page any more
+    let gave_up = |message: String| {
+        log_command_error(db, "restore", None, None, &message);
+        message
+    };
     let _paused = queue.pause()?.ok_or_else(|| refused(Work::Restore))?;
     let started = std::time::Instant::now();
     let mut checked = false;
@@ -2559,7 +2596,11 @@ pub fn restore_database_backup(
             // A job that has just ended may still be writing that down
             match moving::try_claim(db, Work::Restore) {
                 Ok(claim) => break claim,
-                Err(Work::File(_)) if started.elapsed() < patience => {}
+                Err(busy @ (Work::File(_) | Work::TakeIn)) => {
+                    if started.elapsed() >= patience {
+                        return Err(gave_up(refused(busy)));
+                    }
+                }
                 Err(busy) => return Err(refused(busy)),
             }
         } else if !checked {
@@ -2569,9 +2610,9 @@ pub fn restore_database_backup(
             continue;
         }
         if started.elapsed() >= patience {
-            return Err(format!(
+            return Err(gave_up(format!(
                 "還有 {running} 個背景工作正在執行，尚未還原備份，等待中的工作都還在。請等執行中的工作完成後再還原一次"
-            ));
+            )));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
@@ -2598,6 +2639,7 @@ pub fn restore_database_backup(
 #[tauri::command]
 pub async fn restore_database_backup_command(
     path: String,
+    app: AppHandle,
     db: State<'_, Arc<Mutex<Database>>>,
     queue: State<'_, Arc<TaskQueue>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
@@ -2612,7 +2654,20 @@ pub async fn restore_database_backup_command(
     let (db, queue) = (db.inner().clone(), queue.inner().clone());
     tokio::task::spawn_blocking(move || {
         let patience = std::time::Duration::from_secs(10 * 60);
-        restore_database_backup(&db, &queue, &backup_path, &dir, retention, patience)
+        let result = restore_database_backup(&db, &queue, &backup_path, &dir, retention, patience);
+        let message = match &result {
+            Ok(pre) => {
+                // The fingerprint jobs of the backup go on
+                if let Err(e) = queue.resume_if_pending(app.clone(), Arc::clone(&db)) {
+                    let message = format!("還原備份後啟動工作佇列失敗：{e}");
+                    log_command_error(&db, "queue", None, None, &message);
+                }
+                format!("還原完成。還原前安全備份：{}。請確認資料庫狀態。", pre.file_name)
+            }
+            Err(e) => format!("還原失敗: {e}"),
+        };
+        crate::browser_links::notify_restore(&app, result.is_ok(), message);
+        result
     })
     .await
     .map_err(|e| format!("restore_database_backup join error: {e}"))?
@@ -2730,7 +2785,14 @@ pub fn get_task_queue_status_command(
 }
 
 #[tauri::command(async)]
-pub fn retry_task_command(job_id: u64, queue: State<'_, Arc<TaskQueue>>) -> Result<u64, String> {
+pub fn retry_task_command(
+    job_id: u64,
+    app: AppHandle,
+    db: State<'_, Arc<Mutex<Database>>>,
+    queue: State<'_, Arc<TaskQueue>>,
+) -> Result<u64, String> {
+    // After a restart nothing may have started the workers yet
+    ensure_queue_ready(&queue, Some(&app), &db)?;
     queue.retry(job_id)
 }
 
@@ -2767,6 +2829,7 @@ pub async fn scrape_file_command(
         persisted.stashdb_url = url;
     }
 
+    let _claim = claim_enqueue(&db)?;
     // 獲取檔案資訊並標為 processing（在 await 之前完成）
     let (file, on_disk) =
         pipeline::check_on_disk(&db, file_id).map_err(|e| format!("File not found: {e:#}"))?;
@@ -3148,6 +3211,7 @@ pub async fn generate_preview_command(
     };
     let db = db.inner().clone();
     tokio::task::spawn_blocking(move || {
+        let _claim = claim_enqueue(&db).map_err(anyhow::Error::msg)?;
         pipeline::generate_preview(&db, file_id, &settings, &sprite_dir)
     })
     .await
@@ -3647,7 +3711,7 @@ mod managed_state_contract_tests {
 
 #[cfg(test)]
 mod media_info_backfill_single_flight_tests {
-    use super::{backfill_media_info, MediaInfoBackfillRunGuard};
+    use super::{backfill_media_info, moving, MediaInfoBackfillRunGuard, Work};
     use crate::database::Database;
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
@@ -3678,6 +3742,13 @@ mod media_info_backfill_single_flight_tests {
         let ok = backfill_media_info(&db, Some(1), None).expect("retry after release");
         assert!(!ok.cancelled);
         assert_eq!(ok.processed, 0);
+
+        let restoring = moving::claim(&db, Work::Restore);
+        let err = backfill_media_info(&db, Some(1), None).expect_err("restoring");
+        assert!(err.contains("正在還原備份"), "{err}");
+        drop(restoring);
+        backfill_media_info(&db, Some(1), None).expect("restored");
+        assert_eq!(moving::restore_blocker(&db), None);
     }
 }
 
@@ -4383,6 +4454,92 @@ mod move_tests {
         restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, long).unwrap();
     }
 
+    /// Watching takes in one video after another, so a restore has to wait for a gap
+    #[test]
+    fn a_restore_waits_for_a_video_that_is_taken_in() {
+        let c = collision();
+        let dir = c.desired.with_file_name("backups");
+        let backup = crate::db_backup::create_backup(&c.db, &dir, 5, false).unwrap();
+        let backup = PathBuf::from(backup.path);
+        let count = || c.db.lock().unwrap().count_files().unwrap();
+        let before = count();
+
+        let taking_in = moving::try_claim(&c.db, Work::TakeIn).unwrap();
+        // A new session of watching does not wait for the old one, nor for other work
+        for other in [Work::TakeIn, Work::Scan, Work::Organize, Work::File(c.id)] {
+            assert!(moving::try_claim(&c.db, other).is_ok(), "{other:?}");
+        }
+        let none = std::time::Duration::ZERO;
+        let err = restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, none).unwrap_err();
+        assert!(err.contains("匯入"), "{err}");
+        let logs = c.db.lock().unwrap().list_error_logs(5).unwrap();
+        assert!(logs.iter().any(|l| l.category == "restore" && l.message == err), "{logs:?}");
+
+        std::thread::scope(|threads| {
+            let restore =
+                || restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, long).unwrap();
+            let restoring = threads.spawn(restore);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            assert!(!restoring.is_finished());
+            c.db.lock().unwrap().insert_file("/videos/taken-in.mp4", 1, None).unwrap();
+            assert_eq!(count(), before + 1);
+            drop(taking_in);
+            restoring.join().unwrap();
+        });
+        assert_eq!(count(), before, "it went into the library before the restore");
+        assert!(moving::try_claim(&c.db, Work::Restore).is_ok(), "released");
+    }
+
+    /// It writes by the ids it read at the start
+    #[test]
+    fn a_restore_is_refused_while_assets_are_made_again() {
+        let c = collision();
+        let dir = c.desired.with_file_name("backups");
+        let backup = crate::db_backup::create_backup(&c.db, &dir, 5, false).unwrap();
+        let backup = PathBuf::from(backup.path);
+        let restore = || restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, long);
+        let rerun = || {
+            let request = RegenerateAssetsRequest {
+                file_ids: vec![],
+                compute_phash: true,
+                generate_cover: false,
+                generate_sprite: false,
+                force: true,
+            };
+            let settings = AppSettings::default();
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(regenerate_assets(&c.db, &c.queue, &settings, request, None))
+        };
+        std::thread::scope(|threads| {
+            // It cannot go on without the library
+            let library = c.db.lock().unwrap();
+            let running = threads.spawn(rerun);
+            let started = std::time::Instant::now();
+            while moving::restore_blocker(&c.db).is_none() {
+                assert!(started.elapsed() < long, "no claim");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let err = restore().unwrap_err();
+            assert!(err.contains("產生封面"), "{err}");
+            for other in [Work::Scan, Work::TakeIn, Work::Organize, Work::File(c.id)] {
+                assert!(moving::try_claim(&c.db, other).is_ok(), "{other:?}");
+            }
+            drop(library);
+            assert_eq!(running.join().unwrap().unwrap().phash_attempted, 1);
+        });
+        restore().unwrap();
+
+        let restoring = moving::claim(&c.db, Work::Restore);
+        assert!(rerun().unwrap_err().contains("正在還原備份"));
+        drop(restoring);
+        let sql = |sql: &str| c.db.lock().unwrap().conn.execute_batch(sql).unwrap();
+        sql("ALTER TABLE Files RENAME TO Gone");
+        rerun().unwrap_err();
+        sql("ALTER TABLE Gone RENAME TO Files");
+        restore().unwrap();
+    }
+
     /// Without its fingerprint job a new video would stay "processing"
     #[test]
     fn a_restore_keeps_the_fingerprint_jobs_of_the_backup() {
@@ -4460,6 +4617,104 @@ mod move_tests {
             ..AppSettings::default()
         };
         (id, path, settings)
+    }
+
+    /// B has arrived at the shared place, but the library does not know yet
+    #[test]
+    fn an_overwrite_waits_for_a_video_that_is_arriving() {
+        let c = collision();
+        fs::remove_file(&c.desired).unwrap();
+        let (b, _, settings) = rival(&c);
+        {
+            let guard = c.db.lock().unwrap();
+            for (id, rating, tag) in [(c.id, 2, "A"), (b, 5, "B")] {
+                guard.set_file_rating(id, Some(rating)).unwrap();
+                guard.add_folder_tags(id, &[tag.to_string()]).unwrap();
+            }
+        }
+        let is_whole = |id: i64, bytes: &[u8], rating: i64, tag: &str| {
+            let guard = c.db.lock().unwrap();
+            let file = guard.get_file_by_id(id).unwrap();
+            assert_eq!(fs::read(&file.path).unwrap(), bytes);
+            assert_eq!(file.rating, Some(rating));
+            let tags = guard.get_file_tags(id).unwrap();
+            assert_eq!(tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), [tag]);
+        };
+        let (db, queue, id) = (Arc::clone(&c.db), Arc::clone(&c.queue), c.id);
+        let (tell, told) = std::sync::mpsc::channel();
+        copy_fault::arm_copy_at(copy_fault::When::Renamed, move || {
+            let result = resolve_path_collision(&db, &queue, id, "overwrite", true, |_| Ok(()));
+            tell.send(result.map(|_| ())).unwrap();
+        });
+        assert!(pipeline::step_move_for_test(&c.db, b, &settings).unwrap());
+        let err = told.try_recv().unwrap().unwrap_err();
+        assert!(err.contains("目的地的影片正在搬移"), "{err}");
+        is_whole(c.id, b"new", 2, "A");
+        is_whole(b, b"video-B", 5, "B");
+        assert_eq!(c.status(), file_status::path_collision);
+
+        // Now the user is told which video is there, and may replace it
+        assert!(c.resolve("overwrite").unwrap_err().contains("再按一次"));
+        c.resolve("overwrite").unwrap();
+        is_whole(c.id, b"new", 2, "A");
+        assert!(moving::try_claim(&c.db, Work::Restore).is_ok(), "released");
+    }
+
+    /// The queue wants to move the old video away in the middle of the overwrite
+    #[test]
+    fn a_video_being_replaced_is_not_moved() {
+        let c = collision();
+        let old = {
+            let guard = c.db.lock().unwrap();
+            let old = guard.insert_file(c.desired.to_str().unwrap(), 3, None).unwrap();
+            guard.mark_path_collision_atomic(c.id, c.desired.to_str().unwrap(), Some(old)).unwrap();
+            old
+        };
+        let settings = AppSettings {
+            output_template: "moved/{{filename}}.{{ext}}".into(),
+            organize_output_root: c.desired.parent().unwrap().to_string_lossy().into(),
+            ..AppSettings::default()
+        };
+        let db = Arc::clone(&c.db);
+        let (send_thread, thread) = std::sync::mpsc::channel();
+        copy_fault::arm_copy_at(copy_fault::When::Renamed, move || {
+            assert!(moving::try_claim(&db, Work::File(old)).is_err());
+            let mover = std::thread::spawn(move || {
+                pipeline::step_move_for_test(&db, old, &settings).map_err(|e| format!("{e:#}"))
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!mover.is_finished());
+            send_thread.send(mover).unwrap();
+        });
+        c.resolve("overwrite").unwrap();
+        let moved = thread.try_recv().unwrap().join().unwrap();
+        assert_ne!(moved, Ok(true));
+        let path = c.db.lock().unwrap().get_file_by_id(c.id).unwrap().path;
+        assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn what_an_old_move_left_behind_does_not_stop_an_overwrite() {
+        let c = collision();
+        let (b, b_path, _) = rival(&c);
+        // Both the video there and another one
+        {
+            let guard = c.db.lock().unwrap();
+            let place = c.desired.to_str().unwrap();
+            let old = guard.insert_file(place, 3, None).unwrap();
+            guard.mark_path_collision_atomic(c.id, place, Some(old)).unwrap();
+            for id in [b, old] {
+                guard.set_pending_move_to(id, place, None).unwrap();
+            }
+        }
+        let moving = moving::claim(&c.db, Work::File(b));
+        assert!(c.resolve("overwrite").unwrap_err().contains("目的地的影片正在搬移"));
+        assert_eq!(fs::read(&c.desired).unwrap(), b"old");
+        drop(moving);
+        c.resolve("overwrite").unwrap();
+        assert_eq!(fs::read(&c.desired).unwrap(), b"new");
+        assert_eq!(fs::read(&b_path).unwrap(), b"video-B");
+        assert!(moving::try_claim(&c.db, Work::Restore).is_ok(), "released");
     }
 
     /// The library refuses B, so B is copied back while A finishes
