@@ -423,13 +423,17 @@ fn apply_near_phash_policy(
             return Ok(None);
         };
         if !Path::new(&other.path).exists() {
+            let moving_to = db.get_pending_move_to(other.id)?;
+            // An interrupted move left this very file here. It is finished once the drive is
+            // back, and could not take the place of a row the user has to decide about
+            let is_the_same = moving_to.as_ref() == Some(&db.get_file_by_id(file_id)?.path);
             // Nobody can compare the two now, so the user decides
-            if DriveCheck::new(db.looked_through_folders()?).is_offline(&other.path) {
+            if !is_the_same && DriveCheck::new(db.looked_through_folders()?).is_offline(&other.path) {
                 return apply_near_suspect(db, file_id, other.id, distance);
             }
             // Rows are otherwise marked missing only when a scan ends. A file we are moving
             // ourselves is only gone for a moment
-            if db.get_pending_move_to(other.id)?.is_none()
+            if moving_to.is_none()
                 && db.reconcile_file_missing_status(other.id)?
             {
                 continue;
@@ -5112,6 +5116,29 @@ mod tests {
                 assert_eq!(hashed(&db, newer, hash), PhashApplyOutcome::Written);
             }
         }
+    }
+
+    /// It was copied to the computer, then the program closed and the drive was unplugged
+    #[test]
+    fn a_move_from_an_unplugged_drive_is_finished_after_its_file_was_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (drive, moved) = (dir.path().join("DriveA"), dir.path().join("moved.mkv"));
+        let db = open_memory_db();
+        db.remember_watched(drive.to_str().unwrap(), 0, "folder").unwrap();
+        let id = add(&db, &drive.join("a.mkv"), b"library", Some(HASH));
+        let from = db.get_file_by_id(id).unwrap().path;
+        let to = crate::path_template::normalize_db_path(moved.to_str().unwrap());
+        db.set_pending_move_to(id, &to, None).unwrap();
+        fs::remove_dir_all(&drive).unwrap();
+        let found = add(&db, &moved, b"library", None);
+        let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: id, distance: 0 };
+        assert_ne!(hashed(&db, found, HASH), suspected);
+
+        // The drive is back, and the program starts
+        db.finish_recovered_move(id, &from, &to).unwrap();
+        let file = db.get_file_by_id(id).unwrap();
+        assert_eq!((file.path, file.status.as_str()), (to, file_status::ready));
+        assert_eq!(db.count_files().unwrap(), 1);
     }
 
     #[test]

@@ -13,7 +13,7 @@ pub enum Work {
     File(i64),
     /// A whole batch organize or its undo
     Organize,
-    /// A scan, or putting files into the queue. Any number of these may run together
+    /// A scan, or anything else that goes by ids it read before. Any number of these may run together
     Scan,
     /// Swapping the library file: nothing else may run
     Restore,

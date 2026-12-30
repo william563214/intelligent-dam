@@ -2257,6 +2257,7 @@ pub(crate) fn reset_broken_settings(
     if store.load().is_ok() {
         return Err("設定檔現在可以讀取，沒有重設".to_string());
     }
+    let _holding = queue.hold_library()?;
     // In this order, so nothing moves when the app is closed in between
     let stopped = queue.stop_moves_before_reset()?;
     let kept = store.set_broken_file_aside().map_err(|e| {
@@ -2549,15 +2550,19 @@ pub fn restore_database_backup(
     let started = std::time::Instant::now();
     let mut checked = false;
     // Without the Restore claim: a running job may still need the claim of its file
-    loop {
+    let restoring = loop {
         if let Some(busy) = moving::restore_blocker(db) {
             return Err(refused(busy));
         }
         let running = queue.running_job_count()?;
         if running == 0 {
-            break;
-        }
-        if !checked {
+            // A job that has just ended may still be writing that down
+            match moving::try_claim(db, Work::Restore) {
+                Ok(claim) => break claim,
+                Err(Work::File(_)) if started.elapsed() < patience => {}
+                Err(busy) => return Err(refused(busy)),
+            }
+        } else if !checked {
             // Nobody should wait for a backup that cannot be used
             crate::db_backup::validate_backup_file(backup_path).map_err(|e| format!("{e:#}"))?;
             checked = true;
@@ -2569,10 +2574,12 @@ pub fn restore_database_backup(
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    // The jobs stay as they are when the restore fails
-    let result = crate::db_backup::restore_from_backup(db, backup_path, dir, retention)
-        .map_err(|e| format!("{e:#}"))?;
+    };
+    // The jobs stay as they are when the restore fails. The claim is kept until the queue
+    // has let go of them, or what is queued meanwhile would be dropped with them
+    let result =
+        crate::db_backup::restore_while_claimed(&restoring, db, backup_path, dir, retention)
+            .map_err(|e| format!("{e:#}"))?;
     match queue.follow_restored_database(db, "還原備份時取消") {
         Ok(0) => {}
         Ok(n) => {
@@ -4319,6 +4326,16 @@ mod move_tests {
         let organizing = moving::claim(&c.db, Work::Organize);
         assert!(restore(long).contains("還原上一批"));
         drop(organizing);
+        let restoring = moving::claim(&c.db, Work::Restore);
+        assert!(c.queue.retry(running).unwrap_err().contains("正在還原備份"));
+        let settings = c.desired.with_file_name("broken");
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(settings.join("settings.json"), "{broken").unwrap();
+        let store = Mutex::new(SettingsStore::new(&settings));
+        assert!(reset_broken_settings(&store, &c.queue).unwrap_err().contains("正在還原備份"));
+        assert!(settings.join("settings.json").exists());
+        assert_eq!(c.queue.status().unwrap().pending, 1);
+        drop(restoring);
         assert!(restore(std::time::Duration::ZERO).contains("1 個背景工作正在執行"));
 
         // A scan that starts while the restore waits
@@ -4351,7 +4368,11 @@ mod move_tests {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let not_started = queue.start_one_for_test().is_none();
             drop(moving.unwrap());
+            // Its end is still to be written down
+            let ending = moving::try_claim(&db, Work::File(id));
             queue.finish_for_test(running);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(ending.is_ok());
             (second.unwrap_err(), not_started)
         });
         restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, long).unwrap();

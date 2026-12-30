@@ -737,7 +737,17 @@ pub fn restore_from_backup(
     retention: u32,
 ) -> Result<BackupResult> {
     // Work in progress would go on in the restored library, with nothing to undo it
-    let _restoring = moving::try_claim(db, Work::Restore).map_err(restore_refused)?;
+    let restoring = moving::try_claim(db, Work::Restore).map_err(restore_refused)?;
+    restore_while_claimed(&restoring, db, backup_path, backup_dir, retention)
+}
+
+pub(crate) fn restore_while_claimed(
+    _restoring: &moving::Claim,
+    db: &Arc<Mutex<Database>>,
+    backup_path: &Path,
+    backup_dir: &Path,
+    retention: u32,
+) -> Result<BackupResult> {
     let _ops = backup_ops_lock()
         .lock()
         .map_err(|e| anyhow!("backup ops lock error: {e}"))?;
@@ -1497,6 +1507,33 @@ mod tests {
 
         let guard = db.lock().unwrap();
         assert!(guard.get_file_by_path("/videos/a.mp4").unwrap().is_some());
+    }
+
+    /// Of the last version and of this one, whose notes about unfinished files are kept
+    #[test]
+    fn restore_accepts_backups_from_before_and_after_the_ingest_notes() {
+        for (before, notes) in [(true, 0), (false, 1)] {
+            let dir = unique_dir("versions");
+            let (db, backups) = (seed_db(&dir.join("live.db")), dir.join("backups"));
+            let old = dir.join("old.db");
+            drop(seed_db(&old));
+            let change = if before {
+                "DROP TABLE RelinkedPaths; DROP TABLE UnfinishedFiles; PRAGMA user_version = 22;"
+            } else {
+                "INSERT INTO UnfinishedFiles SELECT id, 'missed' FROM Files;"
+            };
+            Connection::open(&old).unwrap().execute_batch(change).unwrap();
+
+            restore_from_backup(&db, &old, &backups, 10).expect("restore");
+            let guard = db.lock().unwrap();
+            assert!(guard.get_file_by_path("/videos/a.mp4").unwrap().is_some());
+            let count = |sql: &str| guard.conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(count("SELECT COUNT(*) FROM UnfinishedFiles"), notes);
+            assert_eq!(count("PRAGMA user_version"), current_schema_user_version() as i64);
+            assert_eq!(count("SELECT COUNT(*) FROM RelinkedPaths"), 0);
+            let trigger = "SELECT COUNT(*) FROM sqlite_master WHERE name = 'unfinished_files_au_path'";
+            assert_eq!(count(trigger), 1);
+        }
     }
 
     #[test]

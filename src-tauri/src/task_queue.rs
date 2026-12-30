@@ -40,6 +40,7 @@
 //! Malformed payloads load as `failed` + ErrorLog rather than panicking.
 
 use crate::database::Database;
+use crate::moving::{self, Work};
 use crate::path_suppression::PathSuppression;
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{self, PhashJob};
@@ -216,6 +217,12 @@ impl JobRecord {
         self.state == JobState::Failed && self.retryable
     }
 
+    /// Queued or running. A cancelled job stays queued until its turn, but does nothing then
+    fn will_run(&self) -> bool {
+        let cancelled = || self.stop_flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
+        self.state == JobState::Running || (self.state == JobState::Queued && !cancelled())
+    }
+
     fn was_stopped(&self) -> bool {
         self.stopped_by_reset.load(Ordering::SeqCst)
     }
@@ -380,10 +387,7 @@ impl Scheduler {
 
     /// True when any job for this file is already Queued or Running
     pub fn has_active_job(&self, file_id: i64) -> bool {
-        self.jobs.values().any(|j| {
-            j.kind.file_id() == file_id
-                && (j.state == JobState::Queued || j.state == JobState::Running)
-        })
+        self.jobs.values().any(|j| j.kind.file_id() == file_id && j.will_run())
     }
 
     /// True when a pipeline job for this file is already Queued or Running
@@ -395,7 +399,7 @@ impl Scheduler {
                     file_id: fid,
                     ..
                 } if *fid == file_id
-            ) && (j.state == JobState::Queued || j.state == JobState::Running)
+            ) && j.will_run()
         })
     }
 
@@ -491,7 +495,7 @@ impl Scheduler {
         let active: Vec<&PipelineOptions> = self
             .jobs
             .values()
-            .filter(|j| j.state == JobState::Queued || j.state == JobState::Running)
+            .filter(|j| j.will_run())
             .filter_map(|j| match &j.kind {
                 JobKind::Pipeline { file_id: id, options } if *id == file_id => Some(options),
                 _ => None,
@@ -1430,7 +1434,16 @@ impl TaskQueue {
             .map(|job| (*job).clone())
     }
 
+    /// Jobs are changed in memory and in the library, so no backup may be restored in between
+    pub(crate) fn hold_library(&self) -> Result<Option<moving::Claim>, String> {
+        let db = self.db.lock().map_err(|e| format!("queue db lock: {}", e))?.clone();
+        db.map(|db| moving::try_claim(&db, Work::Scan))
+            .transpose()
+            .map_err(|_| "正在還原備份，請等它完成後再試一次".to_string())
+    }
+
     pub fn retry(&self, job_id: u64) -> Result<u64, String> {
+        let _holding = self.hold_library()?;
         // Validate and snapshot failed fields for possible DB rollback
         let previous = {
             let guard = self
@@ -1767,6 +1780,8 @@ fn worker_loop(
             crate::commands::persist_settings_warning(&db, reason);
         }
 
+        // A restore waits until the end is written down as well
+        let _ending = moving::try_claim(&db, Work::File(job.kind.file_id()));
         let (finished, pruned, write_exhaustion_log) = {
             let mut guard = match inner.lock() {
                 Ok(g) => g,
@@ -2826,6 +2841,23 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         let started = look().error;
         assert!(!started.unwrap_or_default().contains("設定檔"), "it runs again");
+    }
+
+    /// It stays in the queue until its turn, but would leave the file unread
+    #[test]
+    fn a_cancelled_job_does_not_stand_for_a_new_one() {
+        let mut s = Scheduler::new(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let options = PipelineOptions::default();
+        let kind = JobKind::Pipeline { file_id: 1, options: options.clone() };
+        s.enqueue(kind, Some(Arc::clone(&stop)), 3);
+        let active = |s: &Scheduler| {
+            let nothing_left = s.steps_left(1, &options).is_noop();
+            [s.has_active_job(1), s.has_active_pipeline(1), nothing_left]
+        };
+        assert_eq!(active(&s), [true; 3]);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(active(&s), [false; 3]);
     }
 
     #[test]
