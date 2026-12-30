@@ -730,6 +730,7 @@ pub fn restore_refused(busy: Work) -> anyhow::Error {
 ///
 /// On Windows the live SQLite connection MUST be closed before rename/copy.
 /// Close → replace → reopen holds the DB mutex the whole time.
+#[cfg(any(test, feature = "test-support"))]
 pub fn restore_from_backup(
     db: &Arc<Mutex<Database>>,
     backup_path: &Path,
