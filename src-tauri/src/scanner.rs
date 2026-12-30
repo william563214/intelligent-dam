@@ -450,10 +450,13 @@ fn apply_near_phash_policy(
     }
 }
 
-/// The original that a copy stood in for is back, and the user has not decided about it yet
+/// The original that a copy stood in for is back, and the user has not decided about it yet.
+/// Not noticed: it is back under another drive name, and the user confirmed a backup that lies
+/// in folders of the same names. The two look the same.
 fn returned_unconfirmed(db: &Database, file_id: i64) -> Result<bool> {
     let file = db.get_file_by_id(file_id)?;
-    Ok(db.was_relinked_from(&file)? && !db.was_confirmed_as_duplicate(&file)?)
+    Ok(db.was_at_relinked_path(&file)?
+        || (db.was_relinked_from(&file)? && !db.was_confirmed_as_duplicate(&file)?))
 }
 
 fn apply_exact_dedup(
@@ -5162,6 +5165,50 @@ mod tests {
             } else {
                 let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: id, distance: 0 };
                 assert_eq!(outcome, suspected);
+            }
+        }
+    }
+
+    /// Confirmed was a backup whose folders have the same names, not the original
+    #[test]
+    fn a_confirmed_backup_does_not_hide_the_returning_original() {
+        for recycled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let volumes = dir.path().join(crate::missing_reconcile::tests::volumes_dir);
+            let at = |place: &str| volumes.join(place).join("lib/a.mkv");
+            let (drive, away) = (volumes.join("DriveA"), dir.path().join("unplugged"));
+            let db = open_memory_db();
+            let id = add(&db, &at("DriveA"), b"original", Some(HASH));
+            let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: id, distance: 0 };
+            let confirm = |file: i64, place: &str| {
+                let path = at(place);
+                db.delete_file_record(file).unwrap();
+                db.insert_duplicate_tombstone(path.to_str().unwrap(), 8, Some(HASH), None).unwrap();
+            };
+            let copy = |place: &str| add(&db, &at(place), b"original", None);
+
+            fs::rename(&drive, &away).unwrap();
+            assert_eq!(hashed(&db, copy("F"), HASH), PhashApplyOutcome::Written);
+            if recycled {
+                // The original is back and kept, its backup is recycled. Then the same again
+                fs::rename(&away, &drive).unwrap();
+                fs::remove_file(at("F")).unwrap();
+                db.delete_file_record(id).unwrap();
+                let id = add(&db, &at("DriveA"), b"original", Some(HASH));
+                db.insert_duplicate_tombstone(at("F").to_str().unwrap(), 8, Some(HASH), Some(id))
+                    .unwrap();
+                fs::rename(&drive, &away).unwrap();
+                let other = add(&db, &dir.path().join("copy.mkv"), b"original", None);
+                assert_eq!(hashed(&db, other, HASH), PhashApplyOutcome::Written);
+                fs::rename(&away, &drive).unwrap();
+                let suspected = PhashApplyOutcome::SuspectedDuplicate { keeper_id: id, distance: 0 };
+                assert_eq!(hashed(&db, copy("DriveA"), HASH), suspected);
+            } else {
+                let second = copy("G");
+                assert_eq!(hashed(&db, second, HASH), suspected);
+                confirm(second, "G");
+                fs::rename(&away, &drive).unwrap();
+                assert_eq!(hashed(&db, copy("DriveA"), HASH), suspected);
             }
         }
     }

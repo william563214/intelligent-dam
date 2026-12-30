@@ -1270,6 +1270,10 @@ impl Database {
         if version_after >= 17 {
             self.ensure_v17_path_lookup_key()?;
         }
+        // Mid-flight v23 may stamp without UnfinishedFiles or its trigger — repair.
+        if version_after >= 23 {
+            self.install_ingest_memory_schema()?;
+        }
         // #61 / #63: idempotent repair of legacy path strings (no schema bump).
         // Trailing seps + Windows prefixes/separators; NFC rewrite only on macOS.
         self.repair_mixed_separator_paths()?;
@@ -4103,12 +4107,14 @@ impl Database {
         SELECT id, path FROM (
           SELECT id, path FROM Files
           WHERE status != ?1 AND media_probed_mtime IS NULL
+            AND id NOT IN (SELECT file_id FROM UnfinishedFiles)
           UNION ALL
           SELECT id, path FROM Files
           WHERE status != ?1
             AND mtime IS NOT NULL
             AND media_probed_mtime IS NOT NULL
             AND media_probed_mtime != mtime
+            AND id NOT IN (SELECT file_id FROM UnfinishedFiles)
         )
         ORDER BY id ASC
         LIMIT ?2
@@ -4121,6 +4127,7 @@ impl Database {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, path FROM Files
              WHERE status != ?1 AND ({}) = '{codec_bucket_probe_failed}'
+               AND id NOT IN (SELECT file_id FROM UnfinishedFiles)
              ORDER BY random()",
             codec_bucket_sql("video_codec")
         ))?;
@@ -4130,6 +4137,8 @@ impl Database {
         rows.collect()
     }
 
+    /// Not those the watcher listed while they were being written: it reads them when they
+    /// are complete, and takes a file that was read before then for one the user looks after.
     /// Paths still needing a probe attempt for background / command backfill (#130 SF3).
     pub fn list_files_needing_media_info(&self, limit: usize) -> SqliteResult<Vec<(i64, String)>> {
         let limit = limit.max(1) as i64;
@@ -7938,6 +7947,17 @@ impl Database {
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
         Ok(paths.iter().any(|old| may_be_same_place(old, &file.path)))
+    }
+
+    /// The path is the very one the library pointed at before. If the user had confirmed the
+    /// file there, the import would have stopped at its path already
+    pub(crate) fn was_at_relinked_path(&self, file: &FileRecord) -> SqliteResult<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM RelinkedPaths
+             WHERE path = ?1 AND size = ?2 AND phash = lower(?3))",
+            params![file.path, file.size as i64, file.phash.as_deref().map(str::trim)],
+            |row| row.get(0),
+        )
     }
 
     /// The user confirmed this very file as a duplicate, not only one that looks the same

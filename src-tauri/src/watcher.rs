@@ -1449,6 +1449,10 @@ fn ingest_worker(
                     continue;
                 }
             };
+            // The user said no while the folder was away
+            if detected.kind == waiting_kind && db_guard.is_left(&path_str, scanned.size) {
+                continue;
+            }
             let before = db_guard.get_file_by_path(&path_str).ok().flatten();
             // Content of a file that is still open says nothing about the finished one
             let incomplete = held_degraded
@@ -1588,6 +1592,13 @@ fn ingest_worker(
 
         // Submit phash then pipeline to the shared queue (same-file serial FIFO)
         if cancel_jobs.load(Ordering::SeqCst) {
+            // Still noted, and the next start must not take it for a file that was handled
+            if was_listed {
+                if let Err(e) = lock_db(&db).and_then(|guard| Ok(guard.clear_content_info(file_id)?))
+                {
+                    app_log::warn(&format!("watcher: content info of file {file_id} stays: {e:#}"));
+                }
+            }
             break;
         }
 
@@ -2315,6 +2326,69 @@ mod tests {
         assert_eq!(noted(), 1);
         db.heal_moved_path(id, "/in/a.mp4", "/library/My own name.mp4").unwrap();
         assert_eq!(noted(), 0);
+    }
+
+    #[test]
+    fn a_listed_file_is_not_offered_for_media_info() {
+        let db = Database::new(":memory:").unwrap();
+        let id = db.insert_file("/in/a.mp4", 4, None).unwrap();
+        let offered = || {
+            let first = db.list_files_needing_media_info(10).unwrap().len();
+            first + db.list_files_without_any_media_info().unwrap().len()
+        };
+        for (mtime, media_probed_mtime) in [(None, None), (Some(2), Some(1)), (Some(2), Some(2))] {
+            let info = crate::database::FileMediaInfoUpdate {
+                mtime,
+                media_probed_mtime,
+                ..Default::default()
+            };
+            db.update_file_media_info(id, &info).unwrap();
+            assert!(offered() > 0);
+            db.remember_unfinished(id, "created").unwrap();
+            assert_eq!(offered(), 0, "{mtime:?} {media_probed_mtime:?}");
+            db.forget_unfinished(id).unwrap();
+        }
+    }
+
+    /// The user stops while the media info of the finished file is read. Needs ffprobe or a
+    /// stand-in, else nothing is read
+    #[test]
+    fn a_listed_file_is_taken_after_a_stop_in_the_middle() {
+        let dir = unique_temp_dir("stopped");
+        let path = dir.join("done.mp4");
+        fs::write(&path, b"complete").unwrap();
+        let db = Arc::new(Mutex::new(Database::new(":memory:").unwrap()));
+        {
+            let guard = db.lock().unwrap();
+            let id = guard.insert_file(path.to_str().unwrap(), 8, None).unwrap();
+            guard.remember_unfinished(id, "created").unwrap();
+        }
+        let jobs = || db.lock().unwrap().list_jobs_with_status(&["queued"]).unwrap().len();
+        for stopped in [true, false] {
+            let queue = Arc::new(TaskQueue::with_concurrency(1));
+            queue.bind_database(Arc::clone(&db)).unwrap();
+            let flags = SessionFlags::default();
+            flags.cancel_jobs.store(stopped, Ordering::SeqCst);
+            let (_events, rx) = mpsc::channel();
+            let worker = {
+                let (flags, db) = (flags.clone(), Arc::clone(&db));
+                let folders = vec![dir.to_string_lossy().to_string()];
+                thread::spawn(move || {
+                    let suppressions = Arc::new(PathSuppression::default());
+                    let options = WatcherOptions::for_tests();
+                    ingest_worker(rx, flags, folders, None, db, suppressions, queue, options)
+                })
+            };
+            let started = Instant::now();
+            while !worker.is_finished() && jobs() == 0 && started.elapsed() < Duration::from_secs(10) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(worker.is_finished(), stopped);
+            flags.stop.store(true, Ordering::SeqCst);
+            worker.join().unwrap();
+            assert_eq!(jobs() > 0, !stopped);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Windows: the folder is there again, but the old handle, and so the watch, is dead

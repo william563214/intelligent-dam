@@ -256,11 +256,15 @@ fn same_disk(a: &Path, b: &Path) -> bool {
 
 /// Whether the file at `old`, which is not there, may still be on a disk that is away.
 /// Otherwise it was renamed or moved, and is the file at `new` now. When another disk has the
-/// name of the first one and a copy of its folders, the two cases look the same.
+/// name of the first one and a copy of its folders, the two cases look the same. So do they
+/// for a folder on the computer's own disk that is watched and got another place and name: it
+/// could be a disk that is mounted there, so the answer is yes.
 pub(crate) fn may_return(old: &str, new: &str, watched: &[PathBuf]) -> bool {
     if volume_root(old).is_some_and(|root| !root.is_dir()) {
         return true;
     }
+    // A drive with a name is connected by now, so its folders were moved around
+    let same_place = volume_root(old).is_some() && may_be_same_place(old, new);
     let (old, new) = (Path::new(old), Path::new(new));
     if !old.ancestors().skip(1).find(|p| p.exists()).is_some_and(|p| same_disk(p, new)) {
         return true;
@@ -268,7 +272,8 @@ pub(crate) fn may_return(old: &str, new: &str, watched: &[PathBuf]) -> bool {
     // A folder that was renamed still has everything at the same place inside
     let first = old.to_str().and_then(first_folder);
     first.iter().chain(watched).any(|root| {
-        old.strip_prefix(root).is_ok_and(|inside| !root.is_dir() && !new.ends_with(inside))
+        old.strip_prefix(root)
+            .is_ok_and(|inside| !root.is_dir() && !same_place && !new.ends_with(inside))
     })
 }
 
@@ -1449,9 +1454,20 @@ pub(crate) mod tests {
             ("D/Videos/ABC/a.mp4", "D/copies/a.mp4", true),
             ("D/Videos/ABC/a.mp4", "D/Movies/ABC/a.mp4", false),
             ("D/Movies/XYZ/a.mp4", "D/Movies/ABC/a.mp4", false),
+            // The folder got another name and another place at once
+            ("D/Media/Videos/ABC/a.mp4", "D/Movies/ABC/a.mp4", false),
+            ("D/Videos/Actor/ABC/a.mp4", "D/Movies/ABC/a.mp4", false),
         ] {
             assert_eq!(may_return(&at(old), &at(new), &[]), expected, "{old} {new}");
+            let library = Path::new(&at(old)).ancestors().nth(2).unwrap().to_path_buf();
+            assert_eq!(may_return(&at(old), &at(new), &[library]), expected, "{old} {new}");
         }
+        // A disk mounted at a place of the user's own is gone together with the watched folder
+        let nas = tmp.path().join("nas").join("Videos");
+        let old = nas.join("Actor/ABC/a.mp4");
+        let new = tmp.path().join("Movies/ABC/a.mp4");
+        write_file(&new, b"same");
+        assert!(may_return(old.to_str().unwrap(), new.to_str().unwrap(), &[nas]));
         #[cfg(target_os = "linux")]
         if !same_disk(Path::new("/dev/shm"), Path::new("/proc")) {
             assert!(may_return("/dev/shm/no such file.mp4", "/proc/version", &[]));
@@ -1549,6 +1565,19 @@ pub(crate) mod tests {
         assert!(drives.is_offline(drive.join("b.mp4").to_str().unwrap()));
         drives.look_again(file.to_str().unwrap());
         assert!(!drives.is_offline(file.to_str().unwrap()));
+    }
+
+    /// Written by a version of the program from before the release
+    #[test]
+    fn an_unfinished_v23_is_completed() {
+        let tmp = TempDir::new().unwrap();
+        let steps = "DROP TRIGGER unfinished_files_au_path; DROP TABLE UnfinishedFiles;";
+        open_db(tmp.path()).conn.execute_batch(steps).unwrap();
+        let db = open_db(tmp.path());
+        let id = db.insert_file("/v/a.mp4", 1, None).unwrap();
+        db.conn.execute("INSERT INTO UnfinishedFiles VALUES (?1, 'created')", [id]).unwrap();
+        db.heal_moved_path(id, "/v/a.mp4", "/v/b.mp4").unwrap();
+        assert!(db.unfinished_files(&["/v".to_string()]).unwrap().is_empty());
     }
 
     #[test]

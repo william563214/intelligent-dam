@@ -5,7 +5,7 @@
 
 use fs4::FileExt;
 use intelligent_dam_lib::test_support::{
-    get_all_files, write_phashes, AppSettings, Database, FileMediaInfoUpdate, JobRow, PipelineOptions, TaskQueue, WatcherManager,
+    backfill_media_info, get_all_files, write_phashes, AppSettings, Database, FileMediaInfoUpdate, JobRow, PipelineOptions, TaskQueue, WatcherManager,
     WatcherOptions,
 };
 use std::fs::{self, File};
@@ -446,6 +446,61 @@ fn a_file_the_user_scanned_meanwhile_is_left_alone() {
         assert_eq!(row.phash.is_some(), with_phash);
         assert!(Path::new(&row.path).ends_with(dest.file_name().expect("name")));
     }
+}
+
+/// The user completes the media info of the library before the watcher took the file, which
+/// is open or was closed while the program was. Needs ffprobe or a stand-in to say anything
+#[test]
+fn completing_media_info_does_not_stand_for_handling_a_file() {
+    for closed in [false, true] {
+        let fx = Fixture::with_options("backfill", listing_open_files());
+        let mut file = File::create(fx.path("download.mp4")).expect("create");
+        FileExt::try_lock(&file).expect("lock");
+        file.write_all(b"all of it").expect("write");
+        assert!(wait_until(ingest_timeout, || fx.file_count() == 1), "listed while open");
+        if closed {
+            fx.close();
+            drop(file);
+            backfill_media_info(&fx.db, None).expect("backfill");
+            fx.open_with(&[&fx.watch_dir], listing_open_files());
+        } else {
+            backfill_media_info(&fx.db, None).expect("backfill");
+            assert_eq!(fx.all_jobs().len(), 0);
+            drop(file);
+        }
+        let taken = wait_until(ingest_timeout, || fx.all_jobs().len() == 2);
+        assert!(taken, "phash and pipeline, {closed}: {:?}", fx.all_jobs());
+    }
+}
+
+#[test]
+fn videos_called_off_while_their_folder_is_away_stay_out() {
+    let fx = Fixture::closed("call_off_away");
+    let holder = fx.temp.path().join("holder");
+    let folder = holder.join("nas");
+    fs::create_dir_all(&folder).expect("mkdir");
+    for i in 0..10 {
+        fs::write(folder.join(format!("old-{i}.mp4")), format!("video {i}")).expect("write");
+    }
+    let mut options = WatcherOptions::for_tests();
+    options.stability.missing_grace = Duration::from_millis(100);
+    fx.open_with(&[&folder], options);
+    assert!(wait_until(ingest_timeout, || fx.waiting() == 10));
+    fx.watcher.answer_waiting(&fx.db, true).expect("yes");
+    assert!(wait_until(ingest_timeout, || fx.file_count() > 0));
+
+    // See the_answer_is_kept_while_the_folder_itself_is_away
+    let away = fx.temp.path().join("unplugged");
+    let drive = if cfg!(windows) { &folder } else { &holder };
+    assert!(wait_until(ingest_timeout, || fs::rename(drive, &away).is_ok()));
+    thread::sleep(Duration::from_secs(3));
+    let taken = fx.file_count();
+    assert!(taken < 10, "must be early");
+    fx.watcher.answer_waiting(&fx.db, false).expect("no");
+    assert!(wait_until(ingest_timeout, || fs::rename(&away, drive).is_ok()));
+    assert!(wait_until(ingest_timeout, || fx.watcher.status().problem.is_none()));
+    thread::sleep(quiet_time * 3);
+    assert_eq!((fx.file_count(), fx.waiting()), (taken, 0));
 }
 
 /// The folder of the videos the user said yes to is away. A network drive may also answer
