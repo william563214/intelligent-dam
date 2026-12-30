@@ -2789,7 +2789,7 @@ mod tests {
 
     #[test]
     fn a_listed_file_is_read_after_the_settings_were_broken() {
-        with_ingest_worker("listed_and_broken", |dir, flags, db, _| {
+        with_ingest_worker("listed_and_broken", |dir, flags, db, tx| {
             let video = add_videos(dir, 0..1).remove(0);
             thread::sleep(Duration::from_millis(200));
             swap_library(db, &dir.join("library.db"), |library| {
@@ -2798,7 +2798,9 @@ mod tests {
                 }
                 list_unfinished(library, &video);
             });
-            // Seen once, so its turn comes while the settings are broken
+            // Wakes the worker, which sees the file once. Its turn comes while they are broken
+            let path = dir.join("videos").join("none.mp4");
+            tx.send(DetectedPath { path, kind: "modified" }).unwrap();
             thread::sleep(Duration::from_millis(100));
             fs::write(dir.join("settings.json"), "{broken").unwrap();
             eventually("the status tells", || lock_text(&flags.settings_problem).is_some());
