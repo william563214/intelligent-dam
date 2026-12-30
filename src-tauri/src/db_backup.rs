@@ -721,7 +721,7 @@ pub fn restore_refused(busy: Work) -> anyhow::Error {
             "正在整理或還原檔案，尚未還原備份。請等它完成；整理錯了可以用「還原上一批」復原"
         ),
         Work::File(_) => anyhow!("有檔案正在搬移，尚未還原備份。請等它完成後再試一次"),
-        Work::Scan => anyhow!("正在掃描或產生封面，尚未還原備份。請等它完成後再試一次"),
+        Work::Scan => anyhow!("正在掃描、產生封面或排入工作，尚未還原備份。請等它完成後再試一次"),
         Work::Restore => anyhow!("已經在還原備份，請等它完成"),
     }
 }

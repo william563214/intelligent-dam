@@ -3228,6 +3228,13 @@ pub fn organize_eligible_files_command(
     organize_eligible_files(Some(&app), &db, &queue, &settings, batch_enqueue_limit())
 }
 
+/// Ids are looked up without the database lock in between, so a restore meanwhile would
+/// let the rest name other videos. Any number of these may run together, like scans
+fn claim_enqueue(db: &Arc<Mutex<Database>>) -> Result<moving::Claim, String> {
+    moving::try_claim(db, Work::Scan)
+        .map_err(|_| "正在還原備份，尚未排入工作。請等它完成後再試一次".to_string())
+}
+
 fn organize_eligible_files(
     app: Option<&AppHandle>,
     db: &Arc<Mutex<Database>>,
@@ -3235,6 +3242,7 @@ fn organize_eligible_files(
     settings: &AppSettings,
     limit: usize,
 ) -> Result<EnqueueResult, String> {
+    let _enqueuing = claim_enqueue(db)?;
     let file_ids = {
         let guard = db
             .lock()
@@ -3313,6 +3321,7 @@ fn enqueue_files(
         });
     }
 
+    let _enqueuing = claim_enqueue(db)?;
     ensure_queue_ready(queue, app, db)?;
 
     if base.is_noop() {
@@ -4051,6 +4060,39 @@ mod enqueue_tests {
             || organize_eligible_files(None, &lib.db, &lib.queue, &settings, 9).unwrap(),
         );
         assert_eq!((done.enqueued, done.skipped), (1, 0));
+    }
+
+    /// The ids of the rest would name other videos in the restored library
+    #[test]
+    fn a_restore_and_enqueue_do_not_run_together() {
+        let lib = Library::new();
+        let ids = vec![lib.add("one.mp4"), lib.add("two.mp4")];
+        let settings = AppSettings::default();
+        let by_hand = || {
+            let options = only(false, true, false);
+            enqueue_selected_files(None, &lib.db, &lib.queue, &settings, ids.clone(), options)
+        };
+        let one_click = || organize_eligible_files(None, &lib.db, &lib.queue, &settings, 9);
+        let both: [&dyn Fn() -> Result<EnqueueResult, String>; 2] = [&by_hand, &one_click];
+
+        let restoring = moving::claim(&lib.db, Work::Restore);
+        for enqueue in both {
+            assert!(enqueue().unwrap_err().contains("正在還原備份"));
+        }
+        assert_eq!(lib.queue.status().unwrap().pending, 0);
+        drop(restoring);
+
+        for enqueue in both {
+            let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+            let (count, db) = (std::rc::Rc::clone(&asked), Arc::clone(&lib.db));
+            let look = move || {
+                assert_eq!(moving::try_claim(&db, Work::Restore).err(), Some(Work::Scan));
+                count.set(count.get() + 1);
+            };
+            disk_hook::during(look, || enqueue().unwrap());
+            assert!(asked.get() > 0);
+            assert_eq!(moving::restore_blocker(&lib.db), None, "released");
+        }
     }
 }
 
