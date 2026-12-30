@@ -478,6 +478,27 @@ describe("FileBrowser view modes", () => {
     await unmount();
   });
 
+  it.each([1, 4, 6])("shows a library restored %i s after it opened", async (seconds) => {
+    vi.useFakeTimers();
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    const pass = (ms: number) =>
+      act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    await pass(seconds * 1000);
+    expect(el.textContent).toContain("Alpha");
+    queryLibrary.mockResolvedValue({
+      items: [sample_item(9, "Restored")],
+      total: 1,
+      page: 1,
+      pageSize: 40,
+    });
+    getLibraryDataVersion.mockResolvedValue(2 ** 32 + 1);
+    await pass(5100);
+    expect(el.textContent).toContain("Restored");
+    expect(el.textContent).not.toContain("Alpha");
+    await unmount();
+  });
+
   it.each([
     ["confirm-duplicate", "已確認重複"],
     ["ignore-duplicate", "已忽略疑似重複"],

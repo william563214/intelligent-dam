@@ -356,7 +356,7 @@ export default function FileBrowser({
   // Pick up changes an AI assistant made through the interface
   useEffect(() => {
     let last: number | null = null;
-    const timer = window.setInterval(() => {
+    const check = () => {
       if (document.hidden) return;
       getLibraryDataVersion()
         .then((version) => {
@@ -367,7 +367,9 @@ export default function FileBrowser({
           notify_library_changed();
         })
         .catch((err) => console.error("Failed to check for changes:", err));
-    }, 5000);
+    };
+    check();
+    const timer = window.setInterval(check, 5000);
     return () => window.clearInterval(timer);
   }, []);
 

@@ -71,6 +71,7 @@ import {
   format_codec_distribution_summary,
 } from "../utils/codecDistribution";
 import { settle_listen_promise } from "../utils/eventListen";
+import { on_library_changed } from "../utils/libraryChanged";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   clamp_queue_concurrency,
@@ -403,6 +404,11 @@ export default function Settings() {
     refreshQueueStatus();
     void refreshTombstones();
     void refreshBackups();
+    // A restore asked for before this page was opened again may end now
+    return on_library_changed(() => {
+      void refreshBackups();
+      void refreshQueueStatus();
+    });
   }, []);
 
   const refreshTombstones = async () => {
@@ -490,6 +496,8 @@ export default function Settings() {
       setBackupMessage(
         `還原失敗: ${e instanceof Error ? e.message : String(e)}`
       );
+      // The one that is running was asked for earlier, so only a notice tells how it ends
+      if (String(e).includes("已經在還原備份")) setRestoreShown(false);
     } finally {
       setRestoreBusyPath(null);
     }

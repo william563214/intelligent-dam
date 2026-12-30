@@ -1,6 +1,7 @@
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flush, h, mount } from "../test/domRender";
+import { notify_library_changed } from "../utils/libraryChanged";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn(),
@@ -10,6 +11,7 @@ const api = vi.hoisted(() => ({
   answerWaitingVideos: vi.fn(),
   createDatabaseBackup: vi.fn(),
   restoreDatabaseBackup: vi.fn(),
+  takeLinkNotices: vi.fn(async (): Promise<object[]> => []),
   testConnectivity: vi.fn(),
   scanMultipleDirectories: vi.fn(),
   checkMissingFiles: vi.fn(),
@@ -479,6 +481,64 @@ describe("Settings buttons that save on their own", () => {
     expect(section("目錄監控").textContent).toContain("failed=0");
     api.getTaskQueueStatus.mockResolvedValue(null);
     api.listDatabaseBackups.mockResolvedValue([]);
+  });
+
+  it("tells how a restore ends that was asked for before the page was opened again", async () => {
+    await unmount();
+    api.listDatabaseBackups.mockResolvedValue([
+      { fileName: "old.db", path: "C:/backups/old.db", sizeBytes: 1, modifiedAtMs: 1 },
+    ]);
+    const { default: LinkNotices } = await import("./LinkNotices");
+    const notices = await mount(h(LinkNotices));
+    const arrive = async (ok: boolean, message: string) => {
+      api.takeLinkNotices.mockResolvedValueOnce([{ ok, message, restore: true }]);
+      await act(async () => heard.get("browser-link")!({ payload: null }));
+      await settle();
+    };
+    const { default: Settings } = await import("./Settings");
+    ({ el, unmount } = await mount(h(Settings)));
+    await settle();
+
+    // An ordinary failure is told by the page alone
+    api.restoreDatabaseBackup.mockRejectedValueOnce("備份檔損壞");
+    await press("備份與還原", "還原");
+    await arrive(false, "還原失敗: 備份檔損壞");
+    expect(section("備份與還原").textContent).toContain("還原失敗: 備份檔損壞");
+    expect(notices.el.textContent).toBe("");
+
+    api.restoreDatabaseBackup.mockRejectedValueOnce("已經在還原備份，請等它完成");
+    await press("備份與還原", "還原");
+    await arrive(true, "還原完成");
+    expect(notices.el.textContent).toBe("還原完成");
+    await notices.unmount();
+    api.listDatabaseBackups.mockResolvedValue([]);
+  });
+
+  it("follows a library that changes while the page is open", async () => {
+    await unmount();
+    const { default: Settings } = await import("./Settings");
+    const jobs = (failed: number) => ({ pending: 0, running: 0, failed, jobs: [] });
+    api.getTaskQueueStatus.mockResolvedValue(jobs(7));
+    ({ el, unmount } = await mount(h(Settings)));
+    await settle();
+    expect(section("目錄監控").textContent).toContain("failed=7");
+
+    api.getTaskQueueStatus.mockResolvedValue(jobs(0));
+    api.listDatabaseBackups.mockResolvedValue([
+      { fileName: "pre.db", path: "C:/backups/pre.db", sizeBytes: 1, modifiedAtMs: 1 },
+    ]);
+    await act(async () => notify_library_changed());
+    await settle();
+    expect(section("目錄監控").textContent).toContain("failed=0");
+    expect(section("備份與還原").textContent).toContain("pre.db");
+
+    await unmount();
+    api.listDatabaseBackups.mockClear();
+    notify_library_changed();
+    expect(api.listDatabaseBackups).not.toHaveBeenCalled();
+    api.getTaskQueueStatus.mockResolvedValue(null);
+    api.listDatabaseBackups.mockResolvedValue([]);
+    ({ el, unmount } = await mount(h(Settings)));
   });
 
   it("the save button still saves everything", async () => {
