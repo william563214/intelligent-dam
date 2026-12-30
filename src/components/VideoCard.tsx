@@ -350,7 +350,7 @@ export default function VideoCard({
           </div>
         </div>
         {byline && <p className="truncate text-xs text-gray-600">{byline}</p>}
-        {file.status === "suspected_duplicate" && suspectedDuplicate && (
+        {file.status !== "missing" && suspectedDuplicate && (
           <div className="mt-3 pt-3 border-t border-orange-100">
             <p className="text-xs text-orange-900 mb-2">
               {suspectedDuplicate.distance === 0
@@ -363,17 +363,20 @@ export default function VideoCard({
             </p>
             {onResolveSuspected && (
               <div className="flex gap-2">
-                <button
-                  type="button"
-                  disabled={resolveBusy}
-                  onClick={(e) => {
-                    stop_card_nav(e);
-                    void onResolveSuspected(file.id, "confirm");
-                  }}
-                  className="px-2 py-1 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
-                >
-                  確認重複
-                </button>
+                {/* An offline drive can turn the status into ready; then only 忽略 works */}
+                {file.status === "suspected_duplicate" && (
+                  <button
+                    type="button"
+                    disabled={resolveBusy}
+                    onClick={(e) => {
+                      stop_card_nav(e);
+                      void onResolveSuspected(file.id, "confirm");
+                    }}
+                    className="px-2 py-1 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    確認重複
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={resolveBusy}
@@ -389,7 +392,7 @@ export default function VideoCard({
             )}
           </div>
         )}
-        {file.status === "path_collision" && pathCollision && (
+        {file.status !== "missing" && pathCollision && (
           <div className="mt-3 pt-3 border-t border-yellow-100">
             <p className="text-xs text-yellow-900 mb-2">
               目的地已存在

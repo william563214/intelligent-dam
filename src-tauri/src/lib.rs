@@ -12,6 +12,7 @@ mod disk_space;
 mod error_report;
 mod file_open;
 mod missing_reconcile;
+mod moving;
 mod file_stability;
 mod file_status;
 mod folder_tags;

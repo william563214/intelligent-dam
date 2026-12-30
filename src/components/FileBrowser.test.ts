@@ -57,7 +57,7 @@ vi.mock("../api", () => ({
   executeBatchOrganize: () => executeBatchOrganize(),
   organizeEligibleFiles: () => organizeEligibleFiles(),
   previewBatchOrganize: () => previewBatchOrganize(),
-  undoLastOrganizeBatch: () => undoLastOrganizeBatch(),
+  undoLastOrganizeBatch: (...args: unknown[]) => undoLastOrganizeBatch(...args),
 }));
 
 vi.mock("../utils/spritePreview", async (importOriginal) => {
@@ -1012,6 +1012,33 @@ describe("FileBrowser library query follow-up (#136)", () => {
     const options = Array.from(el.querySelectorAll("option"), (o) => o.value);
     expect(options).toContain("StudioA");
     expect(el.textContent).toContain("設定檔內容有誤");
+    await unmount();
+  });
+
+  it("undoes the batch it asked about and asks again after a refusal", async () => {
+    const ask = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const batch = { createdAt: "2026-01-01 00:00:00", status: "done", note: null };
+    getLastUndoableOrganizeBatch.mockResolvedValueOnce({ id: 1, ...batch });
+    getLastUndoableOrganizeBatch.mockResolvedValue({ id: 2, ...batch });
+    undoLastOrganizeBatch.mockRejectedValue(new Error("請重新確認"));
+    const { default: FileBrowser } = await import("./FileBrowser");
+    const { el, unmount } = await mount(h(FileBrowser));
+    await settle_browser();
+    const click = async (text: string) => {
+      const button = Array.from(el.querySelectorAll("button")).find((node) =>
+        node.textContent?.startsWith(text)
+      );
+      await act(async () => button!.click());
+      await settle_browser();
+    };
+    for (const id of [1, 2]) {
+      await click("整理");
+      await click("還原上一批");
+      expect(ask.mock.lastCall![0]).toContain(`#${id}`);
+      expect(undoLastOrganizeBatch).toHaveBeenLastCalledWith(id);
+    }
+    expect(el.textContent).toContain("請重新確認");
+    ask.mockRestore();
     await unmount();
   });
 

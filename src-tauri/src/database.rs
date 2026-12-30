@@ -1088,6 +1088,15 @@ const library_fts_table: &str = "library_fts";
 #[allow(non_upper_case_globals)]
 const library_fts_min_token_chars: usize = 3;
 
+/// As far as the saved size and fingerprint tell
+fn is_same_video(a: &FileRecord, b: &FileRecord) -> bool {
+    let same_phash = match (&a.phash, &b.phash) {
+        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+        _ => true,
+    };
+    a.size == b.size && same_phash
+}
+
 impl Database {
     pub fn new(db_path: &str) -> SqliteResult<Self> {
         let conn = Connection::open(db_path)?;
@@ -4846,6 +4855,65 @@ impl Database {
         )
     }
 
+    /// Like [`Self::heal_moved_path`], for a file at `new_path` that is known to be ours.
+    /// A scan may have imported it as a new video before the move was finished.
+    /// If that entry has data by now, it keeps the file and this one ends as missing.
+    pub fn finish_recovered_move(
+        &self,
+        file_id: i64,
+        expected_old_path: &str,
+        new_path: &str,
+    ) -> SqliteResult<()> {
+        if let Some(owner) = self.find_file_occupying_path(new_path, file_id)? {
+            // These end on their own, so a later try may still join the two entries
+            let busy = self.get_pending_move_to(owner.id)?.is_some()
+                || self.has_running_pipeline_job(owner.id)?;
+            if owner.status != file_status::missing
+                && !busy
+                && !self.is_import_of_moved_file(owner.id, file_id)?
+            {
+                if is_same_video(&owner, &self.get_file_by_id(file_id)?) {
+                    return self.leave_moved_file_to(owner.id, file_id, expected_old_path, new_path);
+                }
+                // The entry of another video, whose file was deleted without a scan since
+                self.update_file_status(owner.id, file_status::missing)?;
+            }
+        }
+        self.heal_moved_path_inner(
+            file_id,
+            expected_old_path,
+            new_path,
+            OrganizedAtWrite::MarkNow,
+            true,
+        )
+    }
+
+    fn leave_moved_file_to(
+        &self,
+        owner_id: i64,
+        file_id: i64,
+        old_path: &str,
+        new_path: &str,
+    ) -> SqliteResult<()> {
+        self.update_file_status(file_id, file_status::missing)?;
+        self.clear_pending_move_to(file_id)?;
+        self.insert_error_log_with_level(
+            "move",
+            Some(file_id),
+            Some(new_path),
+            &format!("搬移已完成，但檔案已是媒體庫 #{owner_id}；原本的 #{file_id} 標為遺失，兩筆資料都保留"),
+            Some(&format!("source={old_path} dest={new_path}")),
+            "warn",
+        )?;
+        Ok(())
+    }
+
+    /// `import_id` is the file of `mover_id`, imported again without any data of its own
+    fn is_import_of_moved_file(&self, import_id: i64, mover_id: i64) -> SqliteResult<bool> {
+        let (import, mover) = (self.get_file_by_id(import_id)?, self.get_file_by_id(mover_id)?);
+        Ok(is_same_video(&import, &mover) && self.is_absorbable(import_id, true)?)
+    }
+
     /// Give up a row's path to another file, keeping the row and its data.
     /// Caller holds the transaction.
     fn displace_from_path(&self, occupant: &FileRecord) -> SqliteResult<String> {
@@ -4871,6 +4939,17 @@ impl Database {
         new_path: &str,
         organized: OrganizedAtWrite,
     ) -> SqliteResult<()> {
+        self.heal_moved_path_inner(file_id, expected_old_path, new_path, organized, false)
+    }
+
+    fn heal_moved_path_inner(
+        &self,
+        file_id: i64,
+        expected_old_path: &str,
+        new_path: &str,
+        organized: OrganizedAtWrite,
+        absorb_import: bool,
+    ) -> SqliteResult<()> {
         // #61: all path comparisons go through normalize_db_path (same as overwrite)
         let expected_old_path = normalize_db_path(expected_old_path);
         let new_path = normalize_db_path(new_path);
@@ -4879,21 +4958,29 @@ impl Database {
             if let Some(occupant) = self.find_file_occupying_path(&new_path, file_id)? {
                 // Without our own move intent, the file there could be the occupant's, back again
                 let ours = self.get_pending_move_to(file_id)?.as_deref() == Some(&new_path);
-                if occupant.status != file_status::missing || !ours {
+                let imported = absorb_import
+                    && ours
+                    && occupant.status != file_status::missing
+                    && self.is_import_of_moved_file(occupant.id, file_id)?;
+                if imported {
+                    self.delete_file_record_inner(occupant.id)?;
+                } else if occupant.status != file_status::missing || !ours {
                     return Err(rusqlite::Error::InvalidParameterName(format!(
                         "destination path owned by another Files row id={} path={}",
                         occupant.id, occupant.path
                     )));
                 }
-                let displaced = self.displace_from_path(&occupant)?;
-                let _ = self.insert_error_log_with_level(
-                    "move",
-                    Some(occupant.id),
-                    Some(&occupant.path),
-                    "missing file's path taken over by a moved file",
-                    Some(&format!("mover_id={file_id} displaced_to={displaced}")),
-                    "warn",
-                );
+                if !imported {
+                    let displaced = self.displace_from_path(&occupant)?;
+                    let _ = self.insert_error_log_with_level(
+                        "move",
+                        Some(occupant.id),
+                        Some(&occupant.path),
+                        "missing file's path taken over by a moved file",
+                        Some(&format!("mover_id={file_id} displaced_to={displaced}")),
+                        "warn",
+                    );
+                }
             }
 
             let current = self.get_file_by_id(file_id)?;
@@ -5158,6 +5245,11 @@ impl Database {
             )?;
             self.mark_file_organized(mover_id)?;
             self.resolve_path_collision_in_tx(mover_id, "overwrite")?;
+            // A scan may have marked it missing before the overwrite was finished
+            self.conn.execute(
+                "UPDATE Files SET status = ?1 WHERE id = ?2 AND status = ?3",
+                params![file_status::ready, mover_id, file_status::missing],
+            )?;
 
             #[cfg(any(test, feature = "test-support"))]
             if path_collision_tx_fault::should_fail_commit() {
@@ -7039,6 +7131,17 @@ impl Database {
         Ok(n)
     }
 
+    /// Fingerprint jobs stay: they move nothing, and a new video is unfinished without one
+    pub fn cancel_queued_pipeline_jobs(&self, reason: &str) -> SqliteResult<usize> {
+        self.conn.execute(
+            "UPDATE Jobs
+             SET status = 'cancelled', error = ?1, retryable = 0,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE status = 'queued' AND type = 'pipeline'",
+            params![reason],
+        )
+    }
+
     /// Mark a job failed (malformed payload / exhausted retries)
     pub fn mark_job_failed(
         &self,
@@ -7465,14 +7568,22 @@ impl Database {
     /// `src_organized_at` in the same transaction — `recover_pending_moves` heals
     /// with MarkNow, which would otherwise leave organized_at=now after undo.
     pub fn reconcile_organize_batch_items_after_recovery(&self) -> SqliteResult<usize> {
+        self.reconcile_organize_batch_items_of(None)
+    }
+
+    /// Only the items of `only_file`, so a batch that is running keeps its other items
+    pub fn reconcile_organize_batch_items_of(
+        &self,
+        only_file: Option<i64>,
+    ) -> SqliteResult<usize> {
         let mut stmt = self.conn.prepare(
             "SELECT i.id, i.file_id, i.src_path, i.dst_path, i.status,
                     f.path, f.pending_move_to, i.src_organized_at
              FROM OrganizeBatchItems i
              LEFT JOIN Files f ON f.id = i.file_id
-             WHERE i.status IN ('moving', 'undoing')",
+             WHERE i.status IN ('moving', 'undoing') AND (?1 IS NULL OR i.file_id = ?1)",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![only_file], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, Option<i64>>(1)?,
@@ -7834,13 +7945,25 @@ impl Database {
 
     /// True when a provisional import row is safe to delete during missing reattach (#74 B1)
     pub fn is_absorbable_provisional(&self, file_id: i64) -> SqliteResult<bool> {
+        self.is_absorbable(file_id, false)
+    }
+
+    /// `ignore_images`: the cover and preview that a scan makes do not count as metadata
+    fn is_absorbable(&self, file_id: i64, ignore_images: bool) -> SqliteResult<bool> {
         let Some(snap) = self.get_file_personal_snapshot(file_id)? else {
             return Ok(false);
         };
         if snap.size == 0 {
             return Ok(false);
         }
-        if snap.has_metadata || snap.is_organized || snap.has_pending_move {
+        let has_metadata = snap.has_metadata
+            && !(ignore_images
+                && self.get_metadata(file_id)?.is_some_and(|m| {
+                    [m.title, m.studio, m.release_date, m.summary, m.source_type]
+                        .iter()
+                        .all(|v| v.as_deref().unwrap_or("").trim().is_empty())
+                }));
+        if has_metadata || snap.is_organized || snap.has_pending_move {
             return Ok(false);
         }
         if snap.rating.is_some()
@@ -7858,6 +7981,10 @@ impl Database {
             || snap.status == file_status::missing
         {
             return Ok(false);
+        }
+        if ignore_images {
+            // The check below would count the cover as metadata again
+            return Ok(!self.has_file_tags(file_id)? && !self.has_running_pipeline_job(file_id)?);
         }
         if !self.may_auto_act_on_self(file_id)? {
             return Ok(false);

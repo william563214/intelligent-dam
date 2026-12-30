@@ -8,6 +8,7 @@ use crate::folder_tree::FolderTreeNode;
 use crate::ffmpeg;
 use crate::file_open::{resolve_existing_library_path, PathOpener, SystemPathOpener};
 use crate::file_status;
+use crate::moving::{self, Work};
 use crate::path_template::{self, TemplateContext};
 use crate::pipeline::{self, PipelineOptions};
 use crate::scanner::{
@@ -210,6 +211,8 @@ pub async fn scan_multiple_directories(
     if paths.is_empty() {
         return Err("No directories provided".to_string());
     }
+    let _scanning = moving::try_claim(db, Work::Scan)
+        .map_err(|_| "正在還原備份，請等它完成後再掃描".to_string())?;
 
     let walk = scan_walk_options_from_settings(settings);
     // Directory walk off the async runtime; no DB lock held.
@@ -458,6 +461,8 @@ async fn finish_scan_import(
         let cover_dir = resolve_cover_output_dir(app);
         let media_options = MediaGenOptions::from(settings);
         let total = ids_for_cover.len();
+        // The scan returns before the covers are done, and they are saved by file id
+        let scanning = moving::try_claim(db, Work::Scan).ok();
         emit_scan_cover_progress(
             app,
             ScanCoverProgressEvent {
@@ -468,6 +473,7 @@ async fn finish_scan_import(
             },
         );
         tokio::task::spawn_blocking(move || {
+            let _scanning = scanning;
             // Emit failed on panic / early unwind so FileBrowser still refreshes
             struct CoverEmitGuard {
                 app: Option<AppHandle>,
@@ -1046,7 +1052,8 @@ pub enum ResolvePathCollisionOutcome {
 
 /// Resolve a pending path collision: `suffix` | `skip` | `overwrite`.
 ///
-/// Overwrite requires `confirmed == true` (frontend confirm dialog).
+/// Overwrite requires `confirmed == true` (frontend confirm dialog). So does a skip that gives up
+/// the old video of an interrupted overwrite.
 /// `to_trash` takes the replaced file; if it fails, that file stays as `.idam-bak`.
 pub fn resolve_path_collision(
     db: &Arc<Mutex<Database>>,
@@ -1071,6 +1078,34 @@ pub fn resolve_path_collision(
     static resolving: Mutex<()> = Mutex::new(());
     let _resolving = resolving.lock().unwrap_or_else(|e| e.into_inner());
 
+    let _moving = moving::try_claim(db, Work::File(file_id))
+        .map_err(|_| "這個檔案正在搬移，請等它完成後再試一次".to_string())?;
+
+    // An earlier overwrite may have left its copy in the old video's place
+    let interrupted = db
+        .lock()
+        .map_err(|e| format!("Database lock error: {}", e))?
+        .get_pending_move_row(file_id)
+        .map_err(|e| format!("Failed to read pending_move_to: {e}"))?;
+    if let Some(row) = interrupted {
+        let source_is_there = std::path::Path::new(&row.path).is_file();
+        if source_is_there || action != "overwrite" {
+            pipeline::recover_pending_move_for(db, file_id)
+                .map_err(|e| format!("上次的搬移還沒收尾完成：{e:#}"))?;
+            if let Err(refused) = pipeline::refuse_while_old_file_is_away(db, file_id) {
+                if action != "skip" || !confirmed {
+                    return Err(refused.to_string());
+                }
+                pipeline::give_up_old_file(db, file_id)
+                    .map_err(|e| format!("Failed to give up the old file: {e:#}"))?;
+            }
+            let now = reload_file_with_metadata(db, file_id)?;
+            if now.path_collision.is_none() {
+                return Err(format!("上次的搬移已經完成，檔案在 {}", now.file.path));
+            }
+        }
+    }
+
     let suppressions = queue.path_suppressions().ok();
 
     let (source, desired, source_path_str, mover_size, mover_phash, shown_occupant) = {
@@ -1080,16 +1115,26 @@ pub fn resolve_path_collision(
         let file = guard
             .get_file_by_id(file_id)
             .map_err(|e| format!("File not found: {}", e))?;
-        if file.status != file_status::path_collision {
+        let pending = guard
+            .get_pending_path_collision(file_id)
+            .map_err(|e| format!("Failed to read path collision: {}", e))?;
+        // An offline drive replaces the status with missing, then ready.
+        // Put it back: crash recovery of an overwrite looks at it.
+        let restore_status = pending.is_some()
+            && (file.status == file_status::ready || file.status == file_status::scrape_failed);
+        if file.status != file_status::path_collision && !restore_status {
             return Err(format!(
                 "file {} is not path_collision (status={})",
                 file_id, file.status
             ));
         }
-        let pending = guard
-            .get_pending_path_collision(file_id)
-            .map_err(|e| format!("Failed to read path collision: {}", e))?
-            .ok_or_else(|| format!("no pending path collision for file {file_id}"))?;
+        let pending =
+            pending.ok_or_else(|| format!("no pending path collision for file {file_id}"))?;
+        if restore_status {
+            guard
+                .update_file_status(file_id, file_status::path_collision)
+                .map_err(|e| format!("Failed to restore path collision status: {e}"))?;
+        }
         let source = PathBuf::from(&file.path);
         (
             source,
@@ -1232,24 +1277,28 @@ pub fn resolve_path_collision(
             let outcome = match path_template::move_file_overwrite(&source, &desired) {
                 Ok(o) => o,
                 Err(e) => {
-                    if let Ok(guard) = db.lock() {
-                        let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
+                    // The new file may be the only one left, or the old one waits on a drive
+                    // that is away: the next try finishes the move or puts the old one back
+                    let kept = path_template::copy_was_kept(&e)
+                        || path_template::old_file_not_put_back(&e);
+                    if !kept {
+                        if let Ok(guard) = db.lock() {
+                            let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
+                        }
                     }
                     let detail = format!("{e:#}");
                     let message = format!("Failed to overwrite move: {detail}");
-                    // Occupant may sit in .idam-bak — surface bak path + ErrorLog
-                    if detail.contains("restore also failed") {
-                        let path_for_log = desired.to_str().or_else(|| source.to_str());
-                        if let Ok(guard) = db.lock() {
-                            if let Err(log_err) = guard.insert_error_log(
-                                "path_collision",
-                                Some(file_id),
-                                path_for_log,
-                                &message,
-                                Some(&detail),
-                            ) {
-                                eprintln!("commands: failed to write ErrorLog: {log_err}");
-                            }
+                    // It names every file that stayed: .idam-bak, a finished copy
+                    let path_for_log = desired.to_str().or_else(|| source.to_str());
+                    if let Ok(guard) = db.lock() {
+                        if let Err(log_err) = guard.insert_error_log(
+                            "path_collision",
+                            Some(file_id),
+                            path_for_log,
+                            &message,
+                            Some(&detail),
+                        ) {
+                            eprintln!("commands: failed to write ErrorLog: {log_err}");
                         }
                     }
                     return Err(message);
@@ -2484,11 +2533,66 @@ pub async fn create_database_backup_command(
         .map_err(|e| format!("{e:#}"))
 }
 
+/// Jobs know their files by id, which can mean another video in the restored library.
+/// So waiting jobs are dropped with the library they belong to, and running ones must end first:
+/// `patience` is how long to wait for them. A refused restore changes nothing.
+pub fn restore_database_backup(
+    db: &Arc<Mutex<Database>>,
+    queue: &TaskQueue,
+    backup_path: &std::path::Path,
+    dir: &std::path::Path,
+    retention: u32,
+    patience: std::time::Duration,
+) -> Result<crate::db_backup::BackupResult, String> {
+    let refused = |busy| crate::db_backup::restore_refused(busy).to_string();
+    let _paused = queue.pause()?.ok_or_else(|| refused(Work::Restore))?;
+    let started = std::time::Instant::now();
+    let mut checked = false;
+    // Without the Restore claim: a running job may still need the claim of its file
+    loop {
+        if let Some(busy) = moving::restore_blocker(db) {
+            return Err(refused(busy));
+        }
+        let running = queue.running_job_count()?;
+        if running == 0 {
+            break;
+        }
+        if !checked {
+            // Nobody should wait for a backup that cannot be used
+            crate::db_backup::validate_backup_file(backup_path).map_err(|e| format!("{e:#}"))?;
+            checked = true;
+            continue;
+        }
+        if started.elapsed() >= patience {
+            return Err(format!(
+                "還有 {running} 個背景工作正在執行，尚未還原備份，等待中的工作都還在。請等執行中的工作完成後再還原一次"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // The jobs stay as they are when the restore fails
+    let result = crate::db_backup::restore_from_backup(db, backup_path, dir, retention)
+        .map_err(|e| format!("{e:#}"))?;
+    match queue.follow_restored_database(db, "還原備份時取消") {
+        Ok(0) => {}
+        Ok(n) => {
+            if let Ok(guard) = db.lock() {
+                let message = format!("還原備份時取消了 {n} 個等待中的背景工作");
+                let _ =
+                    guard.insert_error_log_with_level("queue", None, None, &message, None, "warn");
+            }
+        }
+        Err(e) => log_command_error(db, "queue", None, None, &format!("還原備份後整理工作佇列失敗：{e}")),
+    }
+    Ok(result)
+}
+
 /// Restore library database from a validated backup file
 #[tauri::command]
 pub async fn restore_database_backup_command(
     path: String,
     db: State<'_, Arc<Mutex<Database>>>,
+    queue: State<'_, Arc<TaskQueue>>,
     settings_store: State<'_, Mutex<SettingsStore>>,
 ) -> Result<crate::db_backup::BackupResult, String> {
     let trimmed = path.trim();
@@ -2498,13 +2602,13 @@ pub async fn restore_database_backup_command(
     let backup_path = PathBuf::from(crate::path_template::normalize_db_path(trimmed));
     let dir = backup_dir_from_store(&settings_store)?;
     let retention = backup_retention_from_store(&settings_store)?;
-    let db = db.inner().clone();
+    let (db, queue) = (db.inner().clone(), queue.inner().clone());
     tokio::task::spawn_blocking(move || {
-        crate::db_backup::restore_from_backup(&db, &backup_path, &dir, retention)
+        let patience = std::time::Duration::from_secs(10 * 60);
+        restore_database_backup(&db, &queue, &backup_path, &dir, retention, patience)
     })
     .await
     .map_err(|e| format!("restore_database_backup join error: {e}"))?
-    .map_err(|e| format!("{e:#}"))
 }
 
 /// #74: read-only missing-file / orphan-cache report (zero writes)
@@ -3363,19 +3467,21 @@ pub async fn execute_batch_organize_command(
 pub fn undo_last_organize_batch(
     db: &Arc<Mutex<Database>>,
     queue: &TaskQueue,
+    batch_id: Option<i64>,
 ) -> Result<crate::batch_organize::OrganizeUndoResult, String> {
     let suppressions = queue.path_suppressions()?;
-    crate::batch_organize::undo_last_organize_batch(db, Some(&suppressions))
+    crate::batch_organize::undo_organize_batch(db, batch_id, Some(&suppressions))
         .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 pub async fn undo_last_organize_batch_command(
+    batch_id: Option<i64>,
     db: State<'_, Arc<Mutex<Database>>>,
     queue: State<'_, Arc<TaskQueue>>,
 ) -> Result<crate::batch_organize::OrganizeUndoResult, String> {
     let (db, queue) = (db.inner().clone(), queue.inner().clone());
-    tokio::task::spawn_blocking(move || undo_last_organize_batch(&db, &queue))
+    tokio::task::spawn_blocking(move || undo_last_organize_batch(&db, &queue, batch_id))
         .await
         .map_err(|e| format!("undo_last_organize_batch join error: {e}"))?
 }
@@ -3701,7 +3807,7 @@ mod path_tests {
         assert_eq!(done.moved, 1);
         assert!(suppressed(&dst_path));
         assert!(!suppressed(src.to_str().unwrap()));
-        assert_eq!(undo_last_organize_batch(&db, &queue).unwrap().undone, 1);
+        assert_eq!(undo_last_organize_batch(&db, &queue, None).unwrap().undone, 1);
         assert!(suppressed(src.to_str().unwrap()));
     }
 
@@ -3945,5 +4051,516 @@ mod enqueue_tests {
             || organize_eligible_files(None, &lib.db, &lib.queue, &settings, 9).unwrap(),
         );
         assert_eq!((done.enqueued, done.skipped), (1, 0));
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+    use crate::path_template::{copy_fault, paths_equal, primary_idam_bak_path};
+    use std::fs;
+    use std::path::Path;
+
+    struct Collision {
+        _dir: tempfile::TempDir,
+        db: Arc<Mutex<Database>>,
+        queue: Arc<TaskQueue>,
+        id: i64,
+        source: PathBuf,
+        desired: PathBuf,
+    }
+
+    /// `drive/new.mp4` wants the place of `lib/old.mp4`
+    fn collision() -> Collision {
+        let dir = tempfile::tempdir_in(crate::test_dir()).unwrap();
+        let source = dir.path().join("drive").join("new.mp4");
+        let desired = dir.path().join("lib").join("old.mp4");
+        for (path, bytes) in [(&source, b"new"), (&desired, b"old")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let db = Database::new(dir.path().join("t.db").to_str().unwrap()).unwrap();
+        let id = db.insert_file(source.to_str().unwrap(), 3, None).unwrap();
+        db.mark_path_collision_atomic(id, desired.to_str().unwrap(), None).unwrap();
+        Collision {
+            _dir: dir,
+            db: Arc::new(Mutex::new(db)),
+            queue: Arc::new(TaskQueue::with_concurrency(1)),
+            id,
+            source,
+            desired,
+        }
+    }
+
+    impl Collision {
+        fn resolve(&self, action: &str) -> Result<ResolvePathCollisionOutcome, String> {
+            self.resolve_with(action, action == "overwrite")
+        }
+
+        fn resolve_with(
+            &self,
+            action: &str,
+            confirmed: bool,
+        ) -> Result<ResolvePathCollisionOutcome, String> {
+            resolve_path_collision(&self.db, &self.queue, self.id, action, confirmed, |_| Ok(()))
+        }
+
+        fn status(&self) -> String {
+            self.db.lock().unwrap().get_file_by_id(self.id).unwrap().status
+        }
+    }
+
+    #[test]
+    fn a_collision_can_be_resolved_after_its_drive_was_offline() {
+        for action in ["suffix", "skip", "overwrite"] {
+            let c = collision();
+            let drive = c.source.parent().unwrap();
+            let away = drive.with_file_name("away");
+            fs::rename(drive, &away).unwrap();
+            c.db.lock().unwrap().update_file_status(c.id, file_status::missing).unwrap();
+            c.resolve(action).expect_err("the file is not there");
+            fs::rename(&away, drive).unwrap();
+            c.db.lock().unwrap().update_file_status(c.id, file_status::ready).unwrap();
+
+            c.resolve(action).unwrap_or_else(|e| panic!("{action}: {e}"));
+            assert_eq!(c.status(), file_status::ready, "{action}");
+            assert!(c.db.lock().unwrap().get_pending_path_collision(c.id).unwrap().is_none());
+            c.resolve(action).expect_err("only once");
+        }
+    }
+
+    #[test]
+    fn a_file_being_moved_is_left_alone() {
+        let c = collision();
+        let moving = moving::claim(&c.db, Work::File(c.id));
+        let err = c.resolve("overwrite").unwrap_err();
+        assert!(err.contains("正在搬移"), "{err}");
+        assert_eq!(fs::read(&c.desired).unwrap(), b"old");
+        drop(moving);
+        c.resolve("overwrite").unwrap();
+        assert_eq!(fs::read(&c.desired).unwrap(), b"new");
+    }
+
+    /// The place of the old video is on a drive that goes away in the middle of an overwrite
+    #[cfg(unix)]
+    #[test]
+    fn the_old_video_comes_back_when_its_drive_was_away_during_an_overwrite() {
+        use copy_fault::When;
+        for when in [When::BackedUp, When::HalfCopied, When::Copied] {
+            for action in ["skip", "suffix", "overwrite"] {
+                let c = collision();
+                let lib = c.desired.parent().unwrap().to_path_buf();
+                let (drive, away) = (lib.with_file_name("volume"), lib.with_file_name("away"));
+                fs::rename(&lib, &drive).unwrap();
+                std::os::unix::fs::symlink(&drive, &lib).unwrap();
+                let (from, to) = (drive.clone(), away.clone());
+                copy_fault::arm_copy_at(when, move || fs::rename(from, to).unwrap());
+
+                let err = c.resolve("overwrite").unwrap_err();
+                let bak = primary_idam_bak_path(&c.desired);
+                assert!(err.contains(bak.to_str().unwrap()), "{when:?}: {err}");
+                for button in ["skip", "suffix", "overwrite"] {
+                    let err = c.resolve(button).unwrap_err();
+                    assert!(err.contains("接回"), "{when:?} {button}: {err}");
+                }
+                // Nor may a batch or the queue forget it
+                let other = c.source.with_file_name("other.mp4");
+                pipeline::finalize_move(&c.db, c.id, &c.source, &other, None).unwrap_err();
+                assert_eq!(pipeline::recover_pending_moves(&c.db).unwrap(), 0);
+                assert_eq!(fs::read(&c.source).unwrap(), b"new");
+
+                fs::rename(&away, &drive).unwrap();
+                if action == "skip" {
+                    // As after a restart
+                    assert_eq!(pipeline::recover_pending_moves(&c.db).unwrap(), 1);
+                    assert_eq!(fs::read(&c.desired).unwrap(), b"old");
+                }
+                c.resolve(action).unwrap_or_else(|e| panic!("{when:?} {action}: {e}"));
+                let mut left: Vec<_> = fs::read_dir(&lib)
+                    .unwrap()
+                    .map(|e| fs::read(e.unwrap().path()).unwrap())
+                    .collect();
+                left.sort();
+                // After "overwrite" the old one is the file for the recycle bin
+                let expected: &[&[u8]] = if action == "skip" { &[b"old"] } else { &[b"new", b"old"] };
+                assert_eq!(left, expected, "{when:?} {action}");
+                let place: &[u8] = if action == "overwrite" { b"new" } else { b"old" };
+                assert_eq!(fs::read(&c.desired).unwrap(), place, "{when:?} {action}");
+            }
+        }
+    }
+
+    /// Without a way out, the video would be blocked for good, and `idam organize` for all videos
+    #[cfg(unix)]
+    #[test]
+    fn a_confirmed_skip_gives_up_an_old_video_that_never_comes_back() {
+        for case in ["drive away", "folder deleted", "empty drive"] {
+            let c = collision();
+            let root = c.desired.parent().unwrap().with_file_name("volume");
+            fs::create_dir_all(&root).unwrap();
+            let folder = root.join("lib");
+            fs::rename(c.desired.parent().unwrap(), &folder).unwrap();
+            let desired = folder.join("old.mp4");
+            {
+                let guard = c.db.lock().unwrap();
+                guard.mark_path_collision_atomic(c.id, desired.to_str().unwrap(), None).unwrap();
+            }
+            let (from, to) = (root.clone(), root.with_file_name("away"));
+            // A drive that is away cannot get its folder back by itself
+            copy_fault::arm_copy(move || {
+                fs::rename(&from, &to).unwrap();
+                fs::write(&from, b"").unwrap();
+            });
+            c.resolve("overwrite").unwrap_err();
+            if case != "drive away" {
+                fs::remove_file(&root).unwrap();
+                fs::create_dir(&root).unwrap();
+            }
+            if case == "folder deleted" {
+                fs::write(root.join("other.mp4"), b"x").unwrap();
+            }
+
+            let bak = primary_idam_bak_path(&desired);
+            for confirmed in [("skip", false), ("suffix", true), ("overwrite", true)] {
+                let err = c.resolve_with(confirmed.0, confirmed.1).unwrap_err();
+                // The page looks for these words
+                assert!(err.starts_with("上次覆蓋中斷"), "{case}: {err}");
+                assert!(err.contains(bak.to_str().unwrap()), "{case}: {err}");
+                assert!(err.contains("資料夾被刪掉"), "{case}: {err}");
+                assert!(err.contains("-2、-3"), "{case}: {err}");
+            }
+            // A restart does not give up by itself
+            assert_eq!(pipeline::recover_pending_moves(&c.db).unwrap(), 0);
+
+            c.resolve_with("skip", true).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(c.status(), file_status::ready);
+            assert_eq!(fs::read(&c.source).unwrap(), b"new");
+            let guard = c.db.lock().unwrap();
+            assert!(guard.list_pending_moves().unwrap().is_empty(), "{case}");
+            let logs = guard.list_error_logs(5).unwrap();
+            let named = logs.iter().find(|l| l.path.as_deref() == bak.to_str());
+            let message = &named.unwrap_or_else(|| panic!("{logs:?}")).message;
+            assert!(message.contains("-2、-3") && message.contains("確認內容"), "{message}");
+        }
+    }
+
+    #[allow(non_upper_case_globals)]
+    const long: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// One job is running, another one waits
+    fn restore_with_jobs(c: &Collision) -> (u64, PathBuf, PathBuf) {
+        let dir = c.desired.with_file_name("backups");
+        let backup = crate::db_backup::create_backup(&c.db, &dir, 5, false).unwrap();
+        c.queue.bind_database(Arc::clone(&c.db)).unwrap();
+        let add = || c.queue.enqueue_pipeline(c.id, PipelineOptions::default(), None).unwrap();
+        let running = add();
+        add();
+        assert_eq!(c.queue.start_one_for_test(), Some(running));
+        (running, PathBuf::from(backup.path), dir)
+    }
+
+    #[test]
+    fn a_refused_restore_keeps_the_waiting_jobs() {
+        let c = collision();
+        let (running, backup, dir) = restore_with_jobs(&c);
+        let restore = |patience| {
+            let started = std::time::Instant::now();
+            let refused =
+                restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, patience).unwrap_err();
+            assert!(started.elapsed() < long / 2, "{refused}");
+            assert_eq!(c.queue.status().unwrap().pending, 1, "{refused}");
+            refused
+        };
+        let scan = moving::claim(&c.db, Work::Scan);
+        assert!(restore(long).contains("正在掃描"));
+        drop(scan);
+        let organizing = moving::claim(&c.db, Work::Organize);
+        assert!(restore(long).contains("還原上一批"));
+        drop(organizing);
+        assert!(restore(std::time::Duration::ZERO).contains("1 個背景工作正在執行"));
+
+        // A scan that starts while the restore waits
+        let db = Arc::clone(&c.db);
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            moving::claim(&db, Work::Scan)
+        });
+        assert!(restore(long).contains("正在掃描"));
+        drop(scan.join().unwrap());
+
+        // The queue goes on
+        assert_eq!(c.queue.start_one_for_test(), None, "same video");
+        c.queue.finish_for_test(running);
+        assert!(c.queue.start_one_for_test().is_some());
+    }
+
+    #[test]
+    fn a_restore_waits_for_the_running_job_only() {
+        let c = collision();
+        let (running, backup, dir) = restore_with_jobs(&c);
+        let (db, queue) = (Arc::clone(&c.db), Arc::clone(&c.queue));
+        let (backup2, dir2) = (backup.clone(), dir.clone());
+        let id = c.id;
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            // The job reaches its move only now
+            let moving = moving::try_claim(&db, Work::File(id)).map_err(|busy| format!("{busy:?}"));
+            let second = restore_database_backup(&db, &queue, &backup2, &dir2, 5, long);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let not_started = queue.start_one_for_test().is_none();
+            drop(moving.unwrap());
+            queue.finish_for_test(running);
+            (second.unwrap_err(), not_started)
+        });
+        restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, long).unwrap();
+        let (second, not_started) = worker.join().unwrap();
+        assert!(second.contains("已經在還原備份"), "{second}");
+        assert!(not_started);
+        assert_eq!(c.queue.status().unwrap().pending, 0);
+        restore_database_backup(&c.db, &c.queue, &backup, &dir, 5, long).unwrap();
+    }
+
+    /// Without its fingerprint job a new video would stay "processing"
+    #[test]
+    fn a_restore_keeps_the_fingerprint_jobs_of_the_backup() {
+        let c = collision();
+        let dir = c.desired.with_file_name("backups");
+        c.queue.bind_database(Arc::clone(&c.db)).unwrap();
+        let job = crate::scanner::PhashJob { file_id: c.id, path: c.source.clone() };
+        let phash = c.queue.enqueue_phash(job, None).unwrap();
+        let organize = c.queue.enqueue_pipeline(c.id, PipelineOptions::default(), None).unwrap();
+        let backup = crate::db_backup::create_backup(&c.db, &dir, 5, false).unwrap();
+        restore_database_backup(&c.db, &c.queue, Path::new(&backup.path), &dir, 5, long).unwrap();
+        let status = |id: u64| c.db.lock().unwrap().get_job(id as i64).unwrap().status;
+        assert_eq!((status(phash), status(organize)), ("queued".into(), "cancelled".into()));
+        let restarted = TaskQueue::with_concurrency(1);
+        restarted.bind_database(Arc::clone(&c.db)).unwrap();
+        for queue in [&*c.queue, &restarted] {
+            assert_eq!(queue.status().unwrap().pending, 1);
+            assert_eq!(queue.start_one_for_test(), Some(phash));
+        }
+    }
+
+    #[test]
+    fn a_restore_drops_waiting_jobs_and_a_failed_one_keeps_them() {
+        let c = collision();
+        let dir = c.desired.with_file_name("backups");
+        c.queue.bind_database(Arc::clone(&c.db)).unwrap();
+        let preview = PipelineOptions {
+            enable_scrape: false,
+            enable_move: false,
+            enable_preview: true,
+        };
+        let add = || c.queue.enqueue_pipeline(c.id, preview.clone(), None).unwrap();
+        add();
+        // The backup has a waiting job too
+        let backup = crate::db_backup::create_backup(&c.db, &dir, 5, false).unwrap();
+        let kept = add();
+        let broken = dir.join("broken.db");
+        fs::write(&broken, b"not a database").unwrap();
+        restore_database_backup(&c.db, &c.queue, &broken, &dir, 5, long).unwrap_err();
+        assert_eq!(c.queue.status().unwrap().pending, 2);
+        assert!(c.db.lock().unwrap().get_job(kept as i64).unwrap().status == "queued");
+
+        restore_database_backup(&c.db, &c.queue, Path::new(&backup.path), &dir, 5, long).unwrap();
+        assert_eq!(c.queue.status().unwrap().pending, 0);
+        assert_eq!(c.queue.start_one_for_test(), None);
+        // Nor after a restart
+        let restarted = TaskQueue::with_concurrency(1);
+        restarted.bind_database(Arc::clone(&c.db)).unwrap();
+        assert_eq!(restarted.status().unwrap().pending, 0);
+        // The queue goes on
+        let next = add();
+        assert_eq!(c.queue.start_one_for_test(), Some(next));
+    }
+
+    /// Video B, whose place is the same as that of A; returns its id and path
+    fn rival(c: &Collision) -> (i64, PathBuf, AppSettings) {
+        let path = c.source.with_file_name("b.mp4");
+        fs::write(&path, b"video-B").unwrap();
+        let guard = c.db.lock().unwrap();
+        let id = guard.insert_file(path.to_str().unwrap(), 7, None).unwrap();
+        let meta = crate::database::Metadata {
+            file_id: id,
+            title: Some("old".into()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        };
+        guard.update_metadata(&meta).unwrap();
+        let settings = AppSettings {
+            output_template: "{{title}}.{{ext}}".into(),
+            organize_output_root: c.desired.parent().unwrap().to_string_lossy().into(),
+            ..AppSettings::default()
+        };
+        (id, path, settings)
+    }
+
+    /// The library refuses B, so B is copied back while A finishes
+    #[test]
+    fn an_overwrite_survives_a_rival_that_is_moved_back() {
+        let c = collision();
+        {
+            let guard = c.db.lock().unwrap();
+            let old = guard.insert_file(c.desired.to_str().unwrap(), 3, None).unwrap();
+            guard.mark_path_collision_atomic(c.id, c.desired.to_str().unwrap(), Some(old)).unwrap();
+        }
+        let (b, b_path, settings) = rival(&c);
+        let db = Arc::clone(&c.db);
+        let (arrived, wait_arrived) = std::sync::mpsc::channel();
+        let (go_on, wait_go_on) = std::sync::mpsc::channel::<()>();
+        let (send_thread, thread) = std::sync::mpsc::channel();
+        copy_fault::arm_copy(move || {
+            let worker = std::thread::spawn(move || {
+                // Its first move is to the shared place, the second one is back
+                copy_fault::arm_copy(move || {
+                    copy_fault::arm_copy(move || {
+                        arrived.send(()).unwrap();
+                        wait_go_on.recv_timeout(long).unwrap();
+                    })
+                });
+                pipeline::step_move_for_test(&db, b, &settings).map_err(|e| format!("{e:#}"))
+            });
+            wait_arrived.recv_timeout(long).unwrap();
+            send_thread.send(worker).unwrap();
+        });
+        let overwritten = c.resolve("overwrite");
+        go_on.send(()).unwrap();
+        thread.recv_timeout(long).unwrap().join().unwrap().expect_err("the place is taken");
+        overwritten.expect_err("B was there");
+        assert_eq!(fs::read(&c.source).unwrap(), b"new");
+        assert_eq!(fs::read(&b_path).unwrap(), b"video-B");
+        assert_eq!(fs::read(primary_idam_bak_path(&c.desired)).unwrap(), b"old");
+    }
+
+    /// Nobody in the library owned the place, so B stays there
+    #[test]
+    fn an_overwrite_does_not_replace_or_delete_a_rival_that_arrived() {
+        for copy_fails in [false, true] {
+            let c = collision();
+            let (b, b_path, settings) = rival(&c);
+            let (db, lib) = (Arc::clone(&c.db), c.desired.parent().unwrap().to_path_buf());
+            copy_fault::arm_copy(move || {
+                assert!(pipeline::step_move_for_test(&db, b, &settings).unwrap());
+                for entry in fs::read_dir(lib).unwrap().flatten() {
+                    if copy_fails && entry.file_name().to_string_lossy().starts_with(".idam-tmp") {
+                        fs::remove_file(entry.path()).unwrap();
+                    }
+                }
+            });
+            let err = c.resolve("overwrite").unwrap_err();
+            let bak = primary_idam_bak_path(&c.desired);
+            assert!(err.contains(bak.to_str().unwrap()), "{err}");
+            assert!(!b_path.exists());
+            assert_eq!(fs::read(&c.desired).unwrap(), b"video-B");
+            assert_eq!(fs::read(&c.source).unwrap(), b"new");
+            assert_eq!(fs::read(&bak).unwrap(), b"old");
+        }
+    }
+
+    /// The drive cannot be read when the source should go; `gone`: it was deleted anyway
+    #[cfg(unix)]
+    fn overwrite_with_unknown_result(c: &Collision, gone: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let drive = c.source.parent().unwrap().to_path_buf();
+        let (source, offline) = (c.source.clone(), drive.clone());
+        copy_fault::arm_copy(move || {
+            if gone {
+                fs::remove_file(source).unwrap();
+            }
+            fs::set_permissions(offline, fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        let result = c.resolve("overwrite");
+        fs::set_permissions(&drive, fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap_err();
+        assert_eq!(fs::read(&c.desired).unwrap(), b"new");
+        // This test has one drive only; between two, file ids do not compare
+        let guard = c.db.lock().unwrap();
+        guard.set_pending_move_to(c.id, c.desired.to_str().unwrap(), None).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_after_an_unknown_overwrite_puts_the_old_video_back() {
+        for restart in [false, true] {
+            let c = collision();
+            overwrite_with_unknown_result(&c, false);
+            if restart {
+                assert_eq!(pipeline::recover_pending_moves(&c.db).unwrap(), 1);
+            }
+            c.resolve("skip").unwrap();
+            assert_eq!(fs::read(&c.desired).unwrap(), b"old");
+            assert_eq!(fs::read(&c.source).unwrap(), b"new");
+            assert!(!primary_idam_bak_path(&c.desired).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unknown_overwrite_does_not_touch_a_file_that_is_not_its_copy() {
+        let c = collision();
+        overwrite_with_unknown_result(&c, false);
+        fs::write(&c.desired, b"xyz").unwrap();
+        assert_eq!(pipeline::recover_pending_moves(&c.db).unwrap(), 1);
+        assert_eq!(fs::read(&c.desired).unwrap(), b"xyz");
+        let bak = primary_idam_bak_path(&c.desired);
+        assert_eq!(fs::read(&bak).unwrap(), b"old");
+        let logs = c.db.lock().unwrap().list_error_logs(5).unwrap();
+        assert!(logs.iter().any(|l| l.detail.as_deref() == bak.to_str()), "{logs:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unknown_overwrite_is_finished_even_when_it_was_marked_missing() {
+        let c = collision();
+        let old = {
+            let guard = c.db.lock().unwrap();
+            let old = guard.insert_file(c.desired.to_str().unwrap(), 3, None).unwrap();
+            guard.mark_path_collision_atomic(c.id, c.desired.to_str().unwrap(), Some(old)).unwrap();
+            old
+        };
+        overwrite_with_unknown_result(&c, true);
+        c.db.lock().unwrap().update_file_status(c.id, file_status::missing).unwrap();
+        assert_eq!(pipeline::recover_pending_moves(&c.db).unwrap(), 1);
+        let guard = c.db.lock().unwrap();
+        let file = guard.get_file_by_id(c.id).unwrap();
+        assert_eq!(file.status, file_status::ready);
+        assert!(paths_equal(Path::new(&file.path), &c.desired));
+        assert_eq!(guard.get_file_by_id(old).unwrap().status, file_status::missing);
+        assert!(guard.get_pending_path_collision(c.id).unwrap().is_none());
+    }
+
+    /// The drive went away while the source was deleted: the new file may be the only one left
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_keeps_both_files_when_the_source_cannot_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = collision();
+        let drive = c.source.parent().unwrap().to_path_buf();
+        let (gone, offline) = (c.source.clone(), drive.clone());
+        copy_fault::arm_copy(move || {
+            fs::remove_file(gone).unwrap();
+            fs::set_permissions(offline, fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        let result = c.resolve("overwrite");
+        fs::set_permissions(&drive, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.unwrap_err();
+        let bak = primary_idam_bak_path(&c.desired);
+        assert!(err.contains(bak.to_str().unwrap()), "{err}");
+        assert_eq!(fs::read(&c.desired).unwrap(), b"new");
+        assert_eq!(fs::read(&bak).unwrap(), b"old");
+        {
+            let guard = c.db.lock().unwrap();
+            assert!(guard.get_pending_move_to(c.id).unwrap().is_some());
+            // This test has one drive only; between two, file ids do not compare
+            guard.set_pending_move_to(c.id, c.desired.to_str().unwrap(), None).unwrap();
+        }
+        c.resolve("overwrite").expect("the next try finishes it");
+        let path = c.db.lock().unwrap().get_file_by_id(c.id).unwrap().path;
+        assert!(paths_equal(Path::new(&path), &c.desired));
+        assert_eq!(fs::read(&bak).unwrap(), b"old");
     }
 }

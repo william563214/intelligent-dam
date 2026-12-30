@@ -58,9 +58,10 @@ export default function VideoWallTile({
     !!fileWithMetadata.scrapeChoicePending
   );
   const show_suspected =
-    file.status === "suspected_duplicate" && !!suspectedDuplicate;
+    file.status !== "missing" && !!suspectedDuplicate;
+  // Both panels have the same place on the tile, so one after the other
   const show_collision =
-    file.status === "path_collision" && !!pathCollision;
+    file.status !== "missing" && !!pathCollision && !show_suspected;
   const show_resolve = show_suspected || show_collision;
 
   useEffect(() => {
@@ -200,23 +201,26 @@ export default function VideoWallTile({
           data-testid="video-wall-tile-suspected"
           onClick={stop_tile_nav}
         >
-          <button
-            type="button"
-            disabled={resolveBusy}
-            data-testid="video-wall-tile-confirm-duplicate"
-            title={
-              suspectedDuplicate.distance === 0
-                ? `與 #${suspectedDuplicate.keeperId} 完全相同`
-                : `畫面特徵相近（差異 ${suspectedDuplicate.distance}／64）`
-            }
-            onClick={(e) => {
-              stop_tile_nav(e);
-              void onResolveSuspected(file.id, "confirm");
-            }}
-            className="px-1.5 py-0.5 text-[10px] bg-blue-600 text-white rounded disabled:opacity-50"
-          >
-            確認重複
-          </button>
+          {/* An offline drive can turn the status into ready; then only 忽略 works */}
+          {file.status === "suspected_duplicate" && (
+            <button
+              type="button"
+              disabled={resolveBusy}
+              data-testid="video-wall-tile-confirm-duplicate"
+              title={
+                suspectedDuplicate.distance === 0
+                  ? `與 #${suspectedDuplicate.keeperId} 完全相同`
+                  : `畫面特徵相近（差異 ${suspectedDuplicate.distance}／64）`
+              }
+              onClick={(e) => {
+                stop_tile_nav(e);
+                void onResolveSuspected(file.id, "confirm");
+              }}
+              className="px-1.5 py-0.5 text-[10px] bg-blue-600 text-white rounded disabled:opacity-50"
+            >
+              確認重複
+            </button>
+          )}
           <button
             type="button"
             disabled={resolveBusy}
