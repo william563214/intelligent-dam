@@ -471,6 +471,12 @@ fn the_answer_is_kept_while_the_folder_itself_is_away() {
         assert!(wait_until(ingest_timeout, || fx.file_count() > 0));
 
         let away = fx.watch_dir.join("unplugged");
+        // Windows keeps the parents of a watched folder in place, and a folder while one of
+        // its files is open. macOS reports a watched folder that is renamed back as new
+        let drive = if cfg!(windows) { &folder } else { &holder };
+        let rename = |from: &Path, to: &Path| {
+            assert!(wait_until(ingest_timeout, || fs::rename(from, to).is_ok()), "{from:?}");
+        };
         let allow = |allowed: bool| {
             #[cfg(unix)]
             {
@@ -480,10 +486,10 @@ fn the_answer_is_kept_while_the_folder_itself_is_away() {
             }
             let _ = allowed;
         };
-        if denied { allow(false) } else { fs::rename(&holder, &away).expect("unplug") }
+        if denied { allow(false) } else { rename(drive, &away) }
         thread::sleep(Duration::from_secs(4));
         let lost = fx.watcher.status().problem.is_some();
-        if denied { allow(true) } else { fs::rename(&away, &holder).expect("plug in") }
+        if denied { allow(true) } else { rename(&away, drive) }
         assert!(lost, "{denied}");
         assert!(fx.file_count() < 20, "must be early");
         wait_until(ingest_timeout * 2, || fx.file_count() == 20);
