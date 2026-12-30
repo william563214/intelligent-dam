@@ -1389,7 +1389,7 @@ pub fn refuse_while_old_file_is_away(db: &Arc<Mutex<Database>>, file_id: i64) ->
     if Path::new(&row.path).is_file() && is_pending_overwrite(&guard, &row)? {
         // The page knows by the first words that "skip" can be confirmed
         anyhow::bail!(
-            "上次覆蓋中斷，原本的影片還沒放回去（{}）。請先接回它的磁碟，資料夾被刪掉的話請先建回來，再試一次；確定拿不回來時，可以按「跳過」並確認",
+            "上次覆蓋中斷，原本的影片還沒放回去（{}，或同名但結尾是 -2、-3 等的檔案）。請先接回它的磁碟，資料夾被刪掉的話請先建回來，再試一次；確定拿不回來時，可以按「跳過」並確認",
             path_template::primary_idam_bak_path(Path::new(&row.pending_move_to)).display()
         );
     }
@@ -1405,12 +1405,13 @@ pub fn give_up_old_file(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<()> {
     let Some(row) = guard.get_pending_move_row(file_id)? else {
         return Ok(());
     };
+    // Only the usual name: an older .idam-bak in the folder makes it end in -2 or more
     let bak = path_template::primary_idam_bak_path(Path::new(&row.pending_move_to));
     guard.insert_error_log_with_level(
         "path_collision",
         Some(file_id),
         bak.to_str(),
-        "使用者確認跳過：上次覆蓋中斷，原本的影片不會自動放回去，要自己把這個檔案改回原名",
+        "使用者確認跳過：上次覆蓋中斷，原本的影片不會自動放回去，要自己改回原名。是這個檔案，或同名但結尾是 -2、-3 等的檔案，改名前先確認內容",
         Some(&format!("原名：{}；同一個資料夾可能還有沒寫完的 .idam-tmp 檔", row.pending_move_to)),
         "warn",
     )?;

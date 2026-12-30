@@ -15,11 +15,12 @@ export function confirm_overwrite_message(desiredPath: string): string {
 /** How the backend begins when the old video of an interrupted overwrite is out of reach */
 const old_file_away_prefix = "上次覆蓋中斷";
 
-/** `refusal` names the .idam-bak file */
+/** `refusal` names the .idam-bak file; an older one there makes it end in -2 or more */
 export function confirm_give_up_message(refusal: string): string {
   return (
     `${refusal}\n\n確定要跳過，不再等它嗎？\n` +
-    "舊影片不會自動放回去，之後要自己把 .idam-bak 檔改回原名。"
+    "舊影片不會自動放回去，之後要自己改回原名。\n" +
+    "它是上面這個檔案，或同名但結尾是 -2、-3 等的檔案，改名前先確認內容。"
   );
 }
 

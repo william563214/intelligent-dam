@@ -2081,13 +2081,49 @@ fn may_not_be_deleted(source: &Path) -> bool {
     refused && matches!(code, Some(libc::EACCES | libc::EPERM))
 }
 
+/// Like `sync_all`, which on macOS asks the drive to empty its cache as well. Many network
+/// drives cannot do that; a plain sync is what they offer.
+fn sync_file(file: &fs::File) -> std::io::Result<()> {
+    let synced = file.sync_all();
+    #[cfg(target_os = "macos")]
+    let synced = or_plain_sync(synced, || {
+        // SAFETY: the descriptor belongs to `file`, which is open during this call
+        match unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(file)) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    });
+    synced
+}
+
+#[cfg(target_os = "macos")]
+fn or_plain_sync(
+    full: std::io::Result<()>,
+    plain: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match full.as_ref().err().and_then(std::io::Error::raw_os_error) {
+        Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL) => plain(),
+        _ => full,
+    }
+}
+
 /// Only now is the final name on the disk: unplugged earlier, the drive may still have the
 /// temp name, and the source would be gone
 fn sync_final_name(dest: &Path) -> std::io::Result<()> {
-    // Windows syncs only what is open for writing
+    // Windows and Samba sync only what is open for writing
     let read_only = if cfg!(windows) { clear_read_only(dest)? } else { None };
     let synced = retry_while_busy(|| {
-        fs::OpenOptions::new().read(true).write(cfg!(windows)).open(dest)?.sync_all()
+        match fs::OpenOptions::new().read(true).write(true).open(dest) {
+            Err(e) if cfg!(unix) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // The video may not be written to
+                match sync_file(&fs::File::open(dest)?) {
+                    // Its bytes were synced before it got its name; more is not possible here
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+                    done => done,
+                }
+            }
+            opened => sync_file(&opened?),
+        }
     });
     if let Some(read_only) = read_only {
         fs::set_permissions(dest, read_only)?;
@@ -2210,8 +2246,7 @@ fn copy_then_remove(
             .with_context(|| {
                 format!("Failed to set permissions on {}", dest.display())
             })?;
-        dest_file
-            .sync_all()
+        sync_file(&dest_file)
             .with_context(|| format!("Failed to sync_all {}", dest.display()))?;
         // Verify size matches before unlinking source
         let src_len = src_meta.len();
@@ -2953,15 +2988,48 @@ mod tests {
     #[test]
     fn a_source_its_owner_may_not_write_is_moved() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = unique_temp_dir("mode_0464");
-        let (src, dest) = (dir.join("a.mp4"), dir.join("b").join("c.mp4"));
-        fs::write(&src, b"whole-video").unwrap();
-        fs::set_permissions(&src, fs::Permissions::from_mode(0o464)).unwrap();
-        move_file_via_copy(&src, &dest).unwrap();
-        assert!(!src.exists());
-        assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
-        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o464);
-        let _ = fs::remove_dir_all(&dir);
+        for (mode, overwrite) in [(0o444, false), (0o444, true), (0o464, false), (0o464, true)] {
+            let dir = unique_temp_dir("may_not_write");
+            let (src, dest) = (dir.join("a.mp4"), dir.join("b").join("c.mp4"));
+            fs::write(&src, b"whole-video").unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
+            if overwrite {
+                fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                fs::write(&dest, b"old-bytes").unwrap();
+                move_file_overwrite_via_copy(&src, &dest).unwrap();
+            } else {
+                move_file_via_copy(&src, &dest).unwrap();
+            }
+            assert!(!src.exists());
+            assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+            assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, mode);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A plain SMB share refuses the full sync
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_an_unsupported_full_sync_becomes_a_plain_one() {
+        let error = |code| Err(std::io::Error::from_raw_os_error(code));
+        for (full, plain, plain_calls, result) in [
+            (None, None, 0, None),
+            (Some(libc::ENOTSUP), None, 1, None),
+            (Some(libc::ENOTTY), None, 1, None),
+            (Some(libc::EINVAL), None, 1, None),
+            (Some(libc::ENOTSUP), Some(libc::EIO), 1, Some(libc::EIO)),
+            (Some(libc::EIO), None, 0, Some(libc::EIO)),
+            (Some(libc::ENOSPC), None, 0, Some(libc::ENOSPC)),
+            (Some(libc::EACCES), None, 0, Some(libc::EACCES)),
+        ] {
+            let mut calls = 0;
+            let synced = or_plain_sync(full.map_or(Ok(()), error), || {
+                calls += 1;
+                plain.map_or(Ok(()), error)
+            });
+            assert_eq!(calls, plain_calls, "{full:?}");
+            assert_eq!(synced.err().and_then(|e| e.raw_os_error()), result, "{full:?}");
+        }
     }
 
     #[cfg(target_os = "macos")]

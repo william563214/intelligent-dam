@@ -3916,6 +3916,7 @@ mod move_tests {
                 assert!(err.starts_with("上次覆蓋中斷"), "{case}: {err}");
                 assert!(err.contains(bak.to_str().unwrap()), "{case}: {err}");
                 assert!(err.contains("資料夾被刪掉"), "{case}: {err}");
+                assert!(err.contains("-2、-3"), "{case}: {err}");
             }
             // A restart does not give up by itself
             assert_eq!(pipeline::recover_pending_moves(&c.db).unwrap(), 0);
@@ -3926,7 +3927,9 @@ mod move_tests {
             let guard = c.db.lock().unwrap();
             assert!(guard.list_pending_moves().unwrap().is_empty(), "{case}");
             let logs = guard.list_error_logs(5).unwrap();
-            assert!(logs.iter().any(|l| l.path.as_deref() == bak.to_str()), "{logs:?}");
+            let named = logs.iter().find(|l| l.path.as_deref() == bak.to_str());
+            let message = &named.unwrap_or_else(|| panic!("{logs:?}")).message;
+            assert!(message.contains("-2、-3") && message.contains("確認內容"), "{message}");
         }
     }
 

@@ -94,6 +94,8 @@ describe("resolvePathCollision helpers", () => {
       const asked = confirm.mock.calls[0][0];
       expect(asked).toContain("/Volumes/D/a.mp4.idam-bak");
       expect(asked).toContain("不會自動放回去");
+      expect(asked).toContain("-2、-3");
+      expect(asked).toContain("先確認內容");
       expect(result.ok).toBe(answer);
       expect(resolve_mock.mock.calls).toEqual(
         answer ? [[4, "skip", false], [4, "skip", true]] : [[4, "skip", false]]
