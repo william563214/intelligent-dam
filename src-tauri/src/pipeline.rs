@@ -9,15 +9,17 @@ use crate::disk_space::{self, disk_space_error_category};
 use crate::ffmpeg;
 use crate::file_status;
 use crate::folder_tags;
+use crate::moving::{self, Work};
 use crate::path_suppression::PathSuppression;
 use crate::path_template::{
     self, destination_collides, move_file, render_output_path, rollback_move, TemplateContext,
 };
-use crate::scraper::{avdc_work_dir, scrape_metadata, to_scrape_merge_input, ScrapeRunResult};
-use crate::settings::{AppSettings, MediaGenOptions, SettingsStore};
-use crate::studio_fold::{
-    path_ends_with_folded, resolve_studio_display_name, studio_segment_compare_key,
+use crate::scraper::{
+    avdc_work_dir, no_source_set_up, scrape_metadata, to_scrape_merge_input, ScrapeFailed,
+    ScrapeRunResult,
 };
+use crate::settings::{AppSettings, MediaGenOptions, SettingsStore};
+use crate::studio_fold::{path_ends_with_folded, studio_segment_compare_key, StudioNames};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -81,6 +83,13 @@ impl PipelineOptions {
         opts
     }
 
+    /// Every step `other` does is also done by this
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        self.enable_scrape >= other.enable_scrape
+            && self.enable_move >= other.enable_move
+            && self.enable_preview >= other.enable_preview
+    }
+
     pub fn is_noop(&self) -> bool {
         !self.enable_scrape && !self.enable_move && !self.enable_preview
     }
@@ -115,6 +124,8 @@ pub struct PipelineResult {
     pub preview_path: Option<String>,
     pub final_status: String,
     pub errors: Vec<String>,
+    /// The one of `errors` that came from scraping
+    pub scrape_error: Option<String>,
     pub aborted: bool,
 }
 
@@ -158,24 +169,23 @@ fn persist_step_error_with_level(
 /// Used to skip re-scrape when a move lands back under the watch tree
 pub fn is_already_scraped(db: &Database, file_id: i64) -> Result<bool> {
     let file = db.get_file_by_id(file_id)?;
-    if file.status == file_status::scrape_failed {
-        return Ok(true);
-    }
+    Ok(file.status == file_status::scrape_failed || has_scrape_result(db, file_id)?)
+}
+
+/// A match, or several the user has to choose from
+fn has_scrape_result(db: &Database, file_id: i64) -> Result<bool> {
     // Parked ThePornDB multi-match awaiting manual pick (#134) — do not auto re-scrape
     if db.has_scrape_choice_pending(file_id)? {
         return Ok(true);
     }
-    if let Some(meta) = db.get_metadata(file_id)? {
-        if meta
-            .source_type
-            .as_ref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    has_scraped_metadata(db, file_id)
+}
+
+fn has_scraped_metadata(db: &Database, file_id: i64) -> Result<bool> {
+    let meta = db.get_metadata(file_id)?;
+    Ok(meta
+        .and_then(|m| m.source_type)
+        .is_some_and(|s| !s.trim().is_empty()))
 }
 
 fn has_sprite(db: &Database, file_id: i64) -> Result<bool> {
@@ -221,63 +231,96 @@ pub fn template_destination(
     render_output_path(template, ctx, base_dir)
 }
 
-/// `T_2.mp4` stands for `T.mp4` when the user chose the numbered name over a collision
-fn is_chosen_numbered_name(
-    db: &Database,
-    file_id: i64,
-    source: &Path,
-    desired: &Path,
-) -> Result<bool> {
+/// `T_2.mp4` can stand for `T.mp4`, if the user chose the numbered name over a collision
+fn is_numbered_name(source: &Path, desired: &Path) -> bool {
     let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
     let (Some(folder), Some(name), Some(plain)) = (source.parent(), stem(source), stem(desired))
     else {
-        return Ok(false);
+        return false;
     };
     let numbered = name
         .strip_prefix(&plain)
         .and_then(|rest| rest.strip_prefix('_'))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    Ok(numbered
-        && desired.parent().is_some_and(|d| path_template::paths_equal(folder, d))
-        && db.has_resolved_path_collision(file_id, &desired.to_string_lossy(), "suffix")?)
+    numbered && desired.parent().is_some_and(|d| path_template::paths_equal(folder, d))
+}
+
+fn chose_numbered_name(db: &Mutex<Database>, file_id: i64, desired: &Path) -> Result<bool> {
+    Ok(db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?
+        .has_resolved_path_collision(file_id, &desired.to_string_lossy(), "suffix")?)
 }
 
 /// True when template render already equals the file's current path (move no-op)
 ///
 /// Absolute templates compare full paths Relative templates also treat a path
 /// that already ends with the rendered `studio/title.ext` layout as organized
-/// so soft re-enqueue does not nest another studio folder
+/// so soft re-enqueue does not nest another studio folder.
+/// Asks the disk without the database lock.
 pub fn destination_equals_source(
-    db: &Database,
+    db: &Mutex<Database>,
     file_id: i64,
     settings: &AppSettings,
+    names: &mut StudioNames,
+) -> Result<bool> {
+    let facts = {
+        let guard = db
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+        MoveFacts::load(&guard, file_id, names)?
+    };
+    is_at_destination(&facts, settings, names, |desired| chose_numbered_name(db, file_id, desired))
+}
+
+/// What the library knows that decides where a file goes. Read under the database lock,
+/// so the disk can be asked after letting go of it
+struct MoveFacts {
+    path: String,
+    meta: Option<Metadata>,
+    first_actor: Option<String>,
+}
+
+impl MoveFacts {
+    fn load(db: &Database, file_id: i64, names: &mut StudioNames) -> Result<Self> {
+        names.library(|| db.studio_canonical_map().unwrap_or_default());
+        let tags = db.get_file_tags(file_id).unwrap_or_default();
+        Ok(Self {
+            path: db.get_file_by_id(file_id)?.path,
+            meta: db.get_metadata(file_id)?,
+            first_actor: tags
+                .into_iter()
+                .find(|t| t.category.as_deref() == Some("Actor"))
+                .map(|t| t.name),
+        })
+    }
+}
+
+/// `chose_numbered` tells whether the user picked a numbered name when this one was taken
+fn is_at_destination(
+    facts: &MoveFacts,
+    settings: &AppSettings,
+    names: &mut StudioNames,
+    chose_numbered: impl FnOnce(&Path) -> Result<bool>,
 ) -> Result<bool> {
     let template = settings.output_template.trim();
     if template.is_empty() {
         return Ok(false);
     }
 
-    let file = db.get_file_by_id(file_id)?;
-    let source = PathBuf::from(&file.path);
+    let source = PathBuf::from(&facts.path);
+    crate::file_open::asking_disk();
     if !source.is_file() {
         return Ok(false);
     }
 
-    let meta = db.get_metadata(file_id)?;
-    let tags = db.get_file_tags(file_id).unwrap_or_default();
-    let first_actor = tags
-        .iter()
-        .find(|t| t.category.as_deref() == Some("Actor"))
-        .map(|t| t.name.as_str());
+    let meta = &facts.meta;
+    let first_actor = facts.first_actor.as_deref();
     let base_dir = settings.organize_base_dir_for(&source);
     // #128 same studio folder folding as batch organize preview/execute
-    let studio_canon = db.studio_canonical_map().unwrap_or_default();
-    let mut batch_studio = HashMap::new();
-    let studio_resolved = resolve_studio_display_name(
+    let studio_resolved = names.resolve(
         meta.as_ref().and_then(|m| m.studio.as_deref()),
         &base_dir,
-        &studio_canon,
-        &mut batch_studio,
     );
     let ctx = TemplateContext::from_metadata(
         &source,
@@ -289,7 +332,7 @@ pub fn destination_equals_source(
     );
     let desired = template_destination(settings, &ctx, &source, &base_dir)?;
     if path_template::paths_equal(&source, &desired)
-        || is_chosen_numbered_name(db, file_id, &source, &desired)?
+        || (is_numbered_name(&source, &desired) && chose_numbered(&desired)?)
     {
         return Ok(true);
     }
@@ -362,12 +405,78 @@ pub fn options_for_existing_file(
     base: &PipelineOptions,
     settings: Option<&AppSettings>,
 ) -> Result<PipelineOptions> {
+    let mut names = StudioNames::default();
+    let (mut opts, facts) = soften_options(db, file_id, base, settings, false, &mut names)?;
+    if let (Some(facts), Some(settings)) = (facts, settings) {
+        let chose_numbered = |desired: &Path| {
+            Ok(db.has_resolved_path_collision(file_id, &desired.to_string_lossy(), "suffix")?)
+        };
+        opts.enable_move = !stays_put(&facts, settings, &mut names, chose_numbered)?;
+    }
+    Ok(opts)
+}
+
+/// [`options_for_existing_file`] for callers without the database lock: a slow or missing
+/// drive then holds up this file only. Pass the same `names` for a whole batch.
+///
+/// `retry_failed` scrapes again after a failed scrape; only for what the user asked for
+pub fn options_without_lock(
+    db: &Mutex<Database>,
+    file_id: i64,
+    base: &PipelineOptions,
+    settings: &AppSettings,
+    retry_failed: bool,
+    names: &mut StudioNames,
+) -> Result<PipelineOptions> {
+    let lock = || {
+        db.lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))
+    };
+    let (mut opts, facts) =
+        soften_options(&*lock()?, file_id, base, Some(settings), retry_failed, names)?;
+    if let Some(facts) = facts {
+        let chose_numbered = |desired: &Path| chose_numbered_name(db, file_id, desired);
+        opts.enable_move = !stays_put(&facts, settings, names, chose_numbered)?;
+    }
+    Ok(opts)
+}
+
+/// Excluded paths never organize via pipeline / manual enqueue (#126 S2)
+fn stays_put(
+    facts: &MoveFacts,
+    settings: &AppSettings,
+    names: &mut StudioNames,
+    chose_numbered: impl FnOnce(&Path) -> Result<bool>,
+) -> Result<bool> {
+    crate::file_open::asking_disk();
+    Ok(settings.is_organize_path_excluded(&facts.path)
+        || is_at_destination(facts, settings, names, chose_numbered)?)
+}
+
+/// The part the library alone decides. Facts come back when a move is still wanted
+fn soften_options(
+    db: &Database,
+    file_id: i64,
+    base: &PipelineOptions,
+    settings: Option<&AppSettings>,
+    retry_failed: bool,
+    names: &mut StudioNames,
+) -> Result<(PipelineOptions, Option<MoveFacts>)> {
     let mut opts = base.clone();
-    if is_already_scraped(db, file_id)? {
+    let settled = if retry_failed {
+        has_scrape_result(db, file_id)?
+    } else {
+        is_already_scraped(db, file_id)?
+    };
+    if settled {
         opts.enable_scrape = false;
     }
     if has_sprite(db, file_id)? {
         opts.enable_preview = false;
+    }
+    // The sources would give the undone match again, and the move would follow it
+    if opts.enable_move && db.is_scrape_undone(file_id)? {
+        opts.enable_scrape = false;
     }
     // Settings scan_generate_sprite also gates pipeline preview (#96)
     if let Some(settings) = settings {
@@ -375,18 +484,57 @@ pub fn options_for_existing_file(
             opts.enable_preview = false;
         }
     }
-    if opts.enable_move {
-        if let Some(settings) = settings {
-            let file = db.get_file_by_id(file_id)?;
-            // Excluded paths never organize via pipeline / manual enqueue (#126 S2)
-            if settings.is_organize_path_excluded(&file.path)
-                || destination_equals_source(db, file_id, settings)?
-            {
-                opts.enable_move = false;
-            }
-        }
+    let facts = (opts.enable_move && settings.is_some())
+        .then(|| MoveFacts::load(db, file_id, names))
+        .transpose()?;
+    Ok((opts, facts))
+}
+
+/// The library row and whether its video is there. Marks it missing when it is not.
+/// Asks the disk without the database lock.
+pub fn check_on_disk(db: &Mutex<Database>, file_id: i64) -> Result<(FileRecord, bool)> {
+    let lock = || {
+        db.lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))
+    };
+    let file = lock()?.get_file_by_id(file_id)?;
+    crate::file_open::asking_disk();
+    if Path::new(&file.path).exists() {
+        return Ok((file, true));
     }
-    Ok(opts)
+    let guard = lock()?;
+    let now = guard.get_file_by_id(file_id)?;
+    if now.path != file.path {
+        // Moved in the meantime, so the look was at the old place
+        return Ok((now, true));
+    }
+    guard.update_file_status(file_id, file_status::missing)?;
+    Ok((now, false))
+}
+
+/// The status after a scrape without a match. `scrape_failed` keeps a file out of every
+/// automatic scrape, so it is only for a file whose sources really had nothing
+pub fn settle_failed_scrape(
+    db: &Database,
+    file_id: i64,
+    previous_status: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    let no_answer = error
+        .downcast_ref::<ScrapeFailed>()
+        .is_some_and(|failed| failed.no_answer);
+    if !no_answer {
+        if !has_scraped_metadata(db, file_id)? {
+            db.mark_scrape_failed_clearing_choice(file_id)?;
+            return Ok(());
+        }
+        db.clear_scrape_choice_pending(file_id)?;
+    }
+    // Something else may have changed it meanwhile, such as the file going missing
+    if db.get_file_by_id(file_id)?.status == file_status::processing {
+        db.update_file_status(file_id, file_status::after_transient_work(previous_status))?;
+    }
+    Ok(())
 }
 
 /// Run the full chain for one file Failure in one step does not abort the
@@ -396,6 +544,7 @@ pub fn run_for_file(
     db: &Arc<Mutex<Database>>,
     file_id: i64,
     options: &PipelineOptions,
+    settings: &AppSettings,
     stop_flag: Option<&AtomicBool>,
     suppressions: Option<&PathSuppression>,
 ) -> PipelineResult {
@@ -406,17 +555,18 @@ pub fn run_for_file(
             preview_path: None,
             final_status: String::new(),
             errors: Vec::new(),
+            scrape_error: None,
             aborted: false,
         };
     }
 
-    let settings = load_settings(app);
     let mut result = PipelineResult {
         scrape_ok: None,
         moved_to: None,
         preview_path: None,
         final_status: String::new(),
         errors: Vec::new(),
+        scrape_error: None,
         aborted: false,
     };
 
@@ -520,7 +670,7 @@ pub fn run_for_file(
                 new_path: None,
             },
         );
-        match step_scrape(db, file_id, &settings, app) {
+        match step_scrape(db, file_id, settings, app) {
             Ok(true) => {
                 result.scrape_ok = Some(true);
                 emit_progress(
@@ -539,6 +689,7 @@ pub fn run_for_file(
                 result.scrape_ok = Some(false);
                 let msg = "scrape returned no result".to_string();
                 result.errors.push(msg.clone());
+                result.scrape_error = Some(msg.clone());
                 persist_step_error(db, "scrape", file_id, &initial_path, &msg);
                 emit_progress(
                     app,
@@ -556,7 +707,12 @@ pub fn run_for_file(
                 result.scrape_ok = Some(false);
                 let msg = format!("scrape: {:#}", e);
                 result.errors.push(msg.clone());
-                persist_step_error(db, "scrape", file_id, &initial_path, &msg);
+                result.scrape_error = Some(msg.clone());
+                if e.to_string() == no_source_set_up {
+                    crate::commands::persist_settings_warning(db, no_source_set_up);
+                } else {
+                    persist_step_error(db, "scrape", file_id, &initial_path, &msg);
+                }
                 emit_progress(
                     app,
                     PipelineProgressEvent {
@@ -603,7 +759,7 @@ pub fn run_for_file(
                 new_path: None,
             },
         );
-        match step_move(db, file_id, &settings, suppressions) {
+        match step_move(db, file_id, settings, suppressions) {
             Ok(MoveStepOutcome::Moved(new_path)) => {
                 let new_str = new_path.to_string_lossy().to_string();
                 result.moved_to = Some(new_path);
@@ -701,7 +857,7 @@ pub fn run_for_file(
             },
         );
         let sprite_dir = crate::scanner::sprite_output_dir(&resolve_app_data_dir(app));
-        match generate_preview(db, file_id, &settings, &sprite_dir) {
+        match generate_preview(db, file_id, settings, &sprite_dir) {
             Ok(vtt) => {
                 result.preview_path = Some(vtt.clone());
                 emit_progress(
@@ -773,15 +929,15 @@ pub fn run_for_file(
     result
 }
 
-pub(crate) fn load_settings(app: &AppHandle) -> AppSettings {
-    match app.try_state::<Mutex<SettingsStore>>() {
-        Some(store) => store
-            .lock()
-            .ok()
-            .and_then(|s| s.load().ok())
-            .unwrap_or_default(),
-        None => AppSettings::default(),
-    }
+/// An error here must stop the work: default rules would move files somewhere else
+pub(crate) fn load_settings(app: &AppHandle) -> Result<AppSettings> {
+    let store = app
+        .try_state::<Mutex<SettingsStore>>()
+        .context("settings are not ready")?;
+    let store = store
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Settings lock error: {}", e))?;
+    store.load()
 }
 
 /// Prefer SettingsStore app_data; fall back to Tauri app_data_dir or temp (#141 N-b)
@@ -821,7 +977,7 @@ fn emit_progress(app: &AppHandle, payload: PipelineProgressEvent) {
     let _ = app.emit(pipeline_event_name, payload);
 }
 
-/// Scrape using persisted settings Persist success or mark scrape_failed
+/// Scrape using persisted settings. Persists a match, or see [`settle_failed_scrape`]
 /// Returns Ok(true) on metadata write Ok(false) should not happen; Err on I/O
 fn step_scrape(
     db: &Arc<Mutex<Database>>,
@@ -829,18 +985,17 @@ fn step_scrape(
     settings: &AppSettings,
     app: &AppHandle,
 ) -> Result<bool> {
-    let (file_path, phash) = {
+    let (file, on_disk) = check_on_disk(db, file_id)?;
+    if !on_disk {
+        anyhow::bail!("File missing on disk: {}", file.path);
+    }
+    {
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        let file = guard.get_file_by_id(file_id)?;
-        if !Path::new(&file.path).exists() {
-            guard.update_file_status(file_id, file_status::missing)?;
-            anyhow::bail!("File missing on disk: {}", file.path);
-        }
         guard.update_file_status(file_id, file_status::processing)?;
-        (PathBuf::from(&file.path), file.phash.clone())
-    };
+    }
+    let (file_path, phash) = (PathBuf::from(&file.path), file.phash.clone());
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -911,14 +1066,13 @@ fn step_scrape(
             // Auto pipeline cannot pick among multiple hits; park for library pending filter (#134)
             // Status stays ready (same as metadata_merge_pending) — not scrape_failed
             guard.park_scrape_choice_pending(file_id, &source, &candidates)?;
-            anyhow::bail!("scrape needs manual candidate choice (ThePornDB multi-match)")
+            anyhow::bail!("scrape needs manual candidate choice ({source})")
         }
         Err(e) => {
             let guard = db
                 .lock()
                 .map_err(|lock_err| anyhow::anyhow!("scrape failed ({}); lock: {}", e, lock_err))?;
-            // Clear parked multi-match so failure is not also counted as candidates (#134 S1)
-            guard.mark_scrape_failed_clearing_choice(file_id)?;
+            settle_failed_scrape(&guard, file_id, &file.status, &e)?;
             Err(e)
         }
     }
@@ -1223,6 +1377,23 @@ fn heal_move_after_crash(
     Ok(MoveStepOutcome::Moved(desired.to_path_buf()))
 }
 
+/// As they are connected now. The numbers saved with a move can belong to the other drive after
+/// a restart; Windows saves serial numbers, which stay.
+#[cfg(unix)]
+fn on_different_drives(source: &Path, dest: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let drive = |path: &Path| std::fs::metadata(path).ok().map(|meta| meta.dev());
+    match (source.parent().and_then(drive), drive(dest)) {
+        (Some(source), Some(dest)) => source != dest,
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn on_different_drives(_source: &Path, _dest: &Path) -> bool {
+    false
+}
+
 /// S3: when pending recorded a source fs id on the same volume, dest must match it.
 /// Unreadable / missing dest id → refuse (do not silently skip).
 pub(crate) fn pending_fs_id_allows_commit(
@@ -1232,6 +1403,9 @@ pub(crate) fn pending_fs_id_allows_commit(
     let Some(stored) = row.pending_source_fs_id() else {
         return Ok(());
     };
+    if on_different_drives(Path::new(&row.path), dest) {
+        return Ok(());
+    }
     let dest_id = match path_template::read_fs_file_id(dest) {
         Ok(Some(id)) => id,
         Ok(None) => {
@@ -1334,6 +1508,7 @@ pub fn recover_pending_moves(db: &Arc<Mutex<Database>>) -> Result<usize> {
 /// #66 S2: recover only one file's pending intent (step_move / overwrite)
 ///
 /// Avoids racing other workers' in-flight moves by not scanning the whole table.
+/// The caller holds the [`moving`] claim of this file.
 pub fn recover_pending_move_for(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<bool> {
     let row = {
         let guard = db
@@ -1344,7 +1519,57 @@ pub fn recover_pending_move_for(db: &Arc<Mutex<Database>>, file_id: i64) -> Resu
     let Some(row) = row else {
         return Ok(false);
     };
-    recover_one_pending_move(db, &row)
+    let recovered = recover_one_pending_move(db, &row)?;
+    if recovered {
+        // A batch left this item open; without this, undo finds it only after a restart
+        db.lock()
+            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?
+            .reconcile_organize_batch_items_of(Some(file_id))?;
+    }
+    Ok(recovered)
+}
+
+/// An overwrite was interrupted and its old video waits as `.idam-bak` on a drive that is away.
+/// Whoever moves the file now would lose the note that this video has to be put back.
+/// The caller holds the [`moving`] claim of this file and ran [`recover_pending_move_for`].
+pub fn refuse_while_old_file_is_away(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<()> {
+    let guard = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+    let Some(row) = guard.get_pending_move_row(file_id)? else {
+        return Ok(());
+    };
+    if Path::new(&row.path).is_file() && is_pending_overwrite(&guard, &row)? {
+        // The page knows by the first words that "skip" can be confirmed
+        anyhow::bail!(
+            "上次覆蓋中斷，原本的影片還沒放回去（{}，或同名但結尾是 -2、-3 等的檔案）。請先接回它的磁碟，資料夾被刪掉的話請先建回來，再試一次；確定拿不回來時，可以按「跳過」並確認",
+            path_template::primary_idam_bak_path(Path::new(&row.pending_move_to)).display()
+        );
+    }
+    Ok(())
+}
+
+/// The user confirmed that the old video of an interrupted overwrite will not be put back.
+/// Without this, a drive that never returns blocks the file for good.
+pub fn give_up_old_file(db: &Arc<Mutex<Database>>, file_id: i64) -> Result<()> {
+    let guard = db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
+    let Some(row) = guard.get_pending_move_row(file_id)? else {
+        return Ok(());
+    };
+    // Only the usual name: an older .idam-bak in the folder makes it end in -2 or more
+    let bak = path_template::primary_idam_bak_path(Path::new(&row.pending_move_to));
+    guard.insert_error_log_with_level(
+        "path_collision",
+        Some(file_id),
+        bak.to_str(),
+        "使用者確認跳過：上次覆蓋中斷，原本的影片不會自動放回去，要自己改回原名。是這個檔案，或同名但結尾是 -2、-3 等的檔案，改名前先確認內容",
+        Some(&format!("原名：{}；同一個資料夾可能還有沒寫完的 .idam-tmp 檔", row.pending_move_to)),
+        "warn",
+    )?;
+    guard.clear_pending_move_to_logged(file_id, Some(&row.path))?;
+    Ok(())
 }
 
 fn recover_one_pending_move(
@@ -1362,16 +1587,28 @@ fn recover_one_pending_move(
     // Crash before the source was gone → abandon intent and tidy up after it
     if source.is_file() {
         path_template::discard_unfinished_copies(dest);
-        let guard = db
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        if is_pending_overwrite(&guard, row)? {
+        let lock = || {
+            db.lock()
+                .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))
+        };
+        let overwrite = is_pending_overwrite(&*lock()?, row)?;
+        if overwrite {
             if !source_parent_reachable(dest) {
                 // The original waits on an offline drive: look again next time
                 return Ok(false);
             }
-            restore_original_after_crash(&guard, row)?;
+            // Reads whole videos, so without the database lock
+            if let Some((message, detail)) = restore_original_after_crash(source, dest)? {
+                let _ = lock()?.insert_error_log(
+                    "path_collision",
+                    Some(row.file_id),
+                    Some(&row.pending_move_to),
+                    message,
+                    Some(&detail),
+                );
+            }
         }
+        let guard = lock()?;
         guard.clear_pending_move_to_logged(row.file_id, Some(&row.path))?;
         return Ok(true);
     }
@@ -1456,48 +1693,51 @@ fn commit_recovered_move(
         return Ok(());
     }
 
-    guard.heal_moved_path(row.file_id, &row.path, &row.pending_move_to)?;
-    Ok(())
+    guard.finish_recovered_move(row.file_id, &row.path, &row.pending_move_to)
+        .map_err(Into::into)
 }
 
-/// The interrupted move was the user's "overwrite", not a plain move
+/// The interrupted move was the user's "overwrite", not a plain move.
+/// The status does not tell: while the drive was away, it became missing.
 fn is_pending_overwrite(guard: &Database, row: &crate::database::PendingMoveRow) -> Result<bool> {
     let collision = guard.get_pending_path_collision(row.file_id)?;
-    Ok(row.status == file_status::path_collision
-        && collision.is_some_and(|c| {
-            path_template::normalize_db_path(&c.desired_path)
-                == path_template::normalize_db_path(&row.pending_move_to)
-        }))
+    Ok(collision.is_some_and(|c| {
+        path_template::normalize_db_path(&c.desired_path)
+            == path_template::normalize_db_path(&row.pending_move_to)
+    }))
 }
 
-/// The overwrite never happened, so the file it set aside goes back to its place
+/// The overwrite never happened, so the file it set aside goes back to its place.
+/// Returns what to write to the error log.
 fn restore_original_after_crash(
-    guard: &Database,
-    row: &crate::database::PendingMoveRow,
-) -> Result<()> {
-    let dest = Path::new(&row.pending_move_to);
-    if dest.exists() {
-        return Ok(());
-    }
-    let (message, detail) = match path_template::lookup_occupant_bak(dest) {
-        path_template::OccupantBakLookup::Missing => return Ok(()),
-        path_template::OccupantBakLookup::Primary(bak) => {
-            move_file(&bak, dest)?;
-            ("restored the original after an interrupted overwrite", bak.display().to_string())
+    source: &Path,
+    dest: &Path,
+) -> Result<Option<(&'static str, String)>> {
+    let bak = match path_template::lookup_occupant_bak(dest) {
+        path_template::OccupantBakLookup::Missing => return Ok(None),
+        path_template::OccupantBakLookup::Primary(bak) => bak,
+        path_template::OccupantBakLookup::Ambiguous { extras } => {
+            return Ok(Some((
+                "interrupted overwrite: the original is one of several .idam-bak files, rename it back",
+                format!("{extras:?}"),
+            )))
         }
-        path_template::OccupantBakLookup::Ambiguous { extras } => (
-            "interrupted overwrite: the original is one of several .idam-bak files, rename it back",
-            format!("{extras:?}"),
-        ),
     };
-    let _ = guard.insert_error_log(
-        "path_collision",
-        Some(row.file_id),
-        Some(&row.pending_move_to),
-        message,
-        Some(&detail),
-    );
-    Ok(())
+    if dest.exists() {
+        // Our copy, left there while nobody could tell whether the source was gone
+        if !path_template::same_content(source, dest).unwrap_or(false) {
+            return Ok(Some((
+                "interrupted overwrite: another file is in the original's place, the original stays as .idam-bak",
+                bak.display().to_string(),
+            )));
+        }
+        path_template::remove_file_even_read_only(dest)?;
+    }
+    move_file(&bak, dest)?;
+    Ok(Some((
+        "restored the original after an interrupted overwrite",
+        bak.display().to_string(),
+    )))
 }
 
 /// Render template move on disk then update Files.path
@@ -1515,39 +1755,41 @@ fn step_move(
         anyhow::bail!("output_template is empty");
     }
 
+    // A batch may be copying this file: what looks like a crash leftover is still in use.
+    // Failing instead would use up the retries, which come without a pause.
+    let _moving = moving::claim(db, Work::File(file_id));
+
+    let mut names = StudioNames::default();
     let (source, ctx, base_dir) = {
-        let guard = db
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        let file = guard.get_file_by_id(file_id)?;
+        let lock = || {
+            db.lock()
+                .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))
+        };
+        let facts = MoveFacts::load(&*lock()?, file_id, &mut names)?;
+        crate::file_open::asking_disk();
         // #126 S2: excluded paths stay put
-        if settings.is_organize_path_excluded(&file.path) {
+        if settings.is_organize_path_excluded(&facts.path) {
             return Ok(MoveStepOutcome::Unchanged);
         }
-        let source = PathBuf::from(&file.path);
-        let meta = guard.get_metadata(file_id)?;
+        let source = PathBuf::from(&facts.path);
+        let chose_numbered = |desired: &Path| chose_numbered_name(db, file_id, desired);
         // Missing sources continue below to crash recovery
         if source.is_file()
-            && (lacks_organize_metadata(meta.as_ref())
-                || destination_equals_source(&guard, file_id, settings)?)
+            && (lacks_organize_metadata(facts.meta.as_ref())
+                || is_at_destination(&facts, settings, &mut names, chose_numbered)?)
         {
             return Ok(MoveStepOutcome::Unchanged);
         }
-        let tags = guard.get_file_tags(file_id).unwrap_or_default();
-        let first_actor = tags
-            .iter()
-            .find(|t| t.category.as_deref() == Some("Actor"))
-            .map(|t| t.name.as_str());
+        let MoveFacts {
+            meta, first_actor, ..
+        } = facts;
+        let first_actor = first_actor.as_deref();
         // #124 relative templates join organize_output_root when configured
         let base_dir = settings.organize_base_dir_for(&source);
         // #128 fold studio folder spelling (disk → DB → first)
-        let studio_canon = guard.studio_canonical_map().unwrap_or_default();
-        let mut batch_studio = HashMap::new();
-        let studio_resolved = resolve_studio_display_name(
+        let studio_resolved = names.resolve(
             meta.as_ref().and_then(|m| m.studio.as_deref()),
             &base_dir,
-            &studio_canon,
-            &mut batch_studio,
         );
         let ctx = TemplateContext::from_metadata(
             &source,
@@ -1586,6 +1828,7 @@ fn step_move(
         };
         if pending.is_some() {
             let _ = recover_pending_move_for(db, file_id)?;
+            refuse_while_old_file_is_away(db, file_id)?;
             // Reload source after recovery may have updated Files.path
             let guard = db
                 .lock()
@@ -1627,7 +1870,8 @@ fn step_move(
         let guard = db
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock error: {}", e))?;
-        folder_tags::tag_source_folders(&guard, file_id, &source, settings)?;
+        let studios = names.library(HashMap::new);
+        folder_tags::tag_source_folders(&guard, file_id, &source, settings, studios)?;
     }
 
     // #40: do not auto-suffix; pause for UI when destination already exists
@@ -1668,6 +1912,16 @@ fn step_move(
     Ok(MoveStepOutcome::Moved(desired))
 }
 
+/// What a queue worker does; true when it moved the file
+#[cfg(test)]
+pub fn step_move_for_test(
+    db: &Arc<Mutex<Database>>,
+    file_id: i64,
+    settings: &AppSettings,
+) -> Result<bool> {
+    Ok(matches!(step_move(db, file_id, settings, None)?, MoveStepOutcome::Moved(_)))
+}
+
 /// Perform filesystem move + Files.path update (shared by pipeline and collision resolve)
 pub fn finalize_move(
     db: &Arc<Mutex<Database>>,
@@ -1698,6 +1952,22 @@ pub fn finalize_move_with_organized(
     finalize_move_inner(db, file_id, source, dest, suppressions, organized)
 }
 
+/// Nothing removes the copy later, so tell the user where it takes up space
+fn log_copy_left_behind(db: &Arc<Mutex<Database>>, file_id: i64, err: &anyhow::Error) {
+    let Some(copy) = path_template::copy_left_behind(err) else {
+        return;
+    };
+    if let Ok(guard) = db.lock() {
+        let _ = guard.insert_error_log(
+            "move",
+            Some(file_id),
+            copy.to_str(),
+            "搬移失敗，它的複本刪不掉，可能還留在這裡佔用空間；確認原本的影片還在後，可以自行刪除",
+            Some(&format!("{err:#}")),
+        );
+    }
+}
+
 fn finalize_move_inner(
     db: &Arc<Mutex<Database>>,
     file_id: i64,
@@ -1714,6 +1984,11 @@ fn finalize_move_inner(
     // #66: durable intent + optional source fs id before any filesystem rename
     if !source.is_file() {
         anyhow::bail!("Source is not a file: {}", source.display());
+    }
+    // A batch comes here without looking at an interrupted overwrite first
+    if refuse_while_old_file_is_away(db, file_id).is_err() {
+        recover_pending_move_for(db, file_id)?;
+        refuse_while_old_file_is_away(db, file_id)?;
     }
     // Windows: missing index → None (size/phash only); other IO errors degrade too
     let source_fs_id = path_template::read_fs_file_id(source).unwrap_or_else(|e| {
@@ -1740,6 +2015,11 @@ fn finalize_move_inner(
     if let Err(e) = move_file(source, dest)
         .with_context(|| format!("Failed to move {} → {}", source.display(), dest.display()))
     {
+        // The new file may be the only one left: recovery finishes the move later
+        if path_template::copy_was_kept(&e) {
+            return Err(e);
+        }
+        log_copy_left_behind(db, file_id, &e);
         // Pre-FS failure: drop intent so startup does not try to complete a no-op
         if let Ok(guard) = db.lock() {
             let _ = guard.clear_pending_move_to_logged(file_id, source.to_str());
@@ -2064,10 +2344,13 @@ mod tests {
             ..AppSettings::default()
         };
 
+        let db = Mutex::new(db);
         assert!(
-            !destination_equals_source(&db, file_id, &settings).expect("check"),
+            !destination_equals_source(&db, file_id, &settings, &mut StudioNames::default())
+                .expect("check"),
             "leftover under old inbox layout must still need a move"
         );
+        let db = db.into_inner().unwrap();
         let opts =
             options_for_existing_file(&db, file_id, &PipelineOptions::default(), Some(&settings))
                 .expect("opts");
@@ -2127,10 +2410,13 @@ mod tests {
             ..AppSettings::default()
         };
 
+        let db = Mutex::new(db);
         assert!(
-            destination_equals_source(&db, file_id, &settings).expect("check"),
+            destination_equals_source(&db, file_id, &settings, &mut StudioNames::default())
+                .expect("check"),
             "minority-casing file already under matching studio folder must be organized"
         );
+        let db = db.into_inner().unwrap();
         let opts =
             options_for_existing_file(&db, file_id, &PipelineOptions::default(), Some(&settings))
                 .expect("opts");
@@ -3226,6 +3512,136 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The drive went away while the source was deleted: the copy may be the only file left
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_stays_and_is_recovered_when_the_source_cannot_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("source_unknown");
+        let drive = dir.join("drive");
+        fs::create_dir_all(&drive).unwrap();
+        let (src, dest) = (drive.join("a.mp4"), dir.join("lib").join("a.mp4"));
+        fs::write(&src, b"whole-video").unwrap();
+        let db = open_db();
+        let file_id = db.insert_file(src.to_str().unwrap(), 11, None).expect("insert");
+        let db = Arc::new(Mutex::new(db));
+        let (gone, offline) = (src.clone(), drive.clone());
+        path_template::copy_fault::arm_copy(move || {
+            fs::remove_file(gone).unwrap();
+            fs::set_permissions(offline, fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        let moved = finalize_move(&db, file_id, &src, &dest, None);
+        fs::set_permissions(&drive, fs::Permissions::from_mode(0o755)).unwrap();
+        moved.unwrap_err();
+        assert_eq!(fs::read(&dest).unwrap(), b"whole-video");
+        {
+            let guard = db.lock().unwrap();
+            assert!(guard.get_pending_move_to(file_id).unwrap().is_some());
+            // This test has one drive only; between two, file ids do not compare
+            guard.set_pending_move_to(file_id, dest.to_str().unwrap(), None).unwrap();
+        }
+        assert_eq!(recover_pending_moves(&db).unwrap(), 1);
+        let path = db.lock().unwrap().get_file_by_id(file_id).unwrap().path;
+        assert!(path_template::paths_equal(Path::new(&path), &dest));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing removes the copy later: the error log has to name it
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_left_on_a_lost_drive_is_logged() {
+        let dir = unique_temp_dir("copy_left");
+        let (src, lib) = (dir.join("a.mp4"), dir.join("lib"));
+        let (drive, away) = (dir.join("volume"), dir.join("away"));
+        fs::write(&src, b"whole-video").unwrap();
+        fs::create_dir_all(&drive).unwrap();
+        std::os::unix::fs::symlink(&drive, &lib).unwrap();
+        let db = open_db();
+        let id = db.insert_file(src.to_str().unwrap(), 11, None).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let (from, to) = (drive.clone(), away.clone());
+        path_template::copy_fault::arm_copy(move || fs::rename(from, to).unwrap());
+        finalize_move(&db, id, &src, &lib.join("a.mp4"), None).unwrap_err();
+        assert!(src.is_file());
+        fs::rename(&away, &drive).unwrap();
+        let left = fs::read_dir(&lib).unwrap().next().expect("the copy").unwrap().path();
+        let logged = |path: &Path| {
+            let logs = db.lock().unwrap().list_error_logs(10).unwrap();
+            logs.iter().any(|l| l.path.as_deref() == path.to_str())
+        };
+        assert!(logged(&left));
+        assert_eq!(db.lock().unwrap().get_pending_move_to(id).unwrap(), None);
+
+        // A copy that was removed is not worth a line
+        fs::remove_file(&left).unwrap();
+        let other = dir.join("other");
+        let taken = other.join("a.mp4");
+        path_template::copy_fault::arm_copy(move || fs::write(taken, b"x").unwrap());
+        let before = db.lock().unwrap().list_error_logs(10).unwrap().len();
+        finalize_move(&db, id, &src, &other.join("a.mp4"), None).unwrap_err();
+        assert_eq!(db.lock().unwrap().list_error_logs(10).unwrap().len(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The entry at the new place is of a video that was deleted without a scan since
+    #[test]
+    fn a_recovered_video_does_not_go_to_the_entry_of_another_one() {
+        for (size, phash, same) in [
+            (5, None, false),
+            (11, Some("00000000000000ff"), false),
+            (11, None, true),
+            (11, Some("0000000000000001"), true),
+        ] {
+            let dir = unique_temp_dir("other_entry");
+            let (src, dest) = (dir.join("gone.mp4"), dir.join("a.mp4"));
+            fs::write(&dest, b"whole-video").unwrap();
+            let db = open_db();
+            let mine = Some("0000000000000001".to_string());
+            let id = db.insert_file(src.to_str().unwrap(), 11, mine).unwrap();
+            db.set_file_rating(id, Some(4)).unwrap();
+            let phash = phash.map(str::to_string);
+            let owner = db.insert_file(dest.to_str().unwrap(), size, phash).unwrap();
+            db.set_file_rating(owner, Some(2)).unwrap();
+            db.set_pending_move_to(id, dest.to_str().unwrap(), None).unwrap();
+            let db = Arc::new(Mutex::new(db));
+            heal_identity_override::arm_dest_phash("0000000000000001");
+            let recovered = recover_pending_moves(&db);
+            heal_identity_override::clear();
+            assert_eq!(recovered.unwrap(), 1);
+            let guard = db.lock().unwrap();
+            let row = |id| guard.get_file_by_id(id).unwrap();
+            let (at_dest, missing) = if same { (owner, id) } else { (id, owner) };
+            assert!(path_template::paths_equal(Path::new(&row(at_dest).path), &dest));
+            assert_eq!(row(at_dest).status, file_status::ready, "{size} {same}");
+            assert_eq!(row(missing).status, file_status::missing, "{size} {same}");
+            let rating = |id| guard.get_file_personal_snapshot(id).unwrap().unwrap().rating;
+            assert_eq!((rating(id), rating(owner)), (Some(4), Some(2)));
+            assert_eq!(guard.get_pending_move_to(id).unwrap(), None);
+            drop(guard);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The drives got each other's number at the restart. /dev is another drive than the temp folder
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_move_between_drives_is_recovered_when_their_numbers_changed() {
+        let dir = unique_temp_dir("swapped");
+        let dest = dir.join("a.mp4");
+        fs::write(&dest, b"whole-video").unwrap();
+        let other = dir.join("b.mp4");
+        fs::write(&other, b"x").unwrap();
+        let stored = path_template::read_fs_file_id(&other).unwrap();
+        for (src, moved) in [(dir.join("gone.mp4"), 0), (PathBuf::from("/dev/idam-gone.mp4"), 1)] {
+            let db = open_db();
+            let id = db.insert_file(src.to_str().unwrap(), 11, None).unwrap();
+            db.set_pending_move_to(id, dest.to_str().unwrap(), stored).unwrap();
+            let db = Arc::new(Mutex::new(db));
+            assert_eq!(recover_pending_moves(&db).unwrap(), moved, "{}", src.display());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Crash after the occupant became `.idam-bak`, before the new file was in place
     fn recover_with_only_a_backup(label: &str, overwrite: bool) -> (PathBuf, PathBuf) {
         let dir = unique_temp_dir(label);
@@ -3648,6 +4064,47 @@ mod tests {
         );
     }
 
+    /// The sources would answer the same, and the move would follow the wrong match
+    #[test]
+    fn organizing_does_not_repeat_a_scrape_the_user_undid() {
+        let db = open_db();
+        let file_id = db.insert_file("/tmp/idam-undone-scrape.mp4", 1, None).unwrap();
+        let scrape = |title: &str| {
+            let scraped = crate::metadata_merge::ScrapeMergeInput {
+                title: Some(title.into()),
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "stashdb".into(),
+                source_type: "scraped_stashdb".into(),
+                existing_sprite: None,
+            };
+            db.plan_and_persist_scrape_merge(crate::database::ScrapeMergePersistRequest {
+                file_id,
+                scraped,
+                source_remote: Some(("stashdb", "id")),
+                scrape_round_id: title,
+                status: file_status::ready,
+            })
+            .unwrap()
+            .change_batch_id
+            .unwrap()
+        };
+        let scrapes = |base: PipelineOptions| {
+            options_for_existing_file(&db, file_id, &base, None).unwrap().enable_scrape
+        };
+        let organize = PipelineOptions::default;
+        let scrape_only = || PipelineOptions { enable_move: false, ..organize() };
+        assert!(scrapes(organize()));
+
+        db.undo_metadata_change_batch(scrape("Wrong")).unwrap();
+        assert!(!scrapes(organize()));
+        assert!(scrapes(scrape_only()), "the user can still ask for it");
+    }
+
     #[test]
     fn options_disables_move_when_already_at_destination() {
         let dir = unique_temp_dir("already_dest");
@@ -3730,5 +4187,123 @@ mod tests {
             "pending must clear after pre-FS refusal"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_database_is_free_while_a_move_looks_at_the_disk() {
+        let dir = unique_temp_dir("move_lock");
+        let src = dir.join("in.mp4");
+        fs::write(&src, b"data").unwrap();
+        let db = open_db();
+        let file_id = db.insert_file(src.to_str().unwrap(), 4, None).unwrap();
+        db.update_metadata(&Metadata {
+            file_id,
+            title: Some("Title".to_string()),
+            studio: Some("studiox".to_string()),
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .unwrap();
+        let out = dir.join("out");
+        fs::create_dir_all(out.join("StudioX")).unwrap();
+        let settings = AppSettings {
+            output_template: "{{studio}}/{{title}}.{{ext}}".to_string(),
+            organize_output_root: out.to_string_lossy().into_owned(),
+            ..AppSettings::default()
+        };
+        let db = Arc::new(Mutex::new(db));
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (count, seen) = (std::rc::Rc::clone(&asked), Arc::clone(&db));
+        let moved = crate::file_open::disk_hook::during(
+            move || {
+                assert!(seen.try_lock().is_ok(), "locked while asking the disk");
+                count.set(count.get() + 1);
+            },
+            || step_move(&db, file_id, &settings, None).expect("move"),
+        );
+        assert_eq!(moved, MoveStepOutcome::Moved(out.join("StudioX").join("Title.mp4")));
+        // The rest compares the two paths: organized already, the same, the destination taken
+        assert_eq!(asked.get(), 3 + 3, "exclude rules, video, output folder once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_database_is_free_while_a_numbered_name_is_checked() {
+        let dir = unique_temp_dir("numbered_lock");
+        let src = dir.join("Title_2.mp4");
+        fs::write(&src, b"data").unwrap();
+        let db = open_db();
+        let id = db.insert_file(src.to_str().unwrap(), 4, None).unwrap();
+        db.update_metadata(&Metadata {
+            file_id: id,
+            title: Some("Title".to_string()),
+            studio: None,
+            release_date: None,
+            summary: None,
+            cover_image: None,
+            sprite_sheet_path: None,
+            source_type: None,
+        })
+        .unwrap();
+        // The same folder in another spelling, so comparing it needs the disk
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let settings = AppSettings {
+            output_template: "{{title}}.{{ext}}".to_string(),
+            organize_output_root: dir.join("sub").join("..").to_string_lossy().into_owned(),
+            ..AppSettings::default()
+        };
+        let db = Arc::new(Mutex::new(db));
+        let seen = Arc::clone(&db);
+        let organized = crate::file_open::disk_hook::during(
+            move || assert!(seen.try_lock().is_ok(), "locked while asking the disk"),
+            || {
+                let mut names = StudioNames::default();
+                destination_equals_source(&db, id, &settings, &mut names).unwrap()
+            },
+        );
+        assert!(!organized, "nobody chose this name");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_scrape_with_an_answer_marks_the_file_failed() {
+        let db = open_db();
+        let scrape = |name: &str, before: &str, source: Option<&str>, no_answer: bool| {
+            let id = db.insert_file(name, 1, None).unwrap();
+            if let Some(source) = source {
+                db.update_metadata(&Metadata {
+                    file_id: id,
+                    title: Some("Title".to_string()),
+                    studio: None,
+                    release_date: None,
+                    summary: None,
+                    cover_image: None,
+                    sprite_sheet_path: None,
+                    source_type: Some(source.to_string()),
+                })
+                .unwrap();
+            }
+            db.update_file_status(id, before).unwrap();
+            db.update_file_status(id, file_status::processing).unwrap();
+            let error = ScrapeFailed::for_test(no_answer).into();
+            settle_failed_scrape(&db, id, before, &error).unwrap();
+            db.get_file_by_id(id).unwrap().status
+        };
+        let (ready, failed) = (file_status::ready, file_status::scrape_failed);
+        assert_eq!(scrape("/a.mp4", ready, None, false), failed);
+        assert_eq!(scrape("/b.mp4", ready, None, true), ready);
+        assert_eq!(scrape("/c.mp4", failed, None, true), failed);
+        // It has its details already, so it is not a file without a match
+        assert_eq!(scrape("/d.mp4", ready, Some("scraped_avdc"), false), ready);
+
+        // A file that went missing during the scrape stays missing
+        let id = db.insert_file("/e.mp4", 1, None).unwrap();
+        db.update_file_status(id, file_status::missing).unwrap();
+        let error = ScrapeFailed::for_test(true).into();
+        settle_failed_scrape(&db, id, ready, &error).unwrap();
+        assert_eq!(db.get_file_by_id(id).unwrap().status, file_status::missing);
     }
 }

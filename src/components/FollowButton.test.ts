@@ -82,7 +82,11 @@ describe("FollowButton", () => {
     await unmount();
   });
 
-  it("stops following on every source at once", async () => {
+  it("stops following on every source at once, after asking", async () => {
+    let answer = false;
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation((async () => answer) as never);
     const { el, unmount } = await mount(
       h(FollowButton, {
         kind: "actor",
@@ -91,9 +95,17 @@ describe("FollowButton", () => {
         onChanged: vi.fn(),
       })
     );
-    await act(async () => el.querySelector("button")!.click());
-    await flush();
+    const click = async () => {
+      await act(async () => el.querySelector("button")!.click());
+      await flush();
+    };
+    await click();
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("2 個來源"));
+    expect(api.unfollow).not.toHaveBeenCalled();
+    answer = true;
+    await click();
     expect(api.unfollow.mock.calls).toEqual([[1], [2]]);
+    confirm.mockRestore();
     await unmount();
   });
 

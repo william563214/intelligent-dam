@@ -261,4 +261,28 @@ describe("VideoCard", () => {
     expect(onOpen).not.toHaveBeenCalled();
     await collision.unmount();
   });
+
+  it("keeps the decision buttons after an offline drive changed the status", async () => {
+    const { default: VideoCard } = await import("./VideoCard");
+    const buttons = async (status: string) => {
+      const { el, unmount } = await mount(
+        h(VideoCard, {
+          fileWithMetadata: sample_item(
+            {
+              suspectedDuplicate: { keeperId: 3, keeperPath: "D:/a.mp4", distance: 0 },
+              pathCollision: { desiredPath: "D:/b.mp4", occupantFileId: null },
+            },
+            { status }
+          ),
+          onResolveSuspected: vi.fn(async () => undefined),
+          onResolvePathCollision: vi.fn(async () => undefined),
+        })
+      );
+      const names = Array.from(el.querySelectorAll("button")).map((b) => b.textContent);
+      await unmount();
+      return names.filter((n) => /確認重複|忽略|加後綴|跳過|覆蓋/.test(n || ""));
+    };
+    expect(await buttons("ready")).toEqual(["忽略", "加後綴", "跳過", "覆蓋"]);
+    expect(await buttons("missing")).toEqual([]);
+  });
 });

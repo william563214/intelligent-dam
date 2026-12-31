@@ -8,7 +8,7 @@
 use fs4::FileExt;
 use std::env;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +21,10 @@ fn main() {
         .expect("half bytes")
         .parse()
         .expect("half usize");
+
+    // "same-size": the second half replaces the first, as with a download that reserved its
+    // full size at the start
+    let same_size = args.next().is_some();
 
     let mut file = File::create(&dest).expect("create");
     file.write_all(&vec![0x11u8; half]).expect("first half");
@@ -39,6 +43,9 @@ fn main() {
         thread::sleep(Duration::from_millis(10));
     }
 
+    if same_size {
+        file.seek(SeekFrom::Start(0)).expect("back to the start");
+    }
     file.write_all(&vec![0x22u8; half]).expect("second half");
     file.flush().expect("flush full");
     let _ = FileExt::unlock(&file);

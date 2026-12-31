@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[allow(non_upper_case_globals)]
@@ -11,6 +12,9 @@ const settings_temp_extension: &str = "json.tmp";
 
 #[allow(non_upper_case_globals)]
 const settings_backup_extension: &str = "json.bak";
+
+#[allow(non_upper_case_globals)]
+const settings_unreadable_extension: &str = "json.unreadable";
 
 #[allow(non_upper_case_globals)]
 const default_stashdb_graphql_url: &str = "https://stashdb.org/graphql";
@@ -945,6 +949,32 @@ impl AppSettings {
     }
 }
 
+impl AppSettings {
+    /// Has the path or key it is asked with. Whether it is enabled is another matter
+    pub(crate) fn source_is_set_up(&self, source: &str) -> bool {
+        let needed = match source {
+            "avdc" => &self.avdc_path,
+            "stashdb" => &self.stashdb_api_key,
+            "theporndb" => &self.theporndb_api_token,
+            _ => return false,
+        };
+        !needed.trim().is_empty()
+    }
+
+    pub(crate) fn has_usable_source(&self) -> bool {
+        self.ordered_enabled_sources().iter().any(|source| self.source_is_set_up(source))
+    }
+}
+
+/// Some Windows editors put a byte order mark in front of a correct file
+pub(crate) fn strip_bom(raw: &[u8]) -> &[u8] {
+    raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)
+}
+
+fn parse_settings(raw: &[u8]) -> serde_json::Result<AppSettings> {
+    serde_json::from_slice(strip_bom(raw))
+}
+
 pub struct SettingsStore {
     path: PathBuf,
 }
@@ -969,16 +999,36 @@ impl SettingsStore {
         self.path.with_extension(settings_backup_extension)
     }
 
-    fn backup_corrupt_file(&self) -> Result<()> {
-        let backup_path = self.backup_path();
-        let _ = fs::remove_file(&backup_path);
-        fs::rename(&self.path, &backup_path).with_context(|| {
-            format!(
-                "Failed to back up corrupt settings to {}",
-                backup_path.display()
-            )
-        })?;
-        Ok(())
+    /// There while the settings cannot be read, also after a restart. If the file is gone by
+    /// then, this is no new installation and the defaults are not what the user wants
+    fn unreadable_mark(&self) -> PathBuf {
+        self.path.with_extension(settings_unreadable_extension)
+    }
+
+    /// Set a settings file aside that cannot be read, so defaults apply again.
+    /// Only when the user asks: until then nothing may run on default rules.
+    /// `None` when the file is already gone.
+    pub fn set_broken_file_aside(&self) -> Result<Option<PathBuf>> {
+        if self.load().is_ok() {
+            anyhow::bail!("設定檔現在可以讀取，沒有重設");
+        }
+        // An earlier copy may hold the only API keys left
+        let mut backup_path = self.backup_path();
+        let mut n = 2;
+        while backup_path.exists() {
+            backup_path = self.path.with_extension(format!("{settings_backup_extension}{n}"));
+            n += 1;
+        }
+        let kept = match fs::rename(&self.path, &backup_path) {
+            Ok(()) => Some(backup_path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("無法把設定檔改名為 {}", backup_path.display()))
+            }
+        };
+        self.forget_unreadable()?;
+        Ok(kept)
     }
 
     /// Never deletes the current file: a failed save must leave the old settings
@@ -995,28 +1045,52 @@ impl SettingsStore {
         renamed.with_context(|| format!("Failed to replace settings at {}", self.path.display()))
     }
 
-    pub fn load(&self) -> Result<AppSettings> {
-        if !self.path.exists() {
-            return Ok(AppSettings::default());
+    fn forget_unreadable(&self) -> Result<()> {
+        let mark = self.unreadable_mark();
+        if mark.exists() {
+            fs::remove_file(&mark)
+                .with_context(|| format!("Failed to remove {}", mark.display()))?;
         }
+        Ok(())
+    }
 
-        let content = fs::read_to_string(&self.path)
-            .with_context(|| format!("Failed to read settings from {}", self.path.display()))?;
+    pub fn load(&self) -> Result<AppSettings> {
+        let loaded = self.read_file();
+        let noted = match &loaded {
+            Ok(_) => self.forget_unreadable(),
+            Err(_) => fs::write(self.unreadable_mark(), "").map_err(Into::into),
+        };
+        if let Err(e) = noted {
+            crate::app_log::warn(&format!("settings: {e:#}"));
+        }
+        loaded
+    }
 
-        match serde_json::from_str::<AppSettings>(&content) {
-            Ok(settings) => Ok(settings),
-            Err(_) => {
-                // Corrupt JSON: preserve the bad file then keep callers unblocked
-                if let Err(backup_err) = self.backup_corrupt_file() {
-                    eprintln!(
-                        "Failed to back up corrupt settings at {}: {:#}",
-                        self.path.display(),
-                        backup_err
+    /// Like [`Self::load`] for the command line tool, which only looks: the note that the
+    /// file cannot be read is left to the app
+    pub(crate) fn read_file(&self) -> Result<AppSettings> {
+        let content = match fs::read(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if self.unreadable_mark().exists() {
+                    anyhow::bail!(
+                        "設定檔先前無法讀取，現在不見了：{}。請放回正確的設定檔，或到「設定」重設",
+                        self.path.display()
                     );
                 }
-                Ok(AppSettings::default())
+                return Ok(AppSettings::default());
             }
-        }
+            read => read
+                .with_context(|| format!("Failed to read settings from {}", self.path.display()))?,
+        };
+        // The parser's own message can quote a key, so only say where it stopped
+        parse_settings(&content).map_err(|e| {
+            anyhow::anyhow!(
+                "設定檔內容有誤（第 {} 行第 {} 個字附近）：{}",
+                e.line(),
+                e.column(),
+                self.path.display()
+            )
+        })
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<()> {
@@ -1033,7 +1107,12 @@ impl SettingsStore {
             serde_json::to_string_pretty(&normalized).context("Failed to serialize settings")?;
         let temp_path = self.temp_path();
 
-        if let Err(write_err) = fs::write(&temp_path, &content) {
+        // On disk before the rename, or a power cut can leave an empty settings file
+        let written = fs::File::create(&temp_path).and_then(|mut file| {
+            file.write_all(content.as_bytes())?;
+            file.sync_all()
+        });
+        if let Err(write_err) = written {
             let _ = fs::remove_file(&temp_path);
             return Err(write_err).with_context(|| {
                 format!("Failed to write temp settings to {}", temp_path.display())
@@ -1230,29 +1309,87 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Moving files by default rules because of a lost comma is worse than stopping
     #[test]
-    fn load_backs_up_corrupt_json_and_returns_defaults() {
+    fn load_refuses_a_broken_file_and_leaves_it_alone() {
         let dir = unique_temp_dir("corrupt");
         let store = SettingsStore::new(&dir);
-        let settings_path = dir.join(settings_filename);
-        let backup_path = settings_path.with_extension(settings_backup_extension);
-        fs::write(&settings_path, "{not-valid-json").unwrap();
-
-        let loaded = store.load().unwrap();
-        assert_eq!(loaded, AppSettings::default());
-        assert!(backup_path.exists());
-        assert!(!settings_path.exists());
-        let backup_content = fs::read_to_string(&backup_path).unwrap();
-        assert_eq!(backup_content, "{not-valid-json");
+        let path = dir.join(settings_filename);
+        store.save(&AppSettings::default()).unwrap();
+        let good = fs::read_to_string(&path).unwrap();
+        for bad in [
+            good.replacen(',', "", 1),
+            good.replace("\"grid\"", "\"hologram\""),
+            "\0".repeat(good.len()),
+        ] {
+            assert_ne!(bad, good);
+            fs::write(&path, &bad).unwrap();
+            let error = store.load().expect_err("broken").to_string();
+            assert!(error.contains(settings_filename), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+            assert!(!store.backup_path().exists());
+        }
+        // Resetting keeps every broken file, and never touches a good one
+        assert_eq!(store.set_broken_file_aside().unwrap(), Some(store.backup_path()));
+        assert_eq!(store.load().unwrap(), AppSettings::default());
+        store.set_broken_file_aside().expect_err("nothing is broken");
+        fs::write(&path, "[1]").unwrap();
+        let second = store.set_broken_file_aside().unwrap().unwrap();
+        assert_ne!(second, store.backup_path());
+        assert_eq!(fs::read_to_string(second).unwrap(), "[1]");
+        assert_eq!(fs::read(store.backup_path()).unwrap(), vec![0; good.len()]);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn load_corrupt_json_does_not_error_for_callers() {
-        let dir = unique_temp_dir("corrupt_ok");
+    fn a_broken_file_that_disappears_does_not_mean_defaults() {
+        let dir = unique_temp_dir("gone");
+        let path = dir.join(settings_filename);
+        // Another store each time, as after a restart
+        let load = || SettingsStore::new(&dir).load();
+        assert_eq!(load().unwrap(), AppSettings::default(), "a new installation");
+        let mine = AppSettings { avdc_path: "/mine".to_string(), ..AppSettings::default() };
+        let break_and_delete = || {
+            fs::write(&path, "{broken").unwrap();
+            load().expect_err("broken");
+            fs::remove_file(&path).unwrap();
+            for _ in 0..2 {
+                assert!(load().expect_err("gone").to_string().contains("不見了"));
+            }
+        };
+
+        break_and_delete();
+        SettingsStore::new(&dir).save(&mine).unwrap();
+        assert_eq!(load().unwrap().avdc_path, "/mine");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(load().unwrap(), AppSettings::default(), "it could be read until then");
+
+        break_and_delete();
+        assert_eq!(SettingsStore::new(&dir).set_broken_file_aside().unwrap(), None);
+        assert_eq!(load().unwrap(), AppSettings::default(), "the user asked for them");
+
+        // Repaired by hand
+        fs::write(&path, "{broken").unwrap();
+        load().expect_err("broken");
+        fs::write(&path, "{}").unwrap();
+        load().unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing is left behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_accepts_a_byte_order_mark() {
+        let dir = unique_temp_dir("bom");
         let store = SettingsStore::new(&dir);
-        fs::write(dir.join(settings_filename), "[]").unwrap();
-        assert!(store.load().is_ok());
+        let settings = AppSettings {
+            stashdb_api_key: "kept".to_string(),
+            ..AppSettings::default()
+        };
+        store.save(&settings).unwrap();
+        let path = dir.join(settings_filename);
+        let good = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("\u{feff}{good}")).unwrap();
+        assert_eq!(store.load().unwrap().stashdb_api_key, "kept");
         let _ = fs::remove_dir_all(&dir);
     }
 

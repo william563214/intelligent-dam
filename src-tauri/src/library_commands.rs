@@ -169,10 +169,10 @@ pub async fn reclaim_duplicate_command(
     // Suspects skip the pipeline until resolved, same as "ignore" on the card
     let options = PipelineOptions::from_env();
     if was_suspect && !options.is_noop() {
-        let settings = get_settings(&settings_store).unwrap_or_default();
-        if let Err(e) =
+        // Without settings the file stays where it is, not where default rules put it
+        if let Err(e) = get_settings(&settings_store).and_then(|settings| {
             enqueue_pipeline_jobs(Some(&app), &shared, &queue, &settings, vec![keep_id], options)
-        {
+        }) {
             eprintln!("reclaim_duplicate: enqueue pipeline failed for {keep_id}: {e}");
         }
     }
@@ -232,7 +232,7 @@ pub async fn prepare_playback_command(
     app: AppHandle,
     db: State<'_, ManagedDatabase>,
 ) -> Result<String, String> {
-    let path = with_db(db, move |db| resolve_existing_library_path(db, file_id)).await?;
+    let path = beside_video(db, file_id, |video| Ok(video.to_path_buf())).await?;
     app.asset_protocol_scope()
         .allow_file(&path)
         .map_err(|e| format!("無法讀取影片: {e}"))?;
@@ -262,8 +262,8 @@ where
     T: Send + 'static,
     F: FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
 {
-    let video = with_db(db, move |db| resolve_existing_library_path(db, file_id)).await?;
-    tokio::task::spawn_blocking(move || work(&video))
+    let db = ManagedDatabase::clone(&db);
+    tokio::task::spawn_blocking(move || work(&resolve_existing_library_path(&db, file_id)?))
         .await
         .map_err(|e| format!("subtitle task join error: {e}"))?
 }
@@ -358,6 +358,7 @@ pub async fn library_data_version_command(
 ) -> Result<i64, String> {
     with_db(db, |db| {
         db.data_version()
+            .map(crate::db_backup::data_version_across_restores)
             .map_err(|e| format!("讀取資料版本失敗: {e}"))
     })
     .await

@@ -58,6 +58,7 @@ import type {
   ScrapeCandidate,
   ScrapeResult,
   SaveSettingsOptions,
+  SettingsReset,
   SettingsResponse,
   Metadata,
   Tag,
@@ -503,6 +504,11 @@ export async function getSettings(): Promise<SettingsResponse> {
   return await invoke("get_settings_command");
 }
 
+/** Keep a settings file that cannot be read under another name and stop waiting moves */
+export async function resetBrokenSettings(): Promise<SettingsReset> {
+  return await invoke("reset_broken_settings_command");
+}
+
 export async function saveSettings(
   settings: AppSettings,
   options?: SaveSettingsOptions
@@ -595,9 +601,11 @@ export async function executeBatchOrganize(
   return await invoke("execute_batch_organize_command", { plans });
 }
 
-/** #73: undo last organize batch */
-export async function undoLastOrganizeBatch(): Promise<OrganizeUndoResult> {
-  return await invoke("undo_last_organize_batch_command");
+/** #73: undo last organize batch; refused when it is no longer `batchId` */
+export async function undoLastOrganizeBatch(
+  batchId?: number
+): Promise<OrganizeUndoResult> {
+  return await invoke("undo_last_organize_batch_command", { batchId });
 }
 
 /** #73: latest undoable batch (or null) */

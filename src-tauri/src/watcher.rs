@@ -9,10 +9,23 @@
 //!   stability gate so the same path upserts final size / phash. Windows
 //!   `ReadDirectoryChangesW` maps size changes to `ModifyKind::Any` (not
 //!   `Data`), so both are accepted; the ingest worker still requires the path
-//!   to already exist in DB with a smaller size, or to have still been growing
-//!   when its wait timed out.
+//!   to already exist in DB with a smaller size.
+//! - **Events lost by the system** (`Flag::Rescan`, macOS and Linux): the folders are
+//!   looked through as at a start
 //! - **Folder created / moved in**: its videos are listed, since only the folder
 //!   itself is reported
+//!
+//! # Unfinished files
+//! A file that was still growing when its wait ended, or was still open for writing when it
+//! was accepted, is set aside and looked at again every now and then. Its events are ignored
+//! meanwhile, so it does not keep the worker from other files. A file accepted while it was
+//! open is only listed in the library; phash, media info and pipeline follow when the
+//! writer is done. The library remembers such files, also when the program closes.
+//!
+//! # Folders that go away
+//! A drive or share that disconnects can end the system's watch without any notice, also
+//! when it is back a moment later. A second thread checks the folders and watches them
+//! again when they are back. The worker goes on meanwhile, with everything it has to do.
 //!
 //! # While nothing was watching
 //! Every start first looks through the folders for videos that arrived meanwhile and
@@ -36,8 +49,10 @@
 use crate::app_log;
 use crate::database::Database;
 use crate::file_stability::{
-    self, stability_error_category, StabilityError, StabilityOptions, StableOutcome,
+    self, stability_error_category, FileSample, StabilityError, StabilityOptions, StableOutcome,
 };
+use crate::missing_reconcile::DriveCheck;
+use crate::moving::{self, Work};
 use crate::path_suppression::PathSuppression;
 use crate::pipeline::{self, PipelineOptions};
 use crate::path_template::{disk_number, normalize_db_path};
@@ -81,15 +96,36 @@ const waiting_kind: &str = "waiting";
 const default_debounce_window: Duration = Duration::from_millis(750);
 
 #[allow(non_upper_case_globals)]
+const default_retry_delay: Duration = Duration::from_secs(10);
+
+#[allow(non_upper_case_globals)]
+const default_folder_check_interval: Duration = Duration::from_secs(30);
+
+/// Not a file: the system lost events
+#[allow(non_upper_case_globals)]
+const look_again_kind: &str = "look_again";
+
+#[allow(non_upper_case_globals)]
 const debounce_capacity: usize = 256;
+
+#[allow(non_upper_case_globals)]
+const default_settings_retry_delay: Duration = Duration::from_secs(5);
 
 /// Tunables for ingest (stability gate + path debounce). Production uses [`Default`].
 #[derive(Debug, Clone)]
 pub struct WatcherOptions {
     pub stability: StabilityOptions,
     pub debounce_window: Duration,
+    /// Time between two looks at an unfinished file
+    pub retry_delay: Duration,
+    /// Time between two checks whether the watched folders are still there
+    pub folder_check_interval: Duration,
     /// When set skips `PipelineOptions::from_env` and AppHandle settings load
     pub pipeline_override: Option<PipelineOptions>,
+    /// Where the settings come from without an app (tests)
+    pub settings_dir: Option<PathBuf>,
+    /// Time between two looks whether broken settings can be read again
+    pub settings_retry_delay: Duration,
 }
 
 impl Default for WatcherOptions {
@@ -98,7 +134,11 @@ impl Default for WatcherOptions {
             // Env-overridable stability tunables (IDAM_STABILITY_*)
             stability: StabilityOptions::from_env(),
             debounce_window: default_debounce_window,
+            retry_delay: default_retry_delay,
+            folder_check_interval: default_folder_check_interval,
             pipeline_override: None,
+            settings_dir: None,
+            settings_retry_delay: default_settings_retry_delay,
         }
     }
 }
@@ -110,11 +150,15 @@ impl WatcherOptions {
         Self {
             stability: StabilityOptions::for_watcher_e2e(),
             debounce_window: Duration::from_millis(80),
+            retry_delay: Duration::from_millis(200),
+            folder_check_interval: Duration::from_millis(100),
             pipeline_override: Some(PipelineOptions {
                 enable_scrape: false,
                 enable_move: false,
                 enable_preview: false,
             }),
+            settings_dir: None,
+            settings_retry_delay: Duration::from_millis(200),
         }
     }
 }
@@ -144,6 +188,13 @@ pub struct WatcherStatus {
 struct DetectedPath {
     path: PathBuf,
     kind: &'static str,
+}
+
+impl DetectedPath {
+    /// One of these in the queue does the same as several
+    fn repeats(&self) -> bool {
+        self.kind == "modified" || self.kind == look_again_kind
+    }
 }
 
 /// Split configured scan directories into watchable paths and those that are not there.
@@ -234,6 +285,128 @@ pub fn extract_detected_paths(event: &Event) -> Vec<(PathBuf, &'static str)> {
         .collect()
 }
 
+fn detect(event: &Event) -> Vec<DetectedPath> {
+    let mut detected: Vec<_> = extract_detected_paths(event)
+        .into_iter()
+        .map(|(path, kind)| DetectedPath { path, kind })
+        .collect();
+    if event.need_rescan() {
+        let path = PathBuf::new();
+        detected.push(DetectedPath { path, kind: look_again_kind });
+    }
+    detected
+}
+
+/// What the thread that checks the folders needs of its session
+struct Session {
+    /// Folders from the settings that were not there when the user started
+    missing: Vec<String>,
+    app: Option<AppHandle>,
+    check_interval: Duration,
+    /// To the worker
+    events: Sender<DetectedPath>,
+    flags: SessionFlags,
+}
+
+/// Says whether the system can still watch a folder it began to watch
+type FolderProbe = Box<dyn Fn() -> bool + Send>;
+
+struct WatchedFolder {
+    path: PathBuf,
+    /// None once the folder was lost
+    probe: Option<FolderProbe>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FolderCheck {
+    Same,
+    Lost,
+    /// A lost folder is there again, which may be the first sign that it was lost
+    Back,
+}
+
+/// After a short interruption the folder is there as before, but the watch is dead. On
+/// Windows an open handle dies with it; elsewhere another disk number is the only trace, and
+/// an open folder would keep the user from ejecting the drive.
+fn folder_probe(path: &Path) -> FolderProbe {
+    let path = path.to_path_buf();
+    #[cfg(windows)]
+    {
+        let answers = |handle: &winapi_util::Handle| winapi_util::file::information(handle).is_ok();
+        // Some file systems never answer: then only the path counts
+        let handle = winapi_util::Handle::from_path_any(&path).ok().filter(answers);
+        Box::new(move || path.is_dir() && handle.as_ref().is_none_or(answers))
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let device = |path: &Path| fs::metadata(path).ok().map(|m| m.dev());
+        let watched = device(&path);
+        Box::new(move || path.is_dir() && device(&path) == watched)
+    }
+}
+
+/// Lets the system report everything below `paths` to `events`
+fn watch_folders(
+    paths: &[PathBuf],
+    events: &Sender<DetectedPath>,
+) -> Result<(RecommendedWatcher, Vec<WatchedFolder>)> {
+    let events = events.clone();
+    let mut watcher = RecommendedWatcher::new(
+        move |res: notify::Result<Event>| {
+            match res {
+                Ok(event) => {
+                    for detected in detect(&event) {
+                        let _ = events.send(detected);
+                    }
+                }
+                Err(e) => eprintln!("watcher: notify error: {:#}", e),
+            }
+        },
+        Config::default(),
+    )
+    .context("Failed to create filesystem watcher")?;
+    let mut folders = Vec::new();
+    for path in paths {
+        watcher
+            .watch(path, RecursiveMode::Recursive)
+            .with_context(|| format!("Failed to watch {}", path.display()))?;
+        folders.push(WatchedFolder { path: path.clone(), probe: Some(folder_probe(path)) });
+    }
+    Ok((watcher, folders))
+}
+
+fn check_folders(folders: &mut [WatchedFolder]) -> FolderCheck {
+    let mut lost = false;
+    for folder in folders.iter_mut() {
+        if folder.probe.as_ref().is_some_and(|alive| !alive()) {
+            // Also closes the handle, which could be in the way of the drive
+            folder.probe = None;
+            lost = true;
+        }
+    }
+    if folders.iter().any(|f| f.probe.is_none() && f.path.is_dir()) {
+        FolderCheck::Back
+    } else if lost {
+        FolderCheck::Lost
+    } else {
+        FolderCheck::Same
+    }
+}
+
+/// `missing` were not there at the start, `lost` went away since and are awaited
+fn folders_problem(missing: &[String], lost: &[String]) -> Option<String> {
+    if !lost.is_empty() {
+        let all = [missing, lost].concat();
+        let reason = missing_folders_message(&all);
+        return Some(format!(
+            "監控中斷：{reason}。{} 重新連上後會自動繼續",
+            lost.join("、")
+        ));
+    }
+    (!missing.is_empty()).then(|| format!("{}，只監控其他資料夾", missing_folders_message(missing)))
+}
+
 #[derive(Clone, Default)]
 struct SessionFlags {
     stop: Arc<AtomicBool>,
@@ -241,6 +414,8 @@ struct SessionFlags {
     cancel_jobs: Arc<AtomicBool>,
     /// The user sent the waiting videos on
     import_waiting: Arc<AtomicBool>,
+    /// Why new videos are not taken in for now
+    settings_problem: Arc<Mutex<Option<String>>>,
 }
 
 struct ActiveWatch {
@@ -255,8 +430,11 @@ const worker_join_timeout: Duration = Duration::from_secs(3);
 
 /// Process-wide watcher controller managed as Tauri state.
 pub struct WatcherManager {
-    inner: Mutex<Option<ActiveWatch>>,
-    problem: Mutex<Option<String>>,
+    inner: Arc<Mutex<Option<ActiveWatch>>>,
+    problem: Arc<Mutex<Option<String>>>,
+    /// False for the handle of the thread that checks the folders: only the program's own
+    /// one ends the session when it goes
+    owner: bool,
 }
 
 impl Default for WatcherManager {
@@ -268,18 +446,24 @@ impl Default for WatcherManager {
 impl WatcherManager {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(None),
-            problem: Mutex::new(None),
+            inner: Arc::default(),
+            problem: Arc::default(),
+            owner: true,
         }
     }
 
     pub fn status(&self) -> WatcherStatus {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.as_ref();
+        let paused = active.and_then(|a| lock_text(&a.flags.settings_problem).clone());
         WatcherStatus {
             running: active.is_some(),
             watched_paths: active.map(|a| a.watched_paths.clone()).unwrap_or_default(),
-            problem: self.problem.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            // Neither hides the other: the user has to repair both
+            problem: match (paused, self.status_problem()) {
+                (Some(paused), Some(folders)) => Some(format!("{paused}。{folders}")),
+                (paused, folders) => paused.or(folders),
+            },
             waiting: 0,
         }
     }
@@ -302,6 +486,10 @@ impl WatcherManager {
         let active = guard.as_ref().context("監控沒有在執行，請先開始監控")?;
         active.flags.import_waiting.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn status_problem(&self) -> Option<String> {
+        self.problem.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub(crate) fn set_problem(&self, problem: Option<String>) {
@@ -341,7 +529,7 @@ impl WatcherManager {
         if let Some(mut active) = guard.take() {
             active.flags.stop.store(true, Ordering::SeqCst);
             active.flags.cancel_jobs.store(cancel_jobs, Ordering::SeqCst);
-            // Dropping RecommendedWatcher ends the notify callback and closes tx
+            // Dropping RecommendedWatcher ends the notify callback
             drop(active._watcher);
             Ok(active.worker.take())
         } else {
@@ -397,6 +585,39 @@ impl WatcherManager {
         self.spawn_watch(paths, missing, Some(app), db, queue, WatcherOptions::default())
     }
 
+    /// Start with the program. Without readable settings nobody knows what to watch, so this
+    /// waits until they are repaired or reset. Blocks meanwhile.
+    pub fn start_when_settings_can_be_read(
+        &self,
+        load_settings: impl Fn() -> Result<AppSettings>,
+        app: Option<AppHandle>,
+        db: Arc<Mutex<Database>>,
+        queue: Arc<TaskQueue>,
+        options: WatcherOptions,
+        tell: impl Fn(),
+    ) {
+        let mut told: Option<String> = None;
+        let settings = loop {
+            match load_settings() {
+                Ok(settings) => break settings,
+                Err(e) => {
+                    let problem = format!("{e:#}");
+                    if told.as_ref() != Some(&problem) {
+                        self.set_problem(Some(problem.clone()));
+                        told = Some(problem);
+                        tell();
+                    }
+                    thread::sleep(options.settings_retry_delay);
+                }
+            }
+        };
+        if told.is_some() && *lock_text(&self.problem) == told {
+            self.set_problem(None);
+        }
+        self.start_on_launch(&settings, app, db, queue, options);
+        tell();
+    }
+
     /// Start with the program, if the user asked for that. The program opens either way,
     /// so a reason not to start only ends up in the status.
     pub fn start_on_launch(
@@ -449,33 +670,12 @@ impl WatcherManager {
             Self::join_worker(handle, worker_join_timeout);
         }
 
-        let (tx, rx): (Sender<DetectedPath>, Receiver<DetectedPath>) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let (watcher, folders) = watch_folders(&paths, &tx)?;
+        let watched_paths: Vec<String> =
+            paths.iter().map(|path| path.to_string_lossy().to_string()).collect();
+
         let flags = SessionFlags::default();
-
-        let mut watcher = RecommendedWatcher::new(
-            move |res: notify::Result<Event>| {
-                match res {
-                    Ok(event) => {
-                        for (path, kind) in extract_detected_paths(&event) {
-                            let _ = tx.send(DetectedPath { path, kind });
-                        }
-                    }
-                    Err(e) => eprintln!("watcher: notify error: {:#}", e),
-                }
-            },
-            Config::default(),
-        )
-        .context("Failed to create filesystem watcher")?;
-
-        let mut watched_paths = Vec::new();
-        for path in &paths {
-            watcher
-                .watch(path, RecursiveMode::Recursive)
-                .with_context(|| format!("Failed to watch {}", path.display()))?;
-            watched_paths.push(path.to_string_lossy().to_string());
-        }
-
-        let worker_flags = flags.clone();
         let suppressions = Arc::new(PathSuppression::default());
         // Without an app (tests) nothing runs the queue by itself
         if let Some(app) = app.clone() {
@@ -490,24 +690,22 @@ impl WatcherManager {
 
         persist_stability_warns(&db, &options.stability);
 
-        let worker_suppressions = Arc::clone(&suppressions);
-        let worker_queue = Arc::clone(&queue);
-        let folders = watched_paths.clone();
-        let worker = thread::Builder::new()
-            .name("dam-watcher-ingest".into())
-            .spawn(move || {
-                ingest_worker(
-                    rx,
-                    worker_flags,
-                    folders,
-                    app,
-                    db,
-                    worker_suppressions,
-                    worker_queue,
-                    options,
-                )
-            })
-            .context("Failed to spawn watcher ingest worker")?;
+        let session = Session {
+            missing: missing.to_vec(),
+            app: app.clone(),
+            check_interval: options.folder_check_interval,
+            events: tx,
+            flags: flags.clone(),
+        };
+        let worker = {
+            let (flags, folders) = (flags.clone(), watched_paths.clone());
+            thread::Builder::new()
+                .name("dam-watcher-ingest".into())
+                .spawn(move || {
+                    ingest_worker(rx, flags, folders, app, db, suppressions, queue, options)
+                })
+                .context("Failed to spawn watcher ingest worker")?
+        };
 
         let mut guard = self
             .inner
@@ -519,25 +717,131 @@ impl WatcherManager {
             flags,
             worker: Some(worker),
         });
-        drop(guard);
         // The user and the program opening can start at the same moment
-        if let Some(other) = replaced {
+        if let Some(other) = &replaced {
             other.flags.stop.store(true, Ordering::SeqCst);
         }
-        self.set_problem(
-            (!missing.is_empty())
-                .then(|| format!("{}，只監控其他資料夾", missing_folders_message(missing))),
-        );
+        self.set_problem(folders_problem(&session.missing, &[]));
+        drop(guard);
+        drop(replaced);
+
+        let manager = Self {
+            inner: Arc::clone(&self.inner),
+            problem: Arc::clone(&self.problem),
+            owner: false,
+        };
+        let started = thread::Builder::new()
+            .name("dam-watcher-folders".into())
+            .spawn(move || manager.keep_folders_watched(session, folders));
+        if let Err(e) = started {
+            app_log::warn(&format!("watcher: folders are not checked: {e}"));
+        }
         Ok(self.status())
+    }
+
+    /// Watches the folders that are there with a new system watch. The worker stays, so
+    /// nothing it was told or found out is lost. Its next look finds what arrived meanwhile.
+    fn watch_again(&self, session: &Session, folders: &mut [WatchedFolder]) -> Result<()> {
+        let there: Vec<PathBuf> =
+            folders.iter().map(|f| f.path.clone()).filter(|path| path.is_dir()).collect();
+        let (watcher, watched) = watch_folders(&there, &session.events)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Watcher lock poisoned: {}", e))?;
+        // Sessions are only ended under this lock
+        let Some(active) = guard
+            .as_mut()
+            .filter(|_| !session.flags.stop.load(Ordering::SeqCst))
+        else {
+            return Ok(());
+        };
+        let old = std::mem::replace(&mut active._watcher, watcher);
+        for folder in folders.iter_mut() {
+            folder.probe = None;
+        }
+        for folder in watched {
+            if let Some(known) = folders.iter_mut().find(|f| f.path == folder.path) {
+                *known = folder;
+            }
+        }
+        self.set_problem(folders_problem(&session.missing, &lost_folders(folders)));
+        drop(guard);
+        drop(old);
+        let _ = session
+            .events
+            .send(DetectedPath { path: PathBuf::new(), kind: look_again_kind });
+        Ok(())
+    }
+
+    /// Runs beside the worker until the session ends
+    fn keep_folders_watched(&self, session: Session, mut folders: Vec<WatchedFolder>) {
+        let (interval, flags) = (session.check_interval, &session.flags);
+        loop {
+            let started = Instant::now();
+            while started.elapsed() < interval {
+                if flags.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(interval.min(Duration::from_millis(200)));
+            }
+            match check_folders(&mut folders) {
+                FolderCheck::Same => continue,
+                FolderCheck::Lost => {}
+                FolderCheck::Back => match self.watch_again(&session, &mut folders) {
+                    Ok(()) => {
+                        if let Some(app) = &session.app {
+                            let _ = app.emit(status_event_name, ());
+                        }
+                        continue;
+                    }
+                    Err(e) => app_log::warn(&format!("watcher: starting again failed: {e:#}")),
+                },
+            }
+            let Some(problem) = folders_problem(&session.missing, &lost_folders(&folders)) else {
+                continue;
+            };
+            {
+                let _guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if flags.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let told = self.status_problem().as_ref() == Some(&problem);
+                self.set_problem(Some(problem.clone()));
+                if told {
+                    continue;
+                }
+            }
+            app_log::warn(&format!("watcher: {problem}"));
+            if let Some(app) = &session.app {
+                crate::browser_links::notify(app, false, problem);
+                let _ = app.emit(status_event_name, ());
+            }
+        }
     }
 }
 
 impl Drop for WatcherManager {
     fn drop(&mut self) {
+        if !self.owner {
+            return;
+        }
         if let Ok(Some(handle)) = self.request_stop() {
             Self::join_worker(handle, Duration::from_secs(2));
         }
     }
+}
+
+fn lock_text(text: &Mutex<Option<String>>) -> MutexGuard<'_, Option<String>> {
+    text.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lost_folders(folders: &[WatchedFolder]) -> Vec<String> {
+    folders
+        .iter()
+        .filter(|folder| folder.probe.is_none())
+        .map(|folder| folder.path.to_string_lossy().to_string())
+        .collect()
 }
 
 fn lock_db(db: &Mutex<Database>) -> Result<MutexGuard<'_, Database>> {
@@ -609,6 +913,48 @@ impl Database {
             self.set_watched_state(&video, "left")?;
         }
         tx.commit()
+    }
+
+    /// Folders a watcher has looked through
+    pub(crate) fn looked_through_folders(&self) -> SqliteResult<Vec<PathBuf>> {
+        self.conn
+            .prepare("SELECT path FROM WatchSeen WHERE state = 'folder'")?
+            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect()
+    }
+
+    /// The file is listed, but its content is still to be read. `kind`: of the event that
+    /// brought it
+    fn remember_unfinished(&self, file_id: i64, kind: &str) -> SqliteResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO UnfinishedFiles (file_id, kind) VALUES (?1, ?2)",
+            params![file_id, kind],
+        )?;
+        Ok(())
+    }
+
+    fn forget_unfinished(&self, file_id: i64) -> SqliteResult<()> {
+        self.conn
+            .execute("DELETE FROM UnfinishedFiles WHERE file_id = ?1", params![file_id])?;
+        Ok(())
+    }
+
+    /// Path and kind of the files in `folders` whose content is still to be read
+    pub(crate) fn unfinished_files(
+        &self,
+        folders: &[String],
+    ) -> SqliteResult<Vec<(String, &'static str)>> {
+        let folders: Vec<String> = folders.iter().map(|f| normalize_db_path(f)).collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, u.kind = ?1 FROM UnfinishedFiles u JOIN Files f ON f.id = u.file_id",
+        )?;
+        let mut files = stmt
+            .query_map(params![waiting_kind], |row| {
+                Ok((row.get(0)?, if row.get(1)? { waiting_kind } else { "missed" }))
+            })?
+            .collect::<SqliteResult<Vec<(String, &'static str)>>>()?;
+        files.retain(|(path, _)| folders.iter().any(|folder| Path::new(path).starts_with(folder)));
+        Ok(files)
     }
 
     fn is_left(&self, path: &str, size: u64) -> bool {
@@ -700,12 +1046,14 @@ impl Database {
     }
 }
 
-/// Videos that arrived in `folders` while nothing was watching
+/// Videos that arrived in `folders` while nothing was watching, or whose events were lost.
+/// `known`: on its way already
 fn missed_videos(
     folders: &[String],
     db: &Mutex<Database>,
     options: &ScanWalkOptions,
     stop: &AtomicBool,
+    known: impl Fn(&Path) -> bool,
 ) -> Result<Vec<ScannedFile>> {
     let mut walks = Vec::new();
     for folder in folders {
@@ -725,6 +1073,7 @@ fn missed_videos(
     for (folder, disk, walk) in walks {
         missed.extend(guard.new_since_last_look(folder, disk, &options.exclude_patterns, walk)?);
     }
+    missed.retain(|file| !known(&file.path));
     if missed.iter().filter(|file| file.size > 0).count() > max_unasked_videos {
         let tx = guard.immediate_tx()?;
         for file in missed.iter().filter(|file| file.size > 0) {
@@ -734,6 +1083,121 @@ fn missed_videos(
         missed.retain(|file| file.size == 0);
     }
     Ok(missed)
+}
+
+/// A file that was not complete when it was looked at
+struct Unfinished {
+    /// Of the event that brought it: decides whether it may be moved
+    kind: &'static str,
+    /// Listed in the library, but nothing was read from it yet
+    listed: bool,
+    seen: Option<FileSample>,
+    /// When it first looked like `seen`
+    seen_since: Instant,
+    next_look: Instant,
+}
+
+impl Unfinished {
+    fn new(kind: &'static str, listed: bool, seen: Option<FileSample>, wait: Duration) -> Self {
+        let now = Instant::now();
+        Self { kind, listed, seen, seen_since: now, next_look: now + wait }
+    }
+}
+
+/// The file is not deleted: the drive or the watched folder that holds it cannot be reached
+fn is_away(path: &str, folders: &[String]) -> bool {
+    let watched = folders.iter().map(|f| normalize_db_path(f).into()).collect();
+    !Path::new(path).exists() && DriveCheck::new(watched).is_offline(path)
+}
+
+struct Finished {
+    file: Unfinished,
+    size: u64,
+    /// Not really: open for so long that it is listed anyway
+    held: bool,
+}
+
+/// The next file of `unfinished` that did not change since the last look and is not open
+/// any more, or for too long. Looks at one file at most, and never waits for it.
+fn next_finished(
+    unfinished: &mut HashMap<String, Unfinished>,
+    options: &WatcherOptions,
+    folders: &[String],
+    db: &Mutex<Database>,
+) -> Option<(DetectedPath, Finished)> {
+    let (key, file) = unfinished.iter_mut().min_by_key(|(_, file)| file.next_look)?;
+    if file.next_look > Instant::now() {
+        return None;
+    }
+    let (key, path) = (key.clone(), PathBuf::from(key));
+    file.next_look = Instant::now() + options.retry_delay;
+    let sample = || file_stability::sample_file(&path);
+    let now = match sample() {
+        Ok(Some(now)) => now,
+        Ok(None) => {
+            if is_away(&key, folders) {
+                return None;
+            }
+            if unfinished.remove(&key).is_some_and(|file| file.listed) {
+                let forgotten = lock_db(db).and_then(|guard| {
+                    let row = guard.get_file_by_path(&key)?;
+                    Ok(row.map_or(Ok(()), |row| guard.forget_unfinished(row.id))?)
+                });
+                if let Err(e) = forgotten {
+                    app_log::warn(&format!("watcher: {key} is gone but stays noted: {e:#}"));
+                }
+            }
+            return None;
+        }
+        Err(_) => return None,
+    };
+    if now.size == 0 || Some(now) != file.seen {
+        file.seen = Some(now);
+        file.seen_since = Instant::now();
+        return None;
+    }
+    let held = file_stability::is_held(&path);
+    if held {
+        let limit = options.stability.held_degrade_after;
+        if file.listed || limit.is_zero() || file.seen_since.elapsed() < limit {
+            return None;
+        }
+    }
+    // The writer may have added more and left while the program looked for it
+    if !matches!(sample(), Ok(Some(again)) if again == now) {
+        return None;
+    }
+    let file = unfinished.remove(&key)?;
+    Some((DetectedPath { path, kind: file.kind }, Finished { file, size: now.size, held }))
+}
+
+/// Events in their order. Changes are judged by what is on disk when their turn comes, so
+/// one for each file is enough.
+#[derive(Default)]
+struct EventQueue {
+    events: VecDeque<DetectedPath>,
+    changes: HashSet<PathBuf>,
+}
+
+impl EventQueue {
+    fn push(&mut self, event: DetectedPath) {
+        if !event.repeats() || self.changes.insert(event.path.clone()) {
+            self.events.push_back(event);
+        }
+    }
+
+    fn pop(&mut self) -> Option<DetectedPath> {
+        let event = self.events.pop_front()?;
+        if event.repeats() {
+            self.changes.remove(&event.path);
+        }
+        Some(event)
+    }
+
+    /// True when another file waits for its turn
+    fn has_other_than(&self, path: &Path) -> bool {
+        self.events.iter().any(|event| event.path != path)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -751,38 +1215,67 @@ fn ingest_worker(
         stop: stop_flag,
         cancel_jobs,
         import_waiting,
+        settings_problem,
     } = flags;
     let mut recent: VecDeque<(String, Instant)> = VecDeque::new();
     // Videos of a folder that arrived as a whole. Files copied in one by one also
     // send their own event, which goes first
     let mut in_folder: VecDeque<DetectedPath> = VecDeque::new();
-    // Still being written when the wait ended; their next change starts another wait
-    let mut unfinished: HashSet<String> = HashSet::new();
+    let mut events = EventQueue::default();
+    let mut unfinished: HashMap<String, Unfinished> = HashMap::new();
+    // Which library `unfinished` was read from: a restored backup has notes of its own
+    let mut library = None;
 
-    // The folders are being watched by now, so nothing slips in between
-    let walk_options = ScanWalkOptions {
-        exclude_patterns: app
-            .as_ref()
-            .map(|app| pipeline::load_settings(app).scan_exclude_patterns)
-            .unwrap_or_default(),
+    // None without an app, unless a test has its own
+    let load_settings = || match (&app, &options.settings_dir) {
+        (Some(app), _) => pipeline::load_settings(app).map(Some),
+        (None, Some(dir)) => crate::settings::SettingsStore::new(dir).load().map(Some),
+        (None, None) => Ok(None),
     };
-    match missed_videos(&folders, &db, &walk_options, &stop_flag) {
-        Ok(missed) => {
-            for ScannedFile { path, size, .. } in missed {
-                if size == 0 {
-                    unfinished.insert(path.to_string_lossy().to_string());
-                } else {
-                    in_folder.push_back(DetectedPath { path, kind: "missed" });
-                }
+    // Shown in the status until the settings can be read again
+    let pause = |error: &anyhow::Error| {
+        let error = format!("{error:#}");
+        crate::commands::persist_settings_warning(&db, &error);
+        let problem = format!("{error}。新影片暫不匯入，修好後會自動補收");
+        if lock_text(&settings_problem).replace(problem.clone()).as_ref() != Some(&problem) {
+            if let Some(app) = &app {
+                let _ = app.emit(status_event_name, ());
             }
         }
-        Err(e) => app_log::warn(&format!("watcher: looking for missed videos failed: {e:#}")),
-    }
-    if let Some(app) = app.as_ref().filter(|_| !stop_flag.load(Ordering::SeqCst)) {
-        tell_waiting(app, &db, &folders);
-    }
+    };
+    // Set while the settings cannot be read. New videos are left where they are until then,
+    // so the folders are looked through again
+    let mut next_look: Option<Instant> = None;
+    // The user has already said yes to these, but not to what came since
+    let mut waiting_again: Vec<PathBuf> = Vec::new();
 
     while !stop_flag.load(Ordering::SeqCst) {
+        match lock_db(&db) {
+            Ok(guard) if library != Some(guard.instance()) => {
+                library = Some(guard.instance());
+                unfinished.retain(|_, file| !file.listed);
+                match guard.unfinished_files(&folders) {
+                    Ok(files) => {
+                        for (path, kind) in files {
+                            let file = Unfinished::new(kind, true, None, Duration::ZERO);
+                            unfinished.insert(path, file);
+                        }
+                    }
+                    Err(e) => {
+                        app_log::warn(&format!("watcher: unfinished files lookup failed: {e:#}"))
+                    }
+                }
+                // The folders are being watched by now, so nothing slips in between
+                events.push(DetectedPath { path: PathBuf::new(), kind: look_again_kind });
+            }
+            Ok(_) => {}
+            Err(e) => app_log::warn(&format!("watcher: {e:#}")),
+        }
+        if next_look.is_some_and(|at| at <= Instant::now()) {
+            next_look = Some(Instant::now() + options.settings_retry_delay);
+            events.push(DetectedPath { path: PathBuf::new(), kind: look_again_kind });
+        }
+
         // Asked again while they are still being taken: once is enough
         if import_waiting.swap(false, Ordering::SeqCst)
             && !in_folder.iter().any(|d| d.kind == waiting_kind)
@@ -801,36 +1294,101 @@ fn ingest_worker(
             }
         }
 
-        let wait = Duration::from_millis(if in_folder.is_empty() { 200 } else { 0 });
-        let detected = match rx.recv_timeout(wait) {
-            Ok(d) => d,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let Some(d) = in_folder.pop_front() else { continue };
-                let key = d.path.to_string_lossy();
-                let size = d.path.metadata().map_or(0, |m| m.len());
-                // Taken by its own event, or called off by the user, since it was listed
-                let settled = |guard: &Database| {
-                    guard.is_left(&key, size)
-                        || matches!(guard.get_file_by_path(&key), Ok(Some(_)))
-                };
-                if db.lock().is_ok_and(|guard| settled(&guard)) {
-                    continue;
-                }
-                d
+        let open = loop {
+            match rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(mpsc::TryRecvError::Empty) => break true,
+                Err(mpsc::TryRecvError::Disconnected) => break false,
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let (detected, resumed) = if let Some(event) = events.pop() {
+            (event, None)
+        } else if !open {
+            break;
+        } else if let Some(d) = in_folder.pop_front() {
+            let key = d.path.to_string_lossy();
+            let size = d.path.metadata().map_or(0, |m| m.len());
+            // Taken by its own event, or called off by the user, since it was listed
+            let settled = |guard: &Database| {
+                guard.is_left(&key, size) || matches!(guard.get_file_by_path(&key), Ok(Some(_)))
+            };
+            if db.lock().is_ok_and(|guard| settled(&guard)) {
+                continue;
+            }
+            (d, None)
+        } else if let Some((d, file)) = next_look
+            .is_none()
+            .then(|| next_finished(&mut unfinished, &options, &folders, &db))
+            .flatten()
+        {
+            (d, Some(file))
+        } else {
+            if let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) {
+                events.push(event);
+            }
+            continue;
         };
 
         if stop_flag.load(Ordering::SeqCst) {
             break;
         }
 
-        let path_key = detected.path.to_string_lossy().to_string();
-        // A change is judged by size below: the last one may follow right after another
-        if detected.kind != "modified"
-            && is_duplicate(&mut recent, &path_key, options.debounce_window)
-        {
+        if detected.kind == look_again_kind {
+            let walk_options = match load_settings() {
+                Ok(settings) => ScanWalkOptions {
+                    exclude_patterns: settings.unwrap_or_default().scan_exclude_patterns,
+                },
+                Err(e) => {
+                    pause(&e);
+                    next_look = Some(Instant::now() + options.settings_retry_delay);
+                    continue;
+                }
+            };
+            next_look = None;
+            let coming: HashSet<&Path> = in_folder.iter().map(|d| d.path.as_path()).collect();
+            let known = |path: &Path| {
+                unfinished.contains_key(&normalize_db_path(&path.to_string_lossy()))
+                    || coming.contains(path)
+                    || suppressions.is_suppressed(path)
+            };
+            match missed_videos(&folders, &db, &walk_options, &stop_flag, known) {
+                Ok(missed) => {
+                    for ScannedFile { path, size, .. } in missed {
+                        let kind = "missed";
+                        if size > 0 {
+                            in_folder.push_back(DetectedPath { path, kind });
+                            continue;
+                        }
+                        let file = Unfinished::new(kind, false, None, Duration::ZERO);
+                        unfinished.insert(normalize_db_path(&path.to_string_lossy()), file);
+                    }
+                }
+                Err(e) => {
+                    app_log::warn(&format!("watcher: looking for missed videos failed: {e:#}"))
+                }
+            }
+            lock_text(&settings_problem).take();
+            for path in waiting_again.drain(..) {
+                in_folder.push_back(DetectedPath { path, kind: waiting_kind });
+            }
+            if let Some(app) = app.as_ref().filter(|_| !stop_flag.load(Ordering::SeqCst)) {
+                tell_waiting(app, &db, &folders);
+            }
             continue;
+        }
+
+        let path_key = normalize_db_path(&detected.path.to_string_lossy());
+        if resumed.is_none() {
+            // Looked at again when its time has come
+            if unfinished.contains_key(&path_key) {
+                continue;
+            }
+            // A change is judged by size below: the last one may follow right after another
+            if detected.kind != "modified"
+                && is_duplicate(&mut recent, &path_key, options.debounce_window)
+            {
+                continue;
+            }
         }
 
         if detected.path.is_dir() {
@@ -859,9 +1417,8 @@ fn ingest_worker(
 
         // Modify(Data): only refresh rows that grew after a prior ingest
         // (held-degrade partial). Skip unknown paths (Create owns first ingest)
-        // unless their first wait ended before the write did,
         // and skip when disk size has not grown past the DB size (#54).
-        if detected.kind == "modified" {
+        if detected.kind == "modified" && resumed.is_none() {
             let disk_size = match fs::metadata(&detected.path) {
                 Ok(meta) if meta.is_file() => meta.len(),
                 _ => continue,
@@ -869,7 +1426,6 @@ fn ingest_worker(
             let existing_size = match db.lock() {
                 Ok(guard) => match guard.get_file_by_path(&path_key) {
                     Ok(Some(row)) => row.size,
-                    Ok(None) if unfinished.contains(&path_key) => 0,
                     Ok(None) => continue,
                     Err(_) => continue,
                 },
@@ -880,18 +1436,51 @@ fn ingest_worker(
             }
         }
 
-        let waited_before = unfinished.remove(&path_key);
+        // Listed while a program was still writing it
+        let was_listed = resumed.as_ref().is_some_and(|done| done.file.listed);
+        let set_aside = |listed| {
+            let seen = file_stability::sample_file(&detected.path).ok().flatten();
+            Unfinished::new(detected.kind, listed, seen, options.retry_delay)
+        };
 
-        // I/O outside DB lock: wait for write stability then confirm size
-        let stop_for_wait = Arc::clone(&stop_flag);
-        let stability = options.stability.clone();
-        let (scanned, held_degraded) = match prepare_scanned_file(
-            &detected.path,
-            &stability,
-            move || stop_for_wait.load(Ordering::SeqCst),
-        ) {
+        // I/O outside DB lock: wait for write stability then confirm size. Files that are
+        // done must not wait long for one that is not
+        let mut gave_way = false;
+        let patience = options.retry_delay.max(
+            options.stability.poll_interval * options.stability.stable_checks.saturating_add(2),
+        );
+        let wait_started = Instant::now();
+        let prepared = match &resumed {
+            Some(done) => Ok(Some((
+                ScannedFile {
+                    path: detected.path.clone(),
+                    size: done.size,
+                    mtime: crate::ffmpeg::file_mtime_unix(&detected.path),
+                },
+                done.held,
+            ))),
+            None => prepare_scanned_file(&detected.path, &options.stability, || {
+                rx.try_iter().for_each(|event| events.push(event));
+                gave_way = wait_started.elapsed() > patience
+                    && (!in_folder.is_empty()
+                        || !unfinished.is_empty()
+                        || events.has_other_than(&detected.path));
+                gave_way || stop_flag.load(Ordering::SeqCst)
+            }),
+        };
+        let (scanned, held_degraded) = match prepared {
             Ok(Some(prepared)) => prepared,
-            Ok(None) => continue,
+            Ok(None) => {
+                if gave_way || is_away(&path_key, &folders) {
+                    unfinished.insert(path_key, set_aside(false));
+                }
+                continue;
+            }
+            // A lost network drive may answer with any error
+            Err(_) if is_away(&path_key, &folders) => {
+                unfinished.insert(path_key, set_aside(false));
+                continue;
+            }
             Err(e) => {
                 eprintln!(
                     "watcher: skip ingest for {}: {:#}",
@@ -899,10 +1488,7 @@ fn ingest_worker(
                     e
                 );
                 if matches!(e.downcast_ref(), Some(StabilityError::TimedOut { .. })) {
-                    unfinished.insert(path_key.clone());
-                    if waited_before {
-                        continue;
-                    }
+                    unfinished.insert(path_key.clone(), set_aside(false));
                 }
                 let _ = emit_event(
                     app.as_ref(),
@@ -939,7 +1525,31 @@ fn ingest_worker(
             None => continue,
         };
 
-        let settings = app.as_ref().map(pipeline::load_settings);
+        let settings = match load_settings() {
+            Ok(settings) => settings,
+            Err(e) => {
+                // Without the exclude rules and folders of the user the file stays as it is
+                pause(&e);
+                next_look.get_or_insert(Instant::now() + options.settings_retry_delay);
+                if let Some(done) = resumed {
+                    // The look does not find those that are listed already
+                    unfinished.insert(path_key, done.file);
+                } else if detected.kind == waiting_kind {
+                    // A look leaves these to the user, who has already answered
+                    waiting_again.push(detected.path.clone());
+                }
+                let _ = emit_event(
+                    app.as_ref(),
+                    WatcherFileEvent {
+                        path: path_str,
+                        kind: detected.kind.to_string(),
+                        file_id: None,
+                        error: Some(format!("{e:#}")),
+                    },
+                );
+                continue;
+            }
+        };
 
         // Scan exclude patterns also apply to watcher ingest (#96)
         if let Some(ref settings) = settings {
@@ -965,8 +1575,18 @@ fn ingest_worker(
             }
         }
 
+        // From here to the queue the file goes by its id, which names another video once a
+        // backup is restored
+        let claim = moving::try_claim(&db, Work::TakeIn);
+        let same_library = lock_db(&db).is_ok_and(|guard| library == Some(guard.instance()));
+        let Some(_taking_in) = claim.ok().filter(|_| same_library) else {
+            let file = resumed.map_or_else(|| set_aside(false), |done| done.file);
+            unfinished.insert(path_key, file);
+            continue;
+        };
+
         // Short lock: register only
-        let (imported, jobs) = {
+        let (imported, jobs, incomplete, unchanged) = {
             let db_guard = match db.lock() {
                 Ok(g) => g,
                 Err(e) => {
@@ -974,17 +1594,53 @@ fn ingest_worker(
                     continue;
                 }
             };
-            let compute_phash = settings
-                .as_ref()
-                .map(|s| s.scan_compute_phash)
-                .unwrap_or(true);
+            // The user said no while the folder was away
+            if detected.kind == waiting_kind && db_guard.is_left(&path_str, scanned.size) {
+                continue;
+            }
+            let before = db_guard.get_file_by_path(&path_str).ok().flatten();
+            // Content of a file that is still open says nothing about the finished one
+            let incomplete = held_degraded
+                && (was_listed || before.as_ref().is_none_or(|row| row.size != scanned.size));
+            let unchanged = before.as_ref().is_some_and(|row| {
+                row.size == scanned.size && row.mtime.is_some() && row.mtime == scanned.mtime
+            });
+            if was_listed {
+                // The user removed it from the library meanwhile
+                let Some(row) = before else { continue };
+                // Or scanned it after it was complete, and decides about the rest as well
+                let was_read = row.phash.is_some() || row.media_probed_mtime == row.mtime;
+                if !incomplete && unchanged && was_read {
+                    if let Err(e) = db_guard.forget_unfinished(row.id) {
+                        app_log::warn(&format!("watcher: {path_str} stays noted: {e}"));
+                    }
+                    continue;
+                }
+                if let Err(e) = db_guard.clear_content_info(row.id) {
+                    app_log::warn(&format!("watcher: old content info of {path_str} stays: {e}"));
+                }
+            }
+            let compute_phash = !incomplete
+                && settings
+                    .as_ref()
+                    .map(|s| s.scan_compute_phash)
+                    .unwrap_or(true);
             match scanner::import_files_pending_phash(
                 &db_guard,
                 &[scanned],
                 Some(&suppressions),
                 compute_phash,
             ) {
-                Ok((entries, jobs)) => (entries.into_iter().next(), jobs),
+                Ok((entries, jobs)) => {
+                    let entry = entries.into_iter().next();
+                    if let Some(entry) = entry.as_ref().filter(|_| incomplete) {
+                        let noted = db_guard.remember_unfinished(entry.file_id, detected.kind);
+                        if let Err(e) = noted {
+                            app_log::warn(&format!("watcher: {path_str} is not noted: {e}"));
+                        }
+                    }
+                    (entry, jobs, incomplete, unchanged)
+                }
                 Err(e) => {
                     eprintln!("watcher: import failed for {}: {:#}", path_str, e);
                     let _ = emit_event(
@@ -1019,6 +1675,22 @@ fn ingest_worker(
             continue;
         };
 
+        if incomplete {
+            unfinished.insert(path_key, set_aside(true));
+            if !was_listed {
+                let _ = emit_event(
+                    app.as_ref(),
+                    WatcherFileEvent {
+                        path: path_str,
+                        kind: detected.kind.to_string(),
+                        file_id: Some(entry.file_id),
+                        error: None,
+                    },
+                );
+            }
+            continue;
+        }
+
         // Suspected near-phash / path collision: keep row but do not auto-enqueue pipeline
         let blocks_pipeline = {
             match db.lock() {
@@ -1031,7 +1703,7 @@ fn ingest_worker(
         };
 
         let file_id = entry.file_id;
-        let is_new = entry.is_new;
+        let is_new = entry.is_new || was_listed;
 
         // ffprobe media info outside DB lock; failures leave fields empty (#130)
         if let Err(e) = scanner::fill_media_info_for_imported(&db, std::slice::from_ref(&entry)) {
@@ -1053,7 +1725,9 @@ fn ingest_worker(
 
         // Path already known and no phash work: do not re-enqueue pipeline
         // (documented: known path with no phash job -> don't enqueue)
-        if !is_new && jobs.is_empty() {
+        // A file that is reported twice has no phash yet, but its jobs are on their way
+        let queued = unchanged && queue.has_active_job(file_id).unwrap_or(false);
+        if !is_new && (jobs.is_empty() || queued) {
             eprintln!(
                 "watcher: path dedup skip queue for existing file_id {}",
                 file_id
@@ -1063,7 +1737,20 @@ fn ingest_worker(
 
         // Submit phash then pipeline to the shared queue (same-file serial FIFO)
         if cancel_jobs.load(Ordering::SeqCst) {
+            // Still noted, and the next start must not take it for a file that was handled
+            if was_listed {
+                if let Err(e) = lock_db(&db).and_then(|guard| Ok(guard.clear_content_info(file_id)?))
+                {
+                    app_log::warn(&format!("watcher: content info of file {file_id} stays: {e:#}"));
+                }
+            }
             break;
+        }
+
+        if was_listed {
+            if let Err(e) = lock_db(&db).and_then(|guard| Ok(guard.forget_unfinished(file_id)?)) {
+                app_log::warn(&format!("watcher: file {file_id} stays noted: {e:#}"));
+            }
         }
 
         for job in jobs {
@@ -1097,7 +1784,7 @@ fn ingest_worker(
 
         // Soften options when this path is an already-organized library row
         // (e.g. move landed under watch and suppress window missed)
-        let Some(app_handle) = app.as_ref() else {
+        let Some(settings) = settings else {
             // Headless tests: enqueue pipeline with override as-is (no settings soften)
             match queue.enqueue_pipeline(file_id, base_options, Some(Arc::clone(&cancel_jobs))) {
                 Ok(job_id) => {
@@ -1115,7 +1802,6 @@ fn ingest_worker(
             }
             continue;
         };
-        let settings = settings.unwrap_or_else(|| pipeline::load_settings(app_handle));
         let pipeline_opts = {
             let db_guard = match db.lock() {
                 Ok(g) => g,
@@ -1466,6 +2152,10 @@ mod tests {
         let options = WatcherOptions {
             stability,
             debounce_window: Duration::from_millis(20),
+            settings_dir: None,
+            settings_retry_delay: Duration::from_millis(20),
+            retry_delay: Duration::from_millis(200),
+            folder_check_interval: Duration::from_millis(100),
             pipeline_override: Some(PipelineOptions {
                 enable_scrape: false,
                 enable_move: false,
@@ -1540,7 +2230,7 @@ mod tests {
         let options = ScanWalkOptions {
             exclude_patterns: excluded.iter().map(|rule| rule.to_string()).collect(),
         };
-        let new = missed_videos(&folders, db, &options, &AtomicBool::new(false)).unwrap();
+        let new = missed_videos(&folders, db, &options, &AtomicBool::new(false), |_| false).unwrap();
         (new.len(), waiting_in(db, dir))
     }
 
@@ -1732,6 +2422,209 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Its drive may only be unplugged. A file that was deleted is not coming back
+    #[test]
+    fn a_listed_file_is_awaited_while_its_drive_is_away() {
+        let dir = unique_temp_dir("awaited");
+        let (drive, away) = (dir.join("drive"), dir.join("away"));
+        fs::create_dir_all(&drive).unwrap();
+        let path = drive.join("open.mp4");
+        fs::write(&path, b"half").unwrap();
+        let key = normalize_db_path(&path.to_string_lossy());
+        let folders = [drive.to_string_lossy().to_string()];
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+        {
+            let guard = db.lock().unwrap();
+            let id = guard.insert_file(&key, 4, None).unwrap();
+            guard.remember_unfinished(id, waiting_kind).unwrap();
+        }
+        let noted = |folder: &str| {
+            db.lock().unwrap().unfinished_files(&[folder.to_string()]).unwrap()
+        };
+        assert_eq!(noted(&folders[0]), [(key.clone(), waiting_kind)]);
+        assert!(noted("/another folder").is_empty());
+
+        let options = WatcherOptions { retry_delay: Duration::ZERO, ..Default::default() };
+        let file = Unfinished::new(waiting_kind, true, None, Duration::ZERO);
+        let mut unfinished = HashMap::from([(key.clone(), file)]);
+        let mut next = || next_finished(&mut unfinished, &options, &folders, &db);
+        assert!(next().is_none(), "seen for the first time");
+        fs::rename(&drive, &away).unwrap();
+        assert!(next().is_none());
+        assert_eq!(noted(&folders[0]).len(), 1);
+        fs::rename(&away, &drive).unwrap();
+        let (detected, done) = next().expect("back");
+        assert_eq!((detected.kind, done.size, done.held), (waiting_kind, 4, false));
+
+        unfinished.insert(key, done.file);
+        fs::remove_file(&path).unwrap();
+        assert!(next_finished(&mut unfinished, &options, &folders, &db).is_none());
+        assert!(unfinished.is_empty() && noted(&folders[0]).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_was_moved_is_not_unfinished_any_more() {
+        let db = Database::new(":memory:").unwrap();
+        let id = db.insert_file("/in/a.mp4", 4, None).unwrap();
+        db.remember_unfinished(id, "created").unwrap();
+        let noted = || db.unfinished_files(&["/in".into(), "/library".into()]).unwrap().len();
+        db.update_file_status(id, "processing").unwrap();
+        assert_eq!(noted(), 1);
+        db.heal_moved_path(id, "/in/a.mp4", "/library/My own name.mp4").unwrap();
+        assert_eq!(noted(), 0);
+    }
+
+    #[test]
+    fn a_listed_file_is_not_offered_for_media_info() {
+        let db = Database::new(":memory:").unwrap();
+        let id = db.insert_file("/in/a.mp4", 4, None).unwrap();
+        let offered = || {
+            let first = db.list_files_needing_media_info(10).unwrap().len();
+            first + db.list_files_without_any_media_info().unwrap().len()
+        };
+        for (mtime, media_probed_mtime) in [(None, None), (Some(2), Some(1)), (Some(2), Some(2))] {
+            let info = crate::database::FileMediaInfoUpdate {
+                mtime,
+                media_probed_mtime,
+                ..Default::default()
+            };
+            db.update_file_media_info(id, &info).unwrap();
+            assert!(offered() > 0);
+            db.remember_unfinished(id, "created").unwrap();
+            assert_eq!(offered(), 0, "{mtime:?} {media_probed_mtime:?}");
+            db.forget_unfinished(id).unwrap();
+        }
+    }
+
+    /// The user stops while the media info of the finished file is read. Needs ffprobe or a
+    /// stand-in, else nothing is read
+    #[test]
+    fn a_listed_file_is_taken_after_a_stop_in_the_middle() {
+        let dir = unique_temp_dir("stopped");
+        let path = dir.join("done.mp4");
+        fs::write(&path, b"complete").unwrap();
+        let db = Arc::new(Mutex::new(Database::new(":memory:").unwrap()));
+        {
+            let guard = db.lock().unwrap();
+            let id = guard.insert_file(path.to_str().unwrap(), 8, None).unwrap();
+            guard.remember_unfinished(id, "created").unwrap();
+        }
+        let jobs = || db.lock().unwrap().list_jobs_with_status(&["queued"]).unwrap().len();
+        for stopped in [true, false] {
+            let queue = Arc::new(TaskQueue::with_concurrency(1));
+            queue.bind_database(Arc::clone(&db)).unwrap();
+            let flags = SessionFlags::default();
+            flags.cancel_jobs.store(stopped, Ordering::SeqCst);
+            let (_events, rx) = mpsc::channel();
+            let worker = {
+                let (flags, db) = (flags.clone(), Arc::clone(&db));
+                let folders = vec![dir.to_string_lossy().to_string()];
+                thread::spawn(move || {
+                    let suppressions = Arc::new(PathSuppression::default());
+                    let options = WatcherOptions::for_tests();
+                    ingest_worker(rx, flags, folders, None, db, suppressions, queue, options)
+                })
+            };
+            let started = Instant::now();
+            while !worker.is_finished() && jobs() == 0 && started.elapsed() < Duration::from_secs(10) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(worker.is_finished(), stopped);
+            flags.stop.store(true, Ordering::SeqCst);
+            worker.join().unwrap();
+            assert_eq!(jobs() > 0, !stopped);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Windows: the folder is there again, but the old handle, and so the watch, is dead
+    #[test]
+    fn a_folder_lost_for_a_moment_is_noticed() {
+        let dir = unique_temp_dir("probe");
+        let alive = Arc::new(AtomicBool::new(true));
+        let probe = {
+            let alive = Arc::clone(&alive);
+            Box::new(move || alive.load(Ordering::SeqCst))
+        };
+        let away = dir.join("away");
+        let mut folders = [
+            WatchedFolder { path: dir.clone(), probe: Some(probe) },
+            WatchedFolder { path: away.clone(), probe: Some(Box::new(|| true)) },
+        ];
+        assert_eq!(check_folders(&mut folders), FolderCheck::Same);
+        alive.store(false, Ordering::SeqCst);
+        assert_eq!(check_folders(&mut folders), FolderCheck::Back);
+        assert_eq!(lost_folders(&folders), [dir.display().to_string()]);
+        // Until a new session took over
+        assert_eq!(check_folders(&mut folders), FolderCheck::Back);
+
+        folders[0].probe = Some(folder_probe(&dir));
+        folders[1].probe = Some(folder_probe(&away));
+        assert_eq!(check_folders(&mut folders), FolderCheck::Lost);
+        assert_eq!(check_folders(&mut folders), FolderCheck::Same, "still away");
+        fs::create_dir_all(&away).unwrap();
+        assert_eq!(check_folders(&mut folders), FolderCheck::Back);
+    }
+
+    #[test]
+    fn lost_events_make_the_watcher_look_again() {
+        let dir = unique_temp_dir("overflow");
+        fs::write(dir.join("missed.mp4"), b"nobody told").unwrap();
+        let lost = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        let detected = detect(&lost);
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].kind, look_again_kind);
+        assert!(detect(&Event::new(EventKind::Other)).is_empty());
+
+        let mut queue = EventQueue::default();
+        for _ in 0..3 {
+            detect(&lost).into_iter().for_each(|d| queue.push(d));
+        }
+        assert!(queue.pop().is_some() && queue.pop().is_none(), "one look is enough");
+    }
+
+    #[test]
+    fn a_look_leaves_out_what_is_on_its_way() {
+        let dir = unique_temp_dir("known");
+        let db = Mutex::new(Database::new(":memory:").unwrap());
+        assert_eq!(look(&db, &dir, &[]), (0, 0));
+        for i in 0..=max_unasked_videos {
+            fs::write(dir.join(format!("{i}.mp4")), b"new").unwrap();
+        }
+        let folders = [dir.to_string_lossy().to_string()];
+        let new = missed_videos(
+            &folders,
+            &db,
+            &ScanWalkOptions::default(),
+            &AtomicBool::new(false),
+            |path| path.ends_with("0.mp4"),
+        );
+        assert_eq!(new.unwrap().len(), max_unasked_videos, "not too many without it");
+        assert_eq!(waiting_in(&db, &dir), 0);
+    }
+
+    #[test]
+    fn changes_of_one_file_are_queued_once() {
+        let mut queue = EventQueue::default();
+        let event = |name: &str, kind| DetectedPath { path: PathBuf::from(name), kind };
+        for (name, kind) in [
+            ("a", "created"),
+            ("a", "modified"),
+            ("b", "modified"),
+            ("a", "modified"),
+            ("a", "moved"),
+        ] {
+            queue.push(event(name, kind));
+        }
+        assert_eq!(queue.pop().unwrap().kind, "created");
+        assert_eq!(queue.pop().unwrap().kind, "modified");
+        // It may have been judged too early
+        queue.push(event("a", "modified"));
+        let left: Vec<_> = std::iter::from_fn(|| queue.pop()).map(|d| (d.path, d.kind)).collect();
+        let expected = [("b", "modified"), ("a", "moved"), ("a", "modified")];
+        assert_eq!(left, expected.map(|(name, kind)| (PathBuf::from(name), kind)));
+    }
+
     #[test]
     fn is_duplicate_debounces_same_path() {
         let mut recent = VecDeque::new();
@@ -1739,5 +2632,390 @@ mod tests {
         assert!(!is_duplicate(&mut recent, "/a/b.mp4", window));
         assert!(is_duplicate(&mut recent, "/a/b.mp4", window));
         assert!(!is_duplicate(&mut recent, "/a/c.mp4", window));
+    }
+
+    /// Waits for the watcher; the limit is only for a test that fails
+    fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Runs `ingest_worker` on a folder whose settings the test can break
+    fn with_ingest_worker(
+        label: &str,
+        test: impl FnOnce(&Path, &SessionFlags, &Arc<Mutex<Database>>, &mpsc::Sender<DetectedPath>),
+    ) {
+        let dir = unique_temp_dir(label);
+        let videos = dir.join("videos");
+        fs::create_dir_all(&videos).unwrap();
+        fs::write(dir.join("settings.json"), "{}").unwrap();
+        let db = Database::new(dir.join("library.db").to_str().unwrap()).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let queue = Arc::new(TaskQueue::with_concurrency(1));
+        queue.bind_database(Arc::clone(&db)).unwrap();
+        let flags = SessionFlags::default();
+        let options = WatcherOptions {
+            stability: StabilityOptions::for_tests(),
+            debounce_window: Duration::from_millis(20),
+            retry_delay: Duration::from_millis(200),
+            folder_check_interval: Duration::from_millis(100),
+            settings_dir: Some(dir.clone()),
+            settings_retry_delay: Duration::from_millis(50),
+            pipeline_override: Some(PipelineOptions {
+                enable_scrape: false,
+                enable_move: false,
+                enable_preview: false,
+            }),
+        };
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let (flags, db) = (flags.clone(), Arc::clone(&db));
+            let folders = vec![videos.to_string_lossy().to_string()];
+            thread::spawn(move || {
+                let suppressions = Arc::new(PathSuppression::default());
+                ingest_worker(rx, flags, folders, None, db, suppressions, queue, options)
+            })
+        };
+        test(&dir, &flags, &db, &tx);
+        flags.stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn add_videos(dir: &Path, names: std::ops::Range<usize>) -> Vec<PathBuf> {
+        let add = |n| {
+            let path = dir.join("videos").join(format!("{n}.mp4"));
+            fs::write(&path, format!("video {n}")).unwrap();
+            path
+        };
+        names.map(add).collect()
+    }
+
+    /// Videos that wait for the user, who then says yes
+    fn answer_for(paths: &[PathBuf], flags: &SessionFlags, db: &Arc<Mutex<Database>>) {
+        let guard = db.lock().unwrap();
+        for path in paths {
+            guard.remember_watched(&path.to_string_lossy(), 7, "waiting").unwrap();
+        }
+        flags.import_waiting.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn an_answer_is_not_used_for_videos_that_came_after_it() {
+        with_ingest_worker("later_videos", |dir, flags, db, _| {
+            let folders = [dir.join("videos").to_string_lossy().to_string()];
+            let imported_and_waiting = || {
+                let guard = db.lock().unwrap();
+                let waiting = guard.waiting_videos(&folders).unwrap().len();
+                (guard.count_files().unwrap(), waiting)
+            };
+            thread::sleep(Duration::from_millis(200));
+            fs::write(dir.join("settings.json"), "{broken").unwrap();
+            answer_for(&add_videos(dir, 0..2), flags, db);
+            eventually("the status tells", || lock_text(&flags.settings_problem).is_some());
+            // More than are taken in without asking
+            add_videos(dir, 2..62);
+
+            fs::write(dir.join("settings.json"), "{}").unwrap();
+            eventually("the two are imported", || imported_and_waiting().0 >= 2);
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(imported_and_waiting(), (2, 60));
+        });
+    }
+
+    #[test]
+    fn a_short_break_leaves_none_of_the_answered_videos_behind() {
+        with_ingest_worker("short_break", |dir, flags, db, _| {
+            let count = || db.lock().unwrap().count_files().unwrap();
+            thread::sleep(Duration::from_millis(200));
+            answer_for(&add_videos(dir, 0..14), flags, db);
+            eventually("some are imported", || count() >= 3);
+            fs::write(dir.join("settings.json"), "{broken").unwrap();
+            eventually("the status tells", || lock_text(&flags.settings_problem).is_some());
+            fs::write(dir.join("settings.json"), "{}").unwrap();
+            eventually("all are imported", || count() == 14);
+        });
+    }
+
+    #[test]
+    fn videos_that_arrive_while_the_settings_are_broken_are_taken_in_afterwards() {
+        with_ingest_worker("broken_settings", |dir, flags, db, tx| {
+            let settings = dir.join("settings.json");
+            let arrive = |name: &str| {
+                let path = dir.join("videos").join(name);
+                fs::write(&path, name).unwrap();
+                tx.send(DetectedPath { path, kind: "created" }).unwrap();
+            };
+            let count = || db.lock().unwrap().count_files().unwrap();
+            let problem = || lock_text(&flags.settings_problem).clone();
+            arrive("before.mp4");
+            eventually("the first video", || count() == 1);
+            assert_eq!(problem(), None);
+
+            fs::write(&settings, "{broken").unwrap();
+            arrive("during.mp4");
+            eventually("the status tells", || problem().is_some());
+            assert!(problem().unwrap().contains("補收"));
+            thread::sleep(Duration::from_millis(200));
+            assert_eq!(count(), 1, "its exclude rules are not known");
+
+            fs::write(&settings, "{}").unwrap();
+            eventually("the video is caught up on", || count() == 2);
+            assert_eq!(problem(), None);
+        });
+    }
+
+    /// Opens `name` in place of the library, as a restore does
+    fn swap_library(db: &Mutex<Database>, name: &Path, fill: impl Fn(&Database)) {
+        let library = Database::new(name.to_str().unwrap()).unwrap();
+        fill(&library);
+        *db.lock().unwrap() = library;
+    }
+
+    /// A video that was listed while it was being written
+    fn list_unfinished(db: &Database, path: &Path) {
+        let path = normalize_db_path(&path.to_string_lossy());
+        let id = db.insert_file(&path, 1, None).unwrap();
+        db.remember_unfinished(id, "created").unwrap();
+    }
+
+    fn noted(db: &Mutex<Database>, dir: &Path) -> Vec<String> {
+        let folders = [dir.join("videos").to_string_lossy().to_string()];
+        let files = db.lock().unwrap().unfinished_files(&folders).unwrap();
+        files.into_iter().map(|(path, _)| path).collect()
+    }
+
+    #[test]
+    fn a_listed_file_is_read_after_the_settings_were_broken() {
+        with_ingest_worker("listed_and_broken", |dir, flags, db, tx| {
+            let video = add_videos(dir, 0..1).remove(0);
+            thread::sleep(Duration::from_millis(200));
+            swap_library(db, &dir.join("library.db"), |library| {
+                if library.count_files().unwrap() > 0 {
+                    library.delete_file_record(1).unwrap();
+                }
+                list_unfinished(library, &video);
+            });
+            // Wakes the worker, which sees the file once. Its turn comes while they are broken
+            let path = dir.join("videos").join("none.mp4");
+            tx.send(DetectedPath { path, kind: "modified" }).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            fs::write(dir.join("settings.json"), "{broken").unwrap();
+            eventually("the status tells", || lock_text(&flags.settings_problem).is_some());
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(noted(db, dir).len(), 1);
+            fs::write(dir.join("settings.json"), "{}").unwrap();
+            eventually("it is read", || noted(db, dir).is_empty());
+            assert_eq!(lock_text(&flags.settings_problem).clone(), None);
+            assert_eq!(db.lock().unwrap().count_files().unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn nothing_is_taken_in_while_a_backup_is_restored() {
+        with_ingest_worker("restoring", |dir, _, db, tx| {
+            thread::sleep(Duration::from_millis(200));
+            let restoring = moving::claim(db, Work::Restore);
+            let path = add_videos(dir, 0..1).remove(0);
+            tx.send(DetectedPath { path, kind: "created" }).unwrap();
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(db.lock().unwrap().count_files().unwrap(), 0);
+            drop(restoring);
+            eventually("it is imported", || db.lock().unwrap().count_files().unwrap() == 1);
+        });
+    }
+
+    /// Taking in, making assets again, restoring and overwriting all at once
+    #[test]
+    fn work_that_shares_the_library_neither_stops_nor_keeps_it() {
+        use crate::commands::{
+            regenerate_assets, resolve_path_collision, restore_database_backup,
+            RegenerateAssetsRequest,
+        };
+        with_ingest_worker("all_at_once", |dir, _, db, tx| {
+            let (source, desired) = (dir.join("new.mp4"), dir.join("old.mp4"));
+            let place = desired.to_str().unwrap();
+            let card = {
+                let guard = db.lock().unwrap();
+                let card = guard.insert_file(source.to_str().unwrap(), 3, None).unwrap();
+                let old = guard.insert_file(place, 3, None).unwrap();
+                guard.mark_path_collision_atomic(card, place, Some(old)).unwrap();
+                card
+            };
+            let backups = dir.join("backups");
+            let backup = crate::db_backup::create_backup(db, &backups, 3, false).unwrap();
+            let backup = PathBuf::from(backup.path);
+            let queue = Arc::new(TaskQueue::with_concurrency(1));
+            queue.bind_database(Arc::clone(db)).unwrap();
+            let restore = || {
+                let patience = Duration::from_secs(20);
+                restore_database_backup(db, &queue, &backup, &backups, 3, patience)
+            };
+            let started = Instant::now();
+            let on = || started.elapsed() < Duration::from_secs(3);
+            let (tell, told) = mpsc::channel();
+            thread::scope(|threads| {
+                let done = tell.clone();
+                threads.spawn(move || {
+                    for n in (0..).take_while(|_| on()) {
+                        let path = add_videos(dir, n..n + 1).remove(0);
+                        tx.send(DetectedPath { path, kind: "created" }).unwrap();
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    done.send(("arrive", 1)).unwrap();
+                });
+                let (done, queue2) = (tell.clone(), &queue);
+                threads.spawn(move || {
+                    let runtime = tokio::runtime::Runtime::new().unwrap();
+                    let settings = AppSettings::default();
+                    let mut good = 0;
+                    while on() {
+                        let request = RegenerateAssetsRequest {
+                            file_ids: vec![],
+                            compute_phash: true,
+                            generate_cover: true,
+                            generate_sprite: false,
+                            force: true,
+                        };
+                        let rerun = regenerate_assets(db, queue2, &settings, request, None);
+                        match runtime.block_on(rerun) {
+                            Ok(_) => good += 1,
+                            Err(e) => assert!(e.contains("正在還原備份"), "{e}"),
+                        }
+                        thread::sleep(Duration::from_millis(60));
+                    }
+                    done.send(("rerun", good)).unwrap();
+                });
+                let done = tell.clone();
+                threads.spawn(move || {
+                    let mut good = 0;
+                    while on() {
+                        match restore() {
+                            Ok(_) => good += 1,
+                            Err(e) => assert!(e.contains("正在掃描"), "{e}"),
+                        }
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                    done.send(("restore", good)).unwrap();
+                });
+                let (done, queue2) = (tell.clone(), &queue);
+                let (source, desired) = (&source, &desired);
+                threads.spawn(move || {
+                    let mut good = 0;
+                    while on() {
+                        fs::write(source, "new").unwrap();
+                        fs::write(desired, "old").unwrap();
+                        let trash = |_: &Path| Ok(());
+                        good += resolve_path_collision(db, queue2, card, "overwrite", true, trash)
+                            .is_ok() as i32;
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    done.send(("overwrite", good)).unwrap();
+                });
+                for _ in 0..4 {
+                    let (what, good) = told.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| {
+                        // The threads would be waited for without end
+                        eprintln!("stuck: {:?}", moving::restore_blocker(db));
+                        std::process::abort()
+                    });
+                    eprintln!("{what}: {good} went through");
+                    assert!(good > 0, "{what}");
+                }
+            });
+            restore().unwrap();
+            eventually("videos are taken in", || db.lock().unwrap().count_files().unwrap() > 2);
+            eventually("nothing is kept", || moving::try_claim(db, Work::Restore).is_ok());
+        });
+    }
+
+    /// The restored library has its own notes, and does not know what was listed since
+    #[test]
+    fn a_restored_library_is_looked_at_afresh() {
+        with_ingest_worker("restored", |dir, _, db, _| {
+            let videos = add_videos(dir, 0..2);
+            // Both stay open for now, so they are only listed
+            let open: Vec<_> = videos.iter().map(|v| fs::read(v).unwrap()).collect();
+            for video in &videos {
+                fs::write(video, "").unwrap();
+            }
+            swap_library(db, &dir.join("later.db"), |library| list_unfinished(library, &videos[0]));
+            thread::sleep(Duration::from_millis(400));
+            assert_eq!(noted(db, dir).len(), 1);
+            swap_library(db, &dir.join("backup.db"), |library| {
+                let folder = dir.join("videos");
+                let disk = disk_number(&folder);
+                let sql = "INSERT INTO WatchSeen (path, size, state, exclude_rules)
+                           VALUES (?1, ?2, 'folder', '')";
+                let folder = normalize_db_path(&folder.to_string_lossy());
+                library.conn.execute(sql, params![folder, disk as i64]).unwrap();
+                list_unfinished(library, &videos[1]);
+            });
+            for (video, content) in videos.iter().zip(open) {
+                fs::write(video, content).unwrap();
+            }
+            eventually("both are read", || {
+                noted(db, dir).is_empty() && db.lock().unwrap().count_files().unwrap() == 2
+            });
+        });
+    }
+
+    #[test]
+    fn broken_settings_and_a_lost_folder_are_both_told() {
+        let dir = unique_temp_dir("both_problems");
+        let db = Arc::new(Mutex::new(Database::new(":memory:").unwrap()));
+        let queue = Arc::new(TaskQueue::with_concurrency(1));
+        let manager = WatcherManager::new();
+        let options = WatcherOptions::default();
+        manager.spawn_watch(vec![dir.clone()], &[], None, db, queue, options).unwrap();
+        let paused = {
+            let guard = manager.inner.lock().unwrap();
+            Arc::clone(&guard.as_ref().unwrap().flags.settings_problem)
+        };
+        *lock_text(&paused) = Some("settings".into());
+        assert_eq!(manager.status().problem.as_deref(), Some("settings"));
+        manager.set_problem(Some("folder".into()));
+        assert_eq!(manager.status().problem.as_deref(), Some("settings。folder"));
+        lock_text(&paused).take();
+        assert_eq!(manager.status().problem.as_deref(), Some("folder"));
+        manager.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_watcher_starts_once_broken_settings_are_repaired() {
+        let dir = unique_temp_dir("repaired_settings");
+        let videos = dir.join("videos");
+        fs::create_dir_all(&videos).unwrap();
+        let store = crate::settings::SettingsStore::new(&dir);
+        let watch = AppSettings {
+            watch_on_startup: true,
+            scan_directories: vec![videos.to_string_lossy().to_string()],
+            ..AppSettings::default()
+        };
+        for (repaired, starts) in [(watch, true), (AppSettings::default(), false)] {
+            fs::write(dir.join("settings.json"), "{broken").unwrap();
+            let manager = WatcherManager::new();
+            let db = Arc::new(Mutex::new(Database::new(":memory:").unwrap()));
+            let queue = Arc::new(TaskQueue::with_concurrency(1));
+            let options = WatcherOptions {
+                settings_retry_delay: Duration::from_millis(20),
+                ..WatcherOptions::default()
+            };
+            thread::scope(|threads| {
+                threads.spawn(|| {
+                    let load = || store.load();
+                    manager.start_when_settings_can_be_read(load, None, db, queue, options, || {})
+                });
+                eventually("the reason", || manager.status().problem.is_some());
+                store.save(&repaired).unwrap();
+            });
+            assert_eq!(manager.is_running(), starts);
+            assert_eq!(manager.status().problem, None, "the file is fine now");
+            manager.stop().unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -8,7 +8,7 @@ pub use crate::batch_organize::{
 };
 pub use crate::commands::{
     add_file_tag, cancel_backfill_media_info, clear_error_logs, clear_file_tags,
-    enqueue_pipeline_jobs, execute_batch_organize, get_all_files, get_error_logs,
+    enqueue_pipeline_jobs, enqueue_selected_files, execute_batch_organize, get_all_files, get_error_logs,
     get_error_logs_filtered, get_file_detail, get_file_tags, get_folder_tree,
     get_last_undoable_organize_batch, get_or_create_tag, get_scrape_choice_pending, get_settings,
     insert_error_log, list_actor_categories, list_duplicate_tombstones, list_studio_categories,

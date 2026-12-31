@@ -332,7 +332,7 @@ export interface ScrapeCandidate {
   studio?: string | null;
   performers: string[];
   thumbnailUrl?: string | null;
-  /** scenes | jav */
+  /** scenes | jav | stashdb */
   kind: string;
   summary?: string | null;
   tags?: string[];
@@ -485,10 +485,11 @@ export interface WallVersion {
   height: number | null;
 }
 
-/** What came of an `idam://` link opened in the browser, or what watching needs */
+/** What came of an `idam://` link opened in the browser or of a restore, or what watching needs */
 export interface LinkNotice {
   ok: boolean;
   message: string;
+  restore?: boolean;
 }
 
 /** One search result on SubtitleCat */
@@ -667,6 +668,13 @@ export interface MissingCleanupResult {
   skippedPersonalDataRowCount: number;
   skippedOfflineRowCount?: number;
   orphanCacheSkippedBusy?: boolean;
+}
+
+export interface SettingsReset {
+  /** Where the broken file is now; null when it was already gone */
+  kept: string | null;
+  /** Waiting moves that were stopped; they can be retried */
+  stoppedJobs: number;
 }
 
 /** get_settings_command response (flatten AppSettings + env override metadata) */
@@ -848,6 +856,8 @@ export interface TaskQueueJobView {
   maxAttempts: number;
   error: string | null;
   retryable: boolean;
+  /** Its video was about to be moved when the settings were reset */
+  stoppedByReset: boolean;
 }
 
 export interface TaskQueueStatus {
@@ -869,6 +879,10 @@ export interface EnqueueResult {
   jobIds: number[];
   enqueued: number;
   skipped: number;
+  /** Files past the limit of one request; ask again for these */
+  notQueued: number[];
+  /** Why one-click organize could not do more */
+  notice?: string | null;
 }
 
 /** #73 batch organize preview row */
@@ -923,6 +937,8 @@ export interface OrganizeExecuteResult {
   skipped: number;
   failed: number;
   planChanged: number;
+  /** Part of `failed`: nobody could tell whether the move went through */
+  unfinished?: number;
   items: OrganizeBatchItem[];
 }
 

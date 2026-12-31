@@ -1,7 +1,9 @@
 //! ThePornDB official REST client (#103).
 //! Concepts only from public API docs / community plugins — no AGPL code copied.
 
-use crate::scraper::{ScrapedMetadata, SourceFailure};
+use crate::follows::number_key;
+use crate::number_rules::NumberFinder;
+use crate::scraper::{hold_back, wait_for_turn, ScrapedMetadata, SourceFailure};
 use crate::settings::{
     sanitize_error_message, settings_secrets, warn_theporndb_insecure_url_if_needed, AppSettings,
 };
@@ -16,12 +18,9 @@ use std::time::Duration;
 #[allow(non_upper_case_globals)]
 const source_key: &str = "theporndb";
 
-/// Cap Retry-After sleep so manual scrape is not blocked for long (DAM review).
+/// `ScrapeCandidate::kind` of a StashDB scene, whose id is stored as it is
 #[allow(non_upper_case_globals)]
-const max_retry_after_secs: u64 = 5;
-
-#[allow(non_upper_case_globals)]
-const default_backoff_secs: u64 = 2;
+pub(crate) const stashdb_kind: &str = "stashdb";
 
 #[allow(non_upper_case_globals)]
 const remote_id_safe: &str = r"^[A-Za-z0-9_-]+$";
@@ -93,7 +92,7 @@ pub(crate) async fn read_answer(mut resp: reqwest::Response) -> Result<String, S
     Ok(encoding.decode(&body).0.into_owned())
 }
 
-fn parse_retry_after_header(value: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+pub(crate) fn parse_retry_after_header(value: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
     let raw = value?.to_str().ok()?.trim();
     if raw.is_empty() {
         return None;
@@ -111,7 +110,7 @@ pub struct ScrapeCandidate {
     pub studio: Option<String>,
     pub performers: Vec<String>,
     pub thumbnail_url: Option<String>,
-    /// scenes | jav
+    /// scenes | jav | stashdb
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
@@ -132,7 +131,8 @@ fn bearer_headers(settings: &AppSettings) -> Result<Vec<(String, String)>, Sourc
             source_key,
             "ThePornDB Bearer token not configured",
             false,
-        ));
+        )
+        .not_asked());
     }
     Ok(vec![(
         "Authorization".to_string(),
@@ -140,7 +140,7 @@ fn bearer_headers(settings: &AppSettings) -> Result<Vec<(String, String)>, Sourc
     )])
 }
 
-fn base_url(settings: &AppSettings) -> String {
+pub(crate) fn base_url(settings: &AppSettings) -> String {
     let trimmed = settings.theporndb_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         "https://api.theporndb.net".to_string()
@@ -162,6 +162,8 @@ async fn get_json(
     // #122: warn before sending Bearer over non-https (localhost exempt)
     warn_theporndb_insecure_url_if_needed(&settings.theporndb_url);
     let headers = bearer_headers(settings)?;
+    let source = base_url(settings);
+    wait_for_turn(source_key, &source, settings.theporndb_source.request_interval_ms).await?;
     let (status, text, retry_after) = probe(url, headers).await.map_err(|e| {
         SourceFailure::new(
             source_key,
@@ -171,14 +173,10 @@ async fn get_json(
     })?;
 
     if status == 429 {
-        let wait = retry_after
-            .unwrap_or(default_backoff_secs)
-            .min(max_retry_after_secs);
-        // Sleep outside any DB lock (caller must not hold the lock).
-        tokio::time::sleep(Duration::from_secs(wait)).await;
+        hold_back(&source, retry_after);
         return Err(SourceFailure::new(
             source_key,
-            format!("ThePornDB HTTP 429 — backoff {wait}s then degrade"),
+            "ThePornDB HTTP 429 — degrade to next source",
             true,
         )
         .with_status(429));
@@ -376,7 +374,21 @@ pub fn scene_value_to_scraped(scene: &serde_json::Value, kind: &str) -> Option<S
     Some(candidate_to_scraped(&candidate))
 }
 
+/// What the user picked. It comes back from the page, so its id is checked again
+pub fn picked_to_scraped(mut candidate: ScrapeCandidate) -> Result<ScrapedMetadata, SourceFailure> {
+    if candidate.kind != stashdb_kind {
+        let (kind, id) = validate_remote_id(&candidate.source_id)?;
+        candidate.source_id = format!("{kind}/{id}");
+        candidate.kind = kind;
+    } else if !remote_id_token_regex().is_match(&candidate.source_id) {
+        let message = "StashDB scene id contains invalid characters";
+        return Err(SourceFailure::new(stashdb_kind, message, false));
+    }
+    Ok(candidate_to_scraped(&candidate))
+}
+
 pub fn candidate_to_scraped(candidate: &ScrapeCandidate) -> ScrapedMetadata {
+    let source = if candidate.kind == stashdb_kind { stashdb_kind } else { source_key };
     ScrapedMetadata {
         title: candidate.title.clone(),
         studio: candidate.studio.clone(),
@@ -386,7 +398,7 @@ pub fn candidate_to_scraped(candidate: &ScrapeCandidate) -> ScrapedMetadata {
         tags: candidate.tags.clone(),
         actors: candidate.performers.clone(),
         remote_id: Some(candidate.source_id.clone()),
-        source_key: Some(source_key.to_string()),
+        source_key: Some(source.to_string()),
     }
 }
 
@@ -428,9 +440,11 @@ fn parse_data_object(body: &str) -> Result<Option<serde_json::Value>, SourceFail
     Ok(None)
 }
 
+/// `doubtful` leaves even a single scene to the user
 fn outcome_from_scenes(
     scenes: &[serde_json::Value],
     kind: &str,
+    doubtful: bool,
 ) -> Result<ThePornDbOutcome, SourceFailure> {
     let mut candidates = Vec::new();
     for scene in scenes {
@@ -443,7 +457,7 @@ fn outcome_from_scenes(
             SoftMissKind::EmptyResult,
             format!("ThePornDB {kind} search returned no usable scenes"),
         )),
-        1 => Ok(ThePornDbOutcome::Auto(candidate_to_scraped(&candidates[0]))),
+        1 if !doubtful => Ok(ThePornDbOutcome::Auto(candidate_to_scraped(&candidates[0]))),
         _ => Ok(ThePornDbOutcome::Candidates(candidates)),
     }
 }
@@ -491,24 +505,12 @@ fn is_hard_degrade(err: &SourceFailure) -> bool {
         || (err.retryable_degrade && err.http_status.is_none())
 }
 
-async fn pace_same_source(settings: &AppSettings, prior_requests: &mut u32) {
-    if *prior_requests > 0 {
-        let ms = settings.theporndb_source.request_interval_ms;
-        if ms > 0 {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-        }
-    }
-    *prior_requests = prior_requests.saturating_add(1);
-}
-
 async fn fetch_by_remote_id(
     settings: &AppSettings,
     probe: &JsonGetProbe,
     remote_id: &str,
-    prior_requests: &mut u32,
 ) -> Result<ThePornDbOutcome, SourceFailure> {
     let (kind, id) = validate_remote_id(remote_id)?;
-    pace_same_source(settings, prior_requests).await;
     let url = format!("{}/{}/{}", base_url(settings), kind, urlencoding_path(&id));
     let (status, text) = get_json(settings, probe, url).await?;
     if status == 404 {
@@ -537,7 +539,6 @@ async fn fetch_by_hash(
     probe: &JsonGetProbe,
     kind: &str,
     phash: &str,
-    prior_requests: &mut u32,
 ) -> Result<ThePornDbOutcome, SourceFailure> {
     let hash = phash.trim();
     if hash.is_empty() {
@@ -546,7 +547,6 @@ async fn fetch_by_hash(
             "ThePornDB hash skipped: empty phash",
         ));
     }
-    pace_same_source(settings, prior_requests).await;
     let url = format!(
         "{}/{}/hash/{}?type=PHASH",
         base_url(settings),
@@ -561,15 +561,37 @@ async fn fetch_by_hash(
         ));
     }
     let scenes = parse_data_array(&text)?;
-    outcome_from_scenes(&scenes, kind)
+    outcome_from_scenes(&scenes, kind, false)
 }
 
+/// Whether the work names a number and it is not the file's
+fn has_other_number(scene: &serde_json::Value, number: &str, settings: &AppSettings) -> bool {
+    let finder = NumberFinder::new(&settings.number_rules);
+    let named: Vec<String> = ["sku", "title"]
+        .into_iter()
+        .filter_map(|key| finder.find(json_string(scene, key)?))
+        .map(|found| found.number)
+        .collect();
+    !named.is_empty() && !named.iter().any(|other| same_number(number, other))
+}
+
+/// `300MIUM-123` is also listed as `MIUM-123`
+fn same_number(a: &str, b: &str) -> bool {
+    let (a, b) = (number_key(a), number_key(b));
+    let short = |key: &str| {
+        let maker = key.trim_start_matches(|c: char| c.is_ascii_digit());
+        (key.len() - maker.len() == 3).then(|| maker.to_string())
+    };
+    a == b || short(&a).as_ref() == Some(&b) || short(&b).as_ref() == Some(&a)
+}
+
+/// `number` is the one in the file name: a single hit with another one is not applied
 async fn fetch_by_parse(
     settings: &AppSettings,
     probe: &JsonGetProbe,
     kind: &str,
     parse: &str,
-    prior_requests: &mut u32,
+    number: Option<&str>,
 ) -> Result<ThePornDbOutcome, SourceFailure> {
     let q = parse.trim();
     if q.is_empty() {
@@ -578,7 +600,6 @@ async fn fetch_by_parse(
             "ThePornDB parse skipped: empty query",
         ));
     }
-    pace_same_source(settings, prior_requests).await;
     let url = format!(
         "{}/{}?parse={}&q={}",
         base_url(settings),
@@ -594,7 +615,10 @@ async fn fetch_by_parse(
         ));
     }
     let scenes = parse_data_array(&text)?;
-    outcome_from_scenes(&scenes, kind)
+    let doubtful = number.is_some_and(|number| {
+        scenes.iter().any(|s| scene_id(s).is_some() && has_other_number(s, number, settings))
+    });
+    outcome_from_scenes(&scenes, kind, doubtful)
 }
 
 fn urlencoding_query(value: &str) -> String {
@@ -651,10 +675,9 @@ pub async fn scrape_with_theporndb(
     }
     // Force token check early (also redacts later errors).
     let _ = bearer_headers(settings)?;
-    let mut prior_requests = 0u32;
 
     if let Some(id) = known_remote_id.map(str::trim).filter(|s| !s.is_empty()) {
-        match fetch_by_remote_id(settings, probe, id, &mut prior_requests).await {
+        match fetch_by_remote_id(settings, probe, id).await {
             Ok(outcome) => return Ok(outcome),
             Err(e) if e.http_status == Some(429) || e.retryable_degrade => return Err(e),
             Err(e) => {
@@ -671,7 +694,7 @@ pub async fn scrape_with_theporndb(
     let primary_kind = if number.is_some() { "jav" } else { "scenes" };
 
     if let Some(hash) = phash.map(str::trim).filter(|s| !s.is_empty()) {
-        match fetch_by_hash(settings, probe, primary_kind, hash, &mut prior_requests).await {
+        match fetch_by_hash(settings, probe, primary_kind, hash).await {
             Ok(outcome) => return Ok(outcome),
             Err(e) if is_hard_degrade(&e) => return Err(e),
             Err(e) if is_soft_miss(&e) => {
@@ -682,7 +705,7 @@ pub async fn scrape_with_theporndb(
                 );
                 // Misclassified JAV (or scenes) should retry the other kind once
                 let alt = other_kind(primary_kind);
-                match fetch_by_hash(settings, probe, alt, hash, &mut prior_requests).await {
+                match fetch_by_hash(settings, probe, alt, hash).await {
                     Ok(outcome) => return Ok(outcome),
                     Err(e2) if is_hard_degrade(&e2) => return Err(e2),
                     Err(e2) => {
@@ -705,13 +728,14 @@ pub async fn scrape_with_theporndb(
     }
 
     // Primary kind may use extracted JAV code; alternate kind uses the original stem
-    let parse_query = number.unwrap_or_else(|| stem.clone());
+    let number = number.as_deref();
+    let parse_query = number.unwrap_or(&stem);
     match fetch_by_parse(
         settings,
         probe,
         primary_kind,
-        &parse_query,
-        &mut prior_requests,
+        parse_query,
+        number,
     )
     .await
     {
@@ -720,7 +744,7 @@ pub async fn scrape_with_theporndb(
         Err(e) if is_soft_miss(&e) => {
             // Filenames like "Take-12" may look like JAV; retry the other kind with stem
             let alt = other_kind(primary_kind);
-            match fetch_by_parse(settings, probe, alt, &stem, &mut prior_requests).await {
+            match fetch_by_parse(settings, probe, alt, &stem, number).await {
                 Ok(outcome) => Ok(outcome),
                 Err(e2) if is_hard_degrade(&e2) => Err(e2),
                 Err(e2) => Err(SourceFailure::new(
@@ -779,7 +803,7 @@ mod tests {
         })
         .to_string();
         let scenes = parse_data_array(&body).unwrap();
-        let outcome = outcome_from_scenes(&scenes, "scenes").unwrap();
+        let outcome = outcome_from_scenes(&scenes, "scenes", false).unwrap();
         match outcome {
             ThePornDbOutcome::Auto(meta) => {
                 assert_eq!(meta.remote_id.as_deref(), Some("scenes/aaa"));
@@ -796,7 +820,7 @@ mod tests {
         })
         .to_string();
         let scenes = parse_data_array(&jav_body).unwrap();
-        let outcome = outcome_from_scenes(&scenes, "jav").unwrap();
+        let outcome = outcome_from_scenes(&scenes, "jav", false).unwrap();
         match outcome {
             ThePornDbOutcome::Auto(meta) => {
                 assert_eq!(meta.remote_id.as_deref(), Some("jav/j1"));
@@ -815,7 +839,7 @@ mod tests {
         })
         .to_string();
         let scenes = parse_data_array(&body).unwrap();
-        match outcome_from_scenes(&scenes, "scenes").unwrap() {
+        match outcome_from_scenes(&scenes, "scenes", false).unwrap() {
             ThePornDbOutcome::Candidates(list) => {
                 assert_eq!(list.len(), 2);
                 assert_eq!(list[0].source_id, "scenes/a");
@@ -943,6 +967,8 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.theporndb_source.enabled = true;
         settings.theporndb_api_token = "tok".to_string();
+        // Other tests must not wait for this refusal
+        settings.theporndb_url = "https://refuses.test".to_string();
         let err = rt
             .block_on(scrape_with_theporndb(
                 Path::new("/tmp/x.mp4"),
@@ -1098,6 +1124,56 @@ mod tests {
             !scenes.contains("TAKE-12"),
             "scenes fallback must not reuse extracted JAV code"
         );
+    }
+
+    #[test]
+    fn a_picked_scene_is_stored_under_its_own_source() {
+        let pick = |kind: &str, id: &str| {
+            let mut candidate = scene_value_to_candidate(&sample_scene("a", "T"), "scenes").unwrap();
+            (candidate.kind, candidate.source_id) = (kind.into(), id.into());
+            let scraped = picked_to_scraped(candidate).ok()?;
+            Some((scraped.source_key?, scraped.remote_id?))
+        };
+        let stored = |source: &str, id: &str| Some((source.to_string(), id.to_string()));
+        assert_eq!(pick("stashdb", "1f-2e"), stored("stashdb", "1f-2e"));
+        assert_eq!(pick("scenes", "jav/x"), stored("theporndb", "jav/x"));
+        assert_eq!(pick("stashdb", "../x"), None);
+        assert_eq!(pick("scenes", "../x"), None);
+    }
+
+    #[test]
+    fn a_single_hit_with_another_number_is_the_users_choice() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut settings = AppSettings::default();
+        settings.theporndb_source.enabled = true;
+        settings.theporndb_api_token = "tok".to_string();
+        settings.theporndb_source.request_interval_ms = 0;
+        for (file, sku, title, auto) in [
+            ("ABC-123", Some("ABC-1234"), "Look-alike", false),
+            ("ABC-123", None, "ABC-1234 Look-alike", false),
+            ("ABC-123", Some("abc123"), "Same", true),
+            ("300MIUM-123", Some("MIUM-123"), "Same", true),
+            ("MIUM-123", None, "300MIUM-123 Same", true),
+            ("ABC-123", None, "No number", true),
+            ("Beach Day", Some("ABC-1234"), "File without number", true),
+        ] {
+            let mut scene = sample_scene("one", title);
+            scene["sku"] = serde_json::json!(sku);
+            let body = serde_json::json!({ "data": [scene] }).to_string();
+            let probe: JsonGetProbe = Box::new(move |_, _| {
+                let body = body.clone();
+                Box::pin(async move { Ok((200, body, None)) })
+            });
+            let path = format!("/library/{file}.mp4");
+            let run = scrape_with_theporndb(Path::new(&path), None, &settings, &probe, None);
+            match rt.block_on(run).unwrap() {
+                ThePornDbOutcome::Auto(_) => assert!(auto, "{file} took {sku:?} {title}"),
+                ThePornDbOutcome::Candidates(found) => {
+                    assert!(!auto, "{file} refused {sku:?} {title}");
+                    assert_eq!(found.len(), 1);
+                }
+            }
+        }
     }
 
     #[test]

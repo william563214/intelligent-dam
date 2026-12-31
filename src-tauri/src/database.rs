@@ -2,6 +2,7 @@ use crate::file_status;
 use crate::metadata_merge::{
     self, FieldProvenance as MergeFieldProvenance, MergeConflict, MergeFill, ScrapeMergeInput,
 };
+use crate::missing_reconcile::{may_be_same_place, may_return, DriveCheck};
 use crate::name_aliases::NameKind;
 use crate::path_template::{normalize_db_path, path_lookup_key, FsFileId};
 use crate::phash;
@@ -1035,6 +1036,13 @@ pub struct Database {
     pub(crate) conn: Connection,
     /// On-disk path (`:memory:` for in-memory DBs)
     path: PathBuf,
+    instance: u64,
+}
+
+fn next_instance() -> u64 {
+    #[allow(non_upper_case_globals)]
+    static last: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    last.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 目前程式支援的 schema user_version
@@ -1060,7 +1068,9 @@ pub struct Database {
 /// 20 = AiTagBatches / AiTagItems (tags added through the AI interface)
 /// 21 = Follows / Releases / ReleaseFollows (new releases and wanted list)
 /// 22 = WatchSeen (folders the watcher looked through, videos that wait or stay)
-const SCHEMA_USER_VERSION: i32 = 22;
+/// 23 = RelinkedPaths (where a library row pointed before another copy took it over) /
+///      UnfinishedFiles (listed by the watcher while still being written)
+const SCHEMA_USER_VERSION: i32 = 23;
 
 /// 對外查詢目前程式支援的 schema user_version（備份驗證與整合測試用）
 pub fn current_schema_user_version() -> i32 {
@@ -1088,6 +1098,15 @@ const library_fts_table: &str = "library_fts";
 #[allow(non_upper_case_globals)]
 const library_fts_min_token_chars: usize = 3;
 
+/// As far as the saved size and fingerprint tell
+fn is_same_video(a: &FileRecord, b: &FileRecord) -> bool {
+    let same_phash = match (&a.phash, &b.phash) {
+        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+        _ => true,
+    };
+    a.size == b.size && same_phash
+}
+
 impl Database {
     pub fn new(db_path: &str) -> SqliteResult<Self> {
         let conn = Connection::open(db_path)?;
@@ -1100,6 +1119,7 @@ impl Database {
         let db = Database {
             conn,
             path: PathBuf::from(db_path),
+            instance: next_instance(),
         };
         db.init_schema()?;
         Ok(db)
@@ -1114,6 +1134,7 @@ impl Database {
         let db = Database {
             conn,
             path: path.to_path_buf(),
+            instance: next_instance(),
         };
         db.conn
             .execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")
@@ -1133,6 +1154,11 @@ impl Database {
     /// Absolute or logical path passed to `Database::new`
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Another one once a backup was restored: what was read before may be wrong now
+    pub(crate) fn instance(&self) -> u64 {
+        self.instance
     }
 
     /// True when this handle is not a filesystem database
@@ -1266,6 +1292,10 @@ impl Database {
         // Mid-flight v17 may stamp without path_lookup_key — repair + backfill.
         if version_after >= 17 {
             self.ensure_v17_path_lookup_key()?;
+        }
+        // Mid-flight v23 may stamp without UnfinishedFiles or its trigger — repair.
+        if version_after >= 23 {
+            self.install_ingest_memory_schema()?;
         }
         // #61 / #63: idempotent repair of legacy path strings (no schema bump).
         // Trailing seps + Windows prefixes/separators; NFC rewrite only on macOS.
@@ -1807,6 +1837,7 @@ impl Database {
             20 => self.run_migration_in_tx(20, Self::install_ai_access_schema),
             21 => self.run_migration_in_tx(21, Self::install_follows_schema),
             22 => self.run_migration_in_tx(22, Self::install_watch_seen_schema),
+            23 => self.run_migration_in_tx(23, Self::install_ingest_memory_schema),
             other => {
                 // 用 SqliteFailure 而非 InvalidParameterName
                 // 避免顯示 Invalid parameter name 前綴
@@ -4099,17 +4130,38 @@ impl Database {
         SELECT id, path FROM (
           SELECT id, path FROM Files
           WHERE status != ?1 AND media_probed_mtime IS NULL
+            AND id NOT IN (SELECT file_id FROM UnfinishedFiles)
           UNION ALL
           SELECT id, path FROM Files
           WHERE status != ?1
             AND mtime IS NOT NULL
             AND media_probed_mtime IS NOT NULL
             AND media_probed_mtime != mtime
+            AND id NOT IN (SELECT file_id FROM UnfinishedFiles)
         )
         ORDER BY id ASC
         LIMIT ?2
     ";
 
+    /// Probed files that gave no media field at all. Mostly damaged files, but also files
+    /// whose drive went away during the probe. In any order, so that the same damaged files
+    /// do not take every turn.
+    pub fn list_files_without_any_media_info(&self) -> SqliteResult<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, path FROM Files
+             WHERE status != ?1 AND ({}) = '{codec_bucket_probe_failed}'
+               AND id NOT IN (SELECT file_id FROM UnfinishedFiles)
+             ORDER BY random()",
+            codec_bucket_sql("video_codec")
+        ))?;
+        let rows = stmt.query_map(params![file_status::missing], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect()
+    }
+
+    /// Not those the watcher listed while they were being written: it reads them when they
+    /// are complete, and takes a file that was read before then for one the user looks after.
     /// Paths still needing a probe attempt for background / command backfill (#130 SF3).
     pub fn list_files_needing_media_info(&self, limit: usize) -> SqliteResult<Vec<(i64, String)>> {
         let limit = limit.max(1) as i64;
@@ -4201,6 +4253,7 @@ impl Database {
 
     /// Find another Files row whose phash is within `max_distance` of `phash_hex`.
     /// Considers any `id != exclude_file_id` (order-independent with multi-worker phash).
+    /// Missing rows count only while their drive is not connected.
     /// Skips candidates already suspected-of this file (prevents reverse re-flag).
     /// Caller may only auto-act on the just-phashed `exclude_file_id` (never on the match).
     pub fn find_near_phash_duplicate(
@@ -4214,10 +4267,12 @@ impl Database {
             None => return Ok(None),
         };
 
-        // #74 B2: missing rows are reattach candidates, not dedup keepers
+        // #74 B2: missing rows are reattach candidates, not dedup keepers. A scan also marks
+        // the files of an unplugged drive, which are still there.
+        let mut drives = DriveCheck::new(self.looked_through_folders()?);
         let mut stmt = self.conn.prepare(
-            "SELECT id, phash FROM Files
-             WHERE id != ?1 AND status != ?2 AND phash IS NOT NULL
+            "SELECT id, phash, path, status = ?2 FROM Files
+             WHERE id != ?1 AND phash IS NOT NULL
              ORDER BY id ASC",
         )?;
         let mut rows = stmt.query(params![exclude_file_id, file_status::missing])?;
@@ -4231,6 +4286,9 @@ impl Database {
             if dist > max_distance || best.is_some_and(|(_, best_dist)| dist >= best_dist) {
                 continue;
             }
+            if row.get(3)? && !drives.is_offline(row.get_ref(2)?.as_str()?) {
+                continue;
+            }
             let id = row.get(0)?;
             // Skip rows already suspected-of this file (reverse link)
             if !self.is_suspected_of(id, exclude_file_id)? {
@@ -4239,6 +4297,17 @@ impl Database {
         }
         best.map(|(id, dist)| Ok((self.get_file_by_id(id)?, dist)))
             .transpose()
+    }
+
+    /// Rating, plays or locked fields: things only the user can have put there, and that
+    /// would be gone with the row
+    pub fn has_personal_marks(&self, file_id: i64) -> SqliteResult<bool> {
+        Ok(self.get_file_personal_snapshot(file_id)?.is_some_and(|snap| {
+            snap.rating.is_some()
+                || snap.play_count > 0
+                || snap.last_played_at.is_some()
+                || snap.has_locked_fields
+        }))
     }
 
     /// Files.organized_at set (moved into place), or Metadata / FileTags present:
@@ -4846,6 +4915,65 @@ impl Database {
         )
     }
 
+    /// Like [`Self::heal_moved_path`], for a file at `new_path` that is known to be ours.
+    /// A scan may have imported it as a new video before the move was finished.
+    /// If that entry has data by now, it keeps the file and this one ends as missing.
+    pub fn finish_recovered_move(
+        &self,
+        file_id: i64,
+        expected_old_path: &str,
+        new_path: &str,
+    ) -> SqliteResult<()> {
+        if let Some(owner) = self.find_file_occupying_path(new_path, file_id)? {
+            // These end on their own, so a later try may still join the two entries
+            let busy = self.get_pending_move_to(owner.id)?.is_some()
+                || self.has_running_pipeline_job(owner.id)?;
+            if owner.status != file_status::missing
+                && !busy
+                && !self.is_import_of_moved_file(owner.id, file_id)?
+            {
+                if is_same_video(&owner, &self.get_file_by_id(file_id)?) {
+                    return self.leave_moved_file_to(owner.id, file_id, expected_old_path, new_path);
+                }
+                // The entry of another video, whose file was deleted without a scan since
+                self.update_file_status(owner.id, file_status::missing)?;
+            }
+        }
+        self.heal_moved_path_inner(
+            file_id,
+            expected_old_path,
+            new_path,
+            OrganizedAtWrite::MarkNow,
+            true,
+        )
+    }
+
+    fn leave_moved_file_to(
+        &self,
+        owner_id: i64,
+        file_id: i64,
+        old_path: &str,
+        new_path: &str,
+    ) -> SqliteResult<()> {
+        self.update_file_status(file_id, file_status::missing)?;
+        self.clear_pending_move_to(file_id)?;
+        self.insert_error_log_with_level(
+            "move",
+            Some(file_id),
+            Some(new_path),
+            &format!("搬移已完成，但檔案已是媒體庫 #{owner_id}；原本的 #{file_id} 標為遺失，兩筆資料都保留"),
+            Some(&format!("source={old_path} dest={new_path}")),
+            "warn",
+        )?;
+        Ok(())
+    }
+
+    /// `import_id` is the file of `mover_id`, imported again without any data of its own
+    fn is_import_of_moved_file(&self, import_id: i64, mover_id: i64) -> SqliteResult<bool> {
+        let (import, mover) = (self.get_file_by_id(import_id)?, self.get_file_by_id(mover_id)?);
+        Ok(is_same_video(&import, &mover) && self.is_absorbable(import_id, true)?)
+    }
+
     /// Give up a row's path to another file, keeping the row and its data.
     /// Caller holds the transaction.
     fn displace_from_path(&self, occupant: &FileRecord) -> SqliteResult<String> {
@@ -4871,6 +4999,17 @@ impl Database {
         new_path: &str,
         organized: OrganizedAtWrite,
     ) -> SqliteResult<()> {
+        self.heal_moved_path_inner(file_id, expected_old_path, new_path, organized, false)
+    }
+
+    fn heal_moved_path_inner(
+        &self,
+        file_id: i64,
+        expected_old_path: &str,
+        new_path: &str,
+        organized: OrganizedAtWrite,
+        absorb_import: bool,
+    ) -> SqliteResult<()> {
         // #61: all path comparisons go through normalize_db_path (same as overwrite)
         let expected_old_path = normalize_db_path(expected_old_path);
         let new_path = normalize_db_path(new_path);
@@ -4879,21 +5018,29 @@ impl Database {
             if let Some(occupant) = self.find_file_occupying_path(&new_path, file_id)? {
                 // Without our own move intent, the file there could be the occupant's, back again
                 let ours = self.get_pending_move_to(file_id)?.as_deref() == Some(&new_path);
-                if occupant.status != file_status::missing || !ours {
+                let imported = absorb_import
+                    && ours
+                    && occupant.status != file_status::missing
+                    && self.is_import_of_moved_file(occupant.id, file_id)?;
+                if imported {
+                    self.delete_file_record_inner(occupant.id)?;
+                } else if occupant.status != file_status::missing || !ours {
                     return Err(rusqlite::Error::InvalidParameterName(format!(
                         "destination path owned by another Files row id={} path={}",
                         occupant.id, occupant.path
                     )));
                 }
-                let displaced = self.displace_from_path(&occupant)?;
-                let _ = self.insert_error_log_with_level(
-                    "move",
-                    Some(occupant.id),
-                    Some(&occupant.path),
-                    "missing file's path taken over by a moved file",
-                    Some(&format!("mover_id={file_id} displaced_to={displaced}")),
-                    "warn",
-                );
+                if !imported {
+                    let displaced = self.displace_from_path(&occupant)?;
+                    let _ = self.insert_error_log_with_level(
+                        "move",
+                        Some(occupant.id),
+                        Some(&occupant.path),
+                        "missing file's path taken over by a moved file",
+                        Some(&format!("mover_id={file_id} displaced_to={displaced}")),
+                        "warn",
+                    );
+                }
             }
 
             let current = self.get_file_by_id(file_id)?;
@@ -5158,6 +5305,11 @@ impl Database {
             )?;
             self.mark_file_organized(mover_id)?;
             self.resolve_path_collision_in_tx(mover_id, "overwrite")?;
+            // A scan may have marked it missing before the overwrite was finished
+            self.conn.execute(
+                "UPDATE Files SET status = ?1 WHERE id = ?2 AND status = ?3",
+                params![file_status::ready, mover_id, file_status::missing],
+            )?;
 
             #[cfg(any(test, feature = "test-support"))]
             if path_collision_tx_fault::should_fail_commit() {
@@ -6414,15 +6566,6 @@ impl Database {
         rows.collect()
     }
 
-    /// Folder tree grouped by scan roots from indexed paths only (#100)
-    pub fn get_folder_tree(
-        &self,
-        scan_roots: &[String],
-    ) -> SqliteResult<Vec<crate::folder_tree::FolderTreeNode>> {
-        let paths = self.list_indexed_file_paths()?;
-        Ok(crate::folder_tree::build_folder_tree(&paths, scan_roots))
-    }
-
     /// Tags with file counts for the tag category page (#101)
     /// Excludes Actor category; uses DISTINCT file_id like query_library tag filters
     pub fn list_tag_categories(
@@ -7048,6 +7191,17 @@ impl Database {
         Ok(n)
     }
 
+    /// Fingerprint jobs stay: they move nothing, and a new video is unfinished without one
+    pub fn cancel_queued_pipeline_jobs(&self, reason: &str) -> SqliteResult<usize> {
+        self.conn.execute(
+            "UPDATE Jobs
+             SET status = 'cancelled', error = ?1, retryable = 0,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE status = 'queued' AND type = 'pipeline'",
+            params![reason],
+        )
+    }
+
     /// Mark a job failed (malformed payload / exhausted retries)
     pub fn mark_job_failed(
         &self,
@@ -7114,15 +7268,18 @@ impl Database {
         stmt.execute(rusqlite::params_from_iter(ids.iter()))
     }
 
-    /// Keep newest terminal jobs; delete older succeeded/failed/cancelled rows
+    /// Keep newest terminal jobs; delete older succeeded/failed/cancelled rows.
+    /// Failures the user can retry are neither counted nor deleted
     pub fn prune_terminal_jobs(&self, keep: usize) -> SqliteResult<usize> {
         let keep = keep.max(1) as i64;
         let n = self.conn.execute(
             "DELETE FROM Jobs
              WHERE status IN ('succeeded', 'failed', 'cancelled')
+               AND NOT (status = 'failed' AND retryable)
                AND id NOT IN (
                    SELECT id FROM Jobs
                    WHERE status IN ('succeeded', 'failed', 'cancelled')
+                     AND NOT (status = 'failed' AND retryable)
                    ORDER BY id DESC
                    LIMIT ?1
                )",
@@ -7471,14 +7628,22 @@ impl Database {
     /// `src_organized_at` in the same transaction — `recover_pending_moves` heals
     /// with MarkNow, which would otherwise leave organized_at=now after undo.
     pub fn reconcile_organize_batch_items_after_recovery(&self) -> SqliteResult<usize> {
+        self.reconcile_organize_batch_items_of(None)
+    }
+
+    /// Only the items of `only_file`, so a batch that is running keeps its other items
+    pub fn reconcile_organize_batch_items_of(
+        &self,
+        only_file: Option<i64>,
+    ) -> SqliteResult<usize> {
         let mut stmt = self.conn.prepare(
             "SELECT i.id, i.file_id, i.src_path, i.dst_path, i.status,
                     f.path, f.pending_move_to, i.src_organized_at
              FROM OrganizeBatchItems i
              LEFT JOIN Files f ON f.id = i.file_id
-             WHERE i.status IN ('moving', 'undoing')",
+             WHERE i.status IN ('moving', 'undoing') AND (?1 IS NULL OR i.file_id = ?1)",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![only_file], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, Option<i64>>(1)?,
@@ -7828,7 +7993,11 @@ impl Database {
                 "SELECT cover_image, sprite_sheet_path FROM Metadata
                  UNION ALL
                  SELECT proposed_value, NULL FROM metadata_merge_pending
-                 WHERE field = 'cover_image'",
+                 WHERE field = 'cover_image'
+                 UNION ALL
+                 SELECT i.old_value, NULL FROM MetadataChangeItems i
+                 JOIN MetadataChangeBatches b ON b.id = i.batch_id
+                 WHERE i.field = 'cover_image' AND b.status = 'applied'",
             )?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect()
@@ -7836,13 +8005,25 @@ impl Database {
 
     /// True when a provisional import row is safe to delete during missing reattach (#74 B1)
     pub fn is_absorbable_provisional(&self, file_id: i64) -> SqliteResult<bool> {
+        self.is_absorbable(file_id, false)
+    }
+
+    /// `ignore_images`: the cover and preview that a scan makes do not count as metadata
+    fn is_absorbable(&self, file_id: i64, ignore_images: bool) -> SqliteResult<bool> {
         let Some(snap) = self.get_file_personal_snapshot(file_id)? else {
             return Ok(false);
         };
         if snap.size == 0 {
             return Ok(false);
         }
-        if snap.has_metadata || snap.is_organized || snap.has_pending_move {
+        let has_metadata = snap.has_metadata
+            && !(ignore_images
+                && self.get_metadata(file_id)?.is_some_and(|m| {
+                    [m.title, m.studio, m.release_date, m.summary, m.source_type]
+                        .iter()
+                        .all(|v| v.as_deref().unwrap_or("").trim().is_empty())
+                }));
+        if has_metadata || snap.is_organized || snap.has_pending_move {
             return Ok(false);
         }
         if snap.rating.is_some()
@@ -7861,10 +8042,80 @@ impl Database {
         {
             return Ok(false);
         }
+        if ignore_images {
+            // The check below would count the cover as metadata again
+            return Ok(!self.has_file_tags(file_id)? && !self.has_running_pipeline_job(file_id)?);
+        }
         if !self.may_auto_act_on_self(file_id)? {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    fn install_ingest_memory_schema(&self) -> SqliteResult<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS RelinkedPaths (
+                path TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                phash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS UnfinishedFiles (
+                file_id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                FOREIGN KEY(file_id) REFERENCES Files(id) ON DELETE CASCADE
+            );
+            -- Whoever moved the file decides what happens to it
+            CREATE TRIGGER IF NOT EXISTS unfinished_files_au_path
+            AFTER UPDATE OF path ON Files WHEN NEW.path <> OLD.path
+            BEGIN
+                DELETE FROM UnfinishedFiles WHERE file_id = NEW.id;
+            END;",
+        )
+    }
+
+    /// True when a library row pointed at this very file before another copy took the row
+    /// over, for example because its drive was unplugged. The drive may be mounted under
+    /// another name since.
+    pub fn was_relinked_from(&self, file: &FileRecord) -> SqliteResult<bool> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM RelinkedPaths WHERE size = ?1 AND phash = lower(?2)",
+        )?;
+        let paths = stmt
+            .query_map(params![file.size as i64, file.phash.as_deref().map(str::trim)], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(paths.iter().any(|old| may_be_same_place(old, &file.path)))
+    }
+
+    /// The path is the very one the library pointed at before. If the user had confirmed the
+    /// file there, the import would have stopped at its path already
+    pub(crate) fn was_at_relinked_path(&self, file: &FileRecord) -> SqliteResult<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM RelinkedPaths
+             WHERE path = ?1 AND size = ?2 AND phash = lower(?3))",
+            params![file.path, file.size as i64, file.phash.as_deref().map(str::trim)],
+            |row| row.get(0),
+        )
+    }
+
+    /// The user confirmed this very file as a duplicate, not only one that looks the same
+    pub(crate) fn was_confirmed_as_duplicate(&self, file: &FileRecord) -> SqliteResult<bool> {
+        let phash = file.phash.as_deref().map(str::trim);
+        Ok(self.list_duplicate_tombstones()?.iter().any(|ts| {
+            ts.phash.as_deref().zip(phash).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                && ts.size.is_none_or(|size| size == file.size as i64)
+                && may_be_same_place(&ts.path, &file.path)
+        }))
+    }
+
+    /// Forget what was read from a file whose content was not complete at that time
+    pub(crate) fn clear_content_info(&self, file_id: i64) -> SqliteResult<()> {
+        self.conn.execute(
+            "UPDATE Files SET phash = NULL, media_probed_mtime = NULL WHERE id = ?1",
+            params![file_id],
+        )?;
+        Ok(())
     }
 
     /// After a provisional import gains a phash, absorb it into a missing twin (#74)
@@ -7937,6 +8188,8 @@ impl Database {
             return Ok(None);
         }
         let new_path = provisional.path.clone();
+        // These rows stay for good: every backup in the same folders would match them
+        let may_return = may_return(&old_path, &new_path, &self.looked_through_folders()?);
 
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let tx_result = (|| -> SqliteResult<i64> {
@@ -7986,6 +8239,18 @@ impl Database {
                     file_status::ready,
                     missing_id
                 ],
+            )?;
+            // The old file may only be out of reach. When it returns, the user decides
+            if may_return {
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO RelinkedPaths (path, size, phash)
+                     VALUES (?1, ?2, lower(?3))",
+                    params![missing.path, missing.size as i64, phash],
+                )?;
+            }
+            self.conn.execute(
+                "DELETE FROM RelinkedPaths WHERE path = ?1",
+                params![absorbed_path],
             )?;
             self.conn.execute("COMMIT", [])?;
             Ok(missing_id)
@@ -8357,7 +8622,16 @@ impl Database {
         let old_locked = prov.as_ref().map(|p| p.locked).unwrap_or(false);
         let old_value = Some(Self::serialize_collection_entries(&old_entries));
 
+        let had: HashSet<i64> = self.get_file_tags(file_id)?.iter().map(|t| t.id).collect();
         self.write_collection_names(file_id, category, &new_names)?;
+        // What the user adds is theirs, also when an AI had added it before. A removed tag
+        // stays the AI's, because undoing the removal brings it back
+        for tag in self.get_file_tags(file_id)?.iter().filter(|t| !had.contains(&t.id)) {
+            self.conn.execute(
+                "DELETE FROM AiTagItems WHERE file_id = ?1 AND tag_id = ?2",
+                params![file_id, tag.id],
+            )?;
+        }
         self.lock_metadata_field_manual(file_id, field)?;
         self.clear_pending_field(file_id, field)?;
 
@@ -9256,6 +9530,18 @@ impl Database {
         Ok(cur_origin.as_deref() == item.new_origin.as_deref() && cur_locked == item.new_locked)
     }
 
+    /// The user undid what a scrape filled in, and no other scrape applies
+    pub(crate) fn is_scrape_undone(&self, file_id: i64) -> SqliteResult<bool> {
+        self.conn.query_row(
+            "SELECT COUNT(*) > 0 AND SUM(b.status = 'applied') = 0
+             FROM MetadataChangeBatches b
+             WHERE b.kind = 'scrape_fill'
+               AND b.id IN (SELECT batch_id FROM MetadataChangeItems WHERE file_id = ?1)",
+            params![file_id],
+            |row| row.get(0),
+        )
+    }
+
     /// A1: undo an applied metadata change batch
     ///
     /// Rejects the whole batch (no partial undo) when any field was edited after
@@ -9338,6 +9624,33 @@ impl Database {
                 "UPDATE MetadataChangeBatches SET status = 'undone' WHERE id = ?1",
                 params![batch_id],
             )?;
+            if batch.kind == "scrape_fill" {
+                // A stored id is looked up first and would bring the same work back
+                self.conn.execute(
+                    "DELETE FROM ScrapeSourceIds WHERE (file_id, source) IN
+                         (SELECT file_id, new_origin FROM MetadataChangeItems WHERE batch_id = ?1)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM MetadataChangeItems i
+                           JOIN MetadataChangeBatches b ON b.id = i.batch_id
+                           WHERE i.file_id = ScrapeSourceIds.file_id
+                             AND i.new_origin = ScrapeSourceIds.source
+                             AND b.kind = 'scrape_fill' AND b.status = 'applied'
+                       )",
+                    params![batch_id],
+                )?;
+                // Batch scraping skips files that have a source type
+                self.conn.execute(
+                    "UPDATE Metadata SET source_type = NULL
+                     WHERE file_id IN (SELECT file_id FROM MetadataChangeItems WHERE batch_id = ?1)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM MetadataChangeItems i
+                           JOIN MetadataChangeBatches b ON b.id = i.batch_id
+                           WHERE i.file_id = Metadata.file_id
+                             AND b.kind = 'scrape_fill' AND b.status = 'applied'
+                       )",
+                    params![batch_id],
+                )?;
+            }
             Ok(())
         })();
         match outcome {
@@ -12451,7 +12764,7 @@ mod tests {
     fn fresh_db_creates_jobs_and_suspected_tables_at_current_version() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
         assert!(db.jobs_table_exists().expect("Jobs exists"));
         assert!(db
             .suspected_duplicates_table_exists()
@@ -12835,7 +13148,7 @@ mod tests {
     fn fresh_db_lands_at_schema_v17() {
         let db = open_memory_db();
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
         assert!(
             db.table_exists("scrape_choice_pending").expect("scp"),
             "fresh DB must have scrape_choice_pending"
@@ -13436,7 +13749,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
         let source_n: i64 = db
             .conn
             .query_row(
@@ -13576,7 +13889,7 @@ mod tests {
 
         let db = Database::new(path.to_str().expect("utf8")).expect("upgrade");
         assert_eq!(db.get_user_version().expect("uv"), SCHEMA_USER_VERSION);
-        assert_eq!(SCHEMA_USER_VERSION, 22);
+        assert_eq!(SCHEMA_USER_VERSION, 23);
 
         for table in [
             "field_provenance",
@@ -13921,6 +14234,116 @@ mod tests {
         assert_eq!(after_scrape.studio.as_deref(), Some("Studio"));
         let pending = db.list_metadata_merge_pending(Some(file_id)).expect("p");
         assert!(pending.iter().any(|p| p.field == "title"));
+    }
+
+    /// A stored id is looked up first, so a wrong one would bring the same work back
+    #[test]
+    fn undoing_a_scrape_forgets_its_match_so_the_file_can_be_scraped_again() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/undo-match.mp4");
+        let scrape = |source: &str, title: Option<&str>, studio: Option<&str>, round: &str| {
+            let input = ScrapeMergeInput {
+                title: title.map(Into::into),
+                studio: studio.map(Into::into),
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: source.into(),
+                source_type: format!("scraped_{source}"),
+                existing_sprite: None,
+            };
+            let id = format!("{source}-id");
+            db.plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                input,
+                Some((source, &id)),
+                round,
+            ))
+            .unwrap()
+            .change_batch_id
+            .unwrap()
+        };
+        let known = || -> Vec<String> {
+            let ids = db.get_scrape_source_ids(file_id).unwrap();
+            ids.into_iter().map(|id| id.source).collect()
+        };
+        let source_type = || db.get_metadata(file_id).unwrap().unwrap().source_type;
+
+        let first = scrape("stashdb", Some("Right"), None, "r1");
+        let second = scrape("theporndb", None, Some("Wrong"), "r2");
+        assert_eq!(known(), ["stashdb", "theporndb"]);
+
+        db.undo_metadata_change_batch(second).unwrap();
+        assert_eq!(known(), ["stashdb"], "the other source's match stays");
+        assert!(source_type().is_some(), "the first scrape still applies");
+
+        db.undo_metadata_change_batch(first).unwrap();
+        assert!(known().is_empty());
+        assert_eq!(source_type(), None, "batch scraping must take it again");
+    }
+
+    #[test]
+    fn undoing_a_later_round_keeps_the_match_an_earlier_one_used() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/undo-round.mp4");
+        let scrape = |summary: Option<&str>, round: &str| {
+            let input = ScrapeMergeInput {
+                title: Some("Right".into()),
+                studio: None,
+                release_date: None,
+                summary: summary.map(Into::into),
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "stashdb".into(),
+                source_type: "scraped_stashdb".into(),
+                existing_sprite: None,
+            };
+            let request = merge_request(file_id, input, Some(("stashdb", "id")), round);
+            db.plan_and_persist_scrape_merge(request).unwrap().change_batch_id.unwrap()
+        };
+        let first = scrape(None, "r1");
+        let second = scrape(Some("Unwanted"), "r2");
+        db.undo_metadata_change_batch(second).unwrap();
+        assert_eq!(db.get_scrape_source_ids(file_id).unwrap().len(), 1);
+        db.undo_metadata_change_batch(first).unwrap();
+        assert!(db.get_scrape_source_ids(file_id).unwrap().is_empty());
+    }
+
+    /// Undoing one reviewed field says nothing about the match
+    #[test]
+    fn undoing_a_reviewed_field_keeps_the_match() {
+        let db = open_memory_db();
+        let file_id = insert_test_file(&db, "/tmp/undo-adopt.mp4");
+        let scrape = |title: &str, round: &str| {
+            let input = ScrapeMergeInput {
+                title: Some(title.into()),
+                studio: None,
+                release_date: None,
+                summary: None,
+                cover_image: None,
+                tags: vec![],
+                actors: vec![],
+                proposed_source: "stashdb".into(),
+                source_type: "scraped_stashdb".into(),
+                existing_sprite: None,
+            };
+            db.plan_and_persist_scrape_merge(merge_request(
+                file_id,
+                input,
+                Some(("stashdb", "id")),
+                round,
+            ))
+            .unwrap();
+        };
+        scrape("One", "r1");
+        scrape("Two", "r2");
+        let adopted = db.resolve_metadata_merge_pending(file_id, "title", "adopt").unwrap();
+        db.undo_metadata_change_batch(adopted.unwrap()).unwrap();
+        assert_eq!(db.get_scrape_source_ids(file_id).unwrap().len(), 1);
+        assert!(db.get_metadata(file_id).unwrap().unwrap().source_type.is_some());
     }
 
     #[test]
@@ -17386,9 +17809,8 @@ mod tests {
         );
 
         let videos_prefix = videos.to_str().expect("utf8").to_string();
-        let tree = db
-            .get_folder_tree(&[videos_prefix.clone()])
-            .expect("folder tree");
+        let paths = db.list_indexed_file_paths().expect("paths");
+        let tree = crate::folder_tree::build_folder_tree(&paths, &[videos_prefix.clone()]);
         let videos_node = tree
             .iter()
             .find(|n| n.path == videos_prefix || n.path.ends_with("videos"))

@@ -11,7 +11,7 @@ use crate::follows::{self, Follow, FollowCandidate, Release, ReleaseStatus};
 use crate::mcp_server::{self, db_error, parse};
 use crate::name_aliases::NameKind;
 use crate::scraper::JsonPostProbe;
-use crate::settings::{settings_filename, AppSettings};
+use crate::settings::{AppSettings, SettingsStore};
 use crate::theporndb::JsonGetProbe;
 use fs4::{FileExt, TryLockError};
 use serde_json::{json, Value};
@@ -234,11 +234,9 @@ impl Cli<'_> {
 
     /// Unreadable settings stop here: moving files by default rules would surprise
     fn settings(&self) -> Result<AppSettings, String> {
-        match std::fs::read(self.data_dir.join(settings_filename)) {
-            Ok(raw) => serde_json::from_slice(&raw).map_err(|e| format!("設定檔無法讀取: {e}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
-            Err(e) => Err(format!("設定檔無法讀取: {e}")),
-        }
+        SettingsStore::new(&self.data_dir)
+            .read_file()
+            .map_err(|e| format!("設定檔無法讀取: {e:#}"))
     }
 
     fn show_result(&mut self, value: &Value, text: impl FnOnce(&Value) -> String) -> Result<(), String> {
@@ -560,8 +558,15 @@ impl Cli<'_> {
         let lock = lock_library(&self.data_dir)
             .map_err(|e| format!("無法確認應用程式是否已關閉: {e}"))?
             .ok_or("應用程式正在執行，請先關閉再搬移檔案，或直接在應用程式內整理")?;
-        if !db.list_pending_moves().map_err(db_error)?.is_empty() {
-            return Err("上次的搬移中斷了，請先開啟一次應用程式讓它完成".into());
+        let pending = db.list_pending_moves().map_err(db_error)?;
+        if !pending.is_empty() {
+            let mut text = "上次的搬移中斷了，請先開啟一次應用程式讓它完成。\n\
+                 還是一樣的話，請接回目的地的磁碟，或在應用程式內對影片按「跳過」並確認："
+                .to_string();
+            for row in &pending {
+                text += &format!("\n  {}\n     → {}", row.path, row.pending_move_to);
+            }
+            return Err(text);
         }
         Ok((lock, Arc::new(Mutex::new(db))))
     }
@@ -595,13 +600,13 @@ impl Cli<'_> {
 
     fn organize_undo(&mut self, ask: Ask) -> Result<(), String> {
         let (_lock, db) = self.take_library()?;
-        let batch = {
+        let (batch_id, batch) = {
             let db = db.lock().map_err(|e| format!("Database lock error: {e}"))?;
             let batch = db.latest_undoable_organize_batch().map_err(db_error)?;
             let batch = batch.ok_or("沒有可以還原的整理")?;
             let mut items = db.list_organize_batch_items(batch.id).map_err(db_error)?;
             items.retain(|i| i.status == "moved" || i.status == "undo_refused");
-            items
+            (batch.id, items)
         };
         self.show_result(&json!(batch), |_| {
             let mut text = format!("會還原 {} 部", batch.len());
@@ -611,8 +616,8 @@ impl Cli<'_> {
             text
         })?;
         self.confirm(batch.len(), "還原", ask)?;
-        let result =
-            batch_organize::undo_last_organize_batch(&db, None).map_err(|e| format!("{e:#}"))?;
+        let result = batch_organize::undo_organize_batch(&db, Some(batch_id), None)
+            .map_err(|e| format!("{e:#}"))?;
         self.show_result(&json!(result), |_| format!("已還原 {} 部", result.undone))?;
         let ids: Vec<i64> = batch.iter().map(|i| i.id).collect();
         let left = result.items.iter().filter(|i| ids.contains(&i.id) && i.status != "undone");
@@ -664,6 +669,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 mod tests {
     use super::*;
     use crate::database::Metadata;
+    use crate::settings::settings_filename;
 
     struct Library {
         dir: tempfile::TempDir,
@@ -873,12 +879,29 @@ mod tests {
 
         let update = "UPDATE Files SET pending_move_to = '/x.mp4' WHERE id = ?1";
         library.db().conn.execute(update, [a]).unwrap();
-        assert!(library.answer("organize apply", "1").1.unwrap_err().contains("中斷"));
+        let refused = library.answer("organize apply", "1").1.unwrap_err();
+        for part in ["中斷", "跳過", "a.mp4", "x.mp4"] {
+            assert!(refused.contains(part), "{refused}");
+        }
         library.db().conn.execute("UPDATE Files SET pending_move_to = NULL", []).unwrap();
 
         // Broken settings must not fall back to the default folder rules
         std::fs::write(library.dir.path().join(settings_filename), "{").unwrap();
         assert!(library.answer("organize apply", "1").1.unwrap_err().contains("設定檔"));
         assert!(path.is_file());
+        let files = || std::fs::read_dir(library.dir.path()).unwrap().count();
+        let before = files();
+        assert!(!library.dir.path().join("settings.json.unreadable").exists(), "only looks");
+
+        // The app has seen it broken, then the file was deleted: no new installation
+        SettingsStore::new(library.dir.path()).load().unwrap_err();
+        std::fs::remove_file(library.dir.path().join(settings_filename)).unwrap();
+        for command in ["organize", "organize apply"] {
+            assert!(library.answer(command, "1").1.unwrap_err().contains("不見了"));
+        }
+        assert!(path.is_file());
+        assert_eq!(files(), before, "the note is still there");
+        std::fs::remove_file(library.dir.path().join("settings.json.unreadable")).unwrap();
+        assert!(library.ok("organize").contains("會搬移 1 部"), "defaults");
     }
 }

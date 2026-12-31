@@ -9,6 +9,7 @@ import type {
   LibrarySortDir,
   LibrarySortField,
 } from "../types";
+import { confirm_discard_changes, has_unsaved_changes } from "./unsavedChanges";
 
 export type AppTab =
   | "browser"
@@ -266,6 +267,14 @@ export function load_remembered_library_draft(): LibraryFilterDraft {
   }
 }
 
+/**
+ * What an address without filter keys means once the app is running: everything.
+ * Only the page size stays, because the address leaves it out too.
+ */
+export function bare_hash_library_draft(): LibraryFilterDraft {
+  return default_library_filter_draft(load_remembered_library_draft().pageSize);
+}
+
 function strip_hash_prefix(hash: string): string {
   const raw = hash.startsWith("#") ? hash.slice(1) : hash;
   return raw.startsWith("/") ? raw : `/${raw}`;
@@ -354,6 +363,11 @@ export function format_app_route(route: AppRoute): string {
   return qs ? `#/${route.tab}?${qs}` : `#/${route.tab}`;
 }
 
+/** Which page a route shows, whatever its filter or tab */
+export function page_key_of(route: AppRoute): string {
+  return route.kind === "file" ? `file/${route.fileId}` : route.tab;
+}
+
 export function navigate_app_route(route: AppRoute, replace = false): void {
   const next = format_app_route(route);
   if (window.location.hash === next) {
@@ -363,6 +377,13 @@ export function navigate_app_route(route: AppRoute, replace = false): void {
     const url = `${window.location.pathname}${window.location.search}${next}`;
     window.history.replaceState(null, "", url);
     window.dispatchEvent(new HashChangeEvent("hashchange"));
+  } else if (
+    has_unsaved_changes() &&
+    page_key_of(route) !== page_key_of(parse_app_route(window.location.hash))
+  ) {
+    void confirm_discard_changes().then((leave) => {
+      if (leave) window.location.hash = next.slice(1);
+    });
   } else {
     window.location.hash = next.slice(1);
   }

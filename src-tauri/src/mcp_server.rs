@@ -11,7 +11,7 @@ use crate::database::{
 };
 use crate::metadata_merge::{self, actor_category, collection_compare_key, tag_category};
 use crate::name_aliases::NameKind;
-use crate::settings::settings_filename;
+use crate::settings::{settings_filename, strip_bom};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -182,7 +182,7 @@ impl McpServer {
     fn is_enabled(&self) -> bool {
         std::fs::read(self.data_dir.join(settings_filename))
             .ok()
-            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|raw| serde_json::from_slice::<Value>(strip_bom(&raw)).ok())
             .is_some_and(|settings| settings["aiAccessEnabled"] == json!(true))
     }
 }
@@ -733,6 +733,10 @@ mod tests {
         assert!(f.call("search_library", json!({})).unwrap_err().contains("尚未開啟"));
         std::fs::write(f.dir.path().join(settings_filename), "{broken").unwrap();
         assert!(f.call("health_report", json!({})).is_err());
+        // The app reads a file with a byte order mark too
+        let with_bom = "\u{feff}{\"aiAccessEnabled\":true}";
+        std::fs::write(f.dir.path().join(settings_filename), with_bom).unwrap();
+        assert!(f.call("health_report", json!({})).is_ok());
 
         let names: Vec<String> = tool_definitions()
             .iter()

@@ -5,6 +5,7 @@ import {
   scanMultipleDirectories,
   checkFFmpegAvailable,
   getSettings,
+  resetBrokenSettings,
   saveSettings,
   startWatcher,
   stopWatcher,
@@ -70,6 +71,7 @@ import {
   format_codec_distribution_summary,
 } from "../utils/codecDistribution";
 import { settle_listen_promise } from "../utils/eventListen";
+import { on_library_changed } from "../utils/libraryChanged";
 import { format_scan_phash_progress } from "../utils/scanPhashProgress";
 import {
   clamp_queue_concurrency,
@@ -92,6 +94,7 @@ import {
   remove_tombstone_and_refresh,
 } from "../utils/tombstoneSettings";
 import { ask } from "../utils/ask";
+import { useUnsavedChanges } from "../utils/unsavedChanges";
 import AiAccessPanel from "./AiAccessPanel";
 import NumberRulesPanel from "./NumberRulesPanel";
 import {
@@ -271,8 +274,31 @@ function NumberField({
   );
 }
 
+/** The form as it would be saved */
+function normalized_form(
+  settings: AppSettings,
+  excludePatternsText: string
+): AppSettings {
+  return {
+    ...settings,
+    scanExcludePatterns: parse_exclude_patterns_text(excludePatternsText),
+    queueConcurrency: clamp_queue_concurrency(settings.queueConcurrency),
+    queueMaxAttempts: clamp_queue_max_attempts(settings.queueMaxAttempts),
+    thumbnailDensity: parse_thumbnail_density(
+      settings.thumbnailDensity
+    ) as ThumbnailDensitySetting,
+    minFreeDiskMb: clamp_min_free_disk_mb(settings.minFreeDiskMb),
+    backupRetentionCount: clamp_backup_retention_count(
+      settings.backupRetentionCount
+    ),
+  };
+}
+
 export default function Settings() {
   const [settings, setSettings] = useState<AppSettings>(default_settings);
+  /** What is on disk, as far as this page knows */
+  const [savedSettings, setSavedSettings] =
+    useState<AppSettings>(default_settings);
   const [nearPhashDraft, setNearPhashDraft] = useState(
     String(default_settings.nearPhashMaxDistance)
   );
@@ -293,6 +319,20 @@ export default function Settings() {
     default_settings.queueMaxAttempts
   );
   const [excludePatternsText, setExcludePatternsText] = useState("");
+  /** The form 儲存設定 is writing right now */
+  const [savingForm, setSavingForm] = useState<string | null>(null);
+  const form = JSON.stringify(normalized_form(settings, excludePatternsText));
+  useUnsavedChanges(
+    form !==
+      JSON.stringify(
+        normalized_form(
+          savedSettings,
+          format_exclude_patterns_text(savedSettings.scanExcludePatterns)
+        )
+      ),
+    form === savingForm,
+    form
+  );
   const [regenPhash, setRegenPhash] = useState(true);
   const [regenCover, setRegenCover] = useState(true);
   const [regenSprite, setRegenSprite] = useState(true);
@@ -347,6 +387,8 @@ export default function Settings() {
   const [backupBusy, setBackupBusy] = useState(false);
   const [restoreBusyPath, setRestoreBusyPath] = useState<string | null>(null);
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
+  /** This page shows how its restore ended; after leaving it, a notice does */
+  const [restoreShown, setRestoreShown] = useState(false);
   const [manualRestorePath, setManualRestorePath] = useState("");
   const [missingReport, setMissingReport] =
     useState<MissingReconcileReport | null>(null);
@@ -362,6 +404,11 @@ export default function Settings() {
     refreshQueueStatus();
     void refreshTombstones();
     void refreshBackups();
+    // A restore asked for before this page was opened again may end now
+    return on_library_changed(() => {
+      void refreshBackups();
+      void refreshQueueStatus();
+    });
   }, []);
 
   const refreshTombstones = async () => {
@@ -438,16 +485,19 @@ export default function Settings() {
     }
     try {
       setRestoreBusyPath(path);
+      setRestoreShown(true);
       setBackupMessage(null);
       const pre = await restoreDatabaseBackup(path);
       setBackupMessage(
         `還原完成。還原前安全備份：${pre.fileName}。請確認資料庫狀態。`
       );
-      await refreshBackups();
+      await Promise.all([refreshBackups(), refreshQueueStatus()]);
     } catch (e) {
       setBackupMessage(
         `還原失敗: ${e instanceof Error ? e.message : String(e)}`
       );
+      // The one that is running was asked for earlier, so only a notice tells how it ends
+      if (String(e).includes("已經在還原備份")) setRestoreShown(false);
     } finally {
       setRestoreBusyPath(null);
     }
@@ -765,6 +815,7 @@ export default function Settings() {
         theporndbApiToken: "",
       };
       setSettings(next);
+      setSavedSettings(next);
       setNearPhashDraft(String(next.nearPhashMaxDistance));
       setExcludePatternsText(
         format_exclude_patterns_text(next.scanExcludePatterns)
@@ -775,6 +826,27 @@ export default function Settings() {
       // 不把預設值當成已載入成功 避免用空預設覆寫磁碟上的設定
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleResetBrokenSettings = async () => {
+    const sure = await ask(
+      "要備份壞掉的設定檔並重設嗎？掃描目錄、API 金鑰與整理規則都會回到預設值，需要重新設定。等待中的搬移工作會先停下。原檔會改名保留。"
+    );
+    if (!sure) {
+      return;
+    }
+    try {
+      const { kept, stoppedJobs } = await resetBrokenSettings();
+      await Promise.all([loadSettings(), refreshQueueStatus()]);
+      const file = kept ? `原檔保留在：${kept}` : "原檔已經不在。";
+      const stopped =
+        stoppedJobs > 0
+          ? `\n已停下 ${stoppedJobs} 個等待搬移的工作，影片還在原位。請先重新設定，再按「重試失敗任務」。`
+          : "";
+      alert(`設定已重設。${file}${stopped}`);
+    } catch (e) {
+      alert(`重設失敗: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
@@ -790,26 +862,29 @@ export default function Settings() {
     return true;
   };
 
-  const settings_with_normalized_excludes = (): AppSettings => ({
-    ...settings,
-    scanExcludePatterns: parse_exclude_patterns_text(excludePatternsText),
-    queueConcurrency: clamp_queue_concurrency(settings.queueConcurrency),
-    queueMaxAttempts: clamp_queue_max_attempts(settings.queueMaxAttempts),
-    thumbnailDensity: parse_thumbnail_density(
-      settings.thumbnailDensity
-    ) as ThumbnailDensitySetting,
-    minFreeDiskMb: clamp_min_free_disk_mb(settings.minFreeDiskMb),
-  });
+  const settings_with_normalized_excludes = () =>
+    normalized_form(settings, excludePatternsText);
+
+  /** The page never keeps the secrets, so a saved one is an empty field again */
+  const mark_saved = (patch: Partial<AppSettings>) =>
+    setSavedSettings((prev) => ({
+      ...prev,
+      ...patch,
+      stashdbApiKey: "",
+      theporndbApiToken: "",
+    }));
 
   /** Save only what a button needs: other unsaved edits wait for 儲存設定 */
   const save_only = async (
     patch: Partial<AppSettings>,
     options?: SaveSettingsOptions
-  ) =>
-    saveSettings(
+  ) => {
+    await saveSettings(
       { ...settings_from_response(await getSettings()), ...patch },
       options
     );
+    mark_saved(patch);
+  };
 
   /** What the scan and the folder watcher read */
   const scan_settings = () => {
@@ -837,11 +912,13 @@ export default function Settings() {
       setSaving(true);
       // Empty password fields mean keep existing secrets on the backend (#97)
       const next = settings_with_normalized_excludes();
+      setSavingForm(JSON.stringify(next));
       setSettings(next);
       setExcludePatternsText(
         format_exclude_patterns_text(next.scanExcludePatterns)
       );
       await saveSettings(next);
+      mark_saved(next);
       localStorage.removeItem(legacy_settings_key);
       await refreshWatcherStatus();
       await refreshQueueStatus();
@@ -857,6 +934,7 @@ export default function Settings() {
     } catch (e) {
       alert(`儲存失敗: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
+      setSavingForm(null);
       setSaving(false);
     }
   };
@@ -1016,9 +1094,14 @@ export default function Settings() {
     if (!queueStatus) {
       return;
     }
-    const failed = queueStatus.jobs.filter(
+    const retryable = queueStatus.jobs.filter(
       (j) => j.state === "failed" && j.retryable
     );
+    // Old failed scrapes can take long, so they do not go before the stopped moves
+    const failed = [
+      ...retryable.filter((j) => j.stoppedByReset),
+      ...retryable.filter((j) => !j.stoppedByReset),
+    ];
     for (const job of failed) {
       try {
         await retryTask(job.jobId);
@@ -1380,7 +1463,7 @@ export default function Settings() {
           <p className="font-medium">載入設定失敗</p>
           <p className="mt-1">{loadError}</p>
           <p className="mt-2 text-red-600">
-            已停用儲存 避免用空白預設覆寫磁碟上的設定。
+            已停用儲存 避免用空白預設覆寫磁碟上的設定。修好設定檔前，自動整理與監控匯入也會暫停，修好後自動繼續。
           </p>
           <button
             type="button"
@@ -1388,6 +1471,13 @@ export default function Settings() {
             className="mt-3 px-3 py-1 text-sm bg-red-100 rounded hover:bg-red-200"
           >
             重新載入
+          </button>
+          <button
+            type="button"
+            onClick={handleResetBrokenSettings}
+            className="ml-2 mt-3 px-3 py-1 text-sm bg-red-100 rounded hover:bg-red-200"
+          >
+            備份壞掉的設定並重設
           </button>
         </div>
       )}
@@ -2964,7 +3054,10 @@ export default function Settings() {
           </div>
         </section>
 
-        <section data-section="備份與還原">
+        <section
+          data-section="備份與還原"
+          data-restore-shown={restoreShown || undefined}
+        >
           <label className="block text-base font-semibold text-gray-900 mb-2">
             資料庫備份與還原
           </label>

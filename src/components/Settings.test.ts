@@ -1,13 +1,17 @@
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flush, h, mount } from "../test/domRender";
+import { notify_library_changed } from "../utils/libraryChanged";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn(),
   saveSettings: vi.fn(),
+  resetBrokenSettings: vi.fn(),
   startWatcher: vi.fn(),
   answerWaitingVideos: vi.fn(),
   createDatabaseBackup: vi.fn(),
+  restoreDatabaseBackup: vi.fn(),
+  takeLinkNotices: vi.fn(async (): Promise<object[]> => []),
   testConnectivity: vi.fn(),
   scanMultipleDirectories: vi.fn(),
   checkMissingFiles: vi.fn(),
@@ -19,10 +23,11 @@ const api = vi.hoisted(() => ({
     problem: null as string | null,
     waiting: 0,
   })),
-  getTaskQueueStatus: vi.fn(async () => null),
+  getTaskQueueStatus: vi.fn(async (): Promise<object | null> => null),
+  retryTask: vi.fn(),
   listDuplicateTombstones: vi.fn(async () => []),
   getBackupDir: vi.fn(async () => "C:/backups"),
-  listDatabaseBackups: vi.fn(async () => []),
+  listDatabaseBackups: vi.fn(async (): Promise<object[]> => []),
   queryCodecDistribution: vi.fn(async () => ({
     videoCodecs: [],
     audioCodecs: [],
@@ -254,6 +259,59 @@ describe("Settings buttons that save on their own", () => {
     });
   });
 
+  it("progress in the background does not bring back edits given up", async () => {
+    const { confirm_discard_changes, has_unsaved_changes } = await import(
+      "../utils/unsavedChanges"
+    );
+    api.scanMultipleDirectories.mockReturnValue(new Promise(() => {}));
+    await press("掃描與產生", "掃描 1 個目錄");
+    expect(has_unsaved_changes()).toBe(true);
+    expect(await confirm_discard_changes()).toBe(true);
+    await act(async () =>
+      heard.get("scan-phash-progress")!({
+        payload: { completed: 1, total: 9, phase: "computing" },
+      })
+    );
+    expect(section("掃描與產生").textContent, "drawn again").toContain("1/9");
+    expect(has_unsaved_changes()).toBe(false);
+  });
+
+  it("knows which edits are still unsaved", async () => {
+    const { has_unsaved_changes } = await import("../utils/unsavedChanges");
+    expect(has_unsaved_changes(), "two boxes ticked").toBe(true);
+    const toggle = async (name: string) =>
+      act(async () =>
+        section(name)
+          .querySelector<HTMLInputElement>("input[type=checkbox]")!
+          .click()
+      );
+    await toggle("AI 接口");
+    await toggle("新作檢查");
+    expect(has_unsaved_changes(), "put back").toBe(false);
+
+    const excludes = Array.from(el.querySelectorAll("textarea")).find((node) =>
+      node.value.includes(".part")
+    )!;
+    await type_into(excludes, ".part\n.tmp");
+    expect(has_unsaved_changes(), "exclude rules").toBe(true);
+    await press("目錄監控", "開始監控");
+    expect(has_unsaved_changes(), "saved by that button").toBe(false);
+
+    await toggle("AI 接口");
+    await press("目錄監控", "開始監控");
+    expect(has_unsaved_changes(), "not saved by that button").toBe(true);
+    api.saveSettings.mockRejectedValueOnce("磁碟已滿");
+    const save = Array.from(el.querySelectorAll("button")).find(
+      (node) => node.textContent === "儲存設定"
+    )!;
+    await act(async () => save.click());
+    await settle();
+    expect(has_unsaved_changes(), "save failed").toBe(true);
+    await act(async () => save.click());
+    await settle();
+    expect(has_unsaved_changes(), "saved").toBe(false);
+  });
+
   it("reads the queue once for a burst of progress", async () => {
     const before = api.getTaskQueueStatus.mock.calls.length;
     vi.useFakeTimers();
@@ -267,6 +325,39 @@ describe("Settings buttons that save on their own", () => {
     });
     vi.useRealTimers();
     expect(api.getTaskQueueStatus.mock.calls.length - before).toBe(1);
+  });
+
+  it("retries the moves stopped by a reset before old failures", async () => {
+    const job = (jobId: number, more: object) => ({
+      jobId,
+      state: "failed",
+      retryable: true,
+      stoppedByReset: false,
+      ...more,
+    });
+    api.getTaskQueueStatus.mockResolvedValue({
+      concurrency: 2,
+      pending: 0,
+      running: 0,
+      failed: 4,
+      succeeded: 1,
+      jobs: [
+        job(1, {}),
+        job(2, { retryable: false }),
+        job(3, { state: "succeeded" }),
+        job(4, { stoppedByReset: true }),
+        job(5, { stoppedByReset: true }),
+      ],
+    });
+    vi.useFakeTimers();
+    await act(async () => {
+      heard.get("task-queue-progress")!({ payload: { jobId: 4, fileId: 4 } });
+      vi.advanceTimersByTime(1000);
+    });
+    vi.useRealTimers();
+    await press("目錄監控", "重試失敗任務");
+    expect(api.retryTask.mock.calls.map(([id]) => id)).toEqual([4, 5, 1]);
+    api.getTaskQueueStatus.mockResolvedValue(null);
   });
 
   const watching = {
@@ -332,6 +423,122 @@ describe("Settings buttons that save on their own", () => {
       queue.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     });
     expect(queue.value, "corrected when done").toBe("16");
+  });
+
+  it("a settings file that cannot be read is reset only when asked to", async () => {
+    await unmount();
+    api.getSettings.mockRejectedValue("設定檔內容有誤");
+    const { default: Settings } = await import("./Settings");
+    ({ el, unmount } = await mount(h(Settings)));
+    await settle();
+    expect(el.textContent).toContain("設定檔內容有誤");
+    const reset = async () => {
+      await act(async () =>
+        Array.from(el.querySelectorAll("button"))
+          .find((node) => node.textContent?.includes("備份壞掉的設定並重設"))!
+          .click()
+      );
+      await settle();
+    };
+    api.resetBrokenSettings.mockResolvedValue({
+      kept: "C:/data/settings.json.bak",
+      stoppedJobs: 6,
+    });
+    vi.mocked(window.confirm).mockReturnValue(false);
+    await reset();
+    expect(api.resetBrokenSettings).not.toHaveBeenCalled();
+
+    vi.mocked(window.confirm).mockReturnValue(true);
+    api.getSettings.mockResolvedValue(on_disk);
+    await reset();
+    expect(api.resetBrokenSettings).toHaveBeenCalledTimes(1);
+    expect(el.textContent).not.toContain("載入設定失敗");
+    expect(window.alert).toHaveBeenLastCalledWith(
+      expect.stringMatching(/settings\.json\.bak[^]*停下 6 個[^]*先重新設定[^]*重試失敗任務/)
+    );
+  });
+
+  it("a restore shows its result once and what the restored library has waiting", async () => {
+    await unmount();
+    const jobs = (failed: number) => ({ pending: 0, running: 0, failed, jobs: [] });
+    api.getTaskQueueStatus.mockResolvedValue(jobs(7));
+    api.listDatabaseBackups.mockResolvedValue([
+      { fileName: "old.db", path: "C:/backups/old.db", sizeBytes: 1, modifiedAtMs: 1 },
+    ]);
+    const { default: Settings } = await import("./Settings");
+    ({ el, unmount } = await mount(h(Settings)));
+    await settle();
+    expect(section("目錄監控").textContent).toContain("failed=7");
+    expect(el.querySelector("[data-restore-shown]")).toBeNull();
+
+    api.restoreDatabaseBackup.mockImplementation(async () => {
+      api.getTaskQueueStatus.mockResolvedValue(jobs(0));
+      return { fileName: "pre.db", sizeBytes: 1 };
+    });
+    await press("備份與還原", "還原");
+    expect(section("備份與還原").textContent).toContain("還原完成。還原前安全備份：pre.db");
+    expect(el.querySelector("[data-restore-shown]")).not.toBeNull();
+    expect(section("目錄監控").textContent).toContain("failed=0");
+    api.getTaskQueueStatus.mockResolvedValue(null);
+    api.listDatabaseBackups.mockResolvedValue([]);
+  });
+
+  it("tells how a restore ends that was asked for before the page was opened again", async () => {
+    await unmount();
+    api.listDatabaseBackups.mockResolvedValue([
+      { fileName: "old.db", path: "C:/backups/old.db", sizeBytes: 1, modifiedAtMs: 1 },
+    ]);
+    const { default: LinkNotices } = await import("./LinkNotices");
+    const notices = await mount(h(LinkNotices));
+    const arrive = async (ok: boolean, message: string) => {
+      api.takeLinkNotices.mockResolvedValueOnce([{ ok, message, restore: true }]);
+      await act(async () => heard.get("browser-link")!({ payload: null }));
+      await settle();
+    };
+    const { default: Settings } = await import("./Settings");
+    ({ el, unmount } = await mount(h(Settings)));
+    await settle();
+
+    // An ordinary failure is told by the page alone
+    api.restoreDatabaseBackup.mockRejectedValueOnce("備份檔損壞");
+    await press("備份與還原", "還原");
+    await arrive(false, "還原失敗: 備份檔損壞");
+    expect(section("備份與還原").textContent).toContain("還原失敗: 備份檔損壞");
+    expect(notices.el.textContent).toBe("");
+
+    api.restoreDatabaseBackup.mockRejectedValueOnce("已經在還原備份，請等它完成");
+    await press("備份與還原", "還原");
+    await arrive(true, "還原完成");
+    expect(notices.el.textContent).toBe("還原完成");
+    await notices.unmount();
+    api.listDatabaseBackups.mockResolvedValue([]);
+  });
+
+  it("follows a library that changes while the page is open", async () => {
+    await unmount();
+    const { default: Settings } = await import("./Settings");
+    const jobs = (failed: number) => ({ pending: 0, running: 0, failed, jobs: [] });
+    api.getTaskQueueStatus.mockResolvedValue(jobs(7));
+    ({ el, unmount } = await mount(h(Settings)));
+    await settle();
+    expect(section("目錄監控").textContent).toContain("failed=7");
+
+    api.getTaskQueueStatus.mockResolvedValue(jobs(0));
+    api.listDatabaseBackups.mockResolvedValue([
+      { fileName: "pre.db", path: "C:/backups/pre.db", sizeBytes: 1, modifiedAtMs: 1 },
+    ]);
+    await act(async () => notify_library_changed());
+    await settle();
+    expect(section("目錄監控").textContent).toContain("failed=0");
+    expect(section("備份與還原").textContent).toContain("pre.db");
+
+    await unmount();
+    api.listDatabaseBackups.mockClear();
+    notify_library_changed();
+    expect(api.listDatabaseBackups).not.toHaveBeenCalled();
+    api.getTaskQueueStatus.mockResolvedValue(null);
+    api.listDatabaseBackups.mockResolvedValue([]);
+    ({ el, unmount } = await mount(h(Settings)));
   });
 
   it("the save button still saves everything", async () => {

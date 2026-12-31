@@ -29,6 +29,7 @@ export function scrape_result_needs_choice(result: {
 
 export function candidate_source_badge(candidate: ScrapeCandidate): string {
   const kind = (candidate.kind || "").trim().toLowerCase();
+  if (kind === "stashdb") return "StashDB";
   if (kind === "jav") return "JAV";
   if (kind === "scenes" || kind === "scene") return "Scene";
   return kind || "ThePornDB";

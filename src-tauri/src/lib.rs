@@ -12,6 +12,7 @@ mod disk_space;
 mod error_report;
 mod file_open;
 mod missing_reconcile;
+mod moving;
 mod file_stability;
 mod file_status;
 mod folder_tags;
@@ -237,12 +238,13 @@ pub fn run() {
             // Arc so Watcher ingest worker can share the same mutex
             let db = Arc::new(Mutex::new(db));
 
-            // #80: a hand-edited broken rule is skipped, so tell the user why
-            if let Some(message) = settings_store
-                .load()
-                .ok()
-                .and_then(|s| number_rules::first_rule_error(&s.number_rules))
-            {
+            // #80: a hand-edited broken rule is skipped, so tell the user why. Nothing
+            // is moved while the whole file cannot be read
+            let problem = match settings_store.load() {
+                Ok(settings) => number_rules::first_rule_error(&settings.number_rules),
+                Err(e) => Some(format!("{e:#}")),
+            };
+            if let Some(message) = problem {
                 commands::persist_settings_warning(&db, &message);
             }
 
@@ -382,37 +384,9 @@ pub fn run() {
                     }
                 }
             }
-            // #111: startup auto-backup then background daily scheduler
-            {
-                let startup_store = Mutex::new(SettingsStore::new(&app_data_dir));
-                match db_backup::maybe_run_auto_backup(
-                    &db,
-                    &startup_store,
-                    db_backup::AutoBackupTrigger::Startup,
-                ) {
-                    Ok(Some(result)) => {
-                        eprintln!(
-                            "info: startup database backup created at {}",
-                            result.path
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        eprintln!("warn: startup database backup failed: {e:#}");
-                        if let Ok(guard) = db.lock() {
-                            let _ = guard.insert_error_log(
-                                "backup",
-                                None,
-                                None,
-                                "startup database backup failed",
-                                Some(&format!("{e:#}")),
-                            );
-                        }
-                    }
-                }
-                db_backup::spawn_backup_scheduler(Arc::clone(&db), app.handle().clone());
-                follows::spawn_follow_scheduler(Arc::clone(&db), app_data_dir.clone());
-            }
+            // #111: startup auto-backup, then the daily one
+            db_backup::spawn_backup_scheduler(Arc::clone(&db), app.handle().clone());
+            follows::spawn_follow_scheduler(Arc::clone(&db), app_data_dir.clone());
 
             let db: ManagedDatabase = db;
             let queue: ManagedTaskQueue = queue;
@@ -445,18 +419,20 @@ pub fn run() {
             std::thread::spawn(move || {
                 let db = handle.state::<ManagedDatabase>();
                 let watcher = handle.state::<WatcherManager>();
-                watcher.start_on_launch(
-                    &pipeline::load_settings(&handle),
+                watcher.start_when_settings_can_be_read(
+                    || pipeline::load_settings(&handle),
                     Some(handle.clone()),
                     Arc::clone(&db),
                     Arc::clone(&handle.state::<ManagedTaskQueue>()),
                     watcher::WatcherOptions::default(),
+                    || {
+                        if let Some(problem) = watcher.status().problem {
+                            commands::persist_settings_warning(&db, &problem);
+                            browser_links::notify(&handle, false, problem);
+                        }
+                        let _ = handle.emit(watcher::status_event_name, ());
+                    },
                 );
-                if let Some(problem) = watcher.status().problem {
-                    commands::persist_settings_warning(&db, &problem);
-                    browser_links::notify(&handle, false, problem);
-                }
-                let _ = handle.emit(watcher::status_event_name, ());
             });
             Ok(())
         })
@@ -488,6 +464,7 @@ pub fn run() {
             commands::check_ffmpeg_available_command,
             commands::get_settings_command,
             commands::save_settings_command,
+            commands::reset_broken_settings_command,
             commands::regenerate_assets_command,
             commands::start_watcher_command,
             commands::stop_watcher_command,
@@ -634,8 +611,18 @@ mod tests {
             "app.manage(queue)",
             "app.manage(browser_links::LinkNotices::default())",
         ] {
-            assert!(at(ready) < at("watcher.start_on_launch("), "{ready}");
+            assert!(at(ready) < at("watcher.start_when_settings_can_be_read("), "{ready}");
         }
+    }
+
+    /// The window cannot paint until setup returns, and a copy to a network drive is slow
+    #[test]
+    fn the_startup_backup_does_not_hold_up_the_window() {
+        let source = include_str!("lib.rs");
+        let setup = &source[..source.find("mod tests").expect("tests")];
+        assert!(!setup.contains("maybe_run_auto_backup"));
+        let at = |code: &str| source.find(code).expect(code);
+        assert!(at("app.manage(settings_managed)") < at("spawn_backup_scheduler("));
     }
 
     /// Opening the library upgrades it, and an older version cannot open it afterwards
